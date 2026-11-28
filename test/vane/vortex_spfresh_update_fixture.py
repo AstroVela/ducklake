@@ -118,13 +118,13 @@ def visibility(mapping, live):
     return "".join("1" if address(row) in live else "0" for row in mapping)
 
 
-def seal(executable, root, capture, mapping, log, *, lire=False):
+def seal(executable, root, capture, mapping, log, *, lire=False, pass_fds=()):
     validate_capture(capture)
     require(len(mapping) <= ROWS and len({address(r) for r in mapping}) == len(mapping), "VID_MAP")
     live = {address(r): r for r in capture["rows"]}
     require(set(live) <= {address(r) for r in mapping}, "VID_MAP")
     require(all(row == live[address(row)] for row in mapping if address(row) in live), "VID_MAP")
-    files, _ = validate_checkpoint(executable, root, visibility(mapping, live), log, lire=lire)
+    files, _ = validate_checkpoint(executable, root, visibility(mapping, live), log, lire=lire, pass_fds=pass_fds)
     body = {"format_version": 1, "capture": capture, "mapping": mapping, "files": files}
     # Persist every declared native file before the single publication pointer.
     for name in body["files"]:
@@ -164,10 +164,12 @@ def verify(root, *, expected_sha=None):
 
 
 class Worker:
-    def __init__(self, executable, mode, root, log, vectors=None):
+    def __init__(self, executable, mode, root, log, vectors=None, *, pass_fds=()):
         args = [str(executable), mode, str(root)] + ([] if vectors is None else [str(vectors)])
         self.events, self.log = queue.Queue(), log.open("ab")
-        self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True)
+        self.process = subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, pass_fds=pass_fds
+        )
 
         def read():
             for line in self.process.stdout:
@@ -214,13 +216,13 @@ class Worker:
 
 
 def validate_checkpoint(
-    executable, root, expected_visibility, log, *, expected_files=None, retain_reader=False, lire=False
+    executable, root, expected_visibility, log, *, expected_files=None, retain_reader=False, lire=False, pass_fds=()
 ):
     native = root / "native"
     files = inventory(native)
     if expected_files is not None:
         require(files == expected_files, "GENERATION_CHANGED")
-    worker = Worker(executable, "open-lire" if lire else "open", native, log)
+    worker = Worker(executable, "open-lire" if lire else "open", native, log, pass_fds=pass_fds)
     try:
         require(worker.ready["live"] == expected_visibility.count("1"), "NATIVE_ROW_COUNT")
         require(worker.ready["visibility"] == expected_visibility, "NATIVE_VID_VISIBILITY")

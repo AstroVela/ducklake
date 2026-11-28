@@ -1,10 +1,10 @@
 # DuckLake＋Vortex 总设计与 roadmap
 
-本文是 DuckLake＋Vortex 实时向量检索的统一设计入口，基于 #96 合入后的开发提交 `1be4191d`。分项 proof 文档保留各次实验的历史，本文说明当前采用的方案、能力边界和后续顺序。
+本文是 DuckLake＋Vortex 实时向量检索的统一设计入口，基于 #97 合入后的开发提交 `eb2454a1`。分项验证文档保留各次实验的历史，本文说明当前采用的方案、能力边界和后续顺序。
 
 本文是随代码维护的仓库总纲。初稿阅读副本见 [ChatGPT Page](https://chatgpt.com/space/page_0c2fa263e4dc81919bfaea100e8008cd)。
 
-**当前结论：本地原生基本链路已实现并通过端到端验证；持续写入下的长期维护稳态尚未完成。** 已支持提交后即时查询、后台 flush、独立 B 段构建、选择性合并、数据重写、受事务保护的 GC 和崩溃恢复。生产仍使用静态 SPFresh；本轮新增独立的 R7 原生增删／重开／旧视图组件验证，尚未接入生产 SQL 或完成 LIRE 重平衡。云端与分布式向量查询仍未完成，R6 按当前优先级暂缓。
+**本地原生基本链路已实现并通过端到端验证。** 已支持提交后即时查询、后台 flush、独立 B 段构建、选择性合并、数据重写、受事务保护的 GC 和崩溃恢复。持续写入下的长期维护稳态仍待验证。生产使用静态 SPFresh。R7 已验证原生增删、关闭重开、旧视图和受控串行 LIRE，#98 的本地组件实验覆盖持久候选、取消与回收。云端与分布式向量查询处于组件验证阶段，R6 接线继续暂缓。
 
 ## 1. 基线与设计范围
 
@@ -291,7 +291,13 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 
 ### 9.5 R7 受控 LIRE 重平衡
 
-#97 的原始提交 `01ad28e8` 基于旧版 #96（`c8cf4248`），使用显式单线程队列执行原生 split、merge 和 reassign。该提交记录了 252 次 ANN 比较、388 次显式 drain、10 项拒绝检查和 3 个 SIGKILL 边界，最低 recall 为 1.0。新基线的验收需要在 #96 的封存和只读重开检查下验证物理 posting、逐 VID 可见性、旧 ReadView 和同输入 merge 对照。每轮 drain 的预算为 16 次嵌套操作和 64 MiB posting 写入。[受控 LIRE 的协议与历史结果](native-vortex-spfresh-lire.md)
+#97 的合入提交 `eb2454a1` 使用单线程显式 drain 执行原生 split、merge 和 reassign。在 12 页 posting 上限触发前暂缓该行追加，经 split 后按当前分区恢复。每轮预算为 16 次操作和 64 MiB posting 写入。合入前复验通过 252 次 ANN 比较、676 轮 drain、11 项拒绝检查和 3 个 SIGKILL 边界，最低 recall 为 1.0。原始提交 `01ad28e8` 的 388 轮 drain 和 10 项拒绝属于旧版 #96 基线下的历史结果。[受控 LIRE 的协议与历史结果](native-vortex-spfresh-lire.md)
+
+### 9.6 R7 持久候选与受预算回收
+
+#98 的本地组件在同一提交根保存发布 head、候选和退休状态，绑定 owner、表 UUID、源及目标 ReadView、水位与 revision。原生子进程继承候选文件锁。候选取消后继续保留构建源，直至候选完整回收。恢复根据持久状态判定已提交发布或取消孤儿候选。
+
+在 `eb2454a1` 上复验通过 315 次 ANN 比较、13 个 SIGKILL 边界、83 次 GC、21 项拒绝和 4 项 oracle 对照，最低 recall 为 1.0。水位必须为正整数且在 uint64 范围内，越界输入在登记落盘前拒绝。registry 保留 16 个登记和 1 MiB 上限，单轮 GC 仍按文件、目录、lease 及最后的登记计费，最多 16 项和 64 MiB。实验使用独立的 Python registry，原生动态 provider 与 DuckLake 元数据事务接线留待下一阶段。[持久候选与回收的验收](native-vortex-spfresh-candidates.md)
 
 ## 10. 统一 roadmap
 
@@ -306,7 +312,7 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 | R4 长期维护稳态 | **暂缓，未完成**。历史 A/B 候选已撤回，固定 CPU 的 A/A 未达到精度门槛。历史引用诊断测得大输入的路径处理循环平均 30.637 ms | 历史文件名预筛选已撤回，当前路径身份有异名符号链接回归。持续清理与开放停滞仍待验收。当前基线的 30 分钟稳态验证暂缓 |
 | R5 容量与产品契约 | **部分完成**。已有浮点、请求 epoch、回执、reference／WAL、容量 admission、私有查询目录和 UUID 退休的确定性验收。退休历史用例覆盖 inline 表、表级配置、源文件、generation 及原生块复用 | 更大数据上的质量、延迟与吞吐，以及长期磁盘和 RSS 容量仍待验证 |
 | R6 云端与分布式 | **组件层验证，后续接线暂缓**。协议模型、PostgreSQL／MinIO broker 和 typed 元数据已有独立证据。BoundCatalog 将表 UUID、字段和快照统一绑定到发布与 ReadView，覆盖原子退休、独立 pin 和精确版本回收。Reader session 绑定视图、确立所有权，并支持失效后的受预算显式回收。[绑定组件](native-vortex-bound-readviews.md) · [Reader session](native-vortex-reader-sessions.md) | 验收真实 Vortex／SPFresh 编码、最小查询和原生入口，再验证真实 AWS／TLS／IAM、HA、固定视图 fan-out 和分布式 top-k |
-| R7 SPFresh 原生在线更新 | **本地组件验证**。#96 覆盖同步 Add/Delete、关闭 checkpoint、受预算回收和业务提交后的独立 ANN 推进。#97 的受控 LIRE 历史结果见第 9.5 节。生产使用静态 provider | 在已合入的 #96 上复验 LIRE，再验证动态候选的持久登记、取消和崩溃回收、元数据原子发布与后台并发 |
+| R7 SPFresh 原生在线更新 | **本地组件验证**。#96 覆盖同步 Add/Delete 和 checkpoint，#97 覆盖有预算的串行 LIRE，#98 验证候选登记、取消与崩溃回收。生产使用静态 provider | 接入动态 provider、增量游标和 DuckLake 元数据事务中的原子覆盖水位，再验证后台并发、质量与收益 |
 
 原 RFC 的静态索引、实时可见、B/F/T、compaction／GC 目标在 R0–R3 有对应实现；其 Iceberg 专属物化、云端 fencing 和分布式 serving 并未因 DuckLake 本地链路通过而完成。保留原 RFC 作为历史来源，本文件作为 DuckLake 路线的总纲。
 
@@ -342,9 +348,9 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 
 R4 和 R5 的性能验证继续暂缓。
 
-### R7 原生重平衡
+### R7 动态 provider 与元数据接线
 
-先在开发基线上复验受控 LIRE 的 split／merge／reassign，保留 #96 对 checkpoint 文件预算、posting sizes 和逐 VID 可见性的检查。通过后验证动态候选的持久登记、取消和受预算的崩溃回收，再接入 DuckLake 元数据原子发布和后台并发。[R7 本地增删与旧视图](native-vortex-spfresh-updates.md) · [受控 LIRE](native-vortex-spfresh-lire.md)
+在最小动态 provider 中绑定原生 RowRef、ReadView 和提交增量游标，并在 DuckLake 元数据事务中登记候选与推进覆盖水位。继续验证取消、回收、提交和重开，随后验证后台并发。整份 checkpoint 复制的 I/O 成本和收益需单独测量。[持久候选组件](native-vortex-spfresh-candidates.md)
 
 ### R6 实际文件与远程接线
 
@@ -381,6 +387,7 @@ R6 增加 reader session 的所有权、fencing 与受预算的持久 pin 回收
 | [R6 Reader session 与持久 pin 回收](native-vortex-reader-sessions.md) | PG lifetime lock、在途读取与回收排序、共享预算及故障恢复 |
 | [R7 本地 SPFresh 增删与旧 ReadView](native-vortex-spfresh-updates.md) | RocksDB／Add/Delete、关闭 checkpoint、物理行身份、旧视图与受预算回收 |
 | [R7 受控 LIRE 重平衡](native-vortex-spfresh-lire.md) | 显式单线程推进、持久 posting 与 version、最近分区核对和同输入 merge 对照 |
+| [R7 动态候选持久登记、取消与回收](native-vortex-spfresh-candidates.md) | 原子提交根、UUID 和 ReadView 绑定、继承式原生 owner 锁、源 pin、显式恢复和分批 GC |
 | [原生查询核心](../src/vortex_query/src/lib.rs)／[ReadView](../src/storage/ducklake_vortex_read_view.cpp)／[optimizer](../src/storage/ducklake_vortex_optimizer.cpp) | 对照实现与当前常量 |
 
 后续能力或验证结论变化时，同时更新本文的基线、roadmap 状态、边界和证据入口。单次 proof 的历史结果继续保留；被撤回的实现和未关闭的失败不在总纲中写成已完成。
