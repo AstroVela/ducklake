@@ -174,7 +174,7 @@ SELECT * FROM ducklake_enable_vortex_optimizer(
 SELECT * FROM ducklake_vortex_optimizer_status('lake');
 ```
 
-现有单 worker 按 T 阈值做事务性 flush，随后在释放受管写入锁前选定提交后的快照。F 的行数或字节达到任一阈值时可以推进，未 flush 的 T 仍走精确查询。配置写入配额时，T 达到 flush 阈值且已有 F，worker 先推进 F，释放其行数和字节额度供下一次 flush。未配置配额时，已到阈值的 T 会先 flush，再与已有 F 一次推进。已覆盖物理文件被移除、外部删除文件更新或出现新的 inline 删除时也会调度推进。动态写入配额按动态覆盖计算，同表的静态索引继续保护其引用的源文件。
+现有单 worker 按 T 阈值做事务性 flush，随后在释放受管写入锁前选定提交后的快照。F 的行数或字节达到任一阈值时可以推进，未 flush 的 T 仍走精确查询。配置写入配额时，T 达到 flush 阈值且已有 F，worker 先推进 F，释放其行数和字节额度供下一次 flush。合并推进可能超过原生操作数上限时，worker 核对两侧实际的物理 RowRef 差集，决定是否分两次推进。可以在一代内完成的任务合并推进。已覆盖物理文件被移除、外部删除文件更新或出现新的 inline 删除时也会调度推进。动态写入配额按动态覆盖计算，同表的静态索引继续保护其引用的源文件。
 
 任务在源 GC 准入保护下选定快照，随后使用同一个 DuckLake 读事务完成 ReadView 采集。源 GC 在事务结束前暂缓，采集完成后即可继续。构建期间的后续业务提交可以完成，常规查询按自己的 ReadView 合并已发布的 B 与可见 F/T。发布校验当前表 UUID、字段、原 head 和 revision，再在一笔事务中提交 generation、游标和覆盖水位。其他发布者已推进同一 head 时，本次候选由现有回收协议处理，worker 从新 head 重排任务。
 
@@ -182,6 +182,6 @@ SELECT * FROM ducklake_vortex_optimizer_status('lake');
 
 worker 按封存清单中的文件 ID 判断 inline 删除是否涉及 B，并检查外部删除文件包含的最新删除版本。回归用例让新 F 文件的 `begin_snapshot` 回溯到原覆盖水位，核对仅删除 F 时保留原 generation，混合查询仍按新快照过滤。另将已经应用和待应用的 B 删除合入同一个文件，核对下一次原生推进应用最新删除。直接查询要求完整落盘的 checkpoint。
 
-可将使用 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=OFF` 构建的 `ducklake_vortex_catalog_driver` 传给上述验证脚本的 `--static-driver`。静态 provider 可以查看和取消持久化的动态策略。恢复动态策略和核算动态写入预算需要动态 provider。
+将使用 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=OFF` 构建的同一个 `ducklake_vortex_dynamic_driver` 传给上述验证脚本的 `--static-driver`，可验证静态 provider 能查看和取消持久化的动态策略。恢复动态策略和核算动态写入预算需要动态 provider。
 
 后台任务和候选共享持久 run ID，状态表以 `task_kind='advance'` 记录推进。取消沿用原优化器的禁用及中断流程。数据库重开后显式执行 `ducklake_resume_vortex_optimizer`。发布事务写入现有优化器的发布回执，resume 核对 run ID、revision 和 generation。即使已发布的候选被较新 head 取代并回收，resume 仍可识别成功发布。删除最后一个存活行后，checkpoint 保留训练好的 head、VID 和删除标记，后续新增继续调用原生 Add。同步 posting 和现有变更、源、artifact、GC 预算继续适用。后台 LIRE 和稳态成本单独验收。

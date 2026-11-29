@@ -2,6 +2,7 @@
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
 #include "storage/ducklake_vortex_dynamic.hpp"
+#include "../vortex_dynamic/spfresh.hpp"
 #endif
 #include "storage/ducklake_vortex_profile.hpp"
 #include "storage/ducklake_vortex_source_retention.hpp"
@@ -63,9 +64,9 @@ struct Policy {
 	vector<string> selected, merge_candidates;
 	idx_t expected = 0, published = 0, t_rows = 0, t_bytes = 0, f_rows = 0, f_bytes = 0, runs = 0;
 	idx_t source_rows = 0, source_bytes = 0;
-	idx_t target_snapshot = 0, covered_snapshot = 0;
+	idx_t target_snapshot = 0, covered_snapshot = 0, covered_rows = 0;
 	bool dynamic_deletions = false;
-	bool drain_f_before_flush = false;
+	bool advance_before_flush = false;
 	idx_t pending_rows = 0, pending_bytes = 0;
 	bool compaction_enabled = false;
 	idx_t min_deleted_rows = 1, min_deleted_percent = 50;
@@ -733,6 +734,7 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 	auto &manager = meta.transaction.GetMetadataManager();
 	p.target_snapshot = snapshot.snapshot_id;
 	p.covered_snapshot = 0;
+	p.covered_rows = 0;
 	p.dynamic_deletions = false;
 	p.t_rows = p.t_bytes = p.f_rows = p.f_bytes = 0;
 	p.source_rows = p.source_bytes = 0;
@@ -785,6 +787,7 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 		auto coverage = DuckLakeVortexDynamic::OptimizerCoverage(meta.transaction, table, p.config.index, p.config.root);
 		revision = coverage.revision;
 		p.covered_snapshot = coverage.snapshot;
+		p.covered_rows = coverage.live_rows;
 		covered = std::move(coverage.files);
 #endif
 	} else {
@@ -896,9 +899,9 @@ bool FlushThresholdReached(const Policy &p) {
 bool IndexDue(const Policy &p) {
 	const bool due = p.f_rows >= p.config.index_rows || p.f_bytes >= p.config.index_bytes;
 	if (p.config.dynamic) {
-		// Make room for a budgeted flush. Otherwise combine due T with existing F in one advance.
+		// Make room for a flush when the write quota or native mutation ceiling requires it.
 		return p.target_snapshot > p.covered_snapshot &&
-		       (FlushThresholdReached(p) ? p.drain_f_before_flush : due || p.dynamic_deletions);
+		       (FlushThresholdReached(p) ? p.advance_before_flush : due || p.dynamic_deletions);
 	}
 	return p.f_rows >= VortexCatalog::MIN_BUILD_ROWS && due;
 }
@@ -908,16 +911,29 @@ bool FlushDue(const Policy &p) {
 }
 
 unique_ptr<Metadata> Probe(DatabaseInstance &db, Policy &p, const std::function<void()> &check,
-                           const DuckLakeVortexCatalogIdentity &identity) {
+                           const DuckLakeVortexCatalogIdentity &identity, bool plan_flush = false) {
 	unique_ptr<DuckLakeVortexCollectionLock::Key> admission;
 	if (p.compaction_enabled || p.config.dynamic) {
 		admission = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(check);
 	}
 	auto meta = make_uniq<Metadata>(db, p.config.catalog, true, &identity);
 	Probe(*meta, p, true);
-	p.drain_f_before_flush =
+	p.advance_before_flush =
 	    p.config.dynamic && FlushThresholdReached(p) && (p.f_rows || p.f_bytes) &&
 	    meta->Query("SELECT 1 FROM {METADATA_CATALOG}." + string(WRITE_BUDGETS) + Where(p))->Fetch();
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	// The cheap upper bound avoids reading RowRefs for the usual small flush. If it
+	// exceeds the cap, count the actual differences under the managed writer lock.
+	const auto upper_changes = p.f_rows + p.t_rows + (p.dynamic_deletions ? p.covered_rows : 0);
+	if (plan_flush && p.config.dynamic && !p.advance_before_flush && FlushThresholdReached(p) &&
+	    p.t_rows <= vortex_dynamic::MAX_MUTATIONS && upper_changes > vortex_dynamic::MAX_MUTATIONS) {
+		auto &table = Table(*meta, p);
+		p.advance_before_flush = DuckLakeVortexDynamic::ShouldAdvanceBeforeFlush(
+		    meta->connection, meta->transaction, table, p.config.index, p.t_rows, check);
+	}
+#else
+	(void)plan_flush;
+#endif
 	if (p.config.dynamic && IndexDue(p)) {
 		// The admitted transaction pins the exact file and visibility snapshot through
 		// capture. Source admission can be released before taking publication locks.
@@ -1502,7 +1518,7 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 					PhaseTimer timer(profile.get(), Phase::OPTIMIZER_PROBE);
 					writer = DuckLakeVortexWriteBatch::WriterLock().GetExclusiveLock(check);
 					// A managed writer can change T or the live rows of the selected B while we wait.
-					source = Probe(db, metrics, check, identity);
+					source = Probe(db, metrics, check, identity, true);
 				}
 				rewrite = metrics.rewrite_reason == "eligible";
 				flush = !rewrite && FlushDue(metrics);

@@ -3673,11 +3673,56 @@ DuckLakeVortexDynamicCoverage DuckLakeVortexDynamic::OptimizerCoverage(DuckLakeT
 		throw InvalidInputException("Dynamic Vortex optimizer requires the published private index root and manifest");
 	}
 	Parsed manifest(head.manifest);
-	DuckLakeVortexDynamicCoverage coverage {head.revision, head.covered, {}};
+	auto rows = Member(manifest.Root(), "rows");
+	Array(rows);
+	DuckLakeVortexDynamicCoverage coverage {head.revision, head.covered, yyjson_arr_size(rows), {}};
 	for (const auto &file : ReadDynamicFiles(Member(manifest.Root(), "files"))) {
 		coverage.files.insert(file.first);
 	}
 	return coverage;
+}
+
+bool DuckLakeVortexDynamic::ShouldAdvanceBeforeFlush(Connection &reader, DuckLakeTransaction &transaction,
+                                                     DuckLakeTableEntry &table, const string &index_name,
+                                                     idx_t inline_rows, const std::function<void()> &check) {
+	const auto snapshot = transaction.GetSnapshot();
+	auto head = BindQuery(transaction, table, snapshot.snapshot_id, DIMENSION, index_name);
+	auto seal = DecodeDynamicSeal(head);
+	unordered_map<string, idx_t> covered_paths;
+	for (const auto &file : transaction.GetMetadataManager().GetExtendedFilesForTable(table, snapshot)) {
+		if (seal.files.count(file.file_id.index)) {
+			covered_paths.emplace(file.file.path, file.file_id.index);
+		}
+	}
+	auto name = KeywordHelper::WriteOptionallyQuoted(transaction.GetCatalog().GetName()) + "." +
+	            KeywordHelper::WriteOptionallyQuoted(table.schema.name) + "." +
+	            KeywordHelper::WriteOptionallyQuoted(table.name);
+	auto rows = reader.SendQuery("SELECT filename,file_row_number FROM " + name + " AT (VERSION => " +
+	                             to_string(snapshot.snapshot_id) + ") WHERE NOT starts_with(filename,'ducklake_inlined_data_')");
+	if (rows->HasError()) {
+		rows->ThrowError();
+	}
+	idx_t materialized_rows = 0, retained_rows = 0;
+	while (auto chunk = rows->Fetch()) {
+		check();
+		materialized_rows += chunk->size();
+		if (materialized_rows > MAX_VIDS) {
+			throw InvalidInputException("Dynamic Vortex flush plan exceeds the visible row budget");
+		}
+		for (idx_t i = 0; i < chunk->size(); ++i) {
+			auto path = covered_paths.find(chunk->GetValue(0, i).GetValue<string>());
+			if (path != covered_paths.end() && seal.rows.count({path->second, chunk->GetValue(1, i).GetValue<idx_t>()})) {
+				++retained_rows;
+			}
+		}
+	}
+	if (rows->HasError()) {
+		rows->ThrowError();
+	}
+	// Only visible T rows are additions after flush. Existing physical RowRefs in both
+	// snapshots do not consume the mutation budget.
+	const auto mutations = materialized_rows + seal.rows.size() - 2 * retained_rows;
+	return mutations && mutations <= MAX_MUTATIONS && mutations + inline_rows > MAX_MUTATIONS;
 }
 
 DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(

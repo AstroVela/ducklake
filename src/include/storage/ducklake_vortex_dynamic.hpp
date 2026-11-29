@@ -28,6 +28,7 @@ struct DuckLakeVortexDynamicTask {
 struct DuckLakeVortexDynamicCoverage {
 	idx_t revision;
 	idx_t snapshot;
+	idx_t live_rows;
 	std::set<idx_t> files;
 };
 
@@ -52,6 +53,9 @@ struct DuckLakeVortexDynamic {
 	                             optional_ptr<const DuckLakeVortexDynamicTask> task = nullptr);
 	static DuckLakeVortexDynamicCoverage OptimizerCoverage(DuckLakeTransaction &transaction, DuckLakeTableEntry &table,
 	                                                       const string &index_name, const string &root);
+	static bool ShouldAdvanceBeforeFlush(Connection &reader, DuckLakeTransaction &transaction, DuckLakeTableEntry &table,
+	                                     const string &index_name, idx_t inline_rows,
+	                                     const std::function<void()> &check);
 	static vector<Value> Status(ClientContext &context, const string &catalog, const string &schema,
 	                            const string &table);
 	static vector<vector<Value>> Search(ClientContext &context, const string &catalog, const string &schema,

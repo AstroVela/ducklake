@@ -177,9 +177,9 @@ class Fixture:
         self.serial += 1
         return self.root / f"{self.serial:03d}-{label}.log"
 
-    def run(self, *statements, reject=None, while_open=None, stage=None):
+    def run(self, *statements, reject=None, while_open=None, stage=None, driver=None):
         prefix = [] if while_open is None else [while_open]
-        argv = self.driver_command.copy()
+        argv = self.driver_command.copy() if driver is None else [str(driver), str(self.root)]
         if while_open is not None:
             stage = "during-open"
         if stage is not None:
@@ -323,13 +323,14 @@ class Fixture:
             f"2,{4 * 1024 * 1024},{max_unindexed_rows},{LIMIT})"
         )
 
-    def seed_background(self, check_unseeded=False, index_rows=1):
+    def seed_background(self, check_unseeded=False, index_rows=1, seed_rows=100):
         self.initialize()
         if check_unseeded:
             self.sql(self.enable_background(), reject="requires a published generation")
         self.mutate(
             "background-seed",
-            "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL} FOR i IN range(100)]",
+            "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL} "
+            f"FOR i IN range({seed_rows})]",
         )
         [head] = self.sql(self.advance(0, self.flush()))
         self.sql(self.enable_background(index_rows))
@@ -542,7 +543,7 @@ class Fixture:
         cutoff = partial["covered_snapshot"]
         require(partial["native_deletes"] == 1 and partial["native_adds"] == 0, "Expected partial coverage of the B row")
         self.sql(
-            f"SELECT * FROM ducklake_vortex_dynamic_search({self.target},{cutoff}::UBIGINT,{[0] * 8}::FLOAT[],1)",
+            f"SELECT * FROM ducklake_vortex_dynamic_search({self.target},{cutoff}::UBIGINT,{[0] * 8}::FLOAT[],1::UBIGINT)",
             reject="requires a fully materialized checkpoint",
         )
         self.mutate(
@@ -569,6 +570,44 @@ class Fixture:
             require(worker.sql(mixed) == [{"id": 1001}], "Mixed search lost the visible F row")
         require(self.status() == partial, "An uncovered F delete advanced the dynamic head")
         self.report["background_uncovered_deletion"] = {"partial_watermark": cutoff, "revision": partial["revision"]}
+
+    def verify_background_mutation_split(self, replace=False):
+        first = self.seed_background(seed_rows=600 if replace else 100)
+
+        def batch(start, end):
+            return (
+                "[{'id':i,'embedding':[i%100,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':'workload'} "
+                f"FOR i IN range({start},{end})]"
+            )
+
+        if not replace:
+            self.mutate("split-f", batch(1000, 1600))
+            self.flush()
+        self.mutate("split-t", batch(0, 600) if replace else batch(1600, 2200))
+        split_at = self.snapshot()
+        with OptimizerSession(self, "optimizer_flushed") as worker:
+            worker.request("resume-optimizer")
+            worker.pause()
+            [before_flush_advance] = worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})")
+            require(
+                before_flush_advance["revision"] == 2
+                and before_flush_advance["covered_snapshot"] == split_at
+                and before_flush_advance["previous_cursor"] == first["covered_snapshot"]
+                and (before_flush_advance["native_adds"], before_flush_advance["native_deletes"])
+                == ((0, 600) if replace else (600, 0)),
+                "The first advance must apply the materialized half before the due flush",
+            )
+            worker.request("continue-optimizer")
+            task = worker.wait("published", 3)
+            require(task["run_count"] == 2, "The mutation workload did not use exactly two advances")
+        final = self.status()
+        require(
+            final["covered_snapshot"] > split_at and final["previous_cursor"] == split_at
+            and (final["native_builds"], final["native_adds"], final["native_deletes"]) == (0, 600, 0),
+            "The second advance did not apply the flushed half within the mutation limit",
+        )
+        key = "background_split_replacements" if replace else "background_split_additions"
+        self.report[key] = {"before_flush": before_flush_advance, "after_flush": final}
 
     def verify_background_flushed_deletions(self):
         self.seed_background()
@@ -604,9 +643,14 @@ class Fixture:
         first = self.seed_background()
         self.set_budget(2)
         root = quote(self.root / "static")
-        self.sql(f"SELECT * FROM ducklake_create_vortex_index({self.target},'static_proof',{root},8)")
+        static_table = "'lake','main','static_items'"
+        self.run(
+            "CREATE TABLE lake.static_items(id BIGINT,embedding FLOAT[],category VARCHAR,payload VARCHAR)",
+            "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'static_items')",
+            select(f"SELECT * FROM ducklake_create_vortex_index({static_table},'static_proof',{root},8)"),
+        )
         self.sql(
-            f"SELECT * FROM ducklake_enable_vortex_optimizer({self.target},'static_proof',{root},8,2,4194304,1000,{LIMIT})"
+            f"SELECT * FROM ducklake_enable_vortex_optimizer({static_table},'static_proof',{root},8,2,4194304,1000,{LIMIT})"
         )
         status = "ducklake_vortex_optimizer_status('lake')"
         unsupported = "requires a dynamic provider"
@@ -634,24 +678,8 @@ class Fixture:
                 None,
             ),
         )
-        responses = self.root / "responses"
-        responses.mkdir(mode=0o700)
-        commands = []
-        for label, statement, _ in cases:
-            path = self.root / f"{label}.sql"
-            path.write_text(statement)
-            commands.append(f"{label}\tsql\t{path}")
-        commands.append("done\tshutdown")
-        result = subprocess.run(
-            [str(driver), str(self.root), "resume"], input="\n".join(commands) + "\n",
-            text=True, capture_output=True, timeout=60,
-        )
-        self.log("static-provider").write_text(result.stdout + result.stderr)
-        require(result.returncode == 0, "The static-only catalog driver failed")
-        for label, _, error in cases:
-            response = json.loads((responses / f"{label}.json").read_text())
-            require(response["ok"] if error is None else (not response["ok"] and error in response["error"]),
-                    f"Unexpected static-only provider response for {label}: {response}")
+        for _, statement, error in cases:
+            self.sql(statement, reject=error, driver=driver)
         require(self.status() == first, "The static-only provider changed the dynamic head")
         self.report["static_provider_policy"] = [label for label, _, _ in cases]
 
@@ -1397,7 +1425,7 @@ class Fixture:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--driver", type=Path, required=True)
-    parser.add_argument("--static-driver", type=Path, help="Catalog driver built with the dynamic provider disabled")
+    parser.add_argument("--static-driver", type=Path, help="The linked driver built with the dynamic provider disabled")
     parser.add_argument("--sdk", type=Path, required=True)
     parser.add_argument("--cpus", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -1433,6 +1461,8 @@ def main():
             ("background-static-coexistence", Fixture.verify_background_static_coexistence),
             ("background-budget-inline", Fixture.verify_background_budget),
             ("background-budget-flush-due", lambda fixture: fixture.verify_background_budget(flush_due=True)),
+            ("background-split-additions", Fixture.verify_background_mutation_split),
+            ("background-split-replacements", lambda fixture: fixture.verify_background_mutation_split(replace=True)),
             ("background-uncovered-deletion", Fixture.verify_background_uncovered_deletion),
             ("background-flushed-deletions", Fixture.verify_background_flushed_deletions),
             ("background-cancel", Fixture.verify_background_cancel),
