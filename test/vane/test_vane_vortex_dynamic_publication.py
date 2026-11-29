@@ -1621,6 +1621,7 @@ class Fixture:
     def verify_serial_lire_reassign(self, placement="adjacent"):
         self.initialize()
         centroid = placement == "centroid"
+        existing_secondary = placement == "existing-secondary"
         self.mutate(
             "seed",
             f"[{{'id':i,'embedding':[(i-{32 if centroid else 128})*8,0,0,0,0,0,0,0]::FLOAT[],"
@@ -1633,9 +1634,10 @@ class Fixture:
 
         heads, _, active = lire_layout(artifacts(initial))
         ordered = sorted(range(len(heads)), key=heads.__getitem__)
-        hot = ordered[{"adjacent": -2, "secondary": -2, "distant": 0, "centroid": -1}[placement]]
+        hot = ordered[-1 if centroid else 0 if placement == "distant" else -2]
         neighbor = ordered[-1]
-        bridge_y = {"adjacent": 500, "secondary": 250, "distant": 10000, "centroid": 0.0052}[placement]
+        bridge_y = {"secondary": 250, "distant": 10000, "centroid": 0.0052}.get(placement, 500)
+        bridge_x = heads[hot] + 0.0048828125 if existing_secondary else heads[neighbor]
         offset = "" if centroid else "+(i%64)/8192"
         upper, lower = (0.0008, 0.01) if centroid else (500, 0)
 
@@ -1647,7 +1649,7 @@ class Fixture:
             )
 
         bridge = (
-            f"[{{'id':9000,'embedding':[{heads[neighbor]},{bridge_y},0,0,0,0,0,0]::FLOAT[],"
+            f"[{{'id':9000,'embedding':[{bridge_x},{bridge_y},0,0,0,0,0,0]::FLOAT[],"
             "'category':'bridge','payload':NULL}]"
         )
         self.mutate("warm", cluster(1000, 800) + " || " + bridge)
@@ -1657,7 +1659,7 @@ class Fixture:
         self.mutate("fill", cluster(1800, remaining))
         [full] = self.sql(self.advance(2, self.flush()))
         require(lire_layout(artifacts(full))[1][hot] == 1328, "Target posting is short of the split threshold")
-        query = [heads[ordered[0]], 500, 0, 0, 0, 0, 0, 0]
+        query = [heads[neighbor], -100000, 0, 0, 0, 0, 0, 0] if existing_secondary else [heads[ordered[0]], 500, 0, 0, 0, 0, 0, 0]
         hits_before, _ = self.mixed_query(full, full["covered_snapshot"], query, 1, "bridge")
         self.mutate("split", cluster(4000, 1))
         target = self.flush()
@@ -1859,6 +1861,7 @@ def main():
             ("serial-lire-secondary", lambda fixture: fixture.verify_serial_lire_reassign("secondary")),
             ("serial-lire-distant", lambda fixture: fixture.verify_serial_lire_reassign("distant")),
             ("serial-lire-centroid", lambda fixture: fixture.verify_serial_lire_reassign("centroid")),
+            ("serial-lire-existing-secondary", lambda fixture: fixture.verify_serial_lire_reassign("existing-secondary")),
             ("mixed-read-view", Fixture.verify_mixed_read_view),
             ("background-advance", Fixture.verify_background_advance),
             ("background-static-coexistence", Fixture.verify_background_static_coexistence),
