@@ -123,13 +123,38 @@ def verify(root, report):
     reopened_ids = [hit["id"] for hit in hits]
     require(reopened_ids == [1000, 0, 2], "Installed reopen returned the wrong business rows")
     [engine] = fixture.sql("SELECT library_version, source_id FROM pragma_version()")
+    with INSTALLED.connect(root, root / "extensions") as connection:
+        connection.execute(fixture.enable_background()).fetchall()
+        connection.execute(
+            fixture.mutation(
+                "installed-optimizer",
+                "[{'id':1001,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL},"
+                "{'id':1002,'embedding':[0.125,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]",
+                [2],
+            )
+        ).fetchall()
+        task = INSTALLED.wait_revision(connection, 3)
+        [background] = INSTALLED.query(connection, f"SELECT * FROM ducklake_vortex_dynamic_status({fixture.target})")
+        require(
+            task["task_kind"] == "advance"
+            and task["candidate_generation"] == background["generation"]
+            and background["previous_cursor"] == reopened["covered_snapshot"]
+            and (background["native_builds"], background["native_adds"], background["native_deletes"]) == (0, 2, 1),
+            "Installed optimizer did not publish native incremental updates",
+        )
+        [installed] = INSTALLED.query(
+            connection, "SELECT extension_version FROM duckdb_extensions() WHERE extension_name='ducklake'"
+        )
+    require(fixture.status() == background, "The installed worker publication did not survive reopening")
     report.update(
         engine=engine,
+        extension_version=installed["extension_version"],
         native_notices=verify_wheel_notices(),
         first_head=first,
         reopened_head=reopened,
         head_vectors_sha256=head_hash,
         reopened_ids=reopened_ids,
+        background_head=background,
     )
 
 

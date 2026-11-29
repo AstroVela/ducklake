@@ -214,3 +214,17 @@ index ff0b3ba..12b05e5 100644
                  if (allowed != nullptr) {
                      // Centroids still route to postings even when the corresponding row is excluded.
                      for (int i = 0; i < p_queryResults->GetResultNum(); ++i) {
+diff --git a/AnnService/src/Core/VectorIndex.cpp b/AnnService/src/Core/VectorIndex.cpp
+--- a/AnnService/src/Core/VectorIndex.cpp
++++ b/AnnService/src/Core/VectorIndex.cpp
+@@ -287,7 +287,9 @@
+     if (!m_bReady) return ErrorCode::EmptyIndex;
+     // SPANN reports live rows already.
+     const auto liveRows = GetIndexAlgoType() == IndexAlgoType::SPANN ? GetNumSamples() : GetNumSamples() - GetNumDeleted();
+-    if (liveRows == 0) return ErrorCode::EmptyIndex;
++    // A tombstoned SPANN generation retains its trained heads and VID history.
++    if (liveRows == 0 && (GetIndexAlgoType() != IndexAlgoType::SPANN || GetNumDeleted() == 0))
++        return ErrorCode::EmptyIndex;
+
+     std::string folderPath(p_folderPath);
+     if (!folderPath.empty() && *(folderPath.rbegin()) != FolderSep)

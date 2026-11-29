@@ -1,6 +1,6 @@
 # R7 原生 SPFresh 增量发布
 
-本轮从 `dev/ducklake-vortex` 提交 `6ad7f927` 开始，包含 #98 的持久候选组件验证。验证范围是 Linux x86-64 上的本地 DuckDB 元数据和文件系统、每个受管写入表一个动态索引、固定字段的 Float32 8 维平方 L2，以及仍有可见行的已 flush ReadView。通过 SQL 显式推进覆盖水位。[开发基线](https://github.com/AstroVela/ducklake/commit/6ad7f9272b9f7d812b80ca980b91791a58508a87)
+本轮从 `dev/ducklake-vortex` 提交 `6ad7f927` 开始，包含 #98 的持久候选组件验证。验证范围是 Linux x86-64 上的本地 DuckDB 元数据和文件系统、每个受管写入表一个动态索引、固定字段的 Float32 8 维平方 L2，以及已 flush 的 ReadView。初建至少需要 65 个可见行。[开发基线](https://github.com/AstroVela/ducklake/commit/6ad7f9272b9f7d812b80ca980b91791a58508a87)
 
 业务提交通过既有受管写入入口和请求回执。原生推进捕获指定的已提交快照，核对表 UUID、字段 ID 和类型、源文件版本与物理 RowRef。快照记录 catalog 的 `schema_version`，推进依据本表的字段绑定。初建产生第一个 checkpoint。后续推进验证并复制上一代 checkpoint，用两个快照的可见 RowRef 差集调用 SPFresh `DeleteIndex` 和 `AddIndexSPFresh`。存留 RowRef 保留 VID，新增 RowRef 追加 VID。同一业务键的替换按实际旧行删除和新行追加处理。
 
@@ -162,3 +162,20 @@ FROM ducklake_vortex_search(
 动态 checkpoint 在 collection lock 下校验、复制到登记的私有查询目录，并以只读方式打开。没有合格 B 行时仍完成 checkpoint 校验，ANN 调用数为零。查询持有已捕获的源和 checkpoint，释放锁后可以与下一代发布及旧 generation 回收交错。诊断返回实际 `snapshot_id`、`dynamic` 中的 generation 与覆盖水位，以及命中物理 `row_refs`。已打开的动态 artifact 字节计入 `cost.artifact_bytes`。原生过滤和 ANN 分别计入 `cost.phases_us`。`index_open_us` 记录原生 checkpoint 的校验、复制和打开。数据源的缓冲复制、打开和移交计入 `source_open_us`。RowRef 接收计入准备阶段，分路准备计入过滤阶段，重排只计实际向量读取和打分。`cost.elapsed_us` 从 ReadView 采集完成计到查询诊断生成。F/T、top-k、checkpoint 和回收沿用现有预算。
 
 确定性用例让 B 中的最近行在索引滞后时被删除或替换，同时保留新的 F 和 T 命中。用普通 DuckLake 历史 SQL 与物理 RowRef 对照结果，再在查询打开私有 checkpoint 后发布下一代、提交新写入并回收旧 generation。回归覆盖最大有限 Float32 距离、B/F/T 溢出后有限候选充足和不足的情况、空过滤下的 checkpoint 校验、稀疏过滤、可见性遍历取消及重试、打开的 artifact 字节，以及注入固定延时的分阶段计时。[直接链接用例](../test/vane/test_vane_vortex_dynamic_publication.py) · [签名 wheel 查询用例](../test/vane/test_vane_vortex_dynamic_installed.py)
+
+## 后台自动推进
+
+显式初建动态 generation 后，为同一个受管索引启用 `dynamic => true` 的优化器策略。路径使用初建时的私有索引目录。阈值依次为维度、T 行数与字节、F 行数与字节。
+
+```sql
+SELECT * FROM ducklake_enable_vortex_optimizer(
+    'lake', 'main', 'items', 'knn', '/private/dynamic',
+    8, 128, 4194304, 128, 67108864, dynamic => true);
+SELECT * FROM ducklake_vortex_optimizer_status('lake');
+```
+
+现有单 worker 按 T 阈值做事务性 flush，随后在释放受管写入锁前选定已 flush 的快照。来自手动 flush 的 F 也可由后台发现。已覆盖物理文件被移除、外部删除文件更新或出现新的 inline 删除时，worker 会推进纯删除任务。F 的行数或字节达到任一阈值即可推进，小批次可复用已有动态 head。存在未 flush 的 T 时继续按原 T 阈值调度，待取得完整的已 flush 快照再推进。
+
+任务从原生 ReadView 读取选定的历史快照，沿用快照、文件和 generation 保护。构建期间的后续业务提交可以完成，常规查询按自己的 ReadView 合并已发布的 B 与可见 F/T。发布校验当前表 UUID、字段、原 head 和 revision，再在一笔事务中提交 generation、游标和覆盖水位。其他发布者已推进同一 head 时，本次候选由现有回收协议处理，worker 从新 head 重排任务。快照或身份校验失败则由现有错误状态报告。
+
+后台任务和候选共享持久 run ID，状态表以 `task_kind='advance'` 记录推进。取消沿用原优化器的禁用及中断流程。数据库重开后显式执行 `ducklake_resume_vortex_optimizer`。发布事务写入现有优化器的发布回执，resume 核对 run ID、revision 和 generation。即使已发布的候选被较新 head 取代并回收，resume 仍可识别成功发布。删除最后一个存活行后，checkpoint 保留训练好的 head、VID 和删除标记，后续新增继续调用原生 Add。同步 posting 和现有变更、源、artifact、GC 预算继续适用。后台 LIRE 和稳态成本单独验收。

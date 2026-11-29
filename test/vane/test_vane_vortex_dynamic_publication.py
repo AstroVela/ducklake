@@ -13,6 +13,7 @@ import signal
 import struct
 import subprocess
 import sys
+import time
 
 LIMIT = 64 * 1024 * 1024
 META = "__ducklake_metadata_lake"
@@ -78,6 +79,88 @@ def verify_sdk_export(sdk, root):
         source = (prepared / "AnnService" / path).read_text()
         require(all(marker in source for marker in markers), f"Git worktree SDK export skipped an overlay for {path}")
     return prepared.name
+
+
+class OptimizerSession:
+    STATUS = "SELECT * FROM ducklake_vortex_optimizer_status('lake')"
+    RESUME = "SELECT * FROM ducklake_resume_vortex_optimizer('lake','main','items','knn')"
+
+    def __init__(self, fixture, stage=""):
+        self.fixture = fixture
+        self.stage = stage
+        self.pauses = set()
+        self.expected_exit = 0
+
+    def __enter__(self):
+        self.log = self.fixture.log("optimizer").open("wb", buffering=0)
+        self.process = subprocess.Popen(
+            [*self.fixture.driver_command, "optimizer:" + self.stage],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self.log,
+            start_new_session=True,
+            bufsize=0,
+        )
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.process.stdout, selectors.EVENT_READ)
+        return self
+
+    def __exit__(self, error_type, *_):
+        try:
+            if error_type is not None and self.process.poll() is None:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.stdin.close()
+            exit_code = self.process.wait(timeout=60)
+            if error_type is None:
+                require(exit_code == self.expected_exit, f"Optimizer driver exited {exit_code}: {self.log.name}")
+        finally:
+            if self.process.poll() is None:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=30)
+            self.selector.close()
+            self.process.stdout.close()
+            self.log.close()
+
+    def message(self, deadline):
+        require(self.selector.select(max(0, deadline - time.monotonic())), f"Optimizer reply timed out: {self.log.name}")
+        line = self.process.stdout.readline()
+        self.log.write(line)
+        require(line.startswith(b"R7 "), f"Missing optimizer reply: {self.log.name}")
+        return line.decode().rstrip("\n")
+
+    def request(self, statement):
+        require(os.sched_getaffinity(self.process.pid) == os.sched_getaffinity(0), "Optimizer CPU affinity changed")
+        self.process.stdin.write((statement + "\n").encode())
+        deadline = time.monotonic() + 60
+        while True:
+            message = self.message(deadline)
+            if message.startswith("R7 PAUSE "):
+                self.pauses.add(message[9:])
+            else:
+                return json.loads(message[3:])
+
+    def sql(self, statement):
+        return self.request(select(statement))
+
+    def pause(self):
+        if self.stage not in self.pauses:
+            require(self.message(time.monotonic() + 60) == "R7 PAUSE " + self.stage, "Wrong optimizer stage")
+
+    def wait(self, state, revision=None):
+        deadline = time.monotonic() + 60
+        while True:
+            [row] = self.sql(self.STATUS)
+            require(row["state"] != "failed", f"Dynamic optimizer failed: {row}")
+            if row["state"] == state and not row["running"] and (
+                revision is None or row["published_revision"] == revision
+            ):
+                return row
+            require(time.monotonic() < deadline, f"Optimizer did not settle as {state} at revision {revision}: {row}")
+            time.sleep(0.02)
+
+    def crash(self):
+        os.killpg(self.process.pid, signal.SIGKILL)
+        self.expected_exit = -9
 
 
 class Fixture:
@@ -227,6 +310,204 @@ class Fixture:
         result = self.sql(f"SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})")[0]
         self.report["generation_gc"].append(result)
         return result
+
+    def enable_background(self):
+        return (
+            f"SELECT * FROM ducklake_enable_vortex_optimizer({self.target},'knn',{quote(self.indexes)},"
+            f"8,2,{4 * 1024 * 1024},1,{LIMIT},dynamic=>true)"
+        )
+
+    def seed_background(self, check_unseeded=False):
+        self.initialize()
+        if check_unseeded:
+            self.sql(self.enable_background(), reject="requires a published generation")
+        self.mutate(
+            "background-seed",
+            "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL} FOR i IN range(100)]",
+        )
+        [head] = self.sql(self.advance(0, self.flush()))
+        self.sql(self.enable_background())
+        return head
+
+    def verify_background_advance(self):
+        first = self.seed_background(check_unseeded=True)
+        head_hash = sha(self.indexes / first["generation"] / "artifacts/HeadIndex/vectors.bin")
+        with OptimizerSession(self, "optimizer_flushed") as worker:
+            require(worker.request("resume-optimizer") == ["idle"], "Dynamic optimizer policy did not reopen")
+            worker.sql(
+                self.mutation(
+                    "background-threshold",
+                    "[{'id':0,'embedding':[-0.5,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':'replaced'},"
+                    "{'id':1000,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL}]",
+                    [1],
+                )
+            )
+            worker.pause()
+            [target] = worker.sql("SELECT id FROM ducklake_current_snapshot('lake')")
+            require(worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})") == [first],
+                    "The flush alone advanced the dynamic head")
+            worker.sql(
+                self.mutation(
+                    "newer-inline",
+                    "[{'id':1001,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL}]",
+                )
+            )
+            [latest] = worker.sql("SELECT id FROM ducklake_current_snapshot('lake')")
+            worker.request("continue-optimizer")
+            task = worker.wait("published", 2)
+            [second] = worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})")
+            require(
+                task["task_kind"] == "advance" and task["candidate_generation"] == second["generation"]
+                and second["covered_snapshot"] == second["applied_cursor"] == target["id"] < latest["id"]
+                and second["previous_cursor"] == first["covered_snapshot"]
+                and (second["native_builds"], second["native_adds"], second["native_deletes"]) == (0, 2, 2),
+                "The worker did not publish the flush snapshot with native Add/Delete",
+            )
+            require(
+                head_hash == sha(self.indexes / second["generation"] / "artifacts/HeadIndex/vectors.bin"),
+                "The optimizer rebuilt the SPFresh heads",
+            )
+            [result] = worker.sql(
+                f"SELECT * FROM ducklake_vortex_search_diagnostics({self.target},'knn',{[0] * 8}::FLOAT[],"
+                "3,dynamic=>true)"
+            )
+            diagnostics = json.loads(result["diagnostics"])
+            require(
+                [row["id"] for row in result["hits"]] == [1001, 1000, 0]
+                and diagnostics["dynamic"]["covered_snapshot"] == target["id"]
+                and diagnostics["snapshot_id"] == latest["id"]
+                and diagnostics["row_refs"][0]["kind"] == "inline",
+                "The ordinary query did not merge the newer inline row with the scheduled generation",
+            )
+            [gc] = worker.sql(f"SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})")
+            require(gc["collected_generations"] == 1 and not (self.indexes / first["generation"]).exists(),
+                    "Generation GC did not reclaim the previous head")
+            worker.request("CALL ducklake_flush_inlined_data('lake',table_name=>'items')")
+            worker.wait("published", 3)
+            worker.sql(self.mutation("deletion-only", "[]", [2]))
+            worker.wait("published", 4)
+            [deleted] = worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})")
+            require(
+                (deleted["native_adds"], deleted["native_deletes"]) == (0, 1),
+                "Deleting a B row did not schedule a deletion-only advance",
+            )
+            remaining = [row["id"] for row in worker.sql("SELECT id FROM lake.items ORDER BY id")]
+            worker.sql(self.mutation("delete-all", "[]", remaining))
+            worker.wait("published", 5)
+            [empty] = worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})")
+            require(
+                empty["native_adds"] == 0 and empty["native_deletes"] == len(remaining),
+                "The last covered rows were not removed from the dynamic index",
+            )
+            query = f"SELECT id FROM ducklake_vortex_search({self.target},'knn',{[0] * 8}::FLOAT[],1,dynamic=>true)"
+            require(worker.sql(query) == [], "Opened empty checkpoint returned a deleted row")
+            worker.sql(
+                self.mutation(
+                    "after-empty",
+                    "[{'id':2000,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL}]",
+                )
+            )
+            worker.request("CALL ducklake_flush_inlined_data('lake',table_name=>'items')")
+            worker.wait("published", 6)
+            [refilled] = worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})")
+            require(
+                (refilled["native_builds"], refilled["native_adds"], refilled["native_deletes"]) == (0, 1, 0)
+                and head_hash == sha(self.indexes / refilled["generation"] / "artifacts/HeadIndex/vectors.bin")
+                and worker.sql(query) == [{"id": 2000}],
+                "The optimizer could not append to the empty checkpoint without rebuilding",
+            )
+        self.report["background_advance"] = {
+            "flush_snapshot": target["id"],
+            "newer_inline_snapshot": latest["id"],
+            "native_adds": second["native_adds"],
+            "native_deletes": second["native_deletes"],
+            "deletion_only_revision": deleted["revision"],
+            "empty_revision": empty["revision"],
+            "refilled_revision": refilled["revision"],
+        }
+
+    def verify_background_cancel(self):
+        first = self.seed_background()
+        self.mutate("pre-cancel", "[{'id':1000,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]")
+        target = self.flush()
+        with OptimizerSession(self, "dynamic_native_mutated") as worker:
+            worker.request("resume-optimizer")
+            worker.pause()
+            worker.sql(f"SELECT * FROM ducklake_cancel_vortex_optimizer({self.target},'knn')")
+            worker.request("continue-optimizer")
+            cancelled = worker.wait("cancelled")
+            require(not cancelled["enabled"], "Cancelled dynamic optimizer stayed enabled")
+            require(worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})") == [first],
+                    "Cancelled native mutation changed the head")
+            [gc] = worker.sql(f"SELECT * FROM ducklake_collect_vortex_builds('lake',16,{LIMIT})")
+            require(gc["collected_builds"] == 1, "Cancelled optimizer candidate was not reclaimed")
+            worker.sql(worker.RESUME)
+            worker.wait("published", 2)
+        resumed = self.status()
+        require(resumed["covered_snapshot"] == target and resumed["native_adds"] == 1,
+                "Resume did not retry the same flushed state")
+        self.report["background_cancel"] = {"covered_snapshot": target, "candidate_collected": True}
+
+        self.mutate("competing-task", "[{'id':1001,'embedding':[0.125,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]")
+        target = self.flush()
+        with OptimizerSession(self, "dynamic_sealed") as worker:
+            worker.request("resume-optimizer")
+            worker.pause()
+            [winner] = worker.sql(self.advance(2, target))
+            worker.request("continue-optimizer")
+            superseded = worker.wait("interrupted")
+            require(
+                superseded["enabled"] and superseded["candidate_generation"] != winner["generation"]
+                and worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})") == [winner],
+                "The stale optimizer task overwrote the competing publication",
+            )
+            [gc] = worker.sql(f"SELECT * FROM ducklake_collect_vortex_builds('lake',16,{LIMIT})")
+            require(gc["collected_builds"] == 1, "The superseded candidate was not reclaimed")
+        self.report["background_superseded"] = {"winning_revision": winner["revision"], "candidate_collected": True}
+
+    def verify_background_crash(self, stage, committed):
+        first = self.seed_background()
+        self.mutate("pre-crash", "[{'id':1000,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]")
+        target = self.flush()
+        with OptimizerSession(self, stage) as worker:
+            worker.request("resume-optimizer")
+            worker.pause()
+            worker.crash()
+        reopened = self.status()
+        if committed:
+            require(
+                reopened["revision"] == 2 and reopened["covered_snapshot"] == target and reopened["native_adds"] == 1,
+                "Reopen lost the committed worker publication",
+            )
+        else:
+            require(reopened == first, "Worker crash exposed an uncommitted generation")
+        self.cleanup(0 if committed else 1)
+        if committed:
+            self.mutate(
+                "advance-after-worker-commit",
+                "[{'id':1001,'embedding':[0.125,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]",
+            )
+            [newer] = self.sql(self.advance(2, self.flush()))
+            self.collect_generations()
+            require(not (self.indexes / reopened["generation"]).exists(),
+                    "The committed worker generation still exists before resume")
+        with OptimizerSession(self) as worker:
+            [response] = worker.sql(worker.RESUME)
+            require(
+                list(response.values()) == ["published" if committed else "interrupted"],
+                "Resume did not reconcile the known worker publication outcome",
+            )
+            task = worker.wait("published", 2)
+            require(task["run_count"] == (1 if committed else 2), "Resume ran the wrong number of tasks")
+        final = self.status()
+        if committed:
+            require(final == newer, "Resume republished a committed and collected generation")
+        else:
+            require(final["covered_snapshot"] == target and final["native_adds"] == 1, "Worker replay changed the outcome")
+        self.report.setdefault("background_crashes", []).append(
+            {"stage": stage, "exit": -9, "covered_snapshot": target, "runs": task["run_count"],
+             "head_revision_after_resume": final["revision"]}
+        )
 
     def query(self, head, center, k, while_open=None):
         snapshot = head["covered_snapshot"]
@@ -884,6 +1165,10 @@ def main():
             ("seed-and-distance-boundaries", Fixture.verify_seed_and_distance_boundaries),
             ("replacement-capacity", Fixture.verify_replacement_capacity),
             ("mixed-read-view", Fixture.verify_mixed_read_view),
+            ("background-advance", Fixture.verify_background_advance),
+            ("background-cancel", Fixture.verify_background_cancel),
+            ("background-before-commit", lambda fixture: fixture.verify_background_crash("dynamic_before_commit", False)),
+            ("background-after-commit", lambda fixture: fixture.verify_background_crash("dynamic_after_commit", True)),
         ):
             fixture = root / name
             fixture.mkdir(mode=0o700)

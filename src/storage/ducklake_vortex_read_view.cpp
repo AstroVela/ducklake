@@ -1,10 +1,12 @@
 #include "storage/ducklake_vortex_read_view.hpp"
 
+#include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -132,10 +134,17 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 		}
 		auto &transaction = DuckLakeTransaction::Get(*reader.context, catalog);
 		DuckLakeVortexIndex::CheckCatalogIdentity(transaction, binding);
-		auto snapshot = transaction.GetSnapshot();
+		unique_ptr<BoundAtClause> at;
+		if (options.snapshot_version.IsValid()) {
+			at = make_uniq<BoundAtClause>("version", Value::UBIGINT(options.snapshot_version.GetIndex()));
+		}
+		auto snapshot = transaction.GetSnapshot(at.get());
+		if (at && snapshot.snapshot_id != options.snapshot_version.GetIndex()) {
+			throw TransactionException("Scheduled Vortex ReadView snapshot changed");
+		}
 		checkpoint("after_snapshot");
-		auto entry = catalog.GetEntry(*reader.context, CatalogType::TABLE_ENTRY, options.schema, options.table,
-		                              OnEntryNotFound::THROW_EXCEPTION);
+		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, options.table, at.get(), QueryErrorContext());
+		auto entry = catalog.GetEntry(*reader.context, options.schema, lookup, OnEntryNotFound::THROW_EXCEPTION);
 		auto &table = entry->Cast<DuckLakeTableEntry>();
 		if ((!options.expected_table_uuid.empty() && options.expected_table_uuid != table.GetTableUUID()) ||
 		    (options.expected_field_id.IsValid() &&

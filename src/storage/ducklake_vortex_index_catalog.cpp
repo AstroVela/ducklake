@@ -3085,12 +3085,16 @@ std::function<void(const string &)> DynamicCheck(ClientContext &context) {
 	};
 }
 
-DuckLakeVortexCatalogIdentity DynamicCatalog(ClientContext &context, const string &catalog, bool write) {
+DuckLakeVortexCatalogIdentity DynamicCatalog(ClientContext &context, const string &catalog, bool write,
+                                             optional_ptr<const DuckLakeVortexCatalogIdentity> expected = nullptr) {
 	if (!context.transaction.IsAutoCommit()) {
 		throw InvalidInputException("Dynamic Vortex operations require autocommit");
 	}
-	return DuckLakeVortexIndex::ResolveCatalog(context, catalog, write, "Dynamic Vortex");
+	return DuckLakeVortexIndex::ResolveCatalog(context, catalog, write, "Dynamic Vortex", expected);
 }
+
+// The optimizer can re-probe a newer head after another publisher wins its CAS.
+struct DynamicTaskSuperseded {};
 
 DuckLakeTableEntry &DynamicTable(Connection &owner, DuckLakeTransaction &transaction, const string &schema,
                                  const string &name) {
@@ -3427,7 +3431,8 @@ void SealDynamicCheckpoint(DynamicHead &head, const DynamicSeal &sealed, int32_t
 }
 
 DynamicSeal CaptureDynamic(DuckLakeVortexReadView &view, const DynamicHead &head) {
-	if (view.inline_rows || view.snapshot_id != head.covered || !view.visible_rows || view.visible_rows > MAX_VIDS) {
+	if (view.inline_rows || view.snapshot_id != head.covered || (head.revision == 1 && !view.visible_rows) ||
+	    view.visible_rows > MAX_VIDS) {
 		throw InvalidInputException("Dynamic Vortex requires the requested committed, flushed ReadView");
 	}
 	Parsed admission(view.admission_json);
@@ -3446,8 +3451,8 @@ DynamicSeal CaptureDynamic(DuckLakeVortexReadView &view, const DynamicHead &head
 	result.schema_version = Number(capture, "schema_version");
 	result.files = ReadDynamicFiles(Member(capture, "files"));
 	Parsed rows(view.rows_json);
-	for (idx_t i = 0; i < yyjson_arr_size(rows.Root()); ++i) {
-		auto entry = yyjson_arr_get(rows.Root(), i);
+	auto rows_iter = yyjson_arr_iter_with(rows.Root());
+	while (auto entry = yyjson_arr_iter_next(&rows_iter)) {
 		auto ref = Member(entry, "row_ref");
 		if (Text(ref, "kind") != "file") {
 			throw InvalidInputException("Dynamic Vortex requires physical file RowRefs");
@@ -3645,6 +3650,21 @@ DuckLakeVortexDynamicHead DuckLakeVortexDynamic::BindQuery(DuckLakeTransaction &
 	return head;
 }
 
+DuckLakeVortexDynamicCoverage DuckLakeVortexDynamic::OptimizerCoverage(DuckLakeTransaction &transaction,
+                                                                      DuckLakeTableEntry &table,
+                                                                      const string &index_name, const string &root) {
+	auto head = BindQuery(transaction, table, transaction.GetSnapshot().snapshot_id, DIMENSION, index_name);
+	if (head.root != root || head.manifest.size() > MAX_MANIFEST) {
+		throw InvalidInputException("Dynamic Vortex optimizer requires the published private index root and manifest");
+	}
+	Parsed manifest(head.manifest);
+	DuckLakeVortexDynamicCoverage coverage {head.revision, head.covered, {}};
+	for (const auto &file : ReadDynamicFiles(Member(manifest.Root(), "files"))) {
+		coverage.files.insert(file.first);
+	}
+	return coverage;
+}
+
 DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(
     ClientContext &context, DuckLakeVortexReadView &view, const DuckLakeVortexSearchRequest &request,
     const std::function<void(const string &)> &observe) {
@@ -3754,15 +3774,19 @@ void DuckLakeVortexDynamic::Initialize(ClientContext &context, const string &cat
 
 vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const string &catalog, const string &schema,
                                              const string &table_name, const string &root, const string &uuid,
-                                             idx_t expected_revision, idx_t expected_snapshot) {
+                                             idx_t expected_revision, idx_t expected_snapshot,
+                                             optional_ptr<const DuckLakeVortexDynamicTask> task) {
 	if (!expected_snapshot || expected_revision >= idx_t(NumericLimits<int64_t>::Maximum()) || root.empty() ||
 	    root[0] != '/' || root.size() > 65536 || root.find('\0') != string::npos) {
 		throw InvalidInputException("Invalid dynamic Vortex root, revision or snapshot");
 	}
-	auto binding = DynamicCatalog(context, catalog, true);
+	auto binding = DynamicCatalog(context, catalog, true, task ? &task->identity : nullptr);
 	auto observe = DynamicCheck(context);
 	std::function<void(const string &)> check = [&](const string &stage) {
 		observe(stage);
+		if (task && task->observe) {
+			task->observe(stage);
+		}
 		CheckBuildDirectoryAccess(context, root);
 	};
 	auto interrupt = [&] {
@@ -3770,7 +3794,7 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 	};
 	auto collection = DuckLakeVortexIndex::CollectionLock().GetSharedLock(interrupt);
 	Connection owner(*context.db);
-	auto claim = UUID::ToString(UUID::GenerateRandomUUID());
+	auto claim = task ? task->run_id : UUID::ToString(UUID::GenerateRandomUUID());
 	auto work_name = ".build-" + claim;
 	auto workspace_path = LocalChild(root, work_name);
 	DynamicHead next;
@@ -3788,14 +3812,20 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 			auto &transaction = DuckLakeVortexIndex::Begin(owner, catalog, &binding);
 			DuckLakeVortexIndex::Initialized(transaction);
 			auto &table = DynamicTable(owner, transaction, schema, table_name);
-			if (table.GetTableUUID() != uuid || transaction.GetSnapshot().snapshot_id != expected_snapshot) {
+			const auto snapshot = transaction.GetSnapshot().snapshot_id;
+			if (table.GetTableUUID() != uuid ||
+			    (task ? snapshot < expected_snapshot : snapshot != expected_snapshot)) {
 				throw TransactionException("Dynamic Vortex requested table or committed snapshot changed");
 			}
-			DuckLakeVortexWriteBatch::RequireManagedTable(transaction, table, DIMENSION);
+			DuckLakeVortexWriteBatch::RequireManagedTable(transaction, table, DIMENSION,
+			                                              task ? task->index_name : string());
 			next.fields = DynamicFields(table);
 			previous = DynamicLookup(transaction, table);
+			if (task && previous.revision && (previous.revision != expected_revision || previous.covered >= expected_snapshot)) {
+				throw DynamicTaskSuperseded {};
+			}
 			if (previous.revision != expected_revision || previous.covered >= expected_snapshot ||
-			    (previous.revision && previous.root != root)) {
+			    (previous.revision && previous.root != root) || (task && !previous.revision)) {
 				throw TransactionException("Dynamic Vortex publication revision, cursor or root conflict");
 			}
 			auto occupancy = DuckLakeVortexIndex::Query(
@@ -3844,6 +3874,9 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 		BuildState(owner, catalog, claim, "building", &binding);
 		DuckLakeVortexViewOptions options {catalog, schema, table_name, DIMENSION, MAX_ARTIFACTS, MAX_VIDS, ""};
 		options.expected_table_uuid = uuid;
+		if (task) {
+			options.snapshot_version = expected_snapshot;
+		}
 		auto view = DuckLakeVortexReadView::Acquire(owner, options, check, &context, &binding);
 		auto snapshot = CaptureDynamic(view, next);
 		view = DuckLakeVortexReadView();
@@ -3864,9 +3897,17 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 		auto &transaction = DuckLakeVortexIndex::Begin(owner, catalog, &binding);
 		auto &table = DynamicTable(owner, transaction, schema, table_name);
 		auto current_head = DynamicLookup(transaction, table);
-		if (table.GetTableUUID() != uuid || transaction.GetSnapshot().snapshot_id != expected_snapshot ||
-		    DynamicFields(table) != next.fields || current_head.revision != expected_revision ||
+		const auto current_snapshot = transaction.GetSnapshot().snapshot_id;
+		if (table.GetTableUUID() != uuid ||
+		    (task ? current_snapshot < expected_snapshot : current_snapshot != expected_snapshot) ||
+		    DynamicFields(table) != next.fields) {
+			throw TransactionException("Dynamic Vortex publication lost its table, ReadView or revision");
+		}
+		if (current_head.revision != expected_revision ||
 		    current_head.generation != previous.generation || current_head.cursor != next.from) {
+			if (task && current_head.revision) {
+				throw DynamicTaskSuperseded {};
+			}
 			throw TransactionException("Dynamic Vortex publication lost its table, ReadView or revision");
 		}
 		DuckLakeVortexIndex generation {};
@@ -3907,12 +3948,22 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 		if (!completed->Fetch()) {
 			throw TransactionException("Dynamic Vortex build ownership changed");
 		}
+		if (task) {
+			DuckLakeVortexOptimizer::RecordDynamicPublication(transaction, uuid, task->index_name, task->run_id,
+			                                                  next.generation, next.revision);
+		}
 		check("dynamic_before_commit");
 		commit_attempted = true;
 		owner.Commit();
 		committed = true;
 		check("dynamic_after_commit");
 		return status;
+	} catch (const DynamicTaskSuperseded &) {
+		DuckLakeVortexIndex::Rollback(owner);
+		if (registered) {
+			ReconcileBuild(owner, catalog, claim, &binding);
+		}
+		return {};
 	} catch (...) {
 		DuckLakeVortexIndex::Rollback(owner);
 		if (commit_attempted) {

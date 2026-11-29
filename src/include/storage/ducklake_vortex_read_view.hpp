@@ -28,6 +28,7 @@ struct DuckLakeVortexViewOptions {
 	bool unindexed_only;
 	vector<string> merge_generations;
 	bool dynamic;
+	optional_idx snapshot_version;
 };
 
 struct DuckLakeVortexSourceBuffer {

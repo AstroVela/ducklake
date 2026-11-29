@@ -24,6 +24,7 @@ struct DuckLakeVortexOptimizerConfig {
 	string catalog, schema, table, index, root;
 	uint32_t dimension = 0;
 	idx_t flush_rows = 0, flush_bytes = 0, index_rows = 0, index_bytes = 0;
+	bool dynamic = false;
 };
 
 class DuckLakeVortexOptimizer {
@@ -42,6 +43,8 @@ public:
 	                                const string &table, const string &index, bool enabled, idx_t min_deleted_rows,
 	                                idx_t min_deleted_percent);
 	static void RecordRewritePublication(DuckLakeTransaction &transaction, const DuckLakeVortexRewriteState &plan);
+	static void RecordDynamicPublication(DuckLakeTransaction &transaction, const string &table_uuid, const string &index,
+	                                     const string &run_id, const string &generation, idx_t revision);
 	static void EnableMaintenance(ClientContext &context, const string &catalog, idx_t max_objects, idx_t max_bytes,
 	                              const std::function<void(const string &)> &observe = nullptr);
 	static void ResumeMaintenance(ClientContext &context, const string &catalog,
