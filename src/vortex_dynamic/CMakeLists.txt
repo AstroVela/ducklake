@@ -1,6 +1,10 @@
 find_package(TBB REQUIRED)
 find_path(R7_ROCKSDB_INCLUDE_DIR rocksdb/db.h REQUIRED)
 find_library(R7_ROCKSDB_LIBRARY rocksdb REQUIRED)
+set(R7_ROCKSDB_LINK_LIBRARIES
+    ""
+    CACHE STRING
+          "Codec libraries required when linking a static R7 RocksDB library")
 find_path(R7_ZSTD_INCLUDE_DIR zstd.h REQUIRED)
 find_package(
   Python
@@ -55,4 +59,4 @@ target_include_directories(
 target_link_libraries(
   ducklake_vortex_dynamic
   PRIVATE OpenMP::OpenMP_CXX TBB::tbb "${R7_ROCKSDB_LIBRARY}"
-          "${DUCKLAKE_SPFRESH_ZSTD}")
+          ${R7_ROCKSDB_LINK_LIBRARIES} "${DUCKLAKE_SPFRESH_ZSTD}")

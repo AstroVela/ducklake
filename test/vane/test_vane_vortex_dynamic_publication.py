@@ -81,8 +81,8 @@ def verify_sdk_export(sdk, root):
 
 
 class Fixture:
-    def __init__(self, driver, root, report):
-        self.driver = driver
+    def __init__(self, driver_command, root, report):
+        self.driver_command = [*driver_command, str(root)]
         self.root = root
         self.report = report
         self.serial = 0
@@ -96,7 +96,7 @@ class Fixture:
 
     def run(self, *statements, reject=None, while_open=None, stage=None):
         prefix = [] if while_open is None else [while_open]
-        argv = [str(self.driver), str(self.root)]
+        argv = self.driver_command.copy()
         if while_open is not None:
             stage = "during-open"
         if stage is not None:
@@ -121,7 +121,7 @@ class Fixture:
     def crash(self, sql, stage):
         with self.log(stage).open("wb") as log:
             process = subprocess.Popen(
-                [str(self.driver), str(self.root), stage],
+                [*self.driver_command, stage],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=log,
@@ -651,7 +651,7 @@ def main():
     }
     try:
         os.sched_setaffinity(0, cpus)
-        driver = args.driver.resolve()
+        driver = [str(args.driver.resolve())]
         report["sdk_worktree_export"] = verify_sdk_export(args.sdk.resolve(), root)
         Fixture(driver, root, report).verify()
         for name, verify in (

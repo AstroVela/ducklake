@@ -68,3 +68,80 @@ R7 动态 SDK 用正无穷初始化空候选的距离上界。BKT 路由把溢�
 - 用 100 条首分量为 0–99 的向量初建，再通过原生 Add 发布首分量为 `1e19` 的向量。用 `1e19` 查询该行的平方 L2 为 0。用 `2e19` 查询时，64 个 head 的距离均溢出，`k=1` 仍返回该行及约 `1e38` 的平方 L2。请求 `k=2` 时，第二个命中的距离超出有限 Float32 范围，SQL 拒绝。
 - 在临时 Git 工作树内准备 SDK，核对静态 SDK、同步更新和距离补丁都进入生成源码。
 - 用上一版驱动复现单表只保留一个活跃 generation、积累 16 份已完成登记后拒绝发布快照 36。在同一目录用新驱动重试该快照，发布第 17 代，并由 generation GC 回收旧代。
+
+## 安装态验收
+
+安装态使用 Linux x86-64 的测试签名 wheel 和 `VANE_RUNNER=local`。先按原生 provider 流程准备匹配的 Vane runtime、Vortex wheel 和 `build/notices`。DuckLake wheel 包含 R7 provider 及其 RocksDB／oneTBB 静态依赖。依赖脚本校验 RocksDB 8.9.1 和 oneTBB 2021.11.0 的归档，并与已有源码逐次比对。恢复缺失的源码时，先使对应的 CMake 构建缓存失效。oneTBB 配置将 CMake policy 下限设为 3.5。这个 oneTBB 静态配置仅用于本地测试签名验收。[原生 provider 打包流程](vane-native-vortex-proof.md#fixed-inputs-and-packaging) · [依赖构建脚本](../scripts/build_vane_vortex_dynamic_deps.sh)
+
+脚本在配置前核对指定 Vane vcpkg 前缀中的 codec 头文件和静态库，RocksDB 显式关闭 liburing。两个依赖都安装到同一个空的暂存前缀。安装完成后比对内容，内容相同则复用已有前缀。发布有变化的前缀时更新时间戳，使下游构建重新读取依赖。
+
+沿用上述已配置的 Vane native profile 和已验证 SDK，在同一组固定输入上准备安装包。
+
+```bash
+set -euo pipefail
+codecs="$VCPKG_INSTALLED_DIR/$VCPKG_TARGET_TRIPLET"
+dynamic_deps="$PWD/build/r7-dynamic-deps"
+taskset -c 6-11 bash extension/scripts/build_vane_vortex_dynamic_deps.sh "$dynamic_deps" "$codecs"
+prefix="$dynamic_deps/prefix"
+rocksdb_codecs="$codecs/lib/libsnappy.a;$codecs/lib/liblz4.a;$codecs/lib/libz.a;$codecs/lib/libbz2.a"
+taskset -c 6-11 cmake -S vane -B build/runtime \
+  -DDUCKLAKE_ENABLE_VORTEX_DYNAMIC=ON \
+  -DTBB_DIR="$prefix/lib/cmake/TBB" \
+  -DR7_ROCKSDB_INCLUDE_DIR="$prefix/include" \
+  -DR7_ROCKSDB_LIBRARY="$prefix/lib/librocksdb.a" \
+  -DR7_ROCKSDB_LINK_LIBRARIES="$rocksdb_codecs"
+taskset -c 6-11 cmake --build build/runtime --target vane_loadable_extensions --parallel 2
+```
+
+用已安装匹配 Vane runtime 的 Python 签名和打包本次构建的 DuckLake 扩展。每次使用独立输出目录，R7 DuckLake wheel 使用 release 2，基线流程生成的 release 1 wheel 留在 `build/wheels`。Vane wheel 构建器校验 ELF 依赖闭包，使用 `vane-ci-test-key` 信任标识。[基线打包命令](../.github/workflows/VaneNativeVortex.yml)
+
+```bash
+set -euo pipefail
+shopt -s nullglob
+runtime_wheels=(build/wheels/vane_ai-*.whl)
+vortex_wheels=(build/wheels/vane_extension_vortex-*.whl)
+test "${#runtime_wheels[@]}" -eq 1
+test "${#vortex_wheels[@]}" -eq 1
+package_root=$(mktemp -d "$PWD/build/r7-installed.XXXXXX")
+mkdir "$package_root/signed" "$package_root/wheels"
+env -u LD_LIBRARY_PATH python -I vane/scripts/sign_test_dynamic_extension.py \
+  build/runtime/vane_extensions/ducklake.duckdb_extension \
+  "$package_root/signed/ducklake.duckdb_extension" \
+  --private-key vane/external/duckdb/test/mbedtls/private.pem
+
+notice_args=()
+for file in ducklake-LICENSE vortex-LICENSE llvm-openmp-LICENSE spfresh-LICENSE zstd-copyright \
+  Vane-native-dependencies.txt DuckDB-static-engine-licenses.txt Vane-Apache-2.0.txt \
+  Vane-NOTICE.txt DuckLake-vcpkg-licenses.txt ducklake-rust-licenses.txt Rust-stdlib-licenses.html; do
+  notice_args+=(--license-file "build/notices/$file")
+done
+env -u LD_LIBRARY_PATH python -I vane/scripts/build_extension_wheel.py \
+  --artifact "$package_root/signed/ducklake.duckdb_extension" --extension-name ducklake \
+  --release-number 2 --output-directory "$package_root/wheels" --test-only \
+  --platform-tag manylinux_2_39_x86_64 --trust-identity vane-ci-test-key \
+  --dependency-wheel "${vortex_wheels[0]}" --dependency-trust-identity vane-ci-test-key \
+  --license-expression "$(cat build/notices/ducklake-license-expression.txt)" "${notice_args[@]}" \
+  --license-file "$dynamic_deps/sources/rocksdb/LICENSE.Apache" \
+  --license-file "$dynamic_deps/sources/rocksdb/LICENSE.leveldb" \
+  --license-file "$dynamic_deps/sources/onetbb/LICENSE.txt" \
+  --license-file "$dynamic_deps/notices/oneTBB-third-party-programs.txt" \
+  --license-file "$dynamic_deps/notices/RocksDB-xxHash.txt"
+
+r7_wheels=("$package_root/wheels/"vane_extension_ducklake-*.whl)
+test "${#r7_wheels[@]}" -eq 1
+uv venv --python "$(python -I -c 'import sys; print(sys.executable)')" "$package_root/venv"
+proof_python="$package_root/venv/bin/python"
+uv pip install --python "$proof_python" "${runtime_wheels[0]}" "${vortex_wheels[0]}" "${r7_wheels[0]}"
+```
+
+将 `proof_root` 设为满足现有 Vane provider 缓存权限检查的私有目录，使用刚安装的环境运行确定性 SQL 验证。本轮验证将私有目录隔离挂载到 `/trial`，并关闭网络。
+
+```bash
+env -u LD_LIBRARY_PATH VANE_RUNNER=local taskset -c 6-11 \
+  "$proof_python" -I extension/test/vane/test_vane_vortex_dynamic_installed.py \
+  --cpus 6,7,8,9,10,11 --output-dir "$proof_root/proof"
+```
+
+每次 SQL 调用在新进程中用 `vane.connect()` 和 `vane.load_installed_extension()` 加载签名 provider。对照覆盖初建、业务提交后旧水位仍可查、第二批两个原生新增与两个原生删除，以及重开后的 generation、游标、覆盖水位和物理 RowRef。两代 head 向量文件哈希一致。报告同时核对所装 DuckLake wheel 内的 oneTBB ITT、RocksDB xxHash 及 XXPH3 许可声明。
+
+在 CPU 6–11 上，用 Vane `0.4.0.dev3`、DuckLake `0.4.0.2.dev3` 和 Vortex `0.4.0.1.dev3` 的 wheel 完成 3 次查询对照。engine source ID 为 `9ef9d08eca`。首代覆盖快照 4，第二代重开后读到 `previous_cursor=4` 和 `applied_cursor=covered_snapshot=6`。重开 ANN 返回业务键 `1000`、`0`、`2`。
