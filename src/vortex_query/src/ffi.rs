@@ -5,11 +5,15 @@ use std::path::Path;
 use std::ptr;
 use std::slice;
 use std::str;
-use std::{cell::RefCell, collections::BTreeMap, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 use crate::{
     lease::ViewBudget,
-    mixed::{MixedHit, MixedView},
+    mixed::{DynamicCandidates, MixedHit, MixedView},
 };
 use vortex::{
     VortexSessionDefault,
@@ -18,12 +22,31 @@ use vortex::{
     io::{runtime::single::block_on, session::RuntimeSessionExt},
     session::VortexSession,
 };
+use vortex_index::RowAddress;
 
 #[repr(C)]
 pub struct Source {
     file_id: u64,
     data: *const u8,
     size: u64,
+}
+
+#[repr(C)]
+pub struct QueryAddress {
+    file_id: u64,
+    row_offset: u64,
+}
+
+#[repr(C)]
+pub struct DynamicInput {
+    covered: *const QueryAddress,
+    covered_count: u64,
+    candidates: *const QueryAddress,
+    candidate_count: u64,
+    filter_us: u64,
+    index_open_us: u64,
+    ann_us: u64,
+    searched: u8,
 }
 
 #[repr(C)]
@@ -44,6 +67,7 @@ pub struct Input {
     filter_category: u8,
     control: extern "C" fn(*mut c_void, *const u8, u64) -> u8,
     context: *mut c_void,
+    dynamic: *const DynamicInput,
 }
 
 #[repr(C)]
@@ -106,6 +130,26 @@ pub(crate) unsafe fn copy_sources(
     Ok(buffers)
 }
 
+unsafe fn copy_addresses(
+    pointer: *const QueryAddress,
+    count: u64,
+    limit: u64,
+) -> VortexResult<Vec<RowAddress>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if pointer.is_null() || count > limit {
+        vortex_bail!("Invalid dynamic ANN address inventory");
+    }
+    Ok(unsafe { slice::from_raw_parts(pointer, count as usize) }
+        .iter()
+        .map(|row| RowAddress {
+            file_id: row.file_id,
+            row_offset: row.row_offset,
+        })
+        .collect())
+}
+
 // The caller keeps metadata/callbacks alive until return and source bytes until source_pinned.
 unsafe fn execute(input: &Input) -> VortexResult<Output> {
     if input.admission.is_null()
@@ -124,6 +168,29 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
     {
         vortex_bail!("Invalid native Vortex SQL query input");
     }
+    let dynamic_input = unsafe { input.dynamic.as_ref() };
+    let dynamic_started = dynamic_input.map(|_| Instant::now());
+    let dynamic = if let Some(plan) = dynamic_input {
+        if input.dimension != 8
+            || plan.searched > 1
+            || (plan.searched == 0 && plan.candidate_count != 0)
+        {
+            vortex_bail!("Invalid dynamic ANN query plan");
+        }
+        let covered = unsafe { copy_addresses(plan.covered, plan.covered_count, 100_000) }?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if covered.len() as u64 != plan.covered_count {
+            vortex_bail!("Duplicate dynamic ANN coverage address");
+        }
+        Some(DynamicCandidates {
+            covered,
+            hits: unsafe { copy_addresses(plan.candidates, plan.candidate_count, input.k) }?,
+            searched: plan.searched == 1,
+        })
+    } else {
+        None
+    };
     let bytes = unsafe { slice::from_raw_parts(input.admission, input.admission_len as usize) };
     let name = str::from_utf8(unsafe {
         slice::from_raw_parts(input.index_name, input.index_name_len as usize)
@@ -140,29 +207,33 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
     } else {
         None
     };
-    let started = Instant::now();
+    let started = dynamic_started.unwrap_or_else(Instant::now);
     let last = RefCell::new(started);
     let phases = RefCell::new(BTreeMap::<&str, u64>::new());
+    let record_phase = |phase: &'static str| {
+        let now = Instant::now();
+        *phases.borrow_mut().entry(phase).or_default() +=
+            now.duration_since(*last.borrow()).as_micros() as u64;
+        *last.borrow_mut() = now;
+    };
     let check = |stage: &str| {
         let phase = match stage {
             "before_open" => Some("setup_us"),
             "sources_staged" => Some("metadata_prepare_us"),
             "source_pinned" => Some("source_open_us"),
+            "after_open" if dynamic.is_some() => Some("source_open_us"),
             "after_open" => Some("index_open_us"),
-            "before_ann" => Some("filter_us"),
-            "segment_searched" | "after_ann" => Some("ann_us"),
-            "segment_reranked" => Some("rerank_us"),
-            "before_scan" => Some("rerank_us"),
+            "before_ann" | "before_rerank" => Some("filter_us"),
+            "segment_searched" | "after_ann" if dynamic.is_none() => Some("ann_us"),
+            "before_scan" if dynamic.is_some() => Some("filter_us"),
+            "segment_reranked" | "before_scan" => Some("rerank_us"),
             "inline_top_k" => Some("file_scan_us"),
             "before_fetch" => Some("inline_merge_us"),
             "after_fetch" => Some("ranked_take_us"),
             _ => None,
         };
         if let Some(phase) = phase {
-            let now = Instant::now();
-            *phases.borrow_mut().entry(phase).or_default() +=
-                now.duration_since(*last.borrow()).as_micros() as u64;
-            *last.borrow_mut() = now;
+            record_phase(phase);
         }
 
         if (input.control)(input.context, stage.as_ptr(), stage.len() as u64) != 0 {
@@ -186,12 +257,19 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
         check("scratch_registered")?;
         block_on(|handle| async {
             let session = VortexSession::default().with_handle(handle);
+            if dynamic.is_some() {
+                record_phase("setup_us");
+            }
             let buffers = unsafe { copy_sources(input.sources, input.source_count) }?;
+            if dynamic.is_some() {
+                record_phase("source_open_us");
+            }
             let handoff_bytes = buffers.values().map(|bytes| bytes.len()).sum::<usize>();
             let source_count = buffers.len();
             let view = MixedView::from_binary(
                 bytes,
                 name,
+                dynamic.is_some(),
                 buffers,
                 scratch.path(),
                 ViewBudget {
@@ -205,14 +283,38 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
             )
             .await?;
             let result = view
-                .search_category(query, input.k as usize, category, session, &check)
+                .search_category(
+                    query,
+                    input.k as usize,
+                    category,
+                    session,
+                    &check,
+                    dynamic.as_ref(),
+                )
                 .await?;
-            let diagnostics = serde_json::to_vec(&serde_json::json!({"routes":result.routes,
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            let mut phase_times = phases.borrow_mut();
+            if let Some(plan) = dynamic_input {
+                *phase_times.entry("filter_us").or_default() += plan.filter_us;
+                *phase_times.entry("index_open_us").or_default() += plan.index_open_us;
+                *phase_times.entry("ann_us").or_default() += plan.ann_us;
+                phase_times.entry("rerank_us").or_default();
+            }
+            let mut diagnostics = serde_json::json!({"routes":result.routes,
             "index_revision":view.catalog_revision,"generation":view.generation(),"generations":view.generations(),
-            "snapshot_id":view.source.capture.snapshot_id, "scratch_root":root, "cost":{"phases_us":phases.borrow().clone(),
+            "snapshot_id":view.source.capture.snapshot_id, "scratch_root":root, "cost":{"phases_us":&*phase_times,
             "projection_rows":view.source.projection_counts(),"source_bytes":view.source.pinned_bytes(),
-            "artifact_bytes":view.artifact_bytes(),"binary_handoff_bytes":handoff_bytes,"source_buffer_count":source_count,"source_staging_bytes":0,"elapsed_us":started.elapsed().as_micros() as u64}}))
-            .map_err(|e| vortex_err!("{e}"))?;
+            "artifact_bytes":view.artifact_bytes(),"binary_handoff_bytes":handoff_bytes,"source_buffer_count":source_count,"source_staging_bytes":0,"elapsed_us":elapsed_us}});
+            if dynamic.is_some() {
+                diagnostics["row_refs"] = serde_json::json!(
+                    result
+                        .hits
+                        .iter()
+                        .map(|hit| &hit.row_ref)
+                        .collect::<Vec<_>>()
+                );
+            }
+            let diagnostics = serde_json::to_vec(&diagnostics).map_err(|e| vortex_err!("{e}"))?;
             Ok(Output {
                 hits: result.hits,
                 diagnostics: CString::new(diagnostics).map_err(|e| vortex_err!("{e}"))?,

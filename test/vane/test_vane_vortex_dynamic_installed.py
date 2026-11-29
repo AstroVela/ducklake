@@ -84,6 +84,7 @@ def verify(root, report):
         "Initial installed publication or reopen differs",
     )
     fixture.query(first, 0, 3)
+    fixture.verify_finite_distance_boundary(first)
     head_file = "artifacts/HeadIndex/vectors.bin"
     head_hash = DYNAMIC.sha(root / "dynamic" / first["generation"] / head_file)
 
@@ -92,6 +93,13 @@ def verify(root, report):
         "{'id':1000,'embedding':[-0.25,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':'append'}]"
     )
     fixture.mutate("second", changes, [1])
+    hits, routes = fixture.mixed_query(first, fixture.snapshot(), [0] * 8, 3)
+    require(
+        [hit["id"] for hit in hits] == [1000, 0, 2]
+        and routes["ann_calls"] == 1
+        and routes["inline_eligible_rows"] == 2,
+        "Installed mixed query did not combine the old dynamic generation with the committed inline tail",
+    )
     second_snapshot = fixture.flush()
     require(fixture.status() == first, "Business commit changed R7 coverage before publication")
     fixture.query(first, 0, 3)

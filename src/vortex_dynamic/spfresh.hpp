@@ -30,7 +30,7 @@ public:
 	bool Deleted(uint32_t vid) const;
 	uint32_t Add(const std::vector<float> &vectors);
 	void Delete(uint32_t vid);
-	std::vector<Hit> Search(const std::vector<float> &query, uint32_t k);
+	std::vector<Hit> Search(const std::vector<float> &query, uint32_t k, const std::vector<uint8_t> &allowed = {});
 	void Checkpoint(const std::string &path);
 	void VerifyPostingCoverage() const;
 

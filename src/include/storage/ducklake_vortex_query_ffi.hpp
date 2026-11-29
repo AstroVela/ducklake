@@ -9,6 +9,20 @@ struct DuckLakeVortexQuerySource {
 	const uint8_t *data;
 	uint64_t size;
 };
+struct DuckLakeVortexQueryAddress {
+	uint64_t file_id;
+	uint64_t row_offset;
+};
+struct DuckLakeVortexDynamicQueryInput {
+	const DuckLakeVortexQueryAddress *covered;
+	uint64_t covered_count;
+	const DuckLakeVortexQueryAddress *candidates;
+	uint64_t candidate_count;
+	uint64_t filter_us;
+	uint64_t index_open_us;
+	uint64_t ann_us;
+	uint8_t searched;
+};
 struct DuckLakeVortexQueryInput {
 	const uint8_t *admission;
 	uint64_t admission_len;
@@ -26,6 +40,7 @@ struct DuckLakeVortexQueryInput {
 	uint8_t filter_category;
 	uint8_t (*control)(void *, const uint8_t *, uint64_t);
 	void *context;
+	const DuckLakeVortexDynamicQueryInput *dynamic;
 };
 struct DuckLakeVortexQueryRow {
 	int64_t id;

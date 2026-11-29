@@ -116,10 +116,14 @@ struct CatalogAdmission {
 struct BinaryAdmission {
     format_version: u32,
     capture: MixedCapture,
-    index: CatalogIndex,
+    index: Option<CatalogIndex>,
 }
 
-pub fn prepare_binary(bytes: &[u8], name: &str) -> VortexResult<(MixedCapture, CatalogIndex)> {
+pub fn prepare_binary(
+    bytes: &[u8],
+    name: &str,
+    dynamic: bool,
+) -> VortexResult<(MixedCapture, Option<CatalogIndex>)> {
     if bytes.len() > 32 * 1024 * 1024 {
         vortex_bail!("Binary admission metadata exceeds its byte budget");
     }
@@ -128,7 +132,11 @@ pub fn prepare_binary(bytes: &[u8], name: &str) -> VortexResult<(MixedCapture, C
     if admission.format_version != 1 {
         vortex_bail!("Binary admission version mismatch");
     }
-    admission.index.validate(name, &admission.capture)?;
+    match (&admission.index, dynamic) {
+        (Some(index), false) => index.validate(name, &admission.capture)?,
+        (None, true) => {}
+        _ => vortex_bail!("Binary admission index mode mismatch"),
+    }
     Ok((admission.capture, admission.index))
 }
 

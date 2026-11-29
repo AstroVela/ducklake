@@ -10,6 +10,7 @@
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <exception>
 
@@ -108,8 +109,25 @@ DuckLakeVortexSearchResult DuckLakeVortexSearch::Execute(ClientContext &context,
 			throw InvalidInputException("Vortex SQL query requires finite FLOAT components");
 		}
 	}
+	if (options.dynamic && !context.transaction.IsAutoCommit()) {
+		throw InvalidInputException("Dynamic Vortex operations require autocommit");
+	}
 	Connection reader(*context.db);
 	auto view = DuckLakeVortexReadView::AcquireQuery(reader, options, observe, &context);
+	const DuckLakeVortexDynamicQueryInput *dynamic = nullptr;
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	DuckLakeVortexDynamicCandidates candidates;
+	DuckLakeVortexDynamicQueryInput dynamic_input {};
+	std::chrono::steady_clock::time_point dynamic_started;
+	if (view.dynamic_head) {
+		dynamic_started = std::chrono::steady_clock::now();
+		candidates = DuckLakeVortexDynamic::SearchReadView(context, view, request, observe);
+		dynamic_input = {candidates.covered.data(), candidates.covered.size(), candidates.hits.data(),
+		                 candidates.hits.size(), candidates.filter_us, candidates.index_open_us, candidates.ann_us,
+		                 uint8_t(candidates.searched)};
+		dynamic = &dynamic_input;
+	}
+#endif
 	vector<DuckLakeVortexQuerySource> sources;
 	for (auto &source : view.sources) {
 		sources.push_back(
@@ -139,7 +157,8 @@ DuckLakeVortexSearchResult DuckLakeVortexSearch::Execute(ClientContext &context,
 	                                request.category.size(),
 	                                uint8_t(request.filter_category),
 	                                DuckLakeVortexControl::Check,
-	                                &control};
+	                                &control,
+	                                dynamic};
 	std::unique_ptr<DuckLakeVortexQueryOutput, decltype(&ducklake_vortex_query_free)> result(
 	    ducklake_vortex_query(&input), ducklake_vortex_query_free);
 	if (!result) {
@@ -176,6 +195,26 @@ DuckLakeVortexSearchResult DuckLakeVortexSearch::Execute(ClientContext &context,
 	json.Number(capture, "binary_source_bytes", view.source_bytes);
 	json.Number(capture, "retained_native_source_buffers", view.sources.size());
 	json.Add(details, "native_capture", capture);
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	if (view.dynamic_head) {
+		const auto &head = *view.dynamic_head;
+		auto cost = yyjson_mut_obj_get(details, "cost");
+		const auto elapsed = std::chrono::steady_clock::now() - dynamic_started;
+		const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+		if (!yyjson_mut_set_uint(yyjson_mut_obj_get(cost, "artifact_bytes"), head.bytes) ||
+		    !yyjson_mut_set_uint(yyjson_mut_obj_get(cost, "elapsed_us"), idx_t(elapsed_us))) {
+			throw InternalException("Missing dynamic Vortex query cost accounting");
+		}
+		auto bound = json.Object();
+		json.Text(bound, "generation", head.generation);
+		json.Number(bound, "revision", head.revision);
+		json.Number(bound, "applied_cursor", head.cursor);
+		json.Number(bound, "covered_snapshot", head.covered);
+		json.Number(bound, "artifact_bytes", head.bytes);
+		json.Number(bound, "covered_rows", candidates.covered.size());
+		json.Add(details, "dynamic", bound);
+	}
+#endif
 	output.diagnostics = json.Finish(details);
 	auto count = ducklake_vortex_query_count(result.get());
 	if (count > request.k) {

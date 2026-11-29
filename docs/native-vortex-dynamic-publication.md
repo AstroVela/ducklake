@@ -145,3 +145,20 @@ env -u LD_LIBRARY_PATH VANE_RUNNER=local taskset -c 6-11 \
 每次 SQL 调用在新进程中用 `vane.connect()` 和 `vane.load_installed_extension()` 加载签名 provider。对照覆盖初建、业务提交后旧水位仍可查、第二批两个原生新增与两个原生删除，以及重开后的 generation、游标、覆盖水位和物理 RowRef。两代 head 向量文件哈希一致。报告同时核对所装 DuckLake wheel 内的 oneTBB ITT、RocksDB xxHash 及 XXPH3 许可声明。
 
 在 CPU 6–11 上，用 Vane `0.4.0.dev3`、DuckLake `0.4.0.2.dev3` 和 Vortex `0.4.0.1.dev3` 的 wheel 完成 3 次查询对照。engine source ID 为 `9ef9d08eca`。首代覆盖快照 4，第二代重开后读到 `previous_cursor=4` 和 `applied_cursor=covered_snapshot=6`。重开 ANN 返回业务键 `1000`、`0`、`2`。
+
+## 常规查询接线
+
+在已发布动态 generation 的本地受管表上，`ducklake_vortex_search` 通过 `dynamic => true` 选择该表的动态索引。首版支持自动提交下的 Float32 8 维平方 L2，索引名使用该表的受管索引名。
+
+```sql
+SELECT id, payload, distance
+FROM ducklake_vortex_search(
+    'lake', 'main', 'items', 'knn', [0,0,0,0,0,0,0,0]::FLOAT[], 6,
+    dynamic => true, category => 'A');
+```
+
+同一笔读取事务采集 DuckLake 查询快照，并绑定表 UUID、字段、动态 generation 和覆盖水位。B 只包含已覆盖且仍可见的物理 RowRef，按文件版本校验其身份。可见性遍历逐行检查取消。业务删除或替换后的旧 RowRef 在 SPFresh 选取候选前被排除，`category` 也在该阶段应用。其余可见文件行和内联行沿用 F/T 精确查询。动态 posting 评分与同一 ReadView 内的重排和 F/T 扫描一致，先用 Float64 累加平方距离，再将结果舍入为 Float32。全局 top-k 只对有限距离候选排名。合并后的有限距离结果少于 `min(k, 过滤后可见行数)` 时，SQL 返回错误。
+
+动态 checkpoint 在 collection lock 下校验、复制到登记的私有查询目录，并以只读方式打开。没有合格 B 行时仍完成 checkpoint 校验，ANN 调用数为零。查询持有已捕获的源和 checkpoint，释放锁后可以与下一代发布及旧 generation 回收交错。诊断返回实际 `snapshot_id`、`dynamic` 中的 generation 与覆盖水位，以及命中物理 `row_refs`。已打开的动态 artifact 字节计入 `cost.artifact_bytes`。原生过滤和 ANN 分别计入 `cost.phases_us`。`index_open_us` 记录原生 checkpoint 的校验、复制和打开。数据源的缓冲复制、打开和移交计入 `source_open_us`。RowRef 接收计入准备阶段，分路准备计入过滤阶段，重排只计实际向量读取和打分。`cost.elapsed_us` 从 ReadView 采集完成计到查询诊断生成。F/T、top-k、checkpoint 和回收沿用现有预算。
+
+确定性用例让 B 中的最近行在索引滞后时被删除或替换，同时保留新的 F 和 T 命中。用普通 DuckLake 历史 SQL 与物理 RowRef 对照结果，再在查询打开私有 checkpoint 后发布下一代、提交新写入并回收旧 generation。回归覆盖最大有限 Float32 距离、B/F/T 溢出后有限候选充足和不足的情况、空过滤下的 checkpoint 校验、稀疏过滤、可见性遍历取消及重试、打开的 artifact 字节，以及注入固定延时的分阶段计时。[直接链接用例](../test/vane/test_vane_vortex_dynamic_publication.py) · [签名 wheel 查询用例](../test/vane/test_vane_vortex_dynamic_installed.py)

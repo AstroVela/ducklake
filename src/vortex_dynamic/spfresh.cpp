@@ -135,6 +135,7 @@ std::unique_ptr<NativeIndex> NativeIndex::Open(const std::string &root, bool rea
 	Check(index.LoadConfig(config), "LoadConfig");
 	const auto &options = *index.GetOptions();
 	Check(options.m_useKV && !options.m_useSPDK && options.m_inPlace && !options.m_update && !options.m_preReassign &&
+	          options.m_valueType == SPTAG::VectorValueType::Float && options.m_distCalcMethod == SPTAG::DistCalcMethod::L2 &&
 	          !options.m_excludehead && options.m_dim == DIMENSION && options.m_headVectorCount == HEADS &&
 	          options.m_datasetCapacity == MAX_VIDS && options.m_datasetRowsInBlock == BLOCK_ROWS &&
 	          options.m_postingPageLimit == PAGES && options.m_searchPostingPageLimit == PAGES &&
@@ -194,11 +195,14 @@ void NativeIndex::Delete(uint32_t vid) {
 	Check(state->index.DeleteIndex(vid), "DeleteIndex");
 }
 
-std::vector<Hit> NativeIndex::Search(const std::vector<float> &query, uint32_t k) {
+std::vector<Hit> NativeIndex::Search(const std::vector<float> &query, uint32_t k,
+                                     const std::vector<uint8_t> &allowed) {
 	Check(Rows(query, 1) == 1 && k >= 1 && k <= 64, "Invalid SPFresh search input");
+	const auto rows = allowed.empty() ? 0 : Total();
+	Check(allowed.size() == (rows + 7) / 8, "Invalid SPFresh search filter size");
 	OpenMPThreads threads;
 	SPTAG::QueryResult result(query.data(), k, false);
-	Check(state->index.SearchIndex(result), "SearchIndex");
+	Check(state->index.SearchIndexFiltered(result, allowed.empty() ? nullptr : allowed.data(), rows), "SearchIndex");
 	std::vector<Hit> hits;
 	for (uint32_t i = 0; i < k; ++i) {
 		auto row = result.GetResult(i);

@@ -318,7 +318,7 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 | R4 长期维护稳态 | **暂缓，未完成**。历史 A/B 候选已撤回，固定 CPU 的 A/A 未达到精度门槛。历史引用诊断测得大输入的路径处理循环平均 30.637 ms | 历史文件名预筛选已撤回，当前路径身份有异名符号链接回归。持续清理与开放停滞仍待验收。当前基线的 30 分钟稳态验证暂缓 |
 | R5 容量与产品契约 | **部分完成**。已有浮点、请求 epoch、回执、reference／WAL、容量 admission、私有查询目录和 UUID 退休的确定性验收。退休历史用例覆盖 inline 表、表级配置、源文件、generation 及原生块复用 | 更大数据上的质量、延迟与吞吐，以及长期磁盘和 RSS 容量仍待验证 |
 | R6 云端与分布式 | **组件层验证，后续接线暂缓**。协议模型、PostgreSQL／MinIO broker 和 typed 元数据已有独立证据。BoundCatalog 将表 UUID、字段和快照统一绑定到发布与 ReadView，覆盖原子退休、独立 pin 和精确版本回收。Reader session 绑定视图、确立所有权，并支持失效后的受预算显式回收。[绑定组件](native-vortex-bound-readviews.md) · [Reader session](native-vortex-reader-sessions.md) | 验收真实 Vortex／SPFresh 编码、最小查询和原生入口，再验证真实 AWS／TLS／IAM、HA、固定视图 fan-out 和分布式 top-k |
-| R7 SPFresh 原生在线更新 | **本地显式 SQL 与测试签名安装态已验证**。原生 Add/Delete 与 generation、游标和覆盖水位的同事务发布已通过重开验证。#97 已有串行 LIRE 组件验证 | 接入常规查询规划并验收后台并发，再评估质量与 I/O 收益 |
+| R7 SPFresh 原生在线更新 | **本地显式发布、测试签名安装态和常规混合查询**。原生 Add/Delete 与 generation、游标和覆盖水位的同事务发布已通过重开验证。常规查询可显式选择同一 ReadView 的动态 B 与精确 F/T。#97 已有串行 LIRE 组件验证 | 验收后台并发，再评估质量与 I/O 收益 |
 
 原 RFC 的静态索引、实时可见、B/F/T、compaction／GC 目标在 R0–R3 有对应实现；其 Iceberg 专属物化、云端 fencing 和分布式 serving 并未因 DuckLake 本地链路通过而完成。保留原 RFC 作为历史来源，本文件作为 DuckLake 路线的总纲。
 
@@ -356,7 +356,7 @@ R4 和 R5 的性能验证继续暂缓。
 
 ### R7 安装态与常规查询
 
-安装态验收用签名 wheel 加载动态 provider，覆盖依赖闭包、初建、第二批原生 Add/Delete 和新进程重开。随后接入常规查询规划，在同一个 ReadView 绑定动态 generation、覆盖水位和最新 F/T 可见行。后台 LIRE 并发与整份 checkpoint 的复制成本保留独立验收。[安装态验收](native-vortex-dynamic-publication.md#安装态验收)
+安装态验收用签名 wheel 加载动态 provider，覆盖依赖闭包、初建、第二批原生 Add/Delete 和新进程重开。常规查询通过 `dynamic => true` 在同一个 ReadView 绑定动态 generation、覆盖水位和当前 F/T 可见行。确定性验证覆盖索引滞后时的删除与替换，以及旧 generation 回收后在途查询所使用的 ReadView。后台 LIRE 并发与整份 checkpoint 的复制成本保留独立验收。[安装态验收](native-vortex-dynamic-publication.md#安装态验收) · [常规查询接线](native-vortex-dynamic-publication.md#常规查询接线)
 
 ### R6 实际文件与远程接线
 

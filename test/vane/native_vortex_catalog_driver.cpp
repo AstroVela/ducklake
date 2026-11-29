@@ -1230,6 +1230,7 @@ public:
 			                                0,
 			                                0,
 			                                [](void *, const uint8_t *, uint64_t) -> uint8_t { return 0; },
+			                                nullptr,
 			                                nullptr};
 			auto run = [&](const vector<DuckLakeVortexQuerySource> &candidate, const string &expected) {
 				input.sources = candidate.data();
