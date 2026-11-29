@@ -174,10 +174,10 @@ SELECT * FROM ducklake_enable_vortex_optimizer(
 SELECT * FROM ducklake_vortex_optimizer_status('lake');
 ```
 
-现有单 worker 按 T 阈值做事务性 flush，随后在释放受管写入锁前选定提交后的快照。F 的行数或字节达到任一阈值时可以推进，未 flush 的 T 仍走精确查询。T 达到 flush 阈值且已有 F 时，worker 先推进 F，释放其行数和字节额度供下一次 flush。已覆盖物理文件被移除、外部删除文件更新或出现新的 inline 删除时也会调度推进。动态写入配额按动态覆盖计算，同表的静态索引继续保护其引用的源文件。
+现有单 worker 按 T 阈值做事务性 flush，随后在释放受管写入锁前选定提交后的快照。F 的行数或字节达到任一阈值时可以推进，未 flush 的 T 仍走精确查询。配置写入配额时，T 达到 flush 阈值且已有 F，worker 先推进 F，释放其行数和字节额度供下一次 flush。未配置配额时，已到阈值的 T 会先 flush，再与已有 F 一次推进。已覆盖物理文件被移除、外部删除文件更新或出现新的 inline 删除时也会调度推进。动态写入配额按动态覆盖计算，同表的静态索引继续保护其引用的源文件。
 
 任务在源 GC 准入保护下选定快照，随后使用同一个 DuckLake 读事务完成 ReadView 采集。源 GC 在事务结束前暂缓，采集完成后即可继续。构建期间的后续业务提交可以完成，常规查询按自己的 ReadView 合并已发布的 B 与可见 F/T。发布校验当前表 UUID、字段、原 head 和 revision，再在一笔事务中提交 generation、游标和覆盖水位。其他发布者已推进同一 head 时，本次候选由现有回收协议处理，worker 从新 head 重排任务。
 
-确定性验收在采集前暂停 worker，追加 T 后触发源 GC，并在另一用例的原生增删阶段验证 GC 可继续。静态与动态索引共存时，受预算保护的 merge 被拒绝，两种索引及查询可用。F 满额的用例覆盖 T 低于和达到 flush 阈值两种情况，并核对 F/T 的精确查询和释放额度后的 flush。
+确定性验收在采集前暂停 worker，追加 T 后触发源 GC，并在另一用例的原生增删阶段验证 GC 可继续。静态与动态索引共存时，受预算保护的 merge 被拒绝，两种索引及查询可用。F 满额的用例覆盖 T 低于和达到 flush 阈值两种情况，并核对 F/T 的精确查询和释放额度后的 flush。另验证未配置写入配额、只剩一个 generation 槽位时，一次推进即可纳入已有 F 和本次 flush 的行。
 
 后台任务和候选共享持久 run ID，状态表以 `task_kind='advance'` 记录推进。取消沿用原优化器的禁用及中断流程。数据库重开后显式执行 `ducklake_resume_vortex_optimizer`。发布事务写入现有优化器的发布回执，resume 核对 run ID、revision 和 generation。即使已发布的候选被较新 head 取代并回收，resume 仍可识别成功发布。删除最后一个存活行后，checkpoint 保留训练好的 head、VID 和删除标记，后续新增继续调用原生 Add。同步 posting 和现有变更、源、artifact、GC 预算继续适用。后台 LIRE 和稳态成本单独验收。

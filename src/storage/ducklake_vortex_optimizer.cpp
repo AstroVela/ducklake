@@ -65,6 +65,7 @@ struct Policy {
 	idx_t source_rows = 0, source_bytes = 0;
 	idx_t target_snapshot = 0, covered_snapshot = 0;
 	bool dynamic_deletions = false;
+	bool drain_f_before_flush = false;
 	idx_t pending_rows = 0, pending_bytes = 0;
 	bool compaction_enabled = false;
 	idx_t min_deleted_rows = 1, min_deleted_percent = 50;
@@ -877,10 +878,9 @@ bool FlushThresholdReached(const Policy &p) {
 bool IndexDue(const Policy &p) {
 	const bool due = p.f_rows >= p.config.index_rows || p.f_bytes >= p.config.index_bytes;
 	if (p.config.dynamic) {
-		// Drain existing F first when a flush would have to add to it. With only T and
-		// deletes pending, flush first so one advance can apply the whole replacement.
+		// Make room for a budgeted flush. Otherwise combine due T with existing F in one advance.
 		return p.target_snapshot > p.covered_snapshot &&
-		       (FlushThresholdReached(p) ? (p.f_rows || p.f_bytes) : due || p.dynamic_deletions);
+		       (FlushThresholdReached(p) ? p.drain_f_before_flush : due || p.dynamic_deletions);
 	}
 	return p.f_rows >= VortexCatalog::MIN_BUILD_ROWS && due;
 }
@@ -897,6 +897,9 @@ unique_ptr<Metadata> Probe(DatabaseInstance &db, Policy &p, const std::function<
 	}
 	auto meta = make_uniq<Metadata>(db, p.config.catalog, true, &identity);
 	Probe(*meta, p, true);
+	p.drain_f_before_flush =
+	    p.config.dynamic && FlushThresholdReached(p) && (p.f_rows || p.f_bytes) &&
+	    meta->Query("SELECT 1 FROM {METADATA_CATALOG}." + string(WRITE_BUDGETS) + Where(p))->Fetch();
 	if (p.config.dynamic && IndexDue(p)) {
 		// The admitted transaction pins the exact file and visibility snapshot through
 		// capture. Source admission can be released before taking publication locks.
@@ -2185,6 +2188,8 @@ void DuckLakeVortexOptimizer::SetWriteBudget(ClientContext &context, const strin
 		}
 	};
 	auto owner = GetOwner(*context.db);
+	// Keep budget changes outside the optimizer's selection and flush under the managed writer lock.
+	auto writer = DuckLakeVortexWriteBatch::WriterLock().GetExclusiveLock(interrupt);
 	auto admission = owner->write_admission.GetExclusiveLock(interrupt);
 	auto publication = VortexCatalog::PublicationLock().GetSharedLock(interrupt);
 	std::lock_guard<std::mutex> guard(owner->runtime->io);

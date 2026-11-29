@@ -1181,7 +1181,7 @@ class Fixture:
         }
 
     def verify_replacement_capacity(self):
-        tables = [f"items_{i:02}" for i in range(16)]
+        tables = ["items", *(f"items_{i:02}" for i in range(1, 16))]
         self.initialize(tables)
         seed = "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL} " "FOR i IN range(100)]"
         for table in tables[:-1]:
@@ -1233,11 +1233,35 @@ class Fixture:
         )
         self.query(reused, -1, 1)
         require(not self.sql("SELECT * FROM ducklake_vortex_build_status('lake')"), "Completed builds accumulated")
+
+        require(self.collect_generations()["collected_generations"] == 1, "Expected one free replacement slot")
+        self.use_table(tables[0])
+        self.sql(self.enable_background())
+        for start in (1001, 1003):
+            self.mutate(
+                f"capacity-backlog-{start}",
+                "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL} "
+                f"FOR i IN range({start},{start+2})]",
+            )
+            if start == 1001:
+                self.flush()
+        before_flush = self.snapshot()
+        with OptimizerSession(self) as worker:
+            worker.request("resume-optimizer")
+            task = worker.wait("published", 3)
+            require(task["run_count"] == 1, "An unbudgeted flush and advance used more than one run")
+        combined = self.status()
+        require(
+            combined["revision"] == 3 and combined["covered_snapshot"] > before_flush
+            and (combined["native_builds"], combined["native_adds"], combined["native_deletes"]) == (0, 4, 0),
+            "The last free generation slot did not cover both F and due T",
+        )
         self.report["replacement_capacity"] = {
             "active_heads": 15,
             "peak_generations": 16,
             "incremental_publications": 2,
             "generation_gc_released_slot": True,
+            "combined_unbudgeted_adds": combined["native_adds"],
         }
 
 
