@@ -264,7 +264,25 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
          }
 
          ErrorCode CollectReAssign(VectorIndex* p_index, SizeType headID, std::vector<std::string>& postingLists, std::vector<SizeType>& newHeadsID) {
-@@ -891,54 +935,64 @@
+@@ -884,61 +928,80 @@
+                     if (reAssignVectorsTopK.find(vid) == reAssignVectorsTopK.end() && !m_versionMap->Deleted(vid) && m_versionMap->GetVersion(vid) == version) {
+                         m_stat.m_reAssignScanNum++;
+                         float dist = p_index->ComputeDistance(p_index->GetSample(newHeadsID[i]), vector);
+-                        if (CheckIsNeedReassign(p_index, newHeadsID, vector, headID, newHeadsDist[i], dist, true, newHeadsID[i])) {
+-                            ReassignAsync(p_index, std::make_shared<std::string>((char*)vectorId, m_vectorInfoSize), newHeadsID[i]);
++                        // Splitting assigns one child. A sibling may still satisfy the RNG replica rule.
++                        bool siblingReplica = false;
++                        if (m_serialLire) {
++                            const auto* current = p_index->GetSample(newHeadsID[i]);
++                            const auto* sibling = p_index->GetSample(newHeadsID[1 - i]);
++                            const auto separation = p_index->ComputeDistance(current, sibling);
++                            siblingReplica = m_opt->m_rngFactor * separation > p_index->ComputeDistance(sibling, vector);
++                        }
++                        if (siblingReplica || CheckIsNeedReassign(p_index, newHeadsID, vector, headID, newHeadsDist[i], dist, true, newHeadsID[i])) {
++                            ReassignAsync(p_index, std::make_shared<std::string>((char*)vectorId, m_vectorInfoSize),
++                                siblingReplica ? -1 : newHeadsID[i]);
+                             reAssignVectorsTopK.insert(vid);
+                         }
                      }
                  }
              }
@@ -372,7 +390,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
              }
              // exit(1);
              return ErrorCode::Success;
-@@ -972,12 +1026,26 @@
+@@ -972,12 +1035,26 @@
                  selections[replicaCount].node = queryResult->VID;
                  selections[replicaCount].tonode = p_fullID;
                  selections[replicaCount].distance = queryResult->Dist;
@@ -400,7 +418,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
          }
 
          ErrorCode Append(VectorIndex* p_index, SizeType headID, int appendNum, std::string& appendPosting, int reassignThreshold = 0)
-@@ -1020,6 +1088,7 @@
+@@ -1020,6 +1097,7 @@
                      return ErrorCode::PostingCapacityExceeded;
                  }
                  auto appendIOBegin = std::chrono::high_resolution_clock::now();
@@ -408,7 +426,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                  const auto status = db->Merge(headID, appendPosting);
                  if (status != ErrorCode::Success) {
                      if (!m_opt->m_update) return status;
-@@ -1081,13 +1150,25 @@
+@@ -1081,13 +1159,25 @@
              // LOG(Helper::LogLevel::LL_Info, "Need ReAssign\n");
              if (isNeedReassign && m_versionMap->GetVersion(VID) == version) {
                  // LOG(Helper::LogLevel::LL_Info, "Update Version: VID: %d, version: %d, current version: %d\n", VID, version, m_versionMap.GetVersion(VID));
@@ -436,7 +454,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                          // LOG(Helper::LogLevel::LL_Info, "Head Miss: VID: %d, current version: %d, another re-assign\n", VID, version);
                          break;
                      }
-@@ -1231,7 +1312,8 @@
+@@ -1231,7 +1321,8 @@
                  for (int i = 0; i < vectorNum; i++) {
                      char* vectorInfo = postingList.data() + i * m_vectorInfoSize;
                      int vectorID = *(reinterpret_cast<int*>(vectorInfo));
@@ -446,7 +464,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                          realNum--;
                          listElements--;
                          continue;
-@@ -1573,7 +1655,14 @@
+@@ -1573,7 +1664,14 @@
                  SizeType VID = begin + v;
                  std::vector<Edge> selections(static_cast<size_t>(m_opt->m_replicaCount));
                  int replicaCount;
