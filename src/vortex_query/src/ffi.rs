@@ -210,6 +210,12 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
     let started = dynamic_started.unwrap_or_else(Instant::now);
     let last = RefCell::new(started);
     let phases = RefCell::new(BTreeMap::<&str, u64>::new());
+    let record_phase = |phase: &'static str| {
+        let now = Instant::now();
+        *phases.borrow_mut().entry(phase).or_default() +=
+            now.duration_since(*last.borrow()).as_micros() as u64;
+        *last.borrow_mut() = now;
+    };
     let check = |stage: &str| {
         let phase = match stage {
             "before_open" => Some("setup_us"),
@@ -227,10 +233,7 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
             _ => None,
         };
         if let Some(phase) = phase {
-            let now = Instant::now();
-            *phases.borrow_mut().entry(phase).or_default() +=
-                now.duration_since(*last.borrow()).as_micros() as u64;
-            *last.borrow_mut() = now;
+            record_phase(phase);
         }
 
         if (input.control)(input.context, stage.as_ptr(), stage.len() as u64) != 0 {
@@ -254,7 +257,13 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
         check("scratch_registered")?;
         block_on(|handle| async {
             let session = VortexSession::default().with_handle(handle);
+            if dynamic.is_some() {
+                record_phase("setup_us");
+            }
             let buffers = unsafe { copy_sources(input.sources, input.source_count) }?;
+            if dynamic.is_some() {
+                record_phase("source_open_us");
+            }
             let handoff_bytes = buffers.values().map(|bytes| bytes.len()).sum::<usize>();
             let source_count = buffers.len();
             let view = MixedView::from_binary(
