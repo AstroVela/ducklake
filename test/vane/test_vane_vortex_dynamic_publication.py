@@ -126,6 +126,15 @@ def verify_sdk_export(sdk, root):
     return prepared.name
 
 
+def verify_serial_lire_queue_budget(driver, root):
+    process = subprocess.run([str(driver), "--serial-lire-budget"], capture_output=True, text=True, timeout=75)
+    (root / "serial-lire-queue-budget.log").write_text(process.stdout + process.stderr)
+    require(process.returncode == 0, "Serial LIRE queue budget failed: " + process.stderr)
+    packets = [line[3:] for line in process.stdout.splitlines() if line.startswith("R7 ")]
+    require(len(packets) == 1, "Serial LIRE queue budget did not report one result")
+    return json.loads(packets[0])
+
+
 class OptimizerSession:
     STATUS = "SELECT * FROM ducklake_vortex_optimizer_status('lake')"
     RESUME = "SELECT * FROM ducklake_resume_vortex_optimizer('lake','main','items','knn')"
@@ -2015,6 +2024,140 @@ class Fixture:
             "watermarks": [head["covered_snapshot"], merged["covered_snapshot"]],
         }
 
+    def verify_serial_lire_budget_recovery(self, probe):
+        self.initialize()
+        self.mutate(
+            "budget-seed",
+            "[{'id':i,'embedding':[CASE WHEN i=1 THEN 0 ELSE (100+i)*1e15 END,0,0,0,0,0,0,0]::FLOAT[],"
+            "'category':'seed','payload':NULL} FOR i IN range(256)]",
+        )
+        [head] = self.sql(self.advance(0, self.flush()))
+        oracle = load_lire_oracle()
+        posting_limit = 12 * 4096 // struct.calcsize("<iB8f")
+
+        def publish(previous, serial=False):
+            [result] = self.sql(self.advance(previous["revision"], self.flush(), serial_lire=serial))
+            return result
+
+        def artifacts(generation):
+            return self.indexes / generation["generation"] / "artifacts"
+
+        def row(key, y, category="budget"):
+            return (
+                f"{{'id':{key},'embedding':[0,{y},0,0,0,0,0,0]::FLOAT[],"
+                f"'category':'{category}','payload':NULL}}"
+            )
+
+        def outliers(first, end):
+            return "[" + ",".join(row(31000 + i, 1e16 * 0.25**i) for i in range(first, end)) + "]"
+
+        coords, _, _ = lire_layout(artifacts(head))
+        hot = coords.index(0)
+        seeded, _, _, _ = lire_inventory(oracle, probe, artifacts(head))
+        self.mutate("budget-remove-hot-seed", "[]", sorted(seeded[hot]))
+        head = publish(head)
+
+        # Keep enough live rows for repeated routing checks to use the real candidate budget.
+        cold = [x for head_id, x in enumerate(coords) if head_id != hot]
+        for start in range(1000, 5500, 900):
+            self.mutate(
+                f"budget-cold-{start}",
+                f"[{{'id':i,'embedding':[({cold})[i%{len(cold)}+1],0,0,0,0,0,0,0]::FLOAT[],"
+                f"'category':'cold','payload':NULL}} FOR i IN range({start},{start + 900})]",
+            )
+            head = publish(head)
+        hot_end = 20000 + posting_limit - 1
+        for start, end in ((20000, 20800), (20800, hot_end)):
+            rows = (
+                "[{'id':i,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':'hot','payload':NULL} "
+                f"FOR i IN range({start},{end})]"
+            )
+            if end == hot_end:
+                rows += " || [" + row(31000, 1e16, "hot") + "]"
+            self.mutate(f"budget-hot-{start}", rows)
+            head = publish(head, serial=True)
+        before, active, _, _ = lire_inventory(oracle, probe, artifacts(head))
+        require(
+            len(active) == 64 and lire_layout(artifacts(head))[1][hot] == posting_limit
+            and before[hot] == set(range(20000, hot_end)) | {31000},
+            "The budget fixture needs a full posting with one outlier",
+        )
+
+        # Each smaller outlier still routes through the zero head. Splitting removes the
+        # prior outlier and creates a new head. The next outlier fills the zero posting again.
+        self.mutate("budget-four-splits", outliers(1, 5))
+        covered = publish(head, serial=True)
+        current, new_active, _, _ = lire_inventory(oracle, probe, artifacts(covered))
+        require(
+            active <= new_active and len(new_active) == len(active) + 4
+            and lire_layout(artifacts(covered))[1][hot] == len(current[hot]) == posting_limit
+            and current[hot].intersection(range(31000, 31005)) == {31004}
+            and covered["revision"] == head["revision"] + 1
+            and covered["previous_cursor"] == head["applied_cursor"]
+            and covered["applied_cursor"] == covered["covered_snapshot"] == self.snapshot()
+            and (covered["native_builds"], covered["native_adds"], covered["native_deletes"]) == (0, 4, 0),
+            "The shorter batch did not publish four native splits and leave a full posting",
+        )
+        generation = artifacts(covered).parent
+        sealed = sha(generation / "manifest.json")
+        published_paths = set(self.indexes.iterdir())
+        generation_query = "SELECT * FROM ducklake_vortex_generation_status('lake') ORDER BY generation"
+        generation_status = self.sql(generation_query)
+
+        self.mutate("budget-exhaustion", outliers(5, 36))
+        target = self.flush()
+        self.sql(
+            self.advance(covered["revision"], target, serial_lire=True),
+            reject="SPFresh serial LIRE work budget exceeded",
+        )
+        # SQL calls open a fresh process and connection, including recovery after rejection.
+        [failed] = self.sql("SELECT * FROM ducklake_vortex_build_status('lake')")
+        workspace = Path(failed["workspace"])
+        require(
+            self.status() == covered and self.snapshot() == target
+            and self.sql(generation_query) == generation_status
+            and sha(generation / "manifest.json") == sealed,
+            "Budget exhaustion changed the committed generation or coverage after reopen",
+        )
+        require(
+            failed["state"] == "abandoned" and failed["expected_revision"] == covered["revision"]
+            and not failed["keep_generation"]
+            and workspace.parent == self.indexes and workspace.is_dir()
+            and set(self.indexes.iterdir()) == published_paths | {workspace},
+            "Budget exhaustion did not leave one recoverable private candidate",
+        )
+
+        self.mutate("budget-inline", "[" + row(31036, 0) + "]")
+        read_snapshot = self.snapshot()
+        self.cleanup(0)
+        gc = self.report["build_gc"][-1]
+        require(
+            gc["collected_builds"] == 1 and gc["collected_bytes"] > 0 and gc["remaining_builds"] == 0
+            and set(self.indexes.iterdir()) == published_paths and self.status() == covered,
+            "Build GC did not reclaim just the abandoned candidate",
+        )
+        hits, routes = self.mixed_query(covered, read_snapshot, [0] * 8, 36, "budget")
+        require(
+            [hit["id"] for hit in hits] == list(range(31036, 31000, -1)) and routes["ann_calls"] == 1
+            and routes["ann_candidates"] == 4 and routes["scan_eligible_rows"] == 31
+            and routes["inline_eligible_rows"] == 1,
+            "Reopened query lost a covered B, committed F or inline T row after build GC",
+        )
+        self.report["serial_lire_budget_recovery"] = {
+            "published_splits": len(new_active - active),
+            "posting_records": posting_limit,
+            "rejected_adds": 31,
+            "generation": covered["generation"],
+            "revision": covered["revision"],
+            "previous_cursor": covered["previous_cursor"],
+            "applied_cursor": covered["applied_cursor"],
+            "covered_snapshot": covered["covered_snapshot"],
+            "rejected_snapshot": target,
+            "query_snapshot": read_snapshot,
+            "reclaimed": gc,
+            "hits": {"B": routes["ann_candidates"], "F": routes["scan_eligible_rows"], "T": routes["inline_eligible_rows"]},
+        }
+
     def verify_serial_lire_reassign(self, placement="adjacent"):
         self.initialize()
         centroid = placement == "centroid"
@@ -2249,6 +2392,7 @@ def main():
         os.sched_setaffinity(0, cpus)
         driver = [str(args.driver.resolve())]
         report["sdk_worktree_export"] = verify_sdk_export(args.sdk.resolve(), root)
+        report["serial_lire_queue_budget"] = verify_serial_lire_queue_budget(args.driver.resolve(), root)
         Fixture(driver, root, report).verify()
         for name, verify in (
             ("posting-coverage", Fixture.verify_seed_posting_coverage),
@@ -2258,6 +2402,7 @@ def main():
             ("serial-lire-merge", lambda fixture: fixture.verify_serial_lire_merge(args.posting_probe.resolve(strict=True))),
             ("serial-lire-merge-replicas", lambda fixture: fixture.verify_serial_lire_merge_replicas(args.posting_probe.resolve(strict=True))),
             ("serial-lire-merge-split", lambda fixture: fixture.verify_serial_lire_merge_split(args.posting_probe.resolve(strict=True))),
+            ("serial-lire-budget-recovery", lambda fixture: fixture.verify_serial_lire_budget_recovery(args.posting_probe.resolve(strict=True))),
             ("serial-lire-adjacent", Fixture.verify_serial_lire_reassign),
             ("serial-lire-secondary", lambda fixture: fixture.verify_serial_lire_reassign("secondary")),
             ("serial-lire-distant", lambda fixture: fixture.verify_serial_lire_reassign("distant")),
