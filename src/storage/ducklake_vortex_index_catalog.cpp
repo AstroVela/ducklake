@@ -3663,7 +3663,7 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 			auto occupancy = DuckLakeVortexIndex::Query(
 			    transaction,
 			    "SELECT count(*) FROM (SELECT index_root,generation FROM {METADATA_CATALOG}." + string(BUILDS) +
-			        " WHERE index_name='' UNION SELECT index_root,generation "
+			        " WHERE index_name='' AND NOT keep_generation UNION SELECT index_root,generation "
 			        "FROM {METADATA_CATALOG}." +
 			        GENERATIONS +
 			        " WHERE starts_with(reference,'{\"format_version\":1,\"backend\":\"spfresh.dynamic\",'))");
@@ -3760,6 +3760,14 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 			        "," + status[2].ToSQLString() + "," + status[3].ToSQLString() + "," + status[4].ToSQLString() +
 			        "," + Value(next.fields).ToSQLString() + "," + status[5].ToSQLString() + "," +
 			        status[6].ToSQLString() + "," + status[7].ToSQLString() + ")");
+		}
+		// The sealed generation takes ownership after the workspace has been renamed.
+		auto completed = DuckLakeVortexIndex::Query(
+		    transaction, "DELETE FROM {METADATA_CATALOG}." + string(BUILDS) +
+		                     " WHERE build_id=" + Value(claim).ToSQLString() +
+		                     " AND state='published' AND keep_generation RETURNING build_id");
+		if (!completed->Fetch()) {
+			throw TransactionException("Dynamic Vortex build ownership changed");
 		}
 		check("dynamic_before_commit");
 		commit_attempted = true;

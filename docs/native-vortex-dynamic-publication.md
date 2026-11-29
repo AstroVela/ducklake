@@ -8,7 +8,7 @@
 
 候选使用已有的原生构建登记、路径所有权和 collection lock。原生写入在私有工作目录完成，关闭 checkpoint 后计算逐文件 SHA-256 并封存清单。只读重开时核对可见 VID 和实际 posting，确认每个可见 VID 至少出现在一条 posting 中，才以不可覆盖的 rename 移到登记的 generation 目录。文件与目录在发布前同步落盘。
 
-发布时重新核对表、快照、源 generation 和 expected revision。一个 DuckLake 元数据事务更新当前 generation 引用、候选状态、旧 generation 的退休状态，以及下表中的 head 字段。
+发布时重新核对表、快照、源 generation 和 expected revision。一个 DuckLake 元数据事务登记新 generation，更新引用和下表中的 head 字段，退休失去引用的旧 generation，并移除已完成的候选登记。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -24,11 +24,11 @@ SQL 查询在 collection lock 下核对封存文件并打开只读私有副本�
 
 通过提交状态和原生候选登记区分中断与已提交发布。提交前被杀的候选由显式 recover 和 build GC 处理。提交成功后响应丢失时，从 SQL 状态查询持久 head。恢复以登记过的候选和已提交的 head 为准。
 
-每个 catalog 的动态候选和 generation 共用 16 项预算。初建最多占用其中 15 项，为已有表的替换候选预留一项。替换完成后回收旧 generation，释放下一次替换所需的额度。
+每个 catalog 的动态候选和 generation 共用 16 项预算。额度计入尚未移交所有权的候选与仍登记的 generation。初建最多占用其中 15 项，为已有表的替换候选预留一项。旧 generation 回收后即可释放对应额度。
 
 ## 验证构建
 
-在已配置好的 Vane 原生构建中显式开启 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=ON`，并沿用 `DUCKDB_DUCKLAKE_DIRECTORY`、`DUCKDB_VORTEX_DIRECTORY` 和 `VORTEX_SPFRESH_NATIVE`。该配置使用固定 SPFresh 源码和 #96 的 RocksDB 同步更新补丁，原生代码通过直接链接进入测试驱动。静态 provider 与动态 SDK 的 C++ 命名空间隔离。Linux 验证配置链接 RocksDB 8.9.1 和 TBB。CI 先生成已签名发行 provider，再配置此验证构建。
+在已配置好的 Vane 原生构建中显式开启 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=ON`，并沿用 `DUCKDB_DUCKLAKE_DIRECTORY`、`DUCKDB_VORTEX_DIRECTORY` 和 `VORTEX_SPFRESH_NATIVE`。该配置使用固定 SPFresh 源码、#96 的 RocksDB 同步更新补丁和动态 SDK 的距离上界补丁。原生代码通过直接链接进入测试驱动。静态 provider 与动态 SDK 的 C++ 命名空间隔离。Linux 验证配置链接 RocksDB 8.9.1 和 TBB。CI 先生成已签名发行 provider，再配置此验证构建。
 
 ```bash
 taskset -c 6-11 cmake -S vane -B build/runtime -DDUCKLAKE_ENABLE_VORTEX_DYNAMIC=ON
@@ -40,11 +40,13 @@ python -I extension/test/vane/test_vane_vortex_dynamic_publication.py \
 
 验证调用的 SQL 入口为 `ducklake_initialize_vortex_dynamic`、`ducklake_advance_vortex_dynamic`、`ducklake_vortex_dynamic_status` 和 `ducklake_vortex_dynamic_search`。推进参数明确指定 catalog、schema、table、私有索引目录、表 UUID、expected revision 和目标 snapshot。SQL 驱动注册原生 DuckLake 和 Vortex，使用真实受管事务、Vortex 文件和 RocksDB checkpoint。
 
-原生 build/search 使用一线程，DuckDB 使用两线程。初建至少需要 65 条向量以选取 64 个 head。单表扫描按原 100,000 物理行和 64 MiB 源字节约束，累计 VID 上限为 100,000。延续 1,000 操作／4 MiB 增删、64 MiB artifact、1 MiB manifest、12 posting pages 和每轮 16 项／64 MiB GC。同步模式在 posting 达到上限时拒绝。本轮复制完整 checkpoint，后台并发和复制成本留待单独验收。[LIRE 串行重平衡](native-vortex-spfresh-lire.md)
+head 选取、head 构建、SSD 构建和搜索各配置 1 线程。固定 SDK 初建写入 posting 时另启动 20 个写线程。DuckDB 使用 2 线程。初建至少需要 65 条向量以选取 64 个 head。单表扫描按原 100,000 物理行和 64 MiB 源字节约束，累计 VID 上限为 100,000。延续 1,000 操作／4 MiB 增删、64 MiB artifact、1 MiB manifest、12 posting pages 和每轮 16 项／64 MiB GC。同步模式在 posting 达到上限时拒绝。本轮复制完整 checkpoint，后台并发和复制成本留待单独验收。[SDK 线程配置](native-vortex-spfresh-updates.md) · [LIRE 串行重平衡](native-vortex-spfresh-lire.md)
+
+R7 动态 SDK 用正无穷初始化空候选的距离上界。SQL 查询返回有限的 Float32 平方 L2。所请求的 top-k 无法形成完整的有限距离结果时，SQL 返回错误。
 
 ## 确定性验收
 
-在 CPU 6–11 上用固定依赖和实际 SQL 驱动运行。测试把动态搜索与普通 DuckLake 历史 SQL 读取的可见行进行精确距离排序对照。对照涵盖类型、值、距离、ReadView 水位，以及当前视图下的物理 RowRef。每轮包含 10 次查询对照、9 次拒绝检查和 3 次对 SQL 子进程的真实 `SIGKILL`。
+在 CPU 6–11 上用固定依赖和实际 SQL 驱动运行。测试把动态搜索与普通 DuckLake 历史 SQL 读取的可见行进行精确距离排序对照。对照涵盖类型、值、距离、ReadView 水位，以及当前视图下的物理 RowRef。每轮包含 13 次查询对照、10 次拒绝检查和 3 次对 SQL 子进程的真实 `SIGKILL`。
 
 | 发布 | `previous_cursor` | `applied_cursor`／`covered_snapshot` | 原生初建／新增／删除 |
 | --- | --- | --- | --- |
@@ -56,4 +58,6 @@ python -I extension/test/vane/test_vane_vortex_dynamic_publication.py \
 
 - 1,400 条同向量触发 posting 覆盖拒绝。DuckLake 保留业务行，候选由 build GC 回收。保留 1,328 条同向量后重新发起初建，完整发布并通过 ANN 查询。
 - 快照 5 创建另一张表，catalog 的 `schema_version` 从 1 变为 2。本表字段绑定保持一致，随后原生增删发布到快照 7。
-- 第 16 张表的初建被拒绝。已有表在 15 个活跃 generation 时使用剩余一项完成替换。16 项占满时拒绝下一次替换，GC 回收一代后，同一快照的替换请求成功。
+- 第 16 张表的初建被拒绝。已有表在 15 个活跃 generation 时使用剩余一项完成替换。16 项占满时拒绝下一次替换，只运行 generation GC 回收一代后，同一快照的替换请求成功。
+- 查询首分量为 `5e18`、`7e18`、`1.8e19` 时，返回的平方 L2 分别约为 `2.50e37`、`4.90e37` 和 `3.24e38`。查询首分量为 `2e19` 时，所需的距离超出有限 Float32 范围，SQL 拒绝该查询。
+- 用上一版驱动复现单表只保留一个活跃 generation、积累 16 份已完成登记后拒绝发布快照 36。在同一目录用新驱动重试该快照，发布第 17 代，并由 generation GC 回收旧代。

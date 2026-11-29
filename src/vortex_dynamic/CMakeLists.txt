@@ -7,18 +7,18 @@ find_package(
   COMPONENTS Interpreter
   REQUIRED)
 
-set(overlay
+set(overlays
     "${CMAKE_CURRENT_SOURCE_DIR}/../../test/vane/spfresh_update/native-update.patch"
-)
+    "${CMAKE_CURRENT_SOURCE_DIR}/search-bound.patch")
 set_property(
   DIRECTORY
   APPEND
-  PROPERTY CMAKE_CONFIGURE_DEPENDS "${overlay}"
+  PROPERTY CMAKE_CONFIGURE_DEPENDS ${overlays}
            "${VORTEX_SPFRESH_NATIVE}/patch-sha256.txt"
            "${CMAKE_CURRENT_SOURCE_DIR}/prepare_sdk.py")
 execute_process(
   COMMAND "${Python_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/prepare_sdk.py"
-          "${VORTEX_SPFRESH_NATIVE}" "${overlay}" "${CMAKE_CURRENT_BINARY_DIR}"
+          "${VORTEX_SPFRESH_NATIVE}" "${CMAKE_CURRENT_BINARY_DIR}" ${overlays}
   RESULT_VARIABLE result
   OUTPUT_VARIABLE r7_source
   OUTPUT_STRIP_TRAILING_WHITESPACE)

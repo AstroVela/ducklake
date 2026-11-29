@@ -1,4 +1,4 @@
-"""Export the qualified SPFresh source with the synchronous RocksDB overlay."""
+"""Export the qualified SPFresh source for synchronous RocksDB publication."""
 
 import hashlib
 import io
@@ -8,7 +8,7 @@ import sys
 import tarfile
 import tempfile
 
-sdk, overlay, output = map(Path, sys.argv[1:])
+sdk, output, update_overlay, search_overlay = map(Path, sys.argv[1:])
 source = Path((sdk / "source.txt").read_text().strip())
 revision = "5893eb61ee3b18610b6b00f1939be7dae1af8904"
 
@@ -24,8 +24,8 @@ if (
     or hashlib.sha256(static_patch).hexdigest() != (sdk / "patch-sha256.txt").read_text().strip()
 ):
     raise SystemExit("Expected the qualified SPFresh source for the static SDK")
-dynamic_patch = overlay.read_bytes()
-key = hashlib.sha256(static_patch + dynamic_patch).hexdigest()
+patches = (static_patch, update_overlay.read_bytes(), search_overlay.read_bytes())
+key = hashlib.sha256(b"".join(patches)).hexdigest()
 target = output / ("source-" + key)
 if not target.exists():
     with tempfile.TemporaryDirectory(dir=output) as temporary:
@@ -34,7 +34,7 @@ if not target.exists():
         archive = git("archive", revision)
         with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
             stream.extractall(prepared, filter="data")
-        for patch in (static_patch, dynamic_patch):
+        for patch in patches:
             subprocess.run(["git", "apply", "-"], cwd=prepared, input=patch, check=True)
         prepared.rename(target)
 print(target)

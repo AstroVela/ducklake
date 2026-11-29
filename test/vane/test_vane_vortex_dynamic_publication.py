@@ -222,6 +222,7 @@ class Fixture:
                     "SQL hit used a different physical RowRef",
                 )
         self.report["queries"].append({"snapshot": snapshot, "center": center, "k": k, "during_gc": bool(while_open)})
+        return hits
 
     def verify(self):
         self.initialize()
@@ -248,6 +249,15 @@ class Fixture:
             f"Initial publication tuple changed: {first}",
         )
         self.query(first, 0, 10)
+        self.report["distance_boundary"] = [
+            {"center": center, "distance": self.query(first, center, 1)[0]["distance"]}
+            for center in (5e18, 7e18, 1.8e19)
+        ]
+        self.sql(
+            f"SELECT * FROM ducklake_vortex_dynamic_search({self.target},{s0}::UBIGINT,"
+            f"{[2e19] + [0] * 7}::FLOAT[],1::UBIGINT)",
+            reject="Dynamic Vortex returned an incomplete ANN result",
+        )
         first_path = self.indexes / first["generation"]
         head_hash = sha(first_path / "artifacts/HeadIndex/vectors.bin")
         initial_manifest = json.loads((first_path / "manifest.json").read_text())
@@ -290,6 +300,9 @@ class Fixture:
 
         self.crash(self.advance(1, s1), "dynamic_after_commit")
         second = self.status()
+        require(
+            not self.sql("SELECT * FROM ducklake_vortex_build_status('lake')"), "Committed build retained ownership"
+        )
         require(
             (
                 second["revision"],
@@ -463,7 +476,6 @@ class Fixture:
         self.mutate("add", added)
         target = self.flush()
         self.sql(self.advance(1, target), reject=budget_error)
-        self.cleanup(0)
         require(self.collect_generations()["collected_generations"] == 1, "Could not reclaim the replacement slot")
         require(not (self.indexes / old["generation"]).exists(), "Retired checkpoint still occupies the slot")
         reused = self.sql(self.advance(1, target))[0]
@@ -475,10 +487,12 @@ class Fixture:
             "Slot was not reusable",
         )
         self.query(reused, -1, 1)
+        require(not self.sql("SELECT * FROM ducklake_vortex_build_status('lake')"), "Completed builds accumulated")
         self.report["replacement_capacity"] = {
             "active_heads": 15,
             "peak_generations": 16,
             "incremental_publications": 2,
+            "generation_gc_released_slot": True,
         }
 
 

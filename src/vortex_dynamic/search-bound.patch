@@ -1,0 +1,11 @@
+diff --git a/AnnService/inc/Core/Common.h b/AnnService/inc/Core/Common.h
+--- a/AnnService/inc/Core/Common.h
++++ b/AnnService/inc/Core/Common.h
+@@ -126,6 +126,6 @@ typedef std::int32_t DimensionType;
+ const SizeType MaxSize = (std::numeric_limits<SizeType>::max)();
+ const float MinDist = (std::numeric_limits<float>::min)();
+-const float MaxDist = (std::numeric_limits<float>::max)() / 10;
++const float MaxDist = std::numeric_limits<float>::infinity();
+ const float Epsilon = 0.000001f;
+ const std::uint16_t PageSize = 4096;
+ const int PageSizeEx = 12;
