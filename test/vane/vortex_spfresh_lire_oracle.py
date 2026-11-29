@@ -19,13 +19,18 @@ def labels(path):
     return deleted, data[12:]
 
 
-def observe(probe, native, body):
+def read_postings(probe, native):
     process = subprocess.run(
         [str(probe), "dump", str(native)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
     require(process.returncode == 0, "Raw RocksDB inspection failed: " + process.stderr[-2000:])
     packets = [json.loads(line[3:]) for line in process.stdout.splitlines() if line.startswith("R7 ")]
     require(len(packets) == 1 and set(packets[0]) == {"postings"}, "Raw posting inspection protocol")
+    return packets[0]["postings"]
+
+
+def observe(probe, native, body):
+    postings = read_postings(probe, native)
     deleted, versions = labels(native / "versions.bin")
     mapping = body["mapping"]
     require(len(versions) == len(mapping) and deleted == versions.count(0xFE), "Version labels lost native VIDs")
@@ -44,7 +49,6 @@ def observe(probe, native, body):
     recorded = struct.unpack_from("<" + "i" * count, sizes, 8)
     active = {i for i, value in enumerate(head_labels) if value != 1}
     physical, current, stale = {}, {}, 0
-    postings = packets[0]["postings"]
     require(len({head for head, _ in postings}) == len(postings), "Repeated RocksDB key")
     for head, value in postings:
         raw = bytes.fromhex(value)

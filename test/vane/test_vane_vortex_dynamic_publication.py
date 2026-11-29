@@ -4,6 +4,7 @@
 import argparse
 from ctypes import c_float
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -75,6 +76,7 @@ def verify_sdk_export(sdk, root):
                 str(repo / "test/vane/spfresh_update/native-update.patch"),
                 str(dynamic / "dynamic-sdk.patch"),
                 str(dynamic / "serial-lire-sdk.patch"),
+                str(dynamic / "serial-lire-merge-sdk.patch"),
             ],
             text=True,
         ).strip()
@@ -87,7 +89,7 @@ def verify_sdk_export(sdk, root):
         ("src/Core/BKT/BKTIndex.cpp", ("InitSearchTrees<T>(m_pSamples, routingDistance,",)),
         (
             "inc/Core/SPANN/ExtraDynamicSearcher.h",
-            ("std::async(std::launch::async, func)", "m_afterFirstPostingWriter", "WithSerialLire("),
+            ("std::async(std::launch::async, func)", "m_afterFirstPostingWriter", "WithSerialLire(", "MergeSparsePosting("),
         ),
     ):
         source = (prepared / "AnnService" / path).read_text()
@@ -1409,7 +1411,7 @@ class Fixture:
         )
         self.query(head, 0, 1)
 
-    def verify_serial_lire(self, faults=True):
+    def prepare_serial_lire_split(self, faults):
         posting_limit = 12 * 4096 // (4 + 1 + 8 * 4)
         self.initialize()
         seed = (
@@ -1578,6 +1580,22 @@ class Fixture:
         origin = [center] + [0] * 7
         self.mixed_query(split, target, origin, 3, "fresh")
 
+        evidence = {
+            "head_slots": [len(heads), len(split_heads)],
+            "active_heads": [active, split_active],
+            "posting_limit": posting_limit,
+            "reassigned_vids": changed,
+            "watermark": target,
+            "vids_checked": len(after),
+            "crash_cancel_and_old_view": faults,
+        }
+        return split, center, full_path, evidence
+
+    def verify_serial_lire(self, faults=True):
+        split, center, full_path, evidence = self.prepare_serial_lire_split(faults)
+        split_path = self.indexes / split["generation"]
+        head_file = "artifacts/HeadIndex/vectors.bin"
+        head_sha = sha(split_path / head_file)
         if faults:
             # Collect the pre-split generation and then supersede the split while its private query copy is open.
             self.collect_generations()
@@ -1603,19 +1621,128 @@ class Fixture:
                     subsequent["native_deletes"],
                 )
                 == (5, 0, 1, 1)
-                and lire_layout(artifacts(subsequent))[0] == split_heads,
+                and sha(self.indexes / subsequent["generation"] / head_file) == head_sha,
                 "The ordinary next advance did not reuse the split checkpoint",
             )
             self.query(subsequent, 2048, 1)
 
-        self.report["serial_lire"] = {
-            "head_slots": [len(heads), len(split_heads)],
-            "active_heads": [active, split_active],
-            "posting_limit": posting_limit,
-            "reassigned_vids": changed,
+        self.report["serial_lire"] = evidence
+
+    def verify_serial_lire_merge(self, probe):
+        spec = importlib.util.spec_from_file_location(
+            "physical_lire", Path(__file__).with_name("vortex_spfresh_lire_oracle.py")
+        )
+        oracle = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(oracle)
+        split, center, full_path, _ = self.prepare_serial_lire_split(faults=False)
+        split_path = self.indexes / split["generation"]
+        split_manifest = (split_path / "manifest.json").read_bytes()
+        old = json.loads(split_manifest)
+        mapping = [None] * old["next_vid"]
+        for item in json.loads((full_path / "manifest.json").read_bytes())["rows"] + old["rows"]:
+            ref = {key: item[key] for key in ("file_id", "row_offset")}
+            mapping[item["vid"]] = {**item, "row_ref": ref}
+
+        def inspect(path, rows):
+            return oracle.observe(
+                probe,
+                path / "artifacts",
+                {"mapping": mapping, "capture": {"rows": [mapping[row["vid"]] for row in rows]}},
+            )
+
+        before = inspect(split_path, old["rows"])
+        coords, _, _ = lire_layout(split_path / "artifacts")
+        sparse = sorted(range(64), key=coords.__getitem__)[33]
+        bridge = next(row["vid"] for row in old["rows"] if row["row"]["id"] == 128)
+        current = before["current_postings"][str(sparse)]
+        raw = dict(oracle.read_postings(probe, split_path / "artifacts"))[sparse]
+        stored = [(vid, version) for vid, version, *_ in struct.iter_unpack("<iB8f", bytes.fromhex(raw))]
+        bridge_record = (bridge, before["native_versions"][bridge])
+        require(bridge in current and stored.index(bridge_record) > 0, "Merge fixture lacks a live record after its prefix")
+        removed = set(current) - {bridge}
+        require(0 < len(removed) <= 1000, "Merge fixture exceeds the existing delete budget")
+        deleted_ids = sorted(mapping[vid]["row"]["id"] for vid in removed)
+
+        self.collect_generations()
+        self.mutate("merge-delete", "[]", deleted_ids)
+        target = self.flush()
+        advance = self.advance(split["revision"], target, serial_lire=True)
+        self.sql(advance, stage="cancel-lire-merge", reject="Interrupt")
+        self.cleanup(0)
+        for stage in ("dynamic_lire_merge", "dynamic_before_commit"):
+            self.crash(advance, stage)
+            require(
+                self.status() == split and self.snapshot() == target
+                and (split_path / "manifest.json").read_bytes() == split_manifest,
+                f"{stage} changed the committed checkpoint or its watermark",
+            )
+            self.cleanup(1)
+            require(list(self.indexes.iterdir()) == [split_path], f"{stage} left an orphan candidate")
+        self.crash(advance, "dynamic_after_commit")
+        merged = self.status()
+        require(
+            merged["generation"] != split["generation"]
+            and (merged["revision"], merged["previous_cursor"], merged["applied_cursor"], merged["covered_snapshot"])
+            == (split["revision"] + 1, split["applied_cursor"], target, target)
+            and (merged["native_builds"], merged["native_adds"], merged["native_deletes"]) == (0, 0, len(removed))
+            and not self.sql("SELECT * FROM ducklake_vortex_build_status('lake')"),
+            "The delete-only merge did not publish one atomic metadata tuple",
+        )
+        merged_path = self.indexes / merged["generation"]
+        new = json.loads((merged_path / "manifest.json").read_bytes())
+        require(
+            new["next_vid"] == old["next_vid"]
+            and new["rows"] == [row for row in old["rows"] if row["vid"] not in removed],
+            "Merge changed surviving VIDs or physical RowRefs",
+        )
+        after = inspect(merged_path, new["rows"])
+        require(
+            after["head_slots"] == before["head_slots"] and after["active_heads"] == before["active_heads"] - 1
+            and str(sparse) not in after["current_postings"]
+            and not dict(oracle.read_postings(probe, merged_path / "artifacts"))[sparse]
+            and after["native_versions"][bridge] != before["native_versions"][bridge],
+            "Merge did not retire the sparse posting and reassign its live record beyond the deleted prefix",
+        )
+        [capture] = self.sql(f"SELECT rows FROM ducklake_vortex_read_view({self.target},8,{LIMIT},100000)")
+        refs = {item["row"]["id"]: item["row_ref"] for item in json.loads(capture["rows"])}
+        require(
+            refs == {
+                r["row"]["id"]: {"kind": "file", "file_id": r["file_id"], "row_offset": r["row_offset"]}
+                for r in new["rows"]
+            },
+            "Merged physical bindings differ from the committed ReadView",
+        )
+        self.query(merged, center, 10)
+        self.mixed_query(merged, target, [0] * 8, 3, "seed")
+        self.collect_generations()
+        require(not split_path.exists(), "Pre-merge generation survived GC")
+
+        self.mutate(
+            "merge-followup",
+            "[{'id':5000,'embedding':[2048,0,0,0,0,0,0,0]::FLOAT[],'category':'later','payload':NULL}]",
+        )
+        subsequent_snapshot = self.flush()
+        pending = (
+            self.advance(merged["revision"], subsequent_snapshot)
+            + f"; SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})"
+        )
+        self.query(merged, 0, 3, while_open=pending)
+        require(not merged_path.exists(), "Old ReadView did not overlap merged generation GC")
+        subsequent = self.status()
+        require(
+            (subsequent["revision"], subsequent["native_builds"], subsequent["native_adds"])
+            == (merged["revision"] + 1, 0, 1),
+            "Ordinary advancement did not reopen the merged checkpoint",
+        )
+        self.query(subsequent, 2048, 1)
+        self.report["serial_lire_merge"] = {
+            "removed": len(removed),
+            "retired_head": sparse,
+            "active_heads": [before["active_heads"], after["active_heads"]],
+            "live_vids": after["live_vids"],
+            "bridge_vid": bridge,
+            "bridge_versions": [before["native_versions"][bridge], after["native_versions"][bridge]],
             "watermark": target,
-            "vids_checked": len(after),
-            "crash_cancel_and_old_view": faults,
         }
 
     def verify_serial_lire_reassign(self, placement="adjacent"):
@@ -1827,6 +1954,7 @@ def main():
     parser.add_argument("--driver", type=Path, required=True)
     parser.add_argument("--static-driver", type=Path, help="The linked driver built with the dynamic provider disabled")
     parser.add_argument("--sdk", type=Path, required=True)
+    parser.add_argument("--posting-probe", type=Path, required=True, help="The R7 SPFresh read-only posting probe")
     parser.add_argument("--cpus", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
@@ -1857,6 +1985,7 @@ def main():
             ("seed-and-distance-boundaries", Fixture.verify_seed_and_distance_boundaries),
             ("replacement-capacity", Fixture.verify_replacement_capacity),
             ("serial-lire", Fixture.verify_serial_lire),
+            ("serial-lire-merge", lambda fixture: fixture.verify_serial_lire_merge(args.posting_probe.resolve(strict=True))),
             ("serial-lire-adjacent", Fixture.verify_serial_lire_reassign),
             ("serial-lire-secondary", lambda fixture: fixture.verify_serial_lire_reassign("secondary")),
             ("serial-lire-distant", lambda fixture: fixture.verify_serial_lire_reassign("distant")),

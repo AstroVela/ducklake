@@ -14,7 +14,8 @@ find_package(
 set(overlays
     "${CMAKE_CURRENT_SOURCE_DIR}/../../test/vane/spfresh_update/native-update.patch"
     "${CMAKE_CURRENT_SOURCE_DIR}/dynamic-sdk.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/serial-lire-sdk.patch")
+    "${CMAKE_CURRENT_SOURCE_DIR}/serial-lire-sdk.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/serial-lire-merge-sdk.patch")
 set_property(
   DIRECTORY
   APPEND

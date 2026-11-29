@@ -72,7 +72,7 @@ private:
 	const std::function<void(const std::string &)> &check;
 	uint32_t remaining_steps = 100000;
 	uint64_t remaining_bytes = 0;
-	uint64_t remaining_read_bytes = 0;
+	uint64_t remaining_read_bytes = ROUND_BYTES;
 };
 
 } // namespace SPTAG::SPANN

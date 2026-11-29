@@ -203,9 +203,30 @@ uint32_t NativeIndex::Add(const std::vector<float> &vectors,
 	return count;
 }
 
-void NativeIndex::Delete(uint32_t vid) {
-	Check(vid < Total(), "Invalid SPFresh delete VID");
-	Check(state->index.DeleteIndex(vid), "DeleteIndex");
+void NativeIndex::Delete(const std::vector<uint32_t> &vids, bool merge,
+                         const std::function<void(const std::string &)> &check) {
+	const auto total = Total();
+	constexpr uint8_t NO_DELETION = 0xfe;
+	std::vector<uint8_t> removed_versions;
+	if (merge) {
+		removed_versions.resize(total, NO_DELETION);
+	}
+	for (auto vid : vids) {
+		check("dynamic_before_delete");
+		Check(vid < total, "Invalid SPFresh delete VID");
+		if (merge) {
+			removed_versions[vid] = state->index.GetPostingVersion(vid);
+		}
+		Check(state->index.DeleteIndex(vid), "DeleteIndex");
+	}
+	if (merge && Live()) {
+		OpenMPThreads threads;
+		SPTAG::SPANN::SerialLire work(check);
+		auto &postings = static_cast<NativePostings &>(*state->index.GetDiskIndex());
+		postings.WithSerialLire(work, [&] {
+			postings.MergeSparsePosting(state->index.GetMemoryIndex().get(), removed_versions);
+		});
+	}
 }
 
 std::vector<Hit> NativeIndex::Search(const std::vector<float> &query, uint32_t k,
