@@ -13,7 +13,8 @@ find_package(
 
 set(overlays
     "${CMAKE_CURRENT_SOURCE_DIR}/../../test/vane/spfresh_update/native-update.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/dynamic-sdk.patch")
+    "${CMAKE_CURRENT_SOURCE_DIR}/dynamic-sdk.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/serial-lire-sdk.patch")
 set_property(
   DIRECTORY
   APPEND
@@ -54,8 +55,8 @@ set_source_files_properties(
   PROPERTIES COMPILE_DEFINITIONS "cpuid=ducklake_dynamic_cpuid")
 target_include_directories(
   ducklake_vortex_dynamic
-  PRIVATE "${r7_source}/AnnService" "${R7_ROCKSDB_INCLUDE_DIR}"
-          "${R7_ZSTD_INCLUDE_DIR}")
+  PRIVATE "${r7_source}/AnnService" "${CMAKE_CURRENT_SOURCE_DIR}"
+          "${R7_ROCKSDB_INCLUDE_DIR}" "${R7_ZSTD_INCLUDE_DIR}")
 target_link_libraries(
   ducklake_vortex_dynamic
   PRIVATE OpenMP::OpenMP_CXX TBB::tbb "${R7_ROCKSDB_LIBRARY}"

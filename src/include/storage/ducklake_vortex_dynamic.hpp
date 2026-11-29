@@ -50,7 +50,7 @@ struct DuckLakeVortexDynamic {
 	static vector<Value> Advance(ClientContext &context, const string &catalog, const string &schema,
 	                             const string &table, const string &root, const string &table_uuid,
 	                             idx_t expected_revision, idx_t expected_snapshot,
-	                             optional_ptr<const DuckLakeVortexDynamicTask> task = nullptr);
+	                             optional_ptr<const DuckLakeVortexDynamicTask> task = nullptr, bool serial_lire = false);
 	static DuckLakeVortexDynamicCoverage OptimizerCoverage(DuckLakeTransaction &transaction, DuckLakeTableEntry &table,
 	                                                       const string &index_name, const string &root);
 	static bool ShouldAdvanceBeforeFlush(Connection &reader, DuckLakeTransaction &transaction, DuckLakeTableEntry &table,

@@ -1,6 +1,7 @@
 #include "spfresh.hpp"
 
 #include "inc/Core/SPANN/Index.h"
+#include "inc/Core/SPANN/ExtraDynamicSearcher.h"
 #include "inc/Core/SPANN/ExtraRocksDBController.h"
 #include "inc/Helper/SimpleIniReader.h"
 
@@ -16,6 +17,7 @@ namespace duckdb {
 namespace vortex_dynamic {
 namespace {
 using Index = SPTAG::SPANN::Index<float>;
+using NativePostings = SPTAG::SPANN::ExtraDynamicSearcher<float>;
 using SPTAG::ErrorCode;
 constexpr uint32_t HEADS = 64;
 constexpr uint32_t PAGES = 12;
@@ -136,11 +138,13 @@ std::unique_ptr<NativeIndex> NativeIndex::Open(const std::string &root, bool rea
 	const auto &options = *index.GetOptions();
 	Check(options.m_useKV && !options.m_useSPDK && options.m_inPlace && !options.m_update && !options.m_preReassign &&
 	          options.m_valueType == SPTAG::VectorValueType::Float && options.m_distCalcMethod == SPTAG::DistCalcMethod::L2 &&
-	          !options.m_excludehead && options.m_dim == DIMENSION && options.m_headVectorCount == HEADS &&
+	          options.m_indexAlgoType == SPTAG::IndexAlgoType::BKT && !options.m_excludehead &&
+	          options.m_dim == DIMENSION && options.m_headVectorCount >= int(HEADS) &&
+	          options.m_headVectorCount <= int(MAX_VIDS) &&
 	          options.m_datasetCapacity == MAX_VIDS && options.m_datasetRowsInBlock == BLOCK_ROWS &&
 	          options.m_postingPageLimit == PAGES && options.m_searchPostingPageLimit == PAGES &&
 	          options.m_iSSDNumberOfThreads == 1 && options.m_replicaCount == 4,
-	      "Invalid synchronous SPFresh checkpoint profile");
+	      "Invalid SPFresh checkpoint profile");
 	Paths(index, root);
 	std::vector<std::shared_ptr<SPTAG::Helper::DiskIO>> handles;
 	auto files = index.GetIndexFiles();
@@ -154,7 +158,7 @@ std::unique_ptr<NativeIndex> NativeIndex::Open(const std::string &root, bool rea
 		handles.push_back(std::move(handle));
 	}
 	Check(index.LoadIndexData(handles), "LoadIndexData");
-	Check(index.GetMemoryIndex()->GetNumSamples() == HEADS, "Unexpected synchronous SPFresh head count");
+	Check(index.GetMemoryIndex()->GetNumSamples() == options.m_headVectorCount, "Unexpected SPFresh head count");
 	index.SetReady(true);
 	return std::unique_ptr<NativeIndex>(new NativeIndex(std::move(state)));
 }
@@ -175,13 +179,22 @@ bool NativeIndex::Deleted(uint32_t vid) const {
 	return state->index.IsDeleted(vid);
 }
 
-uint32_t NativeIndex::Add(const std::vector<float> &vectors) {
+uint32_t NativeIndex::Add(const std::vector<float> &vectors,
+                          const std::function<void(const std::string &)> &serial_lire) {
 	const auto total = Total();
 	const auto count = Rows(vectors, MAX_MUTATIONS);
 	Check(count <= MAX_VIDS - total, "SPFresh VID budget exceeded");
 	OpenMPThreads threads;
 	std::vector<SPTAG::SizeType> ids(count);
-	auto result = state->index.AddIndexSPFresh(vectors.data(), count, DIMENSION, ids.data());
+	auto append = [&] { return state->index.AddIndexSPFresh(vectors.data(), count, DIMENSION, ids.data()); };
+	ErrorCode result;
+	if (serial_lire) {
+		SPTAG::SPANN::SerialLire work(serial_lire);
+		auto &postings = static_cast<NativePostings &>(*state->index.GetDiskIndex());
+		result = postings.WithSerialLire(work, HEADS, append);
+	} else {
+		result = append();
+	}
 	Check(result != ErrorCode::PostingCapacityExceeded, "SPFresh posting capacity exceeded");
 	Check(result, "AddIndexSPFresh");
 	for (uint32_t i = 0; i < count; ++i) {
@@ -216,27 +229,32 @@ std::vector<Hit> NativeIndex::Search(const std::vector<float> &query, uint32_t k
 
 void NativeIndex::Checkpoint(const std::string &root) {
 	Check(state->index.GetDiskIndex()->Checkpoint(), "CheckpointPostings");
+	state->index.GetOptions()->m_headVectorCount = state->index.GetMemoryIndex()->GetNumSamples();
 	Check(state->index.SaveIndex(root), "SaveIndex");
 }
 
 void NativeIndex::VerifyPostingCoverage() const {
 	auto disk = state->index.GetDiskIndex();
+	auto heads = state->index.GetMemoryIndex();
 	const auto total = Total();
 	// The pinned SDK serializes each posting record as VID, version byte and vector.
 	const auto record_bytes = sizeof(SPTAG::SizeType) + sizeof(uint8_t) + state->index.GetValueSize();
 	std::vector<bool> posted(total);
-	for (uint32_t head = 0; head < HEADS; ++head) {
+	for (SPTAG::SizeType head = 0; head < heads->GetNumSamples(); ++head) {
 		std::string posting;
 		disk->GetWritePosting(head, posting, false);
 		const bool has_records = !posting.empty();
 		Check(has_records == disk->CheckValidPosting(head) && posting.size() <= PAGES * SPTAG::PageSize &&
-		          posting.size() % record_bytes == 0,
+		          posting.size() % record_bytes == 0 && (!has_records || heads->ContainSample(head)),
 		      "Invalid SPFresh posting record length");
 		for (std::size_t offset = 0; offset < posting.size(); offset += record_bytes) {
 			SPTAG::SizeType vid;
 			std::memcpy(&vid, posting.data() + offset, sizeof(vid));
 			Check(vid >= 0 && uint32_t(vid) < total, "SPFresh posting VID is out of bounds");
-			posted[vid] = true;
+			auto version = static_cast<uint8_t>(posting[offset + sizeof(vid)]);
+			if (version == state->index.GetPostingVersion(vid)) {
+				posted[vid] = true;
+			}
 		}
 	}
 	for (uint32_t vid = 0; vid < total; ++vid) {

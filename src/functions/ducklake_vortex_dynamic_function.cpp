@@ -10,6 +10,7 @@ enum class Operation { INITIALIZE, ADVANCE, STATUS, SEARCH };
 struct BindData : public TableFunctionData {
 	vector<Value> args;
 	vector<float> query;
+	bool serial_lire = false;
 };
 
 struct ScanState : public GlobalTableFunctionState {
@@ -30,6 +31,13 @@ unique_ptr<FunctionData> Bind(ClientContext &, TableFunctionBindInput &input, ve
 		}
 	}
 	bind->args = input.inputs;
+	auto serial_lire = input.named_parameters.find("serial_lire");
+	if (serial_lire != input.named_parameters.end()) {
+		if (serial_lire->second.IsNull()) {
+			throw InvalidInputException("serial_lire cannot be NULL");
+		}
+		bind->serial_lire = serial_lire->second.GetValue<bool>();
+	}
 	switch (OP) {
 	case Operation::INITIALIZE:
 		names = {"initialized"};
@@ -84,8 +92,8 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 		rows.push_back({Value::BOOLEAN(true)});
 		break;
 	case Operation::ADVANCE:
-		rows.push_back(
-		    DuckLakeVortexDynamic::Advance(context, text(0), text(1), text(2), text(3), text(4), number(5), number(6)));
+		rows.push_back(DuckLakeVortexDynamic::Advance(context, text(0), text(1), text(2), text(3), text(4), number(5),
+		                                             number(6), nullptr, bind.serial_lire));
 		break;
 	case Operation::STATUS:
 		rows.push_back(DuckLakeVortexDynamic::Status(context, text(0), text(1), text(2)));
@@ -109,9 +117,10 @@ void RegisterDuckLakeVortexDynamic(ExtensionLoader &loader) {
 	const auto number = LogicalType::UBIGINT;
 	loader.RegisterFunction(TableFunction("ducklake_initialize_vortex_dynamic", {text}, Execute<Operation::INITIALIZE>,
 	                                      Bind<Operation::INITIALIZE>, Init));
-	loader.RegisterFunction(TableFunction("ducklake_advance_vortex_dynamic",
-	                                      {text, text, text, text, text, number, number}, Execute<Operation::ADVANCE>,
-	                                      Bind<Operation::ADVANCE>, Init));
+	TableFunction advance("ducklake_advance_vortex_dynamic", {text, text, text, text, text, number, number},
+	                      Execute<Operation::ADVANCE>, Bind<Operation::ADVANCE>, Init);
+	advance.named_parameters["serial_lire"] = LogicalType::BOOLEAN;
+	loader.RegisterFunction(advance);
 	loader.RegisterFunction(TableFunction("ducklake_vortex_dynamic_status", {text, text, text},
 	                                      Execute<Operation::STATUS>, Bind<Operation::STATUS>, Init));
 	loader.RegisterFunction(TableFunction("ducklake_vortex_dynamic_search",

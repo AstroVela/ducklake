@@ -190,6 +190,9 @@ def main():
     try:
         os.sched_setaffinity(0, cpus)
         verify(root, report)
+        split = root / "serial-lire"
+        split.mkdir(mode=0o700)
+        DYNAMIC.Fixture([sys.executable, "-I", __file__, "--sql-root"], split, report).verify_serial_lire(faults=False)
         report["status"] = "passed"
     except Exception as error:
         report.update(status="failed", error=str(error))

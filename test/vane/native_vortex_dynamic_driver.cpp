@@ -120,6 +120,9 @@ int main(int32_t argc, char *argv[]) {
 				           ++visible_rows == 128) {
 					reached = true;
 					caller.Interrupt();
+				} else if (!reached && stage == "cancel-lire-split" && point == "dynamic_lire_split") {
+					reached = true;
+					caller.Interrupt();
 				} else if (!reached && fail_posting_writer && point == "dynamic_after_first_posting_writer") {
 					reached = true;
 					throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),

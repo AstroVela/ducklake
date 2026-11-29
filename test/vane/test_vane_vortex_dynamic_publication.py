@@ -61,6 +61,7 @@ def verify_sdk_export(sdk, root):
                 str(build),
                 str(repo / "test/vane/spfresh_update/native-update.patch"),
                 str(dynamic / "dynamic-sdk.patch"),
+                str(dynamic / "serial-lire-sdk.patch"),
             ],
             text=True,
         ).strip()
@@ -73,7 +74,7 @@ def verify_sdk_export(sdk, root):
         ("src/Core/BKT/BKTIndex.cpp", ("InitSearchTrees<T>(m_pSamples, routingDistance,",)),
         (
             "inc/Core/SPANN/ExtraDynamicSearcher.h",
-            ("std::async(std::launch::async, func)", "m_afterFirstPostingWriter"),
+            ("std::async(std::launch::async, func)", "m_afterFirstPostingWriter", "WithSerialLire("),
         ),
     ):
         source = (prepared / "AnnService" / path).read_text()
@@ -294,10 +295,11 @@ class Fixture:
         self.run(f"CALL ducklake_flush_inlined_data('lake',table_name=>{quote(self.table)})")
         return self.snapshot()
 
-    def advance(self, revision, snapshot, uuid=None):
+    def advance(self, revision, snapshot, uuid=None, *, serial_lire=False):
+        mode = ",serial_lire=>true" if serial_lire else ""
         return (
             f"SELECT * FROM ducklake_advance_vortex_dynamic({self.target},{quote(self.indexes)},"
-            f"{quote(uuid or self.uuid)},{revision}::UBIGINT,{snapshot}::UBIGINT)"
+            f"{quote(uuid or self.uuid)},{revision}::UBIGINT,{snapshot}::UBIGINT{mode})"
         )
 
     def cleanup(self, recovered):
@@ -1375,6 +1377,253 @@ class Fixture:
         )
         self.report["seed_posting_coverage"] = {"rejected_rows": 1400, "accepted_rows": 1328}
 
+        # A full posting of identical vectors has no valid two-way partition.
+        extra = "[{'id':1400,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]"
+        self.mutate("unsplittable", extra)
+        next_snapshot = self.flush()
+        self.sql(
+            self.advance(1, next_snapshot, serial_lire=True),
+            reject="SPFresh LIRE cannot split this posting",
+        )
+        require(
+            self.status() == head and self.snapshot() == next_snapshot,
+            "Failed split changed committed coverage",
+        )
+        self.cleanup(0)
+        require(
+            list(self.indexes.iterdir()) == [self.indexes / head["generation"]],
+            "Failed split survived GC",
+        )
+        self.query(head, 0, 1)
+
+    def verify_serial_lire(self, faults=True):
+        posting_limit = 12 * 4096 // (4 + 1 + 8 * 4)
+        self.initialize()
+        seed = (
+            "[{'id':i,'embedding':[(i-128)*8,0,0,0,0,0,0,0]::FLOAT[],"
+            "'category':'seed','payload':NULL} FOR i IN range(256)]"
+        )
+        self.mutate("lire-seed", seed)
+        snapshot = self.flush()
+        if faults:
+            self.sql(
+                self.advance(0, snapshot, serial_lire=True),
+                reject="requires an explicit advance",
+            )
+        [initial] = self.sql(self.advance(0, snapshot))
+
+        def artifacts(head):
+            return self.indexes / head["generation"] / "artifacts"
+
+        def layout(head):
+            base = artifacts(head)
+            vectors = (base / "HeadIndex/vectors.bin").read_bytes()
+            count, dimensions = struct.unpack_from("=ii", vectors)
+            coords = struct.unpack_from(f"={count * dimensions}f", vectors, 8)[::8]
+            sizes = struct.unpack(
+                f"={count + 2}i", (base / "posting-sizes.bin").read_bytes()
+            )
+            deleted, slots, width = struct.unpack_from(
+                "=iii", (base / "HeadIndex/deletes.bin").read_bytes()
+            )
+            require(
+                dimensions == 8
+                and sizes[:2] == (count, 1)
+                and (slots, width) == (count, 1),
+                "SPFresh head and posting inventories disagree",
+            )
+            return coords, sizes[2:], count - deleted
+
+        heads, sizes, active = layout(initial)
+        hot = sorted(range(len(heads)), key=heads.__getitem__)[len(heads) // 2]
+        center = heads[hot]
+        require(
+            len(heads) == active == 64 and 0 < sizes[hot] < 528,
+            "Unexpected seed routing geometry",
+        )
+
+        def cluster_rows(start, count):
+            # The interior point loses its neighbor replica when a new head moves past it.
+            return (
+                f"[{{'id':i,'embedding':[{center}+(CASE WHEN i=1000 THEN 0.15625 ELSE "
+                "(CASE WHEN i%2=0 THEN -0.25 ELSE 0.25 END)+(i%64)/8192 END),"
+                "0,0,0,0,0,0,0]::FLOAT[],'category':'cluster','payload':NULL} "
+                f"FOR i IN range({start},{start + count})]"
+            )
+
+        self.mutate("lire-warm", cluster_rows(1000, 800))
+        [warm] = self.sql(self.advance(1, self.flush()))
+        warm_heads, warm_sizes, _ = layout(warm)
+        require(
+            warm_heads == heads and warm_sizes[hot] == sizes[hot] + 800,
+            "Warm append missed the chosen posting",
+        )
+        self.mutate("lire-fill", cluster_rows(1800, posting_limit - warm_sizes[hot]))
+        [full] = self.sql(self.advance(2, self.flush()))
+        full_path = artifacts(full).parent
+        filled_heads, filled_sizes, filled_active = layout(full)
+        require(
+            filled_heads == heads
+            and filled_active == active
+            and max(filled_sizes) == filled_sizes[hot] == posting_limit,
+            "The target posting did not reach the existing page limit",
+        )
+        full_manifest = (full_path / "manifest.json").read_bytes()
+
+        fresh = (
+            f"[{{'id':1,'embedding':[{center}-0.1875,0,0,0,0,0,0,0]::FLOAT[],'category':'fresh','payload':'替换'}},"
+            f"{{'id':3000,'embedding':[{center}+0.09375,0,0,0,0,0,0,0]::FLOAT[],'category':'fresh','payload':NULL}},"
+            f"{{'id':3001,'embedding':[{center}+0.125,0,0,0,0,0,0,0]::FLOAT[],'category':'fresh','payload':'新'}}]"
+        )
+        self.mutate("lire-delta", fresh, [0])
+        target = self.flush()
+        advance = self.advance(3, target, serial_lire=True)
+        if faults:
+            self.collect_generations()
+            self.sql(
+                self.advance(3, target), reject="SPFresh posting capacity exceeded"
+            )
+            self.cleanup(0)
+            self.sql(advance, stage="cancel-lire-split", reject="Interrupt")
+            self.cleanup(0)
+            for stage in ("dynamic_lire_split", "dynamic_before_commit"):
+                self.crash(advance, stage)
+                require(
+                    self.status() == full and self.snapshot() == target,
+                    f"{stage} changed a committed tuple",
+                )
+                self.cleanup(1)
+                require(
+                    list(self.indexes.iterdir()) == [full_path],
+                    f"{stage} left an orphan candidate",
+                )
+            require(
+                self.status() == full
+                and (full_path / "manifest.json").read_bytes() == full_manifest,
+                "Stopped candidate changed the active checkpoint",
+            )
+            self.crash(advance, "dynamic_after_commit")
+            split = self.status()
+            require(
+                not self.sql("SELECT * FROM ducklake_vortex_build_status('lake')"),
+                "Committed split retained ownership",
+            )
+        else:
+            [split] = self.sql(advance)
+        require(
+            split == self.status()
+            and split["generation"] != full["generation"]
+            and (
+                split["revision"],
+                split["previous_cursor"],
+                split["applied_cursor"],
+                split["covered_snapshot"],
+            )
+            == (4, full["applied_cursor"], target, target)
+            and (split["native_builds"], split["native_adds"], split["native_deletes"])
+            == (0, 3, 2),
+            "Split did not commit one complete native publication",
+        )
+        split_path = artifacts(split).parent
+        split_heads, split_sizes, split_active = layout(split)
+        require(
+            split_heads[: len(heads)] == heads
+            and split_active == active + 1
+            and len(split_heads) in (65, 66)
+            and all(0 <= size <= posting_limit for size in split_sizes)
+            and all(size > 0 for size in split_sizes[len(heads) :]),
+            "Reopened checkpoint did not retain one real posting split",
+        )
+        old = json.loads(full_manifest)
+        new = json.loads((split_path / "manifest.json").read_bytes())
+        before = {
+            r["row"]["id"]: (r["vid"], r["file_id"], r["row_offset"])
+            for r in old["rows"]
+        }
+        after = {
+            r["row"]["id"]: (r["vid"], r["file_id"], r["row_offset"])
+            for r in new["rows"]
+        }
+        [capture] = self.sql(
+            f"SELECT rows FROM ducklake_vortex_read_view({self.target},8,{LIMIT},100000)"
+        )
+        refs = {r["row"]["id"]: r["row_ref"] for r in json.loads(capture["rows"])}
+        require(
+            after.keys() == refs.keys()
+            and before.keys() - after.keys() == {0}
+            and all(after[i] == before[i] for i in before.keys() - {0, 1})
+            and {after[i][0] for i in (1, 3000, 3001)}
+            == set(range(old["next_vid"], old["next_vid"] + 3))
+            and all(
+                (ref["kind"], ref["file_id"], ref["row_offset"])
+                == ("file", *after[i][1:])
+                for i, ref in refs.items()
+            ),
+            "Split changed surviving VIDs or mapped a row to the wrong physical address",
+        )
+        labels = (artifacts(split) / "versions.bin").read_bytes()
+        deleted, total, width = struct.unpack_from("=iii", labels)
+        labels = labels[12:]
+        old_labels = (artifacts(full) / "versions.bin").read_bytes()[12:]
+        require(
+            (deleted, total, width) == (2, new["next_vid"], 1)
+            and total == len(labels)
+            and {i for i, label in enumerate(labels) if label == 0xFE}
+            == {before[0][0], before[1][0]}
+            and {i for i, label in enumerate(labels) if label != 0xFE}
+            == {row[0] for row in after.values()},
+            "Split damaged published native VID labels",
+        )
+        changed = sum(
+            labels[before[i][0]] != old_labels[before[i][0]]
+            for i in before.keys() - {0, 1}
+        )
+        require(labels[before[1000][0]] != old_labels[before[1000][0]], "The bridge VID was not reassigned")
+        for query, k in ((center - 0.25, 10), (center + 0.25, 10), (center, 3)):
+            self.query(split, query, k)
+        origin = [center] + [0] * 7
+        self.mixed_query(split, target, origin, 3, "fresh")
+
+        if faults:
+            # Collect the pre-split generation and then supersede the split while its private query copy is open.
+            self.collect_generations()
+            require(not full_path.exists(), "The pre-split generation survived GC")
+            late = "[{'id':4000,'embedding':[2048,0,0,0,0,0,0,0]::FLOAT[],'category':'later','payload':NULL}]"
+            self.mutate("lire-post-split", late, [3000])
+            next_snapshot = self.flush()
+            pending = (
+                self.advance(4, next_snapshot)
+                + f"; SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})"
+            )
+            self.query(split, center, 3, while_open=pending)
+            require(
+                not split_path.exists(),
+                "The old SQL query did not outlive canonical split generation GC",
+            )
+            subsequent = self.status()
+            require(
+                (
+                    subsequent["revision"],
+                    subsequent["native_builds"],
+                    subsequent["native_adds"],
+                    subsequent["native_deletes"],
+                )
+                == (5, 0, 1, 1)
+                and layout(subsequent)[0] == split_heads,
+                "The ordinary next advance did not reuse the split checkpoint",
+            )
+            self.query(subsequent, 2048, 1)
+
+        self.report["serial_lire"] = {
+            "head_slots": [len(heads), len(split_heads)],
+            "active_heads": [active, split_active],
+            "posting_limit": posting_limit,
+            "reassigned_vids": changed,
+            "watermark": target,
+            "vids_checked": len(after),
+            "crash_cancel_and_old_view": faults,
+        }
+
     def verify_seed_and_distance_boundaries(self):
         self.initialize()
         seed = "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL} FOR i IN range(100)]"
@@ -1559,6 +1808,7 @@ def main():
             ("posting-coverage", Fixture.verify_seed_posting_coverage),
             ("seed-and-distance-boundaries", Fixture.verify_seed_and_distance_boundaries),
             ("replacement-capacity", Fixture.verify_replacement_capacity),
+            ("serial-lire", Fixture.verify_serial_lire),
             ("mixed-read-view", Fixture.verify_mixed_read_view),
             ("background-advance", Fixture.verify_background_advance),
             ("background-static-coexistence", Fixture.verify_background_static_coexistence),

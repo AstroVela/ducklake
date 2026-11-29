@@ -3485,7 +3485,8 @@ DynamicSeal CaptureDynamic(DuckLakeVortexReadView &view, const DynamicHead &head
 }
 
 void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHead &next, DynamicSeal &snapshot,
-                  int32_t workspace, const string &path, const std::function<void(const string &)> &check) {
+                  int32_t workspace, const string &path, const std::function<void(const string &)> &check,
+                  bool serial_lire) {
 	std::unique_ptr<NativeIndex> native;
 	std::vector<float> adds;
 	vector<uint32_t> deletes;
@@ -3557,7 +3558,7 @@ void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHe
 		}
 		if (!adds.empty()) {
 			check("dynamic_before_add");
-			next.adds = native->Add(adds);
+			next.adds = serial_lire ? native->Add(adds, check) : native->Add(adds);
 		}
 		check("dynamic_native_mutated");
 	}
@@ -3835,10 +3836,13 @@ void DuckLakeVortexDynamic::Initialize(ClientContext &context, const string &cat
 vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const string &catalog, const string &schema,
                                              const string &table_name, const string &root, const string &uuid,
                                              idx_t expected_revision, idx_t expected_snapshot,
-                                             optional_ptr<const DuckLakeVortexDynamicTask> task) {
+                                             optional_ptr<const DuckLakeVortexDynamicTask> task, bool serial_lire) {
 	if (!expected_snapshot || expected_revision >= idx_t(NumericLimits<int64_t>::Maximum()) || root.empty() ||
 	    root[0] != '/' || root.size() > 65536 || root.find('\0') != string::npos) {
 		throw InvalidInputException("Invalid dynamic Vortex root, revision or snapshot");
+	}
+	if (serial_lire && (!expected_revision || task)) {
+		throw InvalidInputException("Serial LIRE requires an explicit advance of an existing dynamic Vortex index");
 	}
 	auto binding = DynamicCatalog(context, catalog, true, task ? &task->identity : nullptr);
 	auto observe = DynamicCheck(context);
@@ -3940,7 +3944,8 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 		auto view = DuckLakeVortexReadView::Acquire(task ? task->source : owner, options, check, &context, &binding);
 		auto snapshot = CaptureDynamic(view, next, bool(task));
 		view = DuckLakeVortexReadView();
-		ApplyDynamic(context, previous, next, snapshot, workspace->fd, LocalChild(workspace_path, "artifacts"), check);
+		ApplyDynamic(context, previous, next, snapshot, workspace->fd, LocalChild(workspace_path, "artifacts"), check,
+		             serial_lire);
 		CheckBuildDirectoryAccess(context, root);
 		auto current_root = OpenRoot(root, false);
 		struct stat saved, current;

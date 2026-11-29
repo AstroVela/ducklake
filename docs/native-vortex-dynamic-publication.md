@@ -6,7 +6,7 @@
 
 ## 提交与回收
 
-候选使用已有的原生构建登记、路径所有权和 collection lock。原生写入在私有工作目录完成，关闭 checkpoint 后计算逐文件 SHA-256 并封存清单。只读重开时核对可见 VID 和实际 posting，确认每个可见 VID 至少出现在一条 posting 中，才以不可覆盖的 rename 移到登记的 generation 目录。文件与目录在发布前同步落盘。
+候选使用已有的原生构建登记、路径所有权和 collection lock。原生写入在私有工作目录完成，关闭 checkpoint 后计算逐文件 SHA-256 并封存清单。只读重开时核对可见 VID，要求每个可见 VID 在活跃分区里至少有一条匹配当前版本的 posting，才以不可覆盖的 rename 移到登记的 generation 目录。文件与目录在发布前同步落盘。
 
 发布时重新核对表、快照、源 generation 和 expected revision。一个 DuckLake 元数据事务登记新 generation，更新引用和下表中的 head 字段，退休失去引用的旧 generation，并移除已完成的候选登记。
 
@@ -185,3 +185,11 @@ worker 按封存清单中的文件 ID 判断 inline 删除是否涉及 B，并�
 将使用 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=OFF` 构建的同一个 `ducklake_vortex_dynamic_driver` 传给上述验证脚本的 `--static-driver`，可验证静态 provider 能查看和取消持久化的动态策略。恢复动态策略和核算动态写入预算需要动态 provider。
 
 后台任务和候选共享持久 run ID，状态表以 `task_kind='advance'` 记录推进。同一元数据 schema 的 SQL 别名共享策略状态、取消和恢复，实际任务固定在启动时的 DuckLake attachment。数据库重开后显式执行 `ducklake_resume_vortex_optimizer`。发布事务写入现有优化器的发布回执，resume 核对 run ID、revision 和 generation。即使已发布的候选被较新 head 取代并回收，resume 仍可识别成功发布。删除最后一个存活行后，checkpoint 保留训练好的 head、VID 和删除标记，后续新增继续调用原生 Add。同步 posting 和现有变更、源、artifact、GC 预算继续适用。后台 LIRE 和稳态成本单独验收。
+
+## 显式串行 LIRE 分裂
+
+在已有动态 generation 上，手动调用 `ducklake_advance_vortex_dynamic` 可传入 `serial_lire => true`。每个新增 VID 写入前，先检查本次原生路由选出的 posting。达到 12 页上限时，在候选中执行 SPFresh 的 split 和所需 reassign，排空队列后用更新过的路由再次计算该行的 posting。没有有效分裂的满 posting 会使本次候选失败。默认手动推进和优化器仍走同步增删。
+
+串行队列由单个候选拥有，借用现有写线程。每轮最多使用 16 个操作额度与 64 MiB posting 写入预算。重分配按一次路由和最多四次追加预留额度。候选最多排入 100,000 个操作额度，以限制反复分裂与重分配的总工作。DuckLake 的增删、文件、候选和 GC 预算沿用前文。原生 checkpoint 记录实际 head 槽位，退休 head 清空 posting。关闭、重开验证和 generation、游标、水位的发布仍走同一事务链路。[串行 LIRE 组件实验](native-vortex-spfresh-lire.md)
+
+本地 SQL 用例把一条 posting 填到 1,328 条记录。追加三个 VID 并删除两个旧 VID 时，验证活跃 head 从 64 个增至 65 个、跨分区重分配的版本标记变化、可见 VID 与物理 RowRef 的对应，以及分裂两侧和过滤后的 top-k。取消或在分裂后、提交前终止进程时，重开仍读到旧 generation。提交后终止进程时，重开直接读到新 generation 和对应水位。后续普通推进可以继续使用分裂后的 checkpoint，已打开的旧查询在其原目录被 GC 后仍然完成。签名安装态重跑发布、重开和查询对照。后台 split／merge 并发和稳态验证继续暂缓。
