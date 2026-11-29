@@ -193,6 +193,11 @@ def main():
         split = root / "serial-lire"
         split.mkdir(mode=0o700)
         DYNAMIC.Fixture([sys.executable, "-I", __file__, "--sql-root"], split, report).verify_serial_lire(faults=False)
+        for placement in ("adjacent", "distant", "centroid"):
+            neighbor = root / ("serial-lire-" + placement)
+            neighbor.mkdir(mode=0o700)
+            fixture = DYNAMIC.Fixture([sys.executable, "-I", __file__, "--sql-root"], neighbor, report)
+            fixture.verify_serial_lire_reassign(placement)
         report["status"] = "passed"
     except Exception as error:
         report.update(status="failed", error=str(error))

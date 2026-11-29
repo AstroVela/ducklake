@@ -33,11 +33,19 @@ public:
 		remaining_bytes -= bytes;
 	}
 
+	void ChargeRead(uint64_t bytes) {
+		if (bytes > remaining_read_bytes) {
+			throw std::runtime_error("SPFresh serial LIRE posting read budget exceeded");
+		}
+		remaining_read_bytes -= bytes;
+	}
+
 	void Drain() {
 		Helper::ThreadPool::Abort abort(false);
 		while (!queue.empty()) {
-			check("dynamic_lire_drain");
+			Check("dynamic_lire_drain");
 			remaining_bytes = ROUND_BYTES;
+			remaining_read_bytes = ROUND_BYTES;
 			uint32_t allowance = ROUND_STEPS;
 			while (!queue.empty() && queue.front().steps <= allowance) {
 				auto work = std::move(queue.front());
@@ -48,8 +56,8 @@ public:
 		}
 	}
 
-	void AfterSplit() const {
-		check("dynamic_lire_split");
+	void Check(const std::string &stage) const {
+		check(stage);
 	}
 
 private:
@@ -64,6 +72,7 @@ private:
 	const std::function<void(const std::string &)> &check;
 	uint32_t remaining_steps = 100000;
 	uint64_t remaining_bytes = 0;
+	uint64_t remaining_read_bytes = 0;
 };
 
 } // namespace SPTAG::SPANN

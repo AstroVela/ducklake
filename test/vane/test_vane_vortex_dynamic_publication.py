@@ -44,6 +44,19 @@ def select(sql):
     return "SELECT to_json(coalesce(list(t),[])) FROM (" + sql + ") t"
 
 
+def lire_layout(artifacts):
+    vectors = (artifacts / "HeadIndex/vectors.bin").read_bytes()
+    count, dimensions = struct.unpack_from("=ii", vectors)
+    coords = struct.unpack_from(f"={count * dimensions}f", vectors, 8)[::8]
+    sizes = struct.unpack(f"={count + 2}i", (artifacts / "posting-sizes.bin").read_bytes())
+    deleted, slots, width = struct.unpack_from("=iii", (artifacts / "HeadIndex/deletes.bin").read_bytes())
+    require(
+        dimensions == 8 and sizes[:2] == (count, 1) and (slots, width) == (count, 1),
+        "SPFresh head and posting inventories disagree",
+    )
+    return coords, sizes[2:], count - deleted
+
+
 def verify_sdk_export(sdk, root):
     repo = Path(__file__).resolve().parents[2]
     dynamic = repo / "src/vortex_dynamic"
@@ -1415,26 +1428,7 @@ class Fixture:
         def artifacts(head):
             return self.indexes / head["generation"] / "artifacts"
 
-        def layout(head):
-            base = artifacts(head)
-            vectors = (base / "HeadIndex/vectors.bin").read_bytes()
-            count, dimensions = struct.unpack_from("=ii", vectors)
-            coords = struct.unpack_from(f"={count * dimensions}f", vectors, 8)[::8]
-            sizes = struct.unpack(
-                f"={count + 2}i", (base / "posting-sizes.bin").read_bytes()
-            )
-            deleted, slots, width = struct.unpack_from(
-                "=iii", (base / "HeadIndex/deletes.bin").read_bytes()
-            )
-            require(
-                dimensions == 8
-                and sizes[:2] == (count, 1)
-                and (slots, width) == (count, 1),
-                "SPFresh head and posting inventories disagree",
-            )
-            return coords, sizes[2:], count - deleted
-
-        heads, sizes, active = layout(initial)
+        heads, sizes, active = lire_layout(artifacts(initial))
         hot = sorted(range(len(heads)), key=heads.__getitem__)[len(heads) // 2]
         center = heads[hot]
         require(
@@ -1453,7 +1447,7 @@ class Fixture:
 
         self.mutate("lire-warm", cluster_rows(1000, 800))
         [warm] = self.sql(self.advance(1, self.flush()))
-        warm_heads, warm_sizes, _ = layout(warm)
+        warm_heads, warm_sizes, _ = lire_layout(artifacts(warm))
         require(
             warm_heads == heads and warm_sizes[hot] == sizes[hot] + 800,
             "Warm append missed the chosen posting",
@@ -1461,7 +1455,7 @@ class Fixture:
         self.mutate("lire-fill", cluster_rows(1800, posting_limit - warm_sizes[hot]))
         [full] = self.sql(self.advance(2, self.flush()))
         full_path = artifacts(full).parent
-        filled_heads, filled_sizes, filled_active = layout(full)
+        filled_heads, filled_sizes, filled_active = lire_layout(artifacts(full))
         require(
             filled_heads == heads
             and filled_active == active
@@ -1525,7 +1519,7 @@ class Fixture:
             "Split did not commit one complete native publication",
         )
         split_path = artifacts(split).parent
-        split_heads, split_sizes, split_active = layout(split)
+        split_heads, split_sizes, split_active = lire_layout(artifacts(split))
         require(
             split_heads[: len(heads)] == heads
             and split_active == active + 1
@@ -1609,7 +1603,7 @@ class Fixture:
                     subsequent["native_deletes"],
                 )
                 == (5, 0, 1, 1)
-                and layout(subsequent)[0] == split_heads,
+                and lire_layout(artifacts(subsequent))[0] == split_heads,
                 "The ordinary next advance did not reuse the split checkpoint",
             )
             self.query(subsequent, 2048, 1)
@@ -1622,6 +1616,58 @@ class Fixture:
             "watermark": target,
             "vids_checked": len(after),
             "crash_cancel_and_old_view": faults,
+        }
+
+    def verify_serial_lire_reassign(self, placement="adjacent"):
+        self.initialize()
+        centroid = placement == "centroid"
+        self.mutate(
+            "seed",
+            f"[{{'id':i,'embedding':[(i-{32 if centroid else 128})*8,0,0,0,0,0,0,0]::FLOAT[],"
+            f"'category':'seed','payload':NULL}} FOR i IN range({65 if centroid else 256})]",
+        )
+        [initial] = self.sql(self.advance(0, self.flush()))
+
+        def artifacts(head):
+            return self.indexes / head["generation"] / "artifacts"
+
+        heads, _, active = lire_layout(artifacts(initial))
+        ordered = sorted(range(len(heads)), key=heads.__getitem__)
+        hot = ordered[{"adjacent": -2, "distant": 0, "centroid": -1}[placement]]
+        neighbor = ordered[-1]
+        bridge_y = {"adjacent": 500, "distant": 10000, "centroid": 0.0052}[placement]
+        offset = "" if centroid else "+(i%64)/8192"
+        upper, lower = (0.0008, 0.01) if centroid else (500, 0)
+
+        def cluster(start, count):
+            return (
+                f"[{{'id':i,'embedding':[{heads[hot]}{offset},CASE WHEN i%2=0 THEN {upper} ELSE {lower} END,"
+                "0,0,0,0,0,0]::FLOAT[],'category':'cluster','payload':NULL} "
+                f"FOR i IN range({start},{start + count})]"
+            )
+
+        bridge = (
+            f"[{{'id':9000,'embedding':[{heads[neighbor]},{bridge_y},0,0,0,0,0,0]::FLOAT[],"
+            "'category':'bridge','payload':NULL}]"
+        )
+        self.mutate("warm", cluster(1000, 800) + " || " + bridge)
+        [warm] = self.sql(self.advance(1, self.flush()))
+        remaining = 1328 - lire_layout(artifacts(warm))[1][hot]
+        require(0 < remaining < 1000, "Unexpected neighbor reassign fixture occupancy")
+        self.mutate("fill", cluster(1800, remaining))
+        [full] = self.sql(self.advance(2, self.flush()))
+        require(lire_layout(artifacts(full))[1][hot] == 1328, "Target posting is short of the split threshold")
+        query = [heads[ordered[0]], 500, 0, 0, 0, 0, 0, 0]
+        hits_before, _ = self.mixed_query(full, full["covered_snapshot"], query, 1, "bridge")
+        self.mutate("split", cluster(4000, 1))
+        target = self.flush()
+        [split] = self.sql(self.advance(3, target, serial_lire=True))
+        require(lire_layout(artifacts(split))[2] == active + 1, "Neighbor reassign fixture did not split")
+        hits_after, routes = self.mixed_query(split, target, query, 1, "bridge")
+        require(hits_before == hits_after and routes["ann_calls"] == 1, "Split failed to reroute the bridge VID")
+        self.report.setdefault("serial_lire_reassign", {})[placement] = {
+            "bridge_id": hits_after[0]["id"],
+            "watermark": target,
         }
 
     def verify_seed_and_distance_boundaries(self):
@@ -1809,6 +1855,9 @@ def main():
             ("seed-and-distance-boundaries", Fixture.verify_seed_and_distance_boundaries),
             ("replacement-capacity", Fixture.verify_replacement_capacity),
             ("serial-lire", Fixture.verify_serial_lire),
+            ("serial-lire-adjacent", Fixture.verify_serial_lire_reassign),
+            ("serial-lire-distant", lambda fixture: fixture.verify_serial_lire_reassign("distant")),
+            ("serial-lire-centroid", lambda fixture: fixture.verify_serial_lire_reassign("centroid")),
             ("mixed-read-view", Fixture.verify_mixed_read_view),
             ("background-advance", Fixture.verify_background_advance),
             ("background-static-coexistence", Fixture.verify_background_static_coexistence),

@@ -191,7 +191,7 @@ uint32_t NativeIndex::Add(const std::vector<float> &vectors,
 	if (serial_lire) {
 		SPTAG::SPANN::SerialLire work(serial_lire);
 		auto &postings = static_cast<NativePostings &>(*state->index.GetDiskIndex());
-		result = postings.WithSerialLire(work, HEADS, append);
+		result = postings.WithSerialLire(work, append);
 	} else {
 		result = append();
 	}

@@ -90,29 +90,27 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
 +        SerialLire* m_serialLire = nullptr;
 
          std::mutex m_dataAddLock;
-@@ -186,6 +188,21 @@
+@@ -186,6 +188,19 @@
          }
 
          ~ExtraDynamicSearcher() {}
 +
-+        ErrorCode WithSerialLire(SerialLire& work, int neighborCount, const std::function<ErrorCode()>& append)
++        template <class Apply>
++        auto WithSerialLire(SerialLire& work, Apply apply)
 +        {
 +            if (m_serialLire || m_opt->m_update || !m_opt->m_inPlace || m_opt->m_disableReassign)
 +                throw std::runtime_error("Invalid SPFresh serial LIRE writer profile");
 +            struct Restore {
 +                SerialLire*& active;
-+                int& neighbors;
-+                int original;
-+                ~Restore() { active = nullptr; neighbors = original; }
-+            } restore{m_serialLire, m_opt->m_reassignK, m_opt->m_reassignK};
++                ~Restore() { active = nullptr; }
++            } restore{m_serialLire};
 +            m_serialLire = &work;
-+            m_opt->m_reassignK = neighborCount;
-+            return append();
++            return apply();
 +        }
 
          //headCandidates: search data structrue for "vid" vector
          //headID: the head vector that stands for vid
-@@ -478,6 +495,7 @@
+@@ -478,6 +493,7 @@
                  std::string postingList;
                  auto splitGetBegin = std::chrono::high_resolution_clock::now();
                  if (db->Get(headID, &postingList) != ErrorCode::Success) {
@@ -120,7 +118,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                      LOG(Helper::LogLevel::LL_Info, "Split fail to get oversized postings\n");
                      exit(0);
                  }
-@@ -510,7 +528,7 @@
+@@ -510,7 +526,7 @@
                  }
                  // double gcEndTime = sw.getElapsedMs();
                  // m_splitGcCost += gcEndTime;
@@ -129,7 +127,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                  {
                      char* ptr = (char*)(postingList.c_str());
                      for (int j = 0; j < index; j++, ptr += m_vectorInfoSize)
-@@ -520,8 +538,10 @@
+@@ -520,8 +536,10 @@
                          //Serialize(ptr, localIndicesInsert[j], localIndicesInsertVersion[j], smallSample[j]);
                      }
                      postingList.resize(index * m_vectorInfoSize);
@@ -140,7 +138,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                          LOG(Helper::LogLevel::LL_Info, "Split Fail to write back postings\n");
                          exit(0);
                      }
-@@ -543,9 +563,11 @@
+@@ -543,9 +561,11 @@
                  auto clusterBegin = std::chrono::high_resolution_clock::now();
                  // k = 2, maybe we can change the split number, now it is fixed
                  SPTAG::COMMON::KmeansArgs<ValueType> args(2, smallSample.C(), (SizeType)localIndices.size(), 1, p_index->GetDistCalcMethod());
@@ -155,7 +153,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
 
                  auto clusterEnd = std::chrono::high_resolution_clock::now();
                  elapsedMSeconds = std::chrono::duration_cast<std::chrono::microseconds>(clusterEnd - clusterBegin).count();
-@@ -554,6 +576,7 @@
+@@ -554,6 +574,7 @@
                  // exit(0);
                  if (numClusters <= 1)
                  {
@@ -163,17 +161,23 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                      LOG(Helper::LogLevel::LL_Info, "Cluserting Failed (The same vector), Only Keep one\n");
                      std::string newpostingList(1 * m_vectorInfoSize, '\0');
                      char* ptr = (char*)(newpostingList.c_str());
-@@ -588,12 +611,19 @@
+@@ -588,12 +609,24 @@
                          memcpy(ptr, postingList.c_str() + localIndices[first + j] * m_vectorInfoSize, m_vectorInfoSize);
                          //Serialize(ptr, localIndicesInsert[localIndices[first + j]], localIndicesInsertVersion[localIndices[first + j]], smallSample[localIndices[first + j]]);
                      }
+-                    if (!theSameHead && p_index->ComputeDistance(args.centers + k * args._D, p_index->GetSample(headID)) < Epsilon) {
 +                    if (m_serialLire) {
 +                        const auto* center = args.centers + k * args._D;
 +                        if (!std::all_of(center, center + args._D, [](ValueType value) { return std::isfinite(value); }))
 +                            throw std::runtime_error("SPFresh LIRE produced a non-finite head");
 +                        m_serialLire->Charge(newPostingLists[k].size());
 +                    }
-                     if (!theSameHead && p_index->ComputeDistance(args.centers + k * args._D, p_index->GetSample(headID)) < Epsilon) {
++                    const auto* center = args.centers + k * args._D;
++                    const auto* previous = reinterpret_cast<const ValueType*>(p_index->GetSample(headID));
++                    // Split assignments refer to this center, so the routing vector must match it.
++                    const bool reuse = m_serialLire ? std::equal(center, center + args._D, previous)
++                                                     : p_index->ComputeDistance(center, previous) < Epsilon;
++                    if (!theSameHead && reuse) {
                          newHeadsID.push_back(headID);
                          newHeadVID = headID;
                          theSameHead = true;
@@ -183,7 +187,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                              LOG(Helper::LogLevel::LL_Info, "Fail to override postings\n");
                              exit(0);
                          }
-@@ -603,12 +633,15 @@
+@@ -603,12 +636,15 @@
                          m_stat.m_theSameHeadNum++;
                      }
                      else {
@@ -201,7 +205,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                              LOG(Helper::LogLevel::LL_Info, "Fail to add new postings\n");
                              exit(0);
                          }
-@@ -616,13 +649,16 @@
+@@ -616,13 +652,16 @@
                          elapsedMSeconds = std::chrono::duration_cast<std::chrono::microseconds>(splitPutEnd - splitPutBegin).count();
                          m_stat.m_putCost += elapsedMSeconds;
                          auto updateHeadBegin = std::chrono::high_resolution_clock::now();
@@ -219,7 +223,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                              LOG(Helper::LogLevel::LL_Info, "MemoryOverFlow: NnewHeadVID: %d, Map Size:%d\n", newHeadVID, m_postingSizes.BufferSize());
                              exit(1);
                          }
-@@ -632,7 +668,9 @@
+@@ -632,7 +671,9 @@
                      m_postingSizes.UpdateSize(newHeadVID, args.counts[k]);
                  }
                  if (!theSameHead) {
@@ -230,14 +234,14 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                      m_postingSizes.UpdateSize(headID, 0);
                  }
              }
-@@ -642,5 +680,6 @@
+@@ -642,5 +683,6 @@
                  m_splitList.erase(headID);
              }
              m_stat.m_splitNum++;
-+            if (m_serialLire) m_serialLire->AfterSplit();
++            if (m_serialLire) m_serialLire->Check("dynamic_lire_split");
              if (reassign) {
                  auto reassignScanBegin = std::chrono::high_resolution_clock::now();
-@@ -840,7 +879,8 @@
+@@ -840,7 +882,8 @@
                  m_splitList.insert(headID);
              }
 
@@ -248,7 +252,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
 +            else m_splitThreadPool->add(job.release());
              // LOG(Helper::LogLevel::LL_Info, "Add to thread pool\n");
          }
-@@ -861,8 +901,9 @@
+@@ -861,8 +904,9 @@
 
          inline void ReassignAsync(VectorIndex* p_index, std::shared_ptr<std::string> vectorInfo, SizeType HeadPrev, std::function<void()> p_callback = nullptr)
          {
@@ -260,18 +264,128 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
          }
 
          ErrorCode CollectReAssign(VectorIndex* p_index, SizeType headID, std::vector<std::string>& postingLists, std::vector<SizeType>& newHeadsID) {
-@@ -912,6 +953,7 @@
+@@ -891,54 +935,64 @@
+                     }
                  }
-                 auto reassignScanIOBegin = std::chrono::high_resolution_clock::now();
-                 if (db->MultiGet(HeadPrevTopK, &postingLists) != ErrorCode::Success) {
-+                    if (m_serialLire) throw std::runtime_error("SPFresh LIRE failed to read neighboring postings");
+             }
+-            if (m_opt->m_reassignK > 0) {
+-                std::vector<SizeType> HeadPrevTopK;
+-                newHeadsDist.clear();
+-                newHeadsDist.resize(0);
+-                postingLists.clear();
+-                postingLists.resize(0);
++            auto inspectNeighbor = [&](SizeType head, const std::string& posting) {
++                std::vector<ValueType> vector(m_opt->m_dim);
++                for (size_t offset = 0; offset < posting.size(); offset += m_vectorInfoSize) {
++                    const auto record = posting.data() + offset;
++                    SizeType vid;
++                    std::memcpy(&vid, record, sizeof(vid));
++                    if (vid < 0 || vid >= m_versionMap->GetVectorNum())
++                        throw std::runtime_error("SPFresh LIRE neighboring posting VID is out of bounds");
++                    const auto version = static_cast<uint8_t>(record[sizeof(vid)]);
++                    if (reAssignVectorsTopK.count(vid) || m_versionMap->Deleted(vid) || m_versionMap->GetVersion(vid) != version)
++                        continue;
++                    m_stat.m_reAssignScanNum++;
++                    std::memcpy(vector.data(), record + m_metaDataSize, m_vectorInfoSize - m_metaDataSize);
++                    const auto dist = p_index->ComputeDistance(p_index->GetSample(head), vector.data());
++                    if (CheckIsNeedReassign(p_index, newHeadsID, vector.data(), headID, 0, dist, false, head)) {
++                        ReassignAsync(p_index, std::make_shared<std::string>(record, m_vectorInfoSize), head);
++                        reAssignVectorsTopK.insert(vid);
++                    }
++                }
++            };
++            if (m_serialLire) {
++                // The old head's distance to a split does not bound its vectors' distances to the new heads.
++                for (SizeType head = 0; head < p_index->GetNumSamples(); ++head) {
++                    if (!p_index->ContainSample(head) ||
++                        std::find(newHeadsID.begin(), newHeadsID.end(), head) != newHeadsID.end())
++                        continue;
++                    const auto size = m_postingSizes.GetSize(head);
++                    if (size < 0 || size > m_postingSizeLimit)
++                        throw std::runtime_error("SPFresh LIRE invalid neighboring posting size");
++                    if (!size) continue;
++                    m_serialLire->Check("dynamic_lire_neighbor_scan");
++                    const auto bytes = static_cast<size_t>(size) * m_vectorInfoSize;
++                    m_serialLire->ChargeRead(bytes);
++                    std::string posting;
++                    if (db->Get(head, &posting) != ErrorCode::Success || posting.size() != bytes)
++                        throw std::runtime_error("SPFresh LIRE failed to read neighboring posting");
++                    inspectNeighbor(head, posting);
++                }
++            } else if (m_opt->m_reassignK > 0) {
++                std::vector<SizeType> neighbors;
+                 COMMON::QueryResultSet<ValueType> nearbyHeads(headVector, m_opt->m_reassignK);
+                 p_index->SearchIndex(nearbyHeads);
+-                BasicResult* queryResults = nearbyHeads.GetResults();
+-                for (int i = 0; i < nearbyHeads.GetResultNum(); i++) {
+-                    auto vid = queryResults[i].VID;
+-                    if (vid == -1) break;
+-
+-                    if (find(newHeadsID.begin(), newHeadsID.end(), vid) == newHeadsID.end()) {
+-                        HeadPrevTopK.push_back(vid);
+-                        newHeadsID.push_back(vid);
+-                        newHeadsDist.push_back(queryResults[i].Dist);
+-                    }
+-                }
+-                auto reassignScanIOBegin = std::chrono::high_resolution_clock::now();
+-                if (db->MultiGet(HeadPrevTopK, &postingLists) != ErrorCode::Success) {
++                for (int i = 0; i < nearbyHeads.GetResultNum(); ++i) {
++                    const auto head = nearbyHeads.GetResult(i)->VID;
++                    if (head == -1) break;
++                    if (std::find(newHeadsID.begin(), newHeadsID.end(), head) == newHeadsID.end())
++                        neighbors.push_back(head);
++                }
++                auto start = std::chrono::high_resolution_clock::now();
++                std::vector<std::string> postings;
++                if (db->MultiGet(neighbors, &postings) != ErrorCode::Success) {
                      LOG(Helper::LogLevel::LL_Info, "ReAssign can't get all the near postings\n");
                      exit(0);
                  }
-@@ -980,6 +1022,19 @@
+-                auto reassignScanIOEnd = std::chrono::high_resolution_clock::now();
+-                auto elapsedMSeconds = std::chrono::duration_cast<std::chrono::microseconds>(reassignScanIOEnd - reassignScanIOBegin).count();
+-                m_stat.m_reassignScanIOCost += elapsedMSeconds;
+-
+-                for (int i = 0; i < postingLists.size(); i++) {
+-                    auto& postingList = postingLists[i];
+-                    size_t postVectorNum = postingList.size() / m_vectorInfoSize;
+-                    auto* postingP = reinterpret_cast<uint8_t*>(&postingList.front());
+-                    for (int j = 0; j < postVectorNum; j++) {
+-                        uint8_t* vectorId = postingP + j * m_vectorInfoSize;
+-                        SizeType vid = *(reinterpret_cast<SizeType*>(vectorId));
+-                        // LOG(Helper::LogLevel::LL_Info, "%d: VID: %d, Head: %d, size:%d/%d\n", i, vid, HeadPrevTopK[i], postingLists.size(), HeadPrevTopK.size());
+-                        uint8_t version = *(reinterpret_cast<uint8_t*>(vectorId + sizeof(int)));
+-                        ValueType* vector = reinterpret_cast<ValueType*>(vectorId + m_metaDataSize);
+-                        if (reAssignVectorsTopK.find(vid) == reAssignVectorsTopK.end() && !m_versionMap->Deleted(vid) && m_versionMap->GetVersion(vid) == version) {
+-                            m_stat.m_reAssignScanNum++;
+-                            float dist = p_index->ComputeDistance(p_index->GetSample(HeadPrevTopK[i]), vector);
+-                            if (CheckIsNeedReassign(p_index, newHeadsID, vector, headID, newHeadsDist[i], dist, false, HeadPrevTopK[i])) {
+-                                ReassignAsync(p_index, std::make_shared<std::string>((char*)vectorId, m_vectorInfoSize), HeadPrevTopK[i]);
+-                                reAssignVectorsTopK.insert(vid);
+-                            }
+-                        }
+-                    }
+-                }
++                auto end = std::chrono::high_resolution_clock::now();
++                m_stat.m_reassignScanIOCost += std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
++                for (size_t i = 0; i < postings.size(); ++i)
++                    inspectNeighbor(neighbors[i], postings[i]);
+             }
+             // exit(1);
+             return ErrorCode::Success;
+@@ -972,12 +1026,26 @@
+                 selections[replicaCount].node = queryResult->VID;
+                 selections[replicaCount].tonode = p_fullID;
+                 selections[replicaCount].distance = queryResult->Dist;
+-                if (selections[replicaCount].node == checkHeadID) {
++                // A previous head that is now a secondary replica does not cover a new nearest head.
++                if (selections[replicaCount].node == checkHeadID && (!m_serialLire || replicaCount == 0)) {
+                     return false;
+                 }
+                 ++replicaCount;
+             }
              return true;
-         }
-
++        }
++
 +        bool DeferFullPosting(VectorIndex* heads, const std::vector<Edge>& selections, int replicas)
 +        {
 +            if (!replicas) throw std::runtime_error("SPFresh LIRE found no append head");
@@ -283,12 +397,10 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
 +                }
 +            }
 +            return false;
-+        }
-+
+         }
+
          ErrorCode Append(VectorIndex* p_index, SizeType headID, int appendNum, std::string& appendPosting, int reassignThreshold = 0)
-         {
-             auto appendBegin = std::chrono::high_resolution_clock::now();
-@@ -1020,6 +1075,7 @@
+@@ -1020,6 +1088,7 @@
                      return ErrorCode::PostingCapacityExceeded;
                  }
                  auto appendIOBegin = std::chrono::high_resolution_clock::now();
@@ -296,7 +408,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                  const auto status = db->Merge(headID, appendPosting);
                  if (status != ErrorCode::Success) {
                      if (!m_opt->m_update) return status;
-@@ -1081,13 +1137,25 @@
+@@ -1081,13 +1150,25 @@
              // LOG(Helper::LogLevel::LL_Info, "Need ReAssign\n");
              if (isNeedReassign && m_versionMap->GetVersion(VID) == version) {
                  // LOG(Helper::LogLevel::LL_Info, "Update Version: VID: %d, version: %d, current version: %d\n", VID, version, m_versionMap.GetVersion(VID));
@@ -324,7 +436,17 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                          // LOG(Helper::LogLevel::LL_Info, "Head Miss: VID: %d, current version: %d, another re-assign\n", VID, version);
                          break;
                      }
-@@ -1573,7 +1641,14 @@
+@@ -1231,7 +1312,8 @@
+                 for (int i = 0; i < vectorNum; i++) {
+                     char* vectorInfo = postingList.data() + i * m_vectorInfoSize;
+                     int vectorID = *(reinterpret_cast<int*>(vectorInfo));
+-                    if (m_versionMap->Deleted(vectorID)) {
++                    const auto version = static_cast<uint8_t>(vectorInfo[sizeof(vectorID)]);
++                    if (m_versionMap->Deleted(vectorID) || m_versionMap->GetVersion(vectorID) != version) {
+                         realNum--;
+                         listElements--;
+                         continue;
+@@ -1573,7 +1655,14 @@
                  SizeType VID = begin + v;
                  std::vector<Edge> selections(static_cast<size_t>(m_opt->m_replicaCount));
                  int replicaCount;
