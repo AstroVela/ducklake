@@ -1,0 +1,41 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace duckdb {
+namespace vortex_dynamic {
+
+constexpr uint32_t DIMENSION = 8;
+constexpr uint32_t MAX_VIDS = 100000;
+constexpr uint32_t MAX_MUTATIONS = 1000;
+
+struct Hit {
+	uint32_t vid;
+	float distance;
+};
+
+class NativeIndex {
+public:
+	static std::unique_ptr<NativeIndex> Seed(const std::string &path, const std::vector<float> &vectors);
+	static std::unique_ptr<NativeIndex> Open(const std::string &path, bool read_only);
+	~NativeIndex();
+
+	uint32_t Total() const;
+	uint32_t Live() const;
+	bool Deleted(uint32_t vid) const;
+	uint32_t Add(const std::vector<float> &vectors);
+	void Delete(uint32_t vid);
+	std::vector<Hit> Search(const std::vector<float> &query, uint32_t k);
+	void Checkpoint(const std::string &path);
+
+private:
+	struct State;
+	explicit NativeIndex(std::unique_ptr<State> state);
+	std::unique_ptr<State> state;
+};
+
+} // namespace vortex_dynamic
+} // namespace duckdb

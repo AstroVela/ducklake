@@ -1,6 +1,7 @@
 //! Synchronous, owned result boundary; no Rust unwind crosses C++.
 use std::ffi::{CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::ptr;
 use std::slice;
 use std::str;
@@ -291,6 +292,65 @@ pub unsafe extern "C" fn ducklake_vortex_collect_query_scratch(
         Ok(Err(error)) => Output::error(error.to_string()),
         Err(_) => Output::error("Native scratch collection panicked".to_owned()),
     }))
+}
+
+/// Runs a native SQL action inside the same registered scratch lifetime as static search.
+///
+/// # Safety
+/// Input paths and callbacks must remain valid until the synchronous action returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ducklake_vortex_with_query_scratch(
+    input: *const ScratchInput,
+    action: extern "C" fn(*mut c_void, *const u8, u64) -> u8,
+) -> *mut Output {
+    let result = catch_unwind(AssertUnwindSafe(|| -> VortexResult<Output> {
+        let input =
+            unsafe { input.as_ref() }.ok_or_else(|| vortex_err!("Missing scratch input"))?;
+        if input.data_path.is_null()
+            || input.root.is_null()
+            || !(1..=65536).contains(&input.data_path_len)
+            || !(1..=65536).contains(&input.root_len)
+        {
+            vortex_bail!("Invalid native query scratch data path");
+        }
+        let data = unsafe { slice::from_raw_parts(input.data_path, input.data_path_len as usize) };
+        let data_path =
+            Path::new(str::from_utf8(data).map_err(|e| vortex_err!("{e}"))?).canonicalize()?;
+        let root = unsafe { slice::from_raw_parts(input.root, input.root_len as usize) };
+        let parent = Path::new(str::from_utf8(root).map_err(|e| vortex_err!("{e}"))?);
+        let check = |stage: &str| {
+            if (input.control)(input.context, stage.as_ptr(), stage.len() as u64) != 0 {
+                vortex_bail!("Native query scratch interrupted");
+            }
+            Ok(())
+        };
+        let scratch = crate::scratch::OwnedScratch::create(parent, &data_path, &check)?;
+        let run = (|| {
+            let private = tempfile::Builder::new()
+                .prefix(".read-view-")
+                .tempdir_in(scratch.path())?;
+            let path = private.path().as_os_str().as_encoded_bytes();
+            let status = action(input.context, path.as_ptr(), path.len() as u64);
+            private.close()?;
+            if status != 0 {
+                vortex_bail!("Native query scratch action failed");
+            }
+            Ok(Output {
+                hits: vec![],
+                diagnostics: CString::default(),
+                error: None,
+            })
+        })();
+        let cleanup = scratch.close(&check);
+        cleanup?;
+        run
+    }));
+    let output = match result {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => Output::error(error.to_string()),
+        Err(_) => Output::error("Native query scratch action panicked".to_owned()),
+    };
+    Box::into_raw(Box::new(output))
 }
 
 /// # Safety

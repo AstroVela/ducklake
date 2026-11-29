@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""Qualify synchronous SPFresh publication through DuckLake's native SQL entry points."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import selectors
+import signal
+import struct
+import subprocess
+
+LIMIT = 64 * 1024 * 1024
+TABLE = "'lake','main','items'"
+META = "__ducklake_metadata_lake"
+ROWS = "STRUCT(id BIGINT,embedding FLOAT[],category VARCHAR,payload VARCHAR)[]"
+THREAD_ENV = """OMP_NUM_THREADS OMP_DYNAMIC OMP_PROC_BIND OMP_PLACES GOMP_CPU_AFFINITY KMP_AFFINITY
+OPENBLAS_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS VECLIB_MAXIMUM_THREADS RAYON_NUM_THREADS
+TOKIO_WORKER_THREADS TORCH_NUM_THREADS""".split()
+
+
+def require(condition, reason):
+    if not condition:
+        raise AssertionError(reason)
+
+
+def quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def select(sql):
+    return "SELECT to_json(coalesce(list(t),[])) FROM (" + sql + ") t"
+
+
+class Fixture:
+    def __init__(self, driver, root, report):
+        self.driver = driver
+        self.root = root
+        self.report = report
+        self.serial = 0
+        self.indexes = root / "dynamic"
+        self.indexes.mkdir(mode=0o700)
+        (root / "static").mkdir(mode=0o700)
+
+    def log(self, label):
+        self.serial += 1
+        return self.root / f"{self.serial:03d}-{label}.log"
+
+    def run(self, *statements, reject=None, while_open=None):
+        prefix = [] if while_open is None else [while_open]
+        argv = [str(self.driver), str(self.root)]
+        if while_open is not None:
+            argv.append("during-open")
+        request = "\n".join(prefix + list(statements)) + "\n"
+        ran = subprocess.run(argv, input=request.encode(), capture_output=True, timeout=75)
+        self.log("sql").write_bytes(ran.stdout + ran.stderr)
+        output = ran.stdout.decode(errors="replace").splitlines()
+        error = ran.stderr.decode(errors="replace")
+        if reject is not None:
+            require(ran.returncode == 1 and reject in error, f"Expected {reject}, received {error}")
+            self.report["rejections"].append(reject)
+            return
+        require(ran.returncode == 0, error or repr(output[-12:]))
+        rows = [json.loads(line[3:]) for line in output if line.startswith("R7 ")]
+        require(len(rows) == len(statements), f"SQL result count differs: {output[-12:]}")
+        return rows[-1]
+
+    def sql(self, query, **kwargs):
+        return self.run(select(query), **kwargs)
+
+    def crash(self, sql, stage):
+        with self.log(stage).open("wb") as log:
+            process = subprocess.Popen(
+                [str(self.driver), str(self.root), stage],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=log,
+                start_new_session=True,
+                bufsize=0,
+            )
+            try:
+                require(os.sched_getaffinity(process.pid) == os.sched_getaffinity(0), "Native SQL CPU affinity changed")
+                process.stdin.write((select(sql) + "\n").encode())
+                # Read pipe bytes, so a buffered line cannot hide the event.
+                with selectors.DefaultSelector() as sel:
+                    sel.register(process.stdout, selectors.EVENT_READ)
+                    packets = b""
+                    while b"R7 PAUSE " + stage.encode() + b"\n" not in packets:
+                        require(sel.select(60), f"SQL crash handshake did not reach {stage}")
+                        part = os.read(process.stdout.fileno(), 65536)
+                        require(part, f"Native SQL exited before {stage}; see {log.name}")
+                        packets += part
+                os.killpg(process.pid, signal.SIGKILL)
+                require(process.wait(timeout=30) == -9, "SQL crash was not SIGKILL")
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=30)
+                process.stdin.close()
+                process.stdout.close()
+        self.report["crashes"].append({"stage": stage, "exit": -9})
+
+    def snapshot(self):
+        return self.sql("SELECT id FROM ducklake_current_snapshot('lake')")[0]["id"]
+
+    def status(self):
+        head = self.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({TABLE})")[0]
+        # This SELECT reads the committed row, ref and generation in one metastore snapshot.
+        stored = self.sql(
+            f"SELECT h.generation,h.revision,h.previous_cursor,h.applied_cursor,h.covered_snapshot,"
+            f"h.builds AS native_builds,h.adds AS native_adds,h.deletes AS native_deletes "
+            f"FROM {META}.ducklake_vortex_dynamic_heads_v1 h JOIN {META}.ducklake_vortex_generation_refs_v1 r "
+            f"ON h.table_uuid=r.table_uuid AND h.index_root=r.index_root AND h.generation=r.generation "
+            f"JOIN {META}.ducklake_vortex_generations_v1 g ON h.index_root=g.index_root AND h.generation=g.generation "
+            "WHERE r.index_name='' AND g.state='active'"
+        )
+        require(stored == [head], "SQL status and committed generation/ref/watermark differ")
+        return head
+
+    def initialize(self):
+        self.run(
+            "CREATE TABLE lake.items(id BIGINT,embedding FLOAT[],category VARCHAR,payload VARCHAR)",
+            "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'items')",
+            "SELECT * FROM ducklake_initialize_vortex_indexes('lake')",
+            f"SELECT * FROM ducklake_create_vortex_index({TABLE},'knn',{quote(self.root/'static')},8)",
+            "SELECT * FROM ducklake_initialize_vortex_writes('lake')",
+            f"SELECT * FROM ducklake_manage_vortex_writes({TABLE},'knn')",
+            "SELECT * FROM ducklake_initialize_vortex_optimizer('lake')",
+            "SELECT * FROM ducklake_initialize_vortex_dynamic('lake')",
+        )
+        self.uuid = self.sql(
+            f"SELECT table_uuid::VARCHAR AS uuid FROM {META}.ducklake_table WHERE table_name='items' AND end_snapshot IS NULL"
+        )[0]["uuid"]
+
+    def mutate(self, request, rows, deletes=()):
+        return self.sql(
+            f"SELECT * FROM ducklake_mutate_vortex_batch({TABLE},'knn',{quote(request)},{rows}::{ROWS},"
+            f"{list(deletes)}::BIGINT[],1::UBIGINT,{quote(self.uuid)})"
+        )
+
+    def flush(self):
+        self.run("CALL ducklake_flush_inlined_data('lake',table_name=>'items')")
+        return self.snapshot()
+
+    def advance(self, revision, snapshot, uuid=None):
+        return (
+            f"SELECT * FROM ducklake_advance_vortex_dynamic({TABLE},{quote(self.indexes)},"
+            f"{quote(uuid or self.uuid)},{revision}::UBIGINT,{snapshot}::UBIGINT)"
+        )
+
+    def cleanup(self, recovered):
+        value = self.sql("SELECT * FROM ducklake_recover_vortex_builds('lake',16)")[0]
+        require(list(value.values()) == [recovered], f"Expected {recovered} orphan build(s): {value}")
+        self.report["build_gc"].append(self.sql(f"SELECT * FROM ducklake_collect_vortex_builds('lake',16,{LIMIT})")[0])
+        require(not self.sql("SELECT * FROM ducklake_vortex_build_status('lake')"), "Build ownership remains")
+
+    def query(self, head, center, k, while_open=None):
+        snapshot = head["covered_snapshot"]
+        expected = self.sql(
+            f"SELECT id,embedding,category,payload FROM lake.items AT (VERSION => {snapshot}) ORDER BY id"
+        )
+        query = [center] + [0] * 7
+        address_rows = (
+            self.sql(f"SELECT rows FROM ducklake_vortex_read_view('lake','main','items',8,{LIMIT},100000)")[0]["rows"]
+            if snapshot == self.snapshot()
+            else None
+        )
+        if address_rows is not None:
+            addresses = {r["row"]["id"]: r["row_ref"] for r in json.loads(address_rows)}
+        else:
+            addresses = {}
+        hits = self.sql(
+            f"SELECT * FROM ducklake_vortex_dynamic_search({TABLE},{snapshot}::UBIGINT,{query}::FLOAT[],"
+            f"{k}::UBIGINT) ORDER BY distance,id",
+            while_open=while_open,
+        )
+
+        def distance(row):
+            return sum((a - b) ** 2 for a, b in zip(row["embedding"], query))
+
+        exact = sorted(expected, key=lambda row: (distance(row), row["id"]))[:k]
+        require(len(hits) == len(exact), "SPFresh returned incomplete SQL results")
+        for hit, row in zip(hits, exact):
+            require({key: hit[key] for key in row} == row, f"SQL ReadView row differs: {hit} vs {row}")
+            require(math.isclose(hit["distance"], distance(row), rel_tol=1e-5, abs_tol=1e-5), "ANN distance differs")
+            require(
+                all(hit[key] == head[key] for key in ("generation", "applied_cursor", "covered_snapshot")),
+                "SQL result combined a generation and cursor from different commits",
+            )
+            if addresses:
+                ref = addresses[hit["id"]]
+                require(
+                    ref["kind"] == "file"
+                    and hit["file_id"] == ref["file_id"]
+                    and hit["row_offset"] == ref["row_offset"],
+                    "SQL hit used a different physical RowRef",
+                )
+        self.report["queries"].append({"snapshot": snapshot, "center": center, "k": k, "during_gc": bool(while_open)})
+
+    def verify(self):
+        self.initialize()
+        seed = (
+            "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],"
+            "'category':CASE WHEN i%2=0 THEN 'A' ELSE NULL END,'payload':'起始-'||i} FOR i IN range(256)]"
+        )
+        receipt = self.mutate("seed", seed)
+        require(self.mutate("seed", seed) == receipt, "Managed seed receipt changed")
+        s0 = self.flush()
+        first = self.sql(self.advance(0, s0))[0]
+        require(self.status() == first, "Initial publication receipt differs")
+        require(
+            (
+                first["revision"],
+                first["previous_cursor"],
+                first["applied_cursor"],
+                first["covered_snapshot"],
+                first["native_builds"],
+                first["native_adds"],
+                first["native_deletes"],
+            )
+            == (1, 0, s0, s0, 1, 0, 0),
+            f"Initial publication tuple changed: {first}",
+        )
+        self.query(first, 0, 10)
+        first_path = self.indexes / first["generation"]
+        head_hash = sha(first_path / "artifacts/HeadIndex/vectors.bin")
+        initial_manifest = json.loads((first_path / "manifest.json").read_text())
+
+        changes = (
+            "[{'id':0,'embedding':[-0.5,0,0,0,0,0,0,0]::FLOAT[],'category':'改','payload':'替换'},"
+            "{'id':10000,'embedding':[-0.25,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':'新'||chr(0)}]"
+        )
+        receipt = self.mutate("second", changes, [1])
+        require(self.mutate("second", changes, [1]) == receipt, "Managed second receipt changed")
+        self.sql(self.advance(1, self.snapshot()), reject="flushed ReadView")
+        require(self.status() == first, "Inline rejection moved dynamic coverage")
+        require(
+            self.sql("SELECT id,payload FROM lake.items WHERE id IN (0,1,10000) ORDER BY id")
+            == [{"id": 0, "payload": "替换"}, {"id": 10000, "payload": "新\0"}],
+            "Normal DuckLake SQL did not see both committed changes before flush",
+        )
+        self.cleanup(0)
+        s1 = self.flush()
+        self.sql(self.advance(1, s1, uuid="00000000-0000-0000-0000-000000000000"), reject="requested table")
+        self.sql(self.advance(0, s1), reject="revision, cursor or root conflict")
+        self.sql(
+            f"SELECT * FROM ducklake_vortex_dynamic_search({TABLE},{s1}::UBIGINT,{[0]*8}::FLOAT[],3::UBIGINT)",
+            reject="watermark",
+        )
+
+        for stage in ("dynamic_native_mutated", "dynamic_before_commit"):
+            self.crash(self.advance(1, s1), stage)
+            require(self.status() == first, "Uncommitted candidate moved generation or watermark after reopen")
+            self.query(first, 0, 3)
+            self.cleanup(1)
+            require(list(self.indexes.iterdir()) == [first_path], "Abandoned dynamic files survived bounded GC")
+
+        self.crash(self.advance(1, s1), "dynamic_after_commit")
+        second = self.status()
+        require(
+            (
+                second["revision"],
+                second["previous_cursor"],
+                second["applied_cursor"],
+                second["covered_snapshot"],
+                second["native_builds"],
+                second["native_adds"],
+                second["native_deletes"],
+            )
+            == (2, s0, s1, s1, 0, 2, 2),
+            f"Second batch did not publish the expected native delta: {second}",
+        )
+        second_path = self.indexes / second["generation"]
+        second_manifest = json.loads((second_path / "manifest.json").read_text())
+        require(
+            sha(second_path / "artifacts/HeadIndex/vectors.bin") == head_hash
+            and second_manifest["next_vid"] == initial_manifest["next_vid"] + 2,
+            "Incremental update rebuilt the head or reused native VIDs",
+        )
+        before = {r["row"]["id"]: r["vid"] for r in initial_manifest["rows"]}
+        after = {r["row"]["id"]: r["vid"] for r in second_manifest["rows"]}
+        require(
+            1 not in after
+            and after[0] != before[0]
+            and after[2] == before[2]
+            and after[10000] >= initial_manifest["next_vid"],
+            "Incremental VID mapping did not track physical RowRefs",
+        )
+        versions = (second_path / "artifacts/versions.bin").read_bytes()
+        deleted, total, width = struct.unpack_from("=iii", versions)
+        labels = versions[struct.calcsize("=iii") :]
+        require(
+            (deleted, total, width) == (2, len(labels), 1)
+            and total == second_manifest["next_vid"]
+            and {vid for vid, label in enumerate(labels) if label == 0xFE} == {before[0], before[1]}
+            and {vid for vid, label in enumerate(labels) if label != 0xFE} == set(after.values()),
+            "RocksDB checkpoint's native VID labels did not preserve the second batch's additions and tombstones",
+        )
+        for center, k in ((0, 1), (0, 10), (64.25, 3), (250.25, 10)):
+            self.query(second, center, k)
+        self.sql(self.advance(1, s1), reject="revision, cursor or root conflict")
+        self.cleanup(0)
+        # Reclaim generation 1 before testing generation 2's independent query lease.
+        self.report["generation_gc"].append(
+            self.sql(f"SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})")[0]
+        )
+        require(not first_path.exists(), "Retired initial checkpoint survived GC")
+
+        third_rows = "[{'id':20000,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':'B','payload':'第三笔'}]"
+        self.mutate("third", third_rows, [10000])
+        s2 = self.flush()
+        operation = self.advance(2, s2) + f"; SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})"
+        self.query(second, 0, 3, while_open=operation)
+        require(not second_path.exists(), "Old ReadView did not overlap canonical checkpoint collection")
+        third = self.status()
+        require(
+            (
+                third["revision"],
+                third["previous_cursor"],
+                third["applied_cursor"],
+                third["covered_snapshot"],
+                third["native_builds"],
+                third["native_adds"],
+                third["native_deletes"],
+            )
+            == (3, s1, s2, s2, 0, 1, 1),
+            "New SQL view did not use the complete third publication",
+        )
+        self.query(third, 0, 10)
+        self.cleanup(0)
+        require(
+            self.sql(f"SELECT retired FROM ducklake_retire_vortex_table({TABLE},{quote(self.uuid)})")
+            == [{"retired": True}],
+            "Managed retirement did not commit",
+        )
+        require(not self.sql(f"SELECT * FROM {META}.ducklake_vortex_dynamic_heads_v1"), "Retired dynamic head remains")
+        self.report["generation_gc"].append(
+            self.sql(f"SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})")[0]
+        )
+        require(not list(self.indexes.iterdir()), "Managed retirement retained a dynamic checkpoint after GC")
+        self.report["published"] = [first, second, third]
+        self.report["head_vectors_sha256"] = head_hash
+        self.report["second_native_labels"] = {"total": total, "tombstones": deleted}
+        self.report["retired"] = True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--driver", type=Path, required=True)
+    parser.add_argument("--cpus", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
+    affinity = os.sched_getaffinity(0)
+    cpus = {int(cpu) for cpu in args.cpus.split(",")}
+    require(cpus and cpus <= affinity, "Requested CPU set is unavailable")
+    root = args.output_dir.resolve()
+    root.mkdir(mode=0o700)
+    threads = {key: os.environ.get(key) for key in THREAD_ENV}
+    report = {
+        "status": "running",
+        "affinity": sorted(cpus),
+        "threads": threads,
+        "driver_sha256": sha(args.driver),
+        "crashes": [],
+        "rejections": [],
+        "queries": [],
+        "build_gc": [],
+        "generation_gc": [],
+    }
+    try:
+        os.sched_setaffinity(0, cpus)
+        Fixture(args.driver.resolve(), root, report).verify()
+        require(threads == {key: os.environ.get(key) for key in THREAD_ENV}, "Thread environment changed")
+        report["status"] = "passed"
+    except BaseException as error:
+        report.update(status="failed", error=str(error))
+        raise
+    finally:
+        os.sched_setaffinity(0, affinity)
+        (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps({"status": report["status"], "queries": len(report["queries"]), "crashes": report["crashes"]}))
+
+
+if __name__ == "__main__":
+    main()

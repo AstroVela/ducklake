@@ -487,8 +487,9 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 
 DuckLakeVortexReadView DuckLakeVortexReadView::Acquire(Connection &reader, const DuckLakeVortexViewOptions &options,
                                                        const std::function<void(const string &)> &observe,
-                                                       optional_ptr<ClientContext> owner) {
-	return AcquireView(reader, options, observe, owner, true);
+                                                       optional_ptr<ClientContext> owner,
+                                                       optional_ptr<const DuckLakeVortexCatalogIdentity> identity) {
+	return AcquireView(reader, options, observe, owner, true, false, identity);
 }
 DuckLakeVortexReadView DuckLakeVortexReadView::AcquireQuery(Connection &reader,
                                                             const DuckLakeVortexViewOptions &options,

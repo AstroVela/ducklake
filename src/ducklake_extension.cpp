@@ -20,6 +20,9 @@
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "storage/ducklake_vortex_optimizer.hpp"
 #include "storage/ducklake_vortex_write.hpp"
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+#include "storage/ducklake_vortex_dynamic.hpp"
+#endif
 #endif
 
 namespace duckdb {
@@ -113,6 +116,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterDuckLakeVortexSearch(loader);
 	RegisterDuckLakeVortexOptimizer(loader);
 	RegisterDuckLakeVortexWrite(loader);
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	RegisterDuckLakeVortexDynamic(loader);
+#endif
 #endif
 
 	DuckLakeLastCommittedSnapshotFunction last_committed;

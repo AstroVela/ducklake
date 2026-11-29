@@ -1,10 +1,10 @@
 # DuckLake＋Vortex 总设计与 roadmap
 
-本文是 DuckLake＋Vortex 实时向量检索的统一设计入口，基于 #97 合入后的开发提交 `eb2454a1`。分项验证文档保留各次实验的历史，本文说明当前采用的方案、能力边界和后续顺序。
+本文是 DuckLake＋Vortex 实时向量检索的统一设计入口。本轮 R7 以 `dev/ducklake-vortex` 的 `6ad7f927` 为基线。分项验证文档保留各次实验的历史，本文说明当前方案、能力边界和后续顺序。
 
 本文是随代码维护的仓库总纲。初稿阅读副本见 [ChatGPT Page](https://chatgpt.com/space/page_0c2fa263e4dc81919bfaea100e8008cd)。
 
-**本地原生基本链路已实现并通过端到端验证。** 已支持提交后即时查询、后台 flush、独立 B 段构建、选择性合并、数据重写、受事务保护的 GC 和崩溃恢复。持续写入下的长期维护稳态仍待验证。生产使用静态 SPFresh。R7 已验证原生增删、关闭重开、旧视图和受控串行 LIRE，#98 的本地组件实验覆盖持久候选、取消与回收。云端与分布式向量查询处于组件验证阶段，R6 接线继续暂缓。
+**本地原生基本链路已实现并通过端到端验证。** 已支持提交后即时查询、后台 flush、独立 B 段构建、选择性合并、数据重写、受事务保护的 GC 和崩溃恢复。生产使用静态 SPFresh。R7 的本地验证构建提供显式 SQL 入口，用实际 SPFresh 增删并在 DuckLake 事务内发布 generation、增量游标和覆盖水位。R6 接线与持续写入稳态验证继续暂缓。
 
 ## 1. 基线与设计范围
 
@@ -299,6 +299,10 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 
 在 `eb2454a1` 上复验通过 336 次 ANN 比较、14 个 SIGKILL 边界、84 次 GC、32 项拒绝和 4 项 oracle 对照，最低 recall 为 1.0。水位必须为正整数且在 uint64 范围内。身份类型不符的登记在落盘前拒绝，合法 ReadView 随后可查询同一快照。GC 返回 `PENDING_METADATA` 时保留文件和元数据，显式恢复后按预算继续。registry 上限为 16 个登记和 1 MiB，单轮 GC 按文件、目录、lease 及最后的登记计费，最多 16 项和 64 MiB。实验使用独立的 Python registry，原生动态 provider 与 DuckLake 元数据事务接线留待下一阶段。[持久候选与回收的验收](native-vortex-spfresh-candidates.md)
 
+### 9.7 R7 本地 SQL 原生增量发布
+
+本地验证构建在受管表的已 flush 快照上推进。初建后按物理 RowRef 差集调用原生 SPFresh Add/Delete。当前 generation、增量游标和覆盖水位由同一 DuckLake 元数据事务发布。查询显式指定覆盖快照，打开私有副本后持有该 ReadView。候选恢复、退休和回收沿用现有事务保护和预算。[SQL 发布与恢复验收](native-vortex-dynamic-publication.md)
+
 ## 10. 统一 roadmap
 
 本表按 DuckLake 实际路线编号。R0–R3 已合入 `dev/ducklake-vortex`，验证范围以第 1、8、9 节为准。R4 的退出条件包括持续写入期间的清理进展。
@@ -312,11 +316,11 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 | R4 长期维护稳态 | **暂缓，未完成**。历史 A/B 候选已撤回，固定 CPU 的 A/A 未达到精度门槛。历史引用诊断测得大输入的路径处理循环平均 30.637 ms | 历史文件名预筛选已撤回，当前路径身份有异名符号链接回归。持续清理与开放停滞仍待验收。当前基线的 30 分钟稳态验证暂缓 |
 | R5 容量与产品契约 | **部分完成**。已有浮点、请求 epoch、回执、reference／WAL、容量 admission、私有查询目录和 UUID 退休的确定性验收。退休历史用例覆盖 inline 表、表级配置、源文件、generation 及原生块复用 | 更大数据上的质量、延迟与吞吐，以及长期磁盘和 RSS 容量仍待验证 |
 | R6 云端与分布式 | **组件层验证，后续接线暂缓**。协议模型、PostgreSQL／MinIO broker 和 typed 元数据已有独立证据。BoundCatalog 将表 UUID、字段和快照统一绑定到发布与 ReadView，覆盖原子退休、独立 pin 和精确版本回收。Reader session 绑定视图、确立所有权，并支持失效后的受预算显式回收。[绑定组件](native-vortex-bound-readviews.md) · [Reader session](native-vortex-reader-sessions.md) | 验收真实 Vortex／SPFresh 编码、最小查询和原生入口，再验证真实 AWS／TLS／IAM、HA、固定视图 fan-out 和分布式 top-k |
-| R7 SPFresh 原生在线更新 | **本地组件验证**。#96 覆盖同步 Add/Delete 和 checkpoint，#97 覆盖有预算的串行 LIRE，#98 验证候选登记、取消与崩溃回收。生产使用静态 provider | 接入动态 provider、增量游标和 DuckLake 元数据事务中的原子覆盖水位，再验证后台并发、质量与收益 |
+| R7 SPFresh 原生在线更新 | **本地显式 SQL 闭环**。初建后调用原生 Add/Delete，在同一事务发布 generation、游标与覆盖水位。#97 已有串行 LIRE 组件验证 | 验收动态 provider 安装态、常规查询规划和后台并发，再评估质量与 I/O 收益 |
 
 原 RFC 的静态索引、实时可见、B/F/T、compaction／GC 目标在 R0–R3 有对应实现；其 Iceberg 专属物化、云端 fencing 和分布式 serving 并未因 DuckLake 本地链路通过而完成。保留原 RFC 作为历史来源，本文件作为 DuckLake 路线的总纲。
 
-可增量接收业务更新的链路已实现。新版本提交后位于 T 或 F，T 经 flush 进入 F，F 可构建成独立的静态 B。R7 的实验另行验证了 SPFresh 原生增删，业务事务和可见性继续由 DuckLake 管理。
+可增量接收业务更新的链路已实现。新版本提交后位于 T 或 F，T 经 flush 进入 F，F 可构建成独立的静态 B。R7 局部验证用 SPFresh 原生增删推进已 flush ReadView，业务事务和可见性继续由 DuckLake 管理。
 
 ## 11. 后续验证
 
@@ -348,9 +352,9 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 
 R4 和 R5 的性能验证继续暂缓。
 
-### R7 动态 provider 与元数据接线
+### R7 安装态与常规查询
 
-在最小动态 provider 中绑定原生 RowRef、ReadView 和提交增量游标，并在 DuckLake 元数据事务中登记候选与推进覆盖水位。继续验证取消、回收、提交和重开，随后验证后台并发。整份 checkpoint 复制的 I/O 成本和收益需单独测量。[持久候选组件](native-vortex-spfresh-candidates.md)
+在本地 SQL 闭环之上，验收安装态动态 provider 的依赖和原生入口，再接入常规查询规划。规划时绑定已提交的 ReadView、覆盖水位和最新 F/T 可见行。后台 LIRE 并发与整份 checkpoint 的复制成本保留独立验收。[SQL 原生发布](native-vortex-dynamic-publication.md)
 
 ### R6 实际文件与远程接线
 
@@ -388,6 +392,7 @@ R6 增加 reader session 的所有权、fencing 与受预算的持久 pin 回收
 | [R7 本地 SPFresh 增删与旧 ReadView](native-vortex-spfresh-updates.md) | RocksDB／Add/Delete、关闭 checkpoint、物理行身份、旧视图与受预算回收 |
 | [R7 受控 LIRE 重平衡](native-vortex-spfresh-lire.md) | 显式单线程推进、持久 posting 与 version、最近分区核对和同输入 merge 对照 |
 | [R7 动态候选持久登记、取消与回收](native-vortex-spfresh-candidates.md) | 原子提交根、UUID 和 ReadView 绑定、继承式原生 owner 锁、源 pin、显式恢复和分批 GC |
+| [R7 本地 SQL 原生增量发布](native-vortex-dynamic-publication.md) | 同事务 generation、增量游标和覆盖水位，原生增删、崩溃重开与旧 ReadView |
 | [原生查询核心](../src/vortex_query/src/lib.rs)／[ReadView](../src/storage/ducklake_vortex_read_view.cpp)／[optimizer](../src/storage/ducklake_vortex_optimizer.cpp) | 对照实现与当前常量 |
 
 后续能力或验证结论变化时，同时更新本文的基线、roadmap 状态、边界和证据入口。单次 proof 的历史结果继续保留；被撤回的实现和未关闭的失败不在总纲中写成已完成。

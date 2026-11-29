@@ -191,6 +191,13 @@ struct RequestTarget {
 	DuckLakeVortexIndex index;
 };
 
+unique_ptr<DataChunk> ReadManagedTable(DuckLakeTransaction &transaction, const string &uuid) {
+	return DuckLakeVortexIndex::Query(transaction, "SELECT index_name,dimension,table_id FROM {METADATA_CATALOG}." +
+	                                                   string(MANAGED) +
+	                                                   " WHERE table_uuid COLLATE C=" + Value(uuid).ToSQLString())
+	    ->Fetch();
+}
+
 RequestTarget ResolveRequestTable(Connection &owner, DuckLakeTransaction &transaction, const string &schema,
                                   const string &name, const string &index, const string *expected_uuid) {
 	auto &table = transaction.GetCatalog()
@@ -201,11 +208,7 @@ RequestTarget ResolveRequestTable(Connection &owner, DuckLakeTransaction &transa
 	}
 	ValidateWriteTable(*owner.context, table);
 	auto descriptor = DuckLakeVortexIndex::Lookup(transaction, table, index);
-	auto uuid = table.GetTableUUID();
-	auto managed = DuckLakeVortexIndex::Query(
-	                   transaction, "SELECT index_name FROM {METADATA_CATALOG}." + string(MANAGED) +
-	                                    " WHERE table_uuid COLLATE C=" + Value(uuid).ToSQLString())
-	                   ->Fetch();
+	auto managed = ReadManagedTable(transaction, table.GetTableUUID());
 	if (managed && StringValue::Get(managed->GetValue(0, 0)) != index) {
 		throw InvalidInputException("Vortex request lifecycle must use the table's managed index");
 	}
@@ -367,6 +370,16 @@ void DuckLakeVortexWriteBatch::Manage(Connection &owner, ClientContext &caller, 
 	} catch (...) {
 		DuckLakeVortexIndex::Rollback(owner);
 		throw;
+	}
+}
+
+void DuckLakeVortexWriteBatch::RequireManagedTable(DuckLakeTransaction &transaction, DuckLakeTableEntry &table,
+                                                   uint32_t dimension) {
+	Initialized(transaction);
+	auto row = ReadManagedTable(transaction, table.GetTableUUID());
+	if (!row || row->GetValue(1, 0).GetValue<uint32_t>() != dimension ||
+	    row->GetValue(2, 0).GetValue<idx_t>() != table.GetTableId().index) {
+		throw InvalidInputException("Dynamic Vortex requires a managed Vortex table with the same dimension");
 	}
 }
 
@@ -562,10 +575,7 @@ DuckLakeVortexWriteResult DuckLakeVortexWriteBatch::Write(Connection &owner, Cli
 		if (request_epoch != epoch.epoch) {
 			throw InvalidInputException("Vortex request epoch does not match current epoch");
 		}
-		auto managed = DuckLakeVortexIndex::Query(
-		                   transaction, "SELECT index_name,dimension FROM {METADATA_CATALOG}." + string(MANAGED) +
-		                                    " WHERE table_uuid COLLATE C=" + Value(result.table_uuid).ToSQLString())
-		                   ->Fetch();
+		auto managed = ReadManagedTable(transaction, result.table_uuid);
 		if ((mutate && (!managed || StringValue::Get(managed->GetValue(0, 0)) != index_name)) || (!mutate && managed)) {
 			throw InvalidInputException(
 			    "Vortex batch operation does not match the table's explicitly managed write mode");

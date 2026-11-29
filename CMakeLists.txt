@@ -10,6 +10,10 @@ project(${TARGET_NAME})
 include_directories(src/include)
 
 option(DUCKLAKE_ENABLE_VORTEX "Enable experimental native Vortex data files" OFF)
+option(DUCKLAKE_ENABLE_VORTEX_DYNAMIC "Build the local R7 SPFresh validation provider" OFF)
+if(DUCKLAKE_ENABLE_VORTEX_DYNAMIC AND NOT DUCKLAKE_ENABLE_VORTEX)
+  message(FATAL_ERROR "The local R7 provider requires DUCKLAKE_ENABLE_VORTEX")
+endif()
 if(DUCKLAKE_ENABLE_VORTEX)
   if(DUCKLAKE_VANE_DISTRIBUTED)
     message(FATAL_ERROR "Experimental DuckLake Vortex files require native execution")
@@ -34,6 +38,11 @@ if(DUCKLAKE_ENABLE_VORTEX)
   corrosion_set_env_vars(ducklake_vortex_query "VORTEX_SPFRESH_NATIVE=${VORTEX_SPFRESH_NATIVE}")
   # Keep Rust runtime objects separate so both static archives share one copy.
   corrosion_set_cargo_flags(vortex_duckdb --locked --config=profile.release-lto.lto=false)
+endif()
+
+if(DUCKLAKE_ENABLE_VORTEX_DYNAMIC)
+  add_definitions(-DDUCKLAKE_ENABLE_VORTEX_DYNAMIC)
+  add_subdirectory(src/vortex_dynamic)
 endif()
 
 option(DUCKLAKE_VANE_DISTRIBUTED
@@ -70,6 +79,19 @@ build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 if(DUCKLAKE_ENABLE_VORTEX)
   target_link_libraries(${EXTENSION_NAME} ducklake_vortex_query-static OpenMP::OpenMP_CXX "${DUCKLAKE_SPFRESH_ZSTD}")
   target_link_libraries(${LOADABLE_EXTENSION_NAME} ducklake_vortex_query-static OpenMP::OpenMP_CXX "${DUCKLAKE_SPFRESH_ZSTD}")
+endif()
+
+if(DUCKLAKE_ENABLE_VORTEX_DYNAMIC)
+  target_link_libraries(${EXTENSION_NAME} "$<BUILD_LOCAL_INTERFACE:ducklake_vortex_dynamic>")
+  target_link_libraries(${LOADABLE_EXTENSION_NAME} ducklake_vortex_dynamic)
+  add_executable(ducklake_vortex_dynamic_driver EXCLUDE_FROM_ALL test/vane/native_vortex_dynamic_driver.cpp)
+  get_target_property(R7_VORTEX_SOURCE vortex_extension SOURCE_DIR)
+  target_include_directories(ducklake_vortex_dynamic_driver PRIVATE "${R7_VORTEX_SOURCE}/src/include")
+  target_link_libraries(ducklake_vortex_dynamic_driver ducklake_extension vortex_extension duckdb_static
+                        ${DUCKDB_EXTRA_LINK_FLAGS})
+  link_threads(ducklake_vortex_dynamic_driver "")
+  link_extension_libraries(ducklake_vortex_dynamic_driver "")
+  set_target_properties(ducklake_vortex_dynamic_driver PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()
 
 # Distributed scans call Parquet's C++ interface, which Vane does not export.
