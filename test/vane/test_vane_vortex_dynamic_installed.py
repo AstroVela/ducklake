@@ -40,6 +40,27 @@ def drive_sql(root):
                 print("R7 null", flush=True)
 
 
+def verify_wheel_notices():
+    distribution = importlib.metadata.distribution("vane-extension-ducklake")
+    notices = {
+        path.name: distribution.locate_file(path)
+        for path in distribution.files or ()
+        if path.parent.name == "licenses" and path.parent.parent.name.endswith(".dist-info")
+    }
+    expected = {
+        "oneTBB-third-party-programs.txt": (
+            b"Intel(R) Instrumentation and Tracing Technology (ITT)",
+            b"Copyright (c) 2022 Intel Corporation.",
+        ),
+        "RocksDB-xxHash.txt": (b"2012-2020 Yann Collet", b"2012-2021 Yann Collet", b"BSD 2-Clause License"),
+    }
+    for name, markers in expected.items():
+        require(name in notices, f"Installed DuckLake wheel omitted {name}")
+        content = notices[name].read_bytes()
+        require(all(marker in content for marker in markers), f"Installed DuckLake wheel has incomplete {name}")
+    return sorted(expected)
+
+
 def verify(root, report):
     # Each driver invocation imports Vane and loads its installed providers in a fresh process.
     fixture = DYNAMIC.Fixture([sys.executable, "-I", __file__, "--sql-root"], root, report)
@@ -90,6 +111,7 @@ def verify(root, report):
     [engine] = fixture.sql("SELECT library_version, source_id FROM pragma_version()")
     report.update(
         engine=engine,
+        native_notices=verify_wheel_notices(),
         first_head=first,
         reopened_head=reopened,
         head_vectors_sha256=head_hash,
