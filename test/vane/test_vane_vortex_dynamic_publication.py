@@ -329,11 +329,17 @@ class Fixture:
                 for key in ("generation", "revision", "applied_cursor", "covered_snapshot")),
             "Mixed query changed the bound generation or watermark",
         )
+        artifact_bytes = diagnostics["cost"]["artifact_bytes"]
+        require(
+            artifact_bytes == diagnostics["dynamic"]["artifact_bytes"] > 0,
+            "Mixed query did not account for its opened dynamic checkpoint",
+        )
         self.report.setdefault("mixed_queries", []).append(
             {
                 "snapshot": snapshot,
                 "dynamic": diagnostics["dynamic"],
                 "routes": diagnostics["routes"],
+                "accounted_artifact_bytes": artifact_bytes,
                 "row_refs": expected_refs,
                 "ids": [row["id"] for row in result["hits"]],
                 "category": category,
@@ -356,6 +362,9 @@ class Fixture:
             reject="requires a published generation at or before the query snapshot",
         )
         first = self.sql(self.advance(0, covered_snapshot))[0]
+        overflow = f"{self.target},'knn',[2e19,0,0,0,0,0,0,0]::FLOAT[],2,dynamic=>true"
+        for entry in ("ducklake_vortex_search", "ducklake_vortex_search_diagnostics"):
+            self.run(f"SELECT * FROM {entry}({overflow})", reject="Dynamic Vortex returned an incomplete ANN result")
         self.run(
             "BEGIN",
             f"SELECT * FROM ducklake_vortex_search({query},dynamic=>true)",
@@ -389,6 +398,22 @@ class Fixture:
         self.mixed_query(first, snapshot, 0, 6)
         hits, routes = self.mixed_query(first, snapshot, 0, 6, "a")
         require([row["id"] for row in hits] == [1001] and routes["ann_calls"] == 0, "Empty B prefilter is incorrect")
+        hits, routes = self.mixed_query(first, snapshot, 0, 64, "B")
+        require(len(hits) == routes["ann_candidates"] == 49, "Sparse B prefilter lost eligible rows")
+        generation = self.indexes / first["generation"]
+        parked = self.indexes / "unavailable-checkpoint"
+        generation.rename(parked)
+        try:
+            self.run(
+                f"SELECT * FROM ducklake_vortex_search({query},dynamic=>true,category=>'a')",
+                reject="Vortex index output directory does not exist",
+            )
+            self.run(
+                f"SELECT * FROM ducklake_vortex_search_diagnostics({query},dynamic=>true,category=>'absent')",
+                reject="Vortex index output directory does not exist",
+            )
+        finally:
+            parked.rename(generation)
 
         publish = self.flush()
         late = self.mutation(
@@ -404,6 +429,22 @@ class Fixture:
         require(second["revision"] == 2 and second["covered_snapshot"] == publish, "Replacement head was not published")
         latest, _ = self.mixed_query(second, self.snapshot(), 0, 6, "A")
         require([row["id"] for row in latest] == [1000, 4, 6, 8, 10, 12], "New ReadView missed the later commit")
+        self.mutate(
+            "mixed-visibility",
+            "[{'id':i+2000,'embedding':[i+100,0,0,0,0,0,0,0]::FLOAT[],"
+            "'category':'A','payload':NULL} FOR i IN range(256)]",
+        )
+        expanded = self.flush()
+        self.run(
+            f"SELECT * FROM ducklake_vortex_search({query},dynamic=>true,category=>'A')",
+            stage="cancel-visibility",
+            reject="Interrupt",
+        )
+        retried, routes = self.mixed_query(second, expanded, 0, 6, "A")
+        require(
+            retried == latest and routes["scan_eligible_rows"] == 257,
+            "The cancelled visibility walk changed the next query or its F inventory",
+        )
 
     def verify(self):
         self.initialize()

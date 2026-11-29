@@ -194,6 +194,10 @@ DuckLakeVortexSearchResult DuckLakeVortexSearch::Execute(ClientContext &context,
 #ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
 	if (view.dynamic_head) {
 		const auto &head = *view.dynamic_head;
+		auto cost = yyjson_mut_obj_get(details, "cost");
+		if (!yyjson_mut_set_uint(yyjson_mut_obj_get(cost, "artifact_bytes"), head.bytes)) {
+			throw InternalException("Missing Vortex query artifact byte accounting");
+		}
 		auto bound = json.Object();
 		json.Text(bound, "generation", head.generation);
 		json.Number(bound, "revision", head.revision);

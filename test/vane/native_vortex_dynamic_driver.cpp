@@ -27,6 +27,7 @@ int main(int32_t argc, char *argv[]) {
 		                Value(root + "/data").ToSQLString() + ",DATA_INLINING_ROW_LIMIT 1000)");
 		auto observer = make_shared_ptr<DuckLakeVortexDynamicObserver>();
 		bool reached = false;
+		idx_t visible_rows = 0;
 		string pending;
 		if (stage == "during-open") {
 			Require(bool(std::getline(std::cin, pending)), "Missing queued SQL operation");
@@ -37,6 +38,10 @@ int main(int32_t argc, char *argv[]) {
 					reached = true;
 					Connection other(database);
 					SQL(other, pending);
+				} else if (!reached && stage == "cancel-visibility" && point == "dynamic_visibility" &&
+				           ++visible_rows == 128) {
+					reached = true;
+					caller.Interrupt();
 				} else if (!reached && fail_posting_writer && point == "dynamic_after_first_posting_writer") {
 					reached = true;
 					throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),

@@ -3151,8 +3151,8 @@ DynamicFiles ReadDynamicFiles(yyjson_val *files) {
 	Array(files);
 	DynamicFiles result;
 	idx_t rows = 0;
-	for (idx_t i = 0; i < yyjson_arr_size(files); ++i) {
-		auto entry = yyjson_arr_get(files, i);
+	auto files_iter = yyjson_arr_iter_with(files);
+	while (auto entry = yyjson_arr_iter_next(&files_iter)) {
 		Object(entry, 4);
 		DuckLakeVortexIndexFile file {Number(entry, "id"), Text(entry, "uri"), Text(entry, "version"),
 		                              Number(entry, "row_count")};
@@ -3238,8 +3238,8 @@ DynamicSeal DecodeDynamicSeal(const DynamicHead &head) {
 		throw InvalidInputException("Dynamic Vortex VID budget exceeded");
 	}
 	set<idx_t> vids;
-	for (idx_t i = 0; i < yyjson_arr_size(rows); ++i) {
-		auto entry = yyjson_arr_get(rows, i);
+	auto rows_iter = yyjson_arr_iter_with(rows);
+	while (auto entry = yyjson_arr_iter_next(&rows_iter)) {
 		Object(entry, 4);
 		DynamicAddress address {Number(entry, "file_id"), Number(entry, "row_offset")};
 		CheckAddress(result.files, address);
@@ -3677,9 +3677,9 @@ DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(
 	auto visible = Member(capture, "visible");
 	Array(visible);
 	idx_t eligible = 0;
-	for (idx_t i = 0; i < yyjson_arr_size(visible); ++i) {
+	auto visible_iter = yyjson_arr_iter_with(visible);
+	while (auto row = yyjson_arr_iter_next(&visible_iter)) {
 		check("dynamic_visibility");
-		auto row = yyjson_arr_get(visible, i);
 		DynamicAddress address {Number(row, "file_id"), Number(row, "row_offset")};
 		auto covered = seal.rows.find(address);
 		if (covered == seal.rows.end()) {
@@ -3698,14 +3698,16 @@ DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(
 		allowed[vid / 8] |= uint8_t(1) << (vid % 8);
 		++eligible;
 	}
-	if (!eligible) {
-		view.generation_guard.reset();
-		return result;
-	}
 	auto managed = ResolveLocalPath(view.managed_data_path);
 	WithDynamicIndex(context, head, seal, managed, view.generation_guard, check, [&](NativeIndex &index) {
+		if (!eligible) {
+			return;
+		}
 		auto hits = index.Search(std::vector<float>(request.query.begin(), request.query.end()), uint32_t(request.k),
 		                         allowed);
+		if (hits.size() != MinValue<idx_t>(request.k, eligible)) {
+			throw InvalidInputException("Dynamic Vortex returned an incomplete ANN result");
+		}
 		result.searched = true;
 		for (const auto &hit : hits) {
 			if (hit.vid >= by_vid.size() || by_vid[hit.vid] == seal.rows.end()) {
