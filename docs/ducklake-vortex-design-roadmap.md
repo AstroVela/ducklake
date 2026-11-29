@@ -366,6 +366,8 @@ R7 后台策略复用现有优化器，显式启用后调度已落盘的 F 和�
 
 串行队列已核对每轮与每候选的预算边界。多次分裂和重扫耗尽候选预算时，SQL 重开后沿用已发布覆盖水位，回收失败候选，并在同一 ReadView 合并 B、F、T 的可见结果。[预算耗尽与恢复](native-vortex-dynamic-publication.md#串行-lire-预算耗尽与恢复)
 
+累计 VID 达到 100,000 后，已提交的 F、T 继续可查询。显式换代从已 flush 的 ReadView 构建连续 VID，并在同一事务发布 generation 和覆盖水位。用例核对提交前后崩溃、GC 后的旧 ReadView 以及下一批原生增删。[累计 VID 与换代](native-vortex-dynamic-publication.md#累计-vid-耗尽与显式换代)
+
 ### R6 实际文件与远程接线
 
 R6 增加 reader session 的所有权、fencing 与受预算的持久 pin 回收。MinIO GET 释放全局 control 行锁，操作连接存活时回收等待该 session 的 operation lock。Fence 推进后禁止新的 GET 授权和副本验收，已授权的单次精确版本 GET 与已持久验收的副本可以晚于 fence。普通事务的源保护继续适用。真实 Vortex／SPFresh 文件、typed row／ReadView 的物理身份及最小查询暂缓验证，STOP 与协议元数据累积的容量边界仍待验证。[Reader session 契约](native-vortex-reader-sessions.md)

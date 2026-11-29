@@ -216,3 +216,11 @@ worker 按封存清单中的文件 ID 判断 inline 删除是否涉及 B，并�
 直接链接驱动的 `--serial-lire-budget` 用生产队列验证原有上限。剩余三步时，四步任务整项延后，下一轮与新排入的十二步任务恰好用满 16 步。两次 drain 累计执行 100,000 步，排队和 drain 完成后再请求一步都被拒绝。字节专项每轮安排两项任务，通过队列计费接口累计扣完各 64 MiB 的读写额度，再分别验证多一字节被拒绝。第二轮验证额度随轮次恢复。
 
 SQL 用例让一个 posting 由 1,327 条零向量及一条离群向量填满。四条依次靠近零点的新向量触发四次原生 split，并成功发布至快照 22。后续 31 条新向量已提交并 flush 到快照 24，其索引候选在真实重扫中耗尽工作预算。新进程确认 generation、增量游标和覆盖水位仍对应快照 22。提交一条 T 向量并用 build GC 回收失败候选后，同一个 ReadView 中的过滤查询核对 4 条 B、31 条 F 和 1 条 T 的距离、物理 RowRef 和可见性。
+
+## 累计 VID 耗尽与显式换代
+
+普通推进沿用上一代的累计 VID 数。物理 RowRef 被删除或替换后，原生 VID 标为已删除。posting 压实可清理这些记录，累计 VID 仍由 checkpoint 保存。当累计数达到 100,000，新的 RowRef 会使普通推进失败。DuckLake 已提交的 F、T 数据继续参与同一 ReadView 的查询。
+
+使用 `ducklake_reseed_vortex_dynamic(catalog, schema, table, index_root, table_uuid, expected_revision, expected_snapshot)` 显式换代。已有 generation、表 UUID、索引根和 revision 必须匹配，目标为覆盖水位之后的已提交、已 flush 快照。换代调用现有 SPFresh 初建路径，要求至少 65 条可见向量，并用该 ReadView 的可见 RowRef 分配新的连续 VID。源增删差集仍适用 1,000 操作和 4 MiB 预算。构建、只读重开、原子发布和回收沿用现有预算及事务保护。
+
+确定性 SQL 用例通过整文件替换把累计 VID 推至 99,999，再成功分配最后一个 VID。测试将当前物理行数保持在独立的 ReadView 上限内，验证再分配一次触发 VID 拒绝，并对照旧 B、已提交 F 和内联 T。换代在提交前被终止时，重开沿用原 generation 和覆盖水位并回收候选。成功发布后，已打开的旧 ReadView 在原 generation 回收后仍能完成。同一用例随后验证保留新 head 的原生 Add/Delete。专项另覆盖换代提交后响应丢失和超出原有源增删预算的拒绝。

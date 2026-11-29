@@ -3486,11 +3486,14 @@ DynamicSeal CaptureDynamic(DuckLakeVortexReadView &view, const DynamicHead &head
 
 void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHead &next, DynamicSeal &snapshot,
                   int32_t workspace, const string &path, const std::function<void(const string &)> &check,
-                  bool serial_lire) {
+                  DuckLakeVortexDynamicMode mode) {
+	const bool incremental = previous.revision && mode != DuckLakeVortexDynamicMode::RESEED;
+	const bool serial_lire = mode == DuckLakeVortexDynamicMode::SERIAL_LIRE;
 	std::unique_ptr<NativeIndex> native;
 	std::vector<float> adds;
 	std::vector<uint32_t> deletes;
 	idx_t mutation_bytes = 0;
+	idx_t added_rows = 0;
 	DynamicSeal old;
 	if (previous.revision) {
 		old = DecodeDynamicSeal(previous);
@@ -3508,15 +3511,18 @@ void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHe
 				deletes.push_back(uint32_t(item.second.vid));
 			}
 		}
-		snapshot.total = old.total;
+		if (incremental) {
+			snapshot.total = old.total;
+		}
 	}
 	for (auto &item : snapshot.rows) {
 		auto before = old.rows.find(item.first);
 		auto &row = item.second;
-		if (before != old.rows.end()) {
-			if (row.row != before->second.row) {
-				throw InvalidInputException("Dynamic Vortex physical row values changed");
-			}
+		const bool retained = before != old.rows.end();
+		if (retained && row.row != before->second.row) {
+			throw InvalidInputException("Dynamic Vortex physical row values changed");
+		}
+		if (incremental && retained) {
 			row.vid = before->second.vid;
 			continue;
 		}
@@ -3524,12 +3530,13 @@ void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHe
 			throw InvalidInputException("Dynamic Vortex VID budget exceeded");
 		}
 		row.vid = snapshot.total++;
-		if (previous.revision) {
+		// Reseeding resets native IDs while applying the same budget to the source delta.
+		if (previous.revision && !retained) {
 			const auto bytes = row.row.size() + 3 * sizeof(uint64_t);
-			if (adds.size() / DIMENSION + deletes.size() >= MAX_MUTATIONS ||
-			    bytes > MAX_MUTATION_BYTES - mutation_bytes) {
+			if (added_rows + deletes.size() >= MAX_MUTATIONS || bytes > MAX_MUTATION_BYTES - mutation_bytes) {
 				throw InvalidInputException("Dynamic Vortex mutation budget exceeded");
 			}
+			added_rows++;
 			mutation_bytes += bytes;
 		}
 		Parsed parsed(row.row);
@@ -3540,7 +3547,7 @@ void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHe
 	if (deletes.size() > MAX_MUTATIONS || mutation_bytes + deletes.size() * sizeof(uint32_t) > MAX_MUTATION_BYTES) {
 		throw InvalidInputException("Dynamic Vortex mutation budget exceeded");
 	}
-	if (!previous.revision) {
+	if (!incremental) {
 		MakeDynamicDirectory(workspace, "artifacts");
 		native = NativeIndex::Seed(path, adds, [&] { check("dynamic_after_first_posting_writer"); });
 		next.builds = 1;
@@ -3835,13 +3842,16 @@ void DuckLakeVortexDynamic::Initialize(ClientContext &context, const string &cat
 vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const string &catalog, const string &schema,
                                              const string &table_name, const string &root, const string &uuid,
                                              idx_t expected_revision, idx_t expected_snapshot,
-                                             optional_ptr<const DuckLakeVortexDynamicTask> task, bool serial_lire) {
+                                             optional_ptr<const DuckLakeVortexDynamicTask> task,
+                                             DuckLakeVortexDynamicMode mode) {
 	if (!expected_snapshot || expected_revision >= idx_t(NumericLimits<int64_t>::Maximum()) || root.empty() ||
 	    root[0] != '/' || root.size() > 65536 || root.find('\0') != string::npos) {
 		throw InvalidInputException("Invalid dynamic Vortex root, revision or snapshot");
 	}
-	if (serial_lire && (!expected_revision || task)) {
-		throw InvalidInputException("Serial LIRE requires an explicit advance of an existing dynamic Vortex index");
+	if (mode != DuckLakeVortexDynamicMode::ADVANCE && (!expected_revision || task)) {
+		throw InvalidInputException(mode == DuckLakeVortexDynamicMode::SERIAL_LIRE
+		                                ? "Serial LIRE requires an explicit advance of an existing dynamic Vortex index"
+		                                : "Reseeding requires an existing dynamic Vortex index and an explicit request");
 	}
 	auto binding = DynamicCatalog(context, catalog, true, task ? &task->identity : nullptr);
 	auto observe = DynamicCheck(context);
@@ -3944,7 +3954,7 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 		auto snapshot = CaptureDynamic(view, next, bool(task));
 		view = DuckLakeVortexReadView();
 		ApplyDynamic(context, previous, next, snapshot, workspace->fd, LocalChild(workspace_path, "artifacts"), check,
-		             serial_lire);
+		             mode);
 		CheckBuildDirectoryAccess(context, root);
 		auto current_root = OpenRoot(root, false);
 		struct stat saved, current;
