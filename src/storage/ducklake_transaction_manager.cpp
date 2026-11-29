@@ -77,18 +77,6 @@ bool DuckLakeTransactionManager::HasOtherTransactions(const DuckLakeTransaction 
 	return false;
 }
 
-#ifdef DUCKLAKE_ENABLE_VORTEX
-bool DuckLakeTransactionManager::HasVortexReadCaptures() {
-	lock_guard<mutex> guard(transaction_lock);
-	for (auto &entry : transactions) {
-		if (entry.second->IsVortexReadCapture()) {
-			return true;
-		}
-	}
-	return false;
-}
-#endif
-
 void DuckLakeTransactionManager::RemoveTransaction(Transaction &transaction) {
 	std::function<void()> wake;
 	{

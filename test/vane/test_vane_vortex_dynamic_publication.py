@@ -470,8 +470,10 @@ class Fixture:
         )
         self.report["background_static_coexistence"] = {"indexed_sources": len(inventory), "static_search_id": 0}
 
-    def verify_background_native_cleanup(self):
+    def verify_background_native_cleanup(self, source_gc=False):
         first = self.seed_background()
+        if source_gc:
+            self.sql("SELECT * FROM ducklake_set_vortex_source_retention('lake',true,1,0)")
         self.mutate(
             "native-cleanup-f",
             "[{'id':1000,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL}]",
@@ -479,7 +481,17 @@ class Fixture:
         target = self.flush()
         sources = set((self.root / "data").rglob("*.vortex"))
         require(len(sources) == 2, "Cleanup regression requires two separate physical sources")
-        cleanup = "SELECT path FROM ducklake_cleanup_old_files('lake',cleanup_all=>true)"
+        metadata = quote("ducklake:" + str(self.root / "metadata.ducklake"))
+        attach = (
+            f"ATTACH {metadata} AS second_lake(DATA_PATH {quote(self.root / 'data')},"
+            "METADATA_CATALOG '__ducklake_metadata_lake')"
+        )
+
+        def cleanup(catalog):
+            if source_gc:
+                return f"SELECT * FROM ducklake_collect_vortex_sources({quote(catalog)},16,{LIMIT})"
+            return f"SELECT path FROM ducklake_cleanup_old_files({quote(catalog)},cleanup_all=>true)"
+
         with OptimizerSession(self, "optimizer_before_dynamic_advance") as worker:
             worker.request("resume-optimizer")
             worker.pause()
@@ -489,18 +501,35 @@ class Fixture:
                 f"SELECT count(*) AS n FROM ducklake_expire_snapshots('lake',versions=>[{target}]::UBIGINT[])"
             )
             require(expired["n"] == 1, "Native expiry did not remove the worker's selected historical snapshot")
-            require(worker.sql(cleanup) == [] and all(path.is_file() for path in sources),
-                    "Native cleanup removed a source of the admitted planning transaction")
+            worker.request(attach)
+            [count] = worker.sql("SELECT count(*) AS n FROM second_lake.items")
+            require(count["n"] == 101, "The second alias did not attach to the same metadata")
+            for catalog in ("lake", "second_lake"):
+                result = worker.sql(cleanup(catalog))
+                if source_gc:
+                    require(result[0]["blocked_by_transactions"] and result[0]["expired_snapshots"] == 0
+                            and result[0]["collected_files"] == 0, f"Source GC did not defer through {catalog}")
+                else:
+                    require(result == [], f"Native cleanup did not defer through {catalog}")
+            if source_gc:
+                [retention] = worker.sql("SELECT * FROM ducklake_vortex_source_retention_status('second_lake')")
+                require(retention["blocked_by_transactions"], "Alias status did not report the pinned source")
+            require(all(path.is_file() for path in sources), "A cleanup removed a source of the admitted transaction")
             worker.request("continue-optimizer")
             worker.wait("published", 3)
         current = self.status()
         require(current["previous_cursor"] == target, "The worker did not publish the pinned snapshot before compaction")
         require(current["covered_snapshot"] > target, "The worker did not advance to the compacted source")
-        removed = {Path(row["path"]) for row in self.sql(cleanup)}
-        require(sources <= removed and not any(path.exists() for path in sources),
-                "Native cleanup could not reclaim the old sources after capture")
+        result = self.run(attach, select(cleanup("second_lake")))
+        if source_gc:
+            require(result[0]["collected_files"] == len(sources) and not result[0]["blocked_by_transactions"],
+                    "Source GC stayed blocked after ReadView capture")
+        else:
+            require(sources <= {Path(row["path"]) for row in result}, "Native cleanup stayed blocked after capture")
+        require(not any(path.exists() for path in sources), "Cleanup could not reclaim the old sources after capture")
         require(self.query(current, 0.25, 1)[0]["id"] == 1000, "The compacted generation lost the flushed row")
-        self.report["background_native_cleanup"] = {
+        key = "background_alias_source_gc" if source_gc else "background_native_cleanup"
+        self.report[key] = {
             "original_cursor": first["applied_cursor"],
             "pinned_cursor": target,
             "compacted_cursor": current["applied_cursor"],
@@ -1497,6 +1526,7 @@ def main():
             ("background-advance", Fixture.verify_background_advance),
             ("background-static-coexistence", Fixture.verify_background_static_coexistence),
             ("background-native-cleanup", Fixture.verify_background_native_cleanup),
+            ("background-alias-source-gc", lambda fixture: fixture.verify_background_native_cleanup(source_gc=True)),
             ("background-budget-inline", Fixture.verify_background_budget),
             ("background-budget-flush-due", lambda fixture: fixture.verify_background_budget(flush_due=True)),
             ("background-split-additions", Fixture.verify_background_mutation_split),

@@ -110,7 +110,7 @@ struct Metadata {
 	Metadata(DatabaseInstance &db, const string &catalog, bool require_index = true,
 	         optional_ptr<const DuckLakeVortexCatalogIdentity> identity = nullptr, bool capture_sources = false)
 	    : connection(db),
-	      capture(capture_sources ? make_uniq<DuckLakeVortexReadCaptureScope>(*connection.context) : nullptr),
+	      capture(capture_sources ? make_uniq<DuckLakeVortexReadCaptureScope>(*connection.context, true) : nullptr),
 	      transaction(Begin(connection, catalog, require_index, identity)) {
 	}
 	unique_ptr<QueryResult> Query(const string &sql) {

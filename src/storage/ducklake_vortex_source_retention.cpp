@@ -526,8 +526,8 @@ vector<vector<Value>> DuckLakeVortexSourceRetention::Status(ClientContext &conte
 		for (idx_t col = 0; col < 3; col++) {
 			row.push_back(Value::UBIGINT(counts->GetValue(col, 0).GetValue<idx_t>()));
 		}
-		row.push_back(
-		    Value::BOOLEAN(Manager(transaction.GetCatalog()).HasOtherTransactions(&transaction, false)));
+		row.push_back(Value::BOOLEAN(Manager(transaction.GetCatalog()).HasOtherTransactions(&transaction, false) ||
+		                             !TransactionGate().TryGetExclusiveLock()));
 		owner.Commit();
 		return {std::move(row)};
 	} catch (...) {
@@ -579,9 +579,10 @@ DuckLakeVortexSourceRetention::Collect(ClientContext &context, const string &cat
 	// Finish admitted captures before freezing their transaction starts.
 	auto admissions = DuckLakeVortexReadView::AdmissionLock().GetExclusiveLock(interrupt);
 	auto transactions = TransactionGate().TryGetExclusiveLock();
-	if (!transactions || Manager(catalog).HasOtherTransactions(nullptr, false, on_transaction_end)) {
+	const auto other_transactions = Manager(catalog).HasOtherTransactions(nullptr, false, on_transaction_end);
+	if (!transactions || other_transactions) {
 		result.blocked = true;
-		if (transactions && on_transaction_end) {
+		if (on_transaction_end) {
 			transactions.reset();
 			admissions.reset();
 			publication.reset();
