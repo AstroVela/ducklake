@@ -366,6 +366,7 @@ jobs:
             --driver "$PWD/build/runtime/ducklake_vortex_dynamic_driver" \
             --static-driver "$PWD/build/ducklake_vortex_static_control" \
             --sdk "$VORTEX_SPFRESH_NATIVE" \
+            --posting-probe "$PWD/build/spfresh-update-build/build/ducklake_spfresh_update_probe" \
             --cpus "$r7_cpus" --output-dir "$PWD/build/spfresh-dynamic-proof" \
             2>&1 | tee build/logs/spfresh-dynamic-publication.log
       - name: Retain build and qualification evidence

@@ -3489,7 +3489,7 @@ void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHe
                   bool serial_lire) {
 	std::unique_ptr<NativeIndex> native;
 	std::vector<float> adds;
-	vector<uint32_t> deletes;
+	std::vector<uint32_t> deletes;
 	idx_t mutation_bytes = 0;
 	DynamicSeal old;
 	if (previous.revision) {
@@ -3551,10 +3551,9 @@ void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHe
 		if (native->Total() != old.total || native->Live() != old.rows.size()) {
 			throw InvalidInputException("Dynamic Vortex base VID inventory mismatch");
 		}
-		for (auto vid : deletes) {
-			check("dynamic_before_delete");
-			native->Delete(vid);
-			++next.deletes;
+		if (!deletes.empty()) {
+			native->Delete(deletes, serial_lire && adds.empty(), check);
+			next.deletes = deletes.size();
 		}
 		if (!adds.empty()) {
 			check("dynamic_before_add");

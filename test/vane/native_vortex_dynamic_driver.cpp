@@ -120,7 +120,9 @@ int main(int32_t argc, char *argv[]) {
 				           ++visible_rows == 128) {
 					reached = true;
 					caller.Interrupt();
-				} else if (!reached && stage == "cancel-lire-split" && point == "dynamic_lire_split") {
+				} else if (!reached &&
+				           ((stage == "cancel-lire-split" && point == "dynamic_lire_split") ||
+				            (stage == "cancel-lire-merge" && point == "dynamic_lire_merge"))) {
 					reached = true;
 					caller.Interrupt();
 				} else if (!reached && fail_posting_writer && point == "dynamic_after_first_posting_writer") {

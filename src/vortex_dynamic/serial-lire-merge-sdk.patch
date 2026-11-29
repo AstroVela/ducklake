@@ -1,0 +1,310 @@
+diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
+--- a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
++++ b/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
+@@ -701,167 +701,129 @@
+             return ErrorCode::Success;
+         }
+
++        void MergeSparsePosting(VectorIndex* heads, const std::vector<uint8_t>& removedVersions)
++        {
++            if (heads->GetNumSamples() - heads->GetNumDeleted() < 2) return;
++            const auto previousMerges = m_stat.m_mergeNum;
++            for (SizeType head = 0; head < heads->GetNumSamples(); ++head) {
++                if (!heads->ContainSample(head) || !m_postingSizes.GetSize(head)) continue;
++                m_serialLire->Check("dynamic_lire_merge_scan");
++                const auto posting = ReadPosting(head);
++                int live = 0;
++                bool touched = false;
++                for (size_t offset = 0; offset < posting.size(); offset += m_vectorInfoSize) {
++                    const auto vid = PostingVID(posting.data() + offset);
++                    const auto version = static_cast<uint8_t>(posting[offset + sizeof(vid)]);
++                    touched |= removedVersions[vid] != 0xfe && removedVersions[vid] == version;
++                    live += !m_versionMap->Deleted(vid) && m_versionMap->GetVersion(vid) == version;
++                }
++                if (touched && live <= m_mergeThreshold) {
++                    MergeAsync(heads, head);
++                    DrainSerialLire(heads);
++                    if (m_stat.m_mergeNum != previousMerges) return;
++                }
++            }
++        }
++
+         ErrorCode MergePostings(VectorIndex* p_index, SizeType headID, bool reassign = false)
+         {
+-            {
+-                if (!m_mergeLock.try_lock()) {
+-                    auto* curJob = new MergeAsyncJob(p_index, this, headID, reassign, nullptr);
+-                    m_splitThreadPool->add(curJob);
++            std::unique_lock<std::mutex> mergeLock(m_mergeLock, std::try_to_lock);
++            if (!mergeLock.owns_lock()) {
++                if (m_serialLire) throw std::runtime_error("SPFresh serial LIRE merge already active");
++                m_splitThreadPool->add(new MergeAsyncJob(p_index, this, headID, !reassign, nullptr));
++                return ErrorCode::Success;
++            }
++            std::unique_lock<std::shared_timed_mutex> lock(m_rwLocks[headID]);
++            if (!p_index->ContainSample(headID)) {
++                m_mergeList.erase(headID);
++                return ErrorCode::Success;
++            }
++
++            const auto current = LiveMergePosting(headID);
++            const auto currentLength = static_cast<int>(current.size() / m_vectorInfoSize);
++            if (currentLength <= m_mergeThreshold) {
++                QueryResult nearby(p_index->GetSample(headID), m_opt->m_internalResultNum, false);
++                if (p_index->SearchIndex(nearby) != ErrorCode::Success)
++                    throw std::runtime_error("SPFresh LIRE failed to route merge");
++
++                for (int i = 0; i < nearby.GetResultNum(); ++i) {
++                    const auto neighbor = nearby.GetResult(i)->VID;
++                    if (neighbor < 0) break;
++                    if (neighbor == headID || !p_index->ContainSample(neighbor)) continue;
++                    tbb::concurrent_hash_map<SizeType, SizeType>::const_accessor queued;
++                    if (currentLength + m_postingSizes.GetSize(neighbor) >= m_postingSizeLimit ||
++                        m_mergeList.find(queued, neighbor)) continue;
++
++                    std::unique_lock<std::shared_timed_mutex> other(m_rwLocks[neighbor], std::defer_lock);
++                    if (m_rwLocks.hash_func(neighbor) != m_rwLocks.hash_func(headID)) other.lock();
++                    if (!p_index->ContainSample(neighbor)) continue;
++
++                    const auto next = LiveMergePosting(neighbor);
++                    const bool keepCurrent = current.size() > next.size();
++                    const auto keeper = keepCurrent ? headID : neighbor;
++                    const auto retired = keepCurrent ? neighbor : headID;
++                    const auto& retiredPosting = keepCurrent ? next : current;
++                    auto combined = current;
++                    std::set<SizeType> seen;
++                    for (size_t offset = 0; offset < current.size(); offset += m_vectorInfoSize)
++                        seen.insert(PostingVID(current.data() + offset));
++                    for (size_t offset = 0; offset < next.size(); offset += m_vectorInfoSize) {
++                        const auto record = next.data() + offset;
++                        if (seen.insert(PostingVID(record)).second)
++                            combined.append(record, m_vectorInfoSize);
++                    }
++
++                    if (p_index->DeleteIndex(retired) != ErrorCode::Success)
++                        throw std::runtime_error("SPFresh LIRE failed to retire merged head");
++                    WriteMergePosting(keeper, combined);
++                    if (m_serialLire) WriteMergePosting(retired, {});
++                    else m_postingSizes.UpdateSize(retired, 0);
++                    if (other.owns_lock()) other.unlock();
++                    lock.unlock();
++                    mergeLock.unlock();
++
++                    if (reassign && !m_serialLire) {
++                        std::vector<ValueType> vector(m_opt->m_dim);
++                        for (size_t offset = 0; offset < retiredPosting.size(); offset += m_vectorInfoSize) {
++                            const auto record = retiredPosting.data() + offset;
++                            std::memcpy(vector.data(), record + m_metaDataSize, m_vectorInfoSize - m_metaDataSize);
++                            const auto before = p_index->ComputeDistance(p_index->GetSample(retired), vector.data());
++                            const auto after = p_index->ComputeDistance(p_index->GetSample(keeper), vector.data());
++                            if (after > before)
++                                ReassignAsync(p_index, std::make_shared<std::string>(record, m_vectorInfoSize), retired);
++                        }
++                    }
++                    m_mergeList.erase(headID);
++                    m_stat.m_mergeNum++;
++                    if (m_serialLire) m_serialLire->Check("dynamic_lire_merge");
+                     return ErrorCode::Success;
+                 }
+-                std::unique_lock<std::shared_timed_mutex> lock(m_rwLocks[headID]);
+-
+-                if (!p_index->ContainSample(headID)) {
+-                    m_mergeLock.unlock();
+-                    return ErrorCode::Success;
+-                }
+-
+-                std::string mergedPostingList;
+-                std::set<SizeType> vectorIdSet;
+-
+-                std::string currentPostingList;
+-                if (db->Get(headID, &currentPostingList) != ErrorCode::Success) {
+-                    LOG(Helper::LogLevel::LL_Info, "Fail to get to be merged postings: %d\n", headID);
+-                    exit(0);
+-                }
+-
+-                auto* postingP = reinterpret_cast<uint8_t*>(&currentPostingList.front());
+-                size_t postVectorNum = currentPostingList.size() / m_vectorInfoSize;
+-                int currentLength = 0;
+-                uint8_t* vectorId = postingP;
+-                for (int j = 0; j < postVectorNum; j++, vectorId += m_vectorInfoSize)
+-                {
+-                    int VID = *((int*)(vectorId));
+-                    uint8_t version = *(vectorId + sizeof(int));
+-                    if (m_versionMap->Deleted(VID) || m_versionMap->GetVersion(VID) != version) continue;
+-                    vectorIdSet.insert(VID);
+-                    mergedPostingList += currentPostingList.substr(j * m_vectorInfoSize, m_vectorInfoSize);
+-                    currentLength++;
+-                }
+-                int totalLength = currentLength;
+-
+-                if (currentLength > m_mergeThreshold)
+-                {
+-                    m_postingSizes.UpdateSize(headID, currentLength);
+-                    if (db->Put(headID, mergedPostingList) != ErrorCode::Success) {
+-                        LOG(Helper::LogLevel::LL_Info, "Merge Fail to write back postings\n");
+-                        exit(0);
+-                    }
+-                    m_mergeList.erase(headID);
+-                    m_mergeLock.unlock();
+-                    return ErrorCode::Success;
+-                }
+-
+-                QueryResult queryResults(p_index->GetSample(headID), m_opt->m_internalResultNum, false);
+-                p_index->SearchIndex(queryResults);
+-
+-                std::string nextPostingList;
+-
+-                for (int i = 1; i < queryResults.GetResultNum(); ++i)
+-                {
+-                    BasicResult* queryResult = queryResults.GetResult(i);
+-                    int nextLength = m_postingSizes.GetSize(queryResult->VID);
+-                    tbb::concurrent_hash_map<SizeType, SizeType>::const_accessor headIDAccessor;
+-                    if (currentLength + nextLength < m_postingSizeLimit && !m_mergeList.find(headIDAccessor, queryResult->VID))
+-                    {
+-                        {
+-                            std::unique_lock<std::shared_timed_mutex> anotherLock(m_rwLocks[queryResult->VID], std::defer_lock);
+-                            // LOG(Helper::LogLevel::LL_Info,"Locked: %d, to be lock: %d\n", headID, queryResult->VID);
+-                            if (m_rwLocks.hash_func(queryResult->VID) != m_rwLocks.hash_func(headID)) anotherLock.lock();
+-                            if (!p_index->ContainSample(queryResult->VID)) continue;
+-                            if (db->Get(queryResult->VID, &nextPostingList) != ErrorCode::Success) {
+-                                LOG(Helper::LogLevel::LL_Info, "Fail to get to be merged postings: %d\n", queryResult->VID);
+-                                exit(0);
+-                            }
+-
+-                            postingP = reinterpret_cast<uint8_t*>(&nextPostingList.front());
+-                            postVectorNum = nextPostingList.size() / m_vectorInfoSize;
+-                            nextLength = 0;
+-                            vectorId = postingP;
+-                            for (int j = 0; j < postVectorNum; j++, vectorId += m_vectorInfoSize)
+-                            {
+-                                int VID = *((int*)(vectorId));
+-                                uint8_t version = *(vectorId + sizeof(int));
+-                                if (m_versionMap->Deleted(VID) || m_versionMap->GetVersion(VID) != version) continue;
+-                                if (vectorIdSet.find(VID) == vectorIdSet.end()) {
+-                                    mergedPostingList += nextPostingList.substr(j * m_vectorInfoSize, m_vectorInfoSize);
+-                                    totalLength++;
+-                                }
+-                                nextLength++;
+-                            }
+-                            if (currentLength > nextLength) 
+-                            {
+-                                p_index->DeleteIndex(queryResult->VID);
+-                                if (db->Put(headID, mergedPostingList) != ErrorCode::Success) {
+-                                    LOG(Helper::LogLevel::LL_Info, "Split fail to override postings after merge\n");
+-                                    exit(0);
+-                                }
+-                                m_postingSizes.UpdateSize(queryResult->VID, 0);
+-                                m_postingSizes.UpdateSize(headID, totalLength);
+-                            } else
+-                            {
+-                                p_index->DeleteIndex(headID);
+-                                if (db->Put(queryResult->VID, mergedPostingList) != ErrorCode::Success) {
+-                                    LOG(Helper::LogLevel::LL_Info, "Split fail to override postings after merge\n");
+-                                    exit(0);
+-                                }
+-                                m_postingSizes.UpdateSize(queryResult->VID, totalLength);
+-                                m_postingSizes.UpdateSize(headID, 0);
+-                            }
+-                            if (m_rwLocks.hash_func(queryResult->VID) != m_rwLocks.hash_func(headID)) anotherLock.unlock();
+-                        }
+-
+-                        // LOG(Helper::LogLevel::LL_Info,"Release: %d, Release: %d\n", headID, queryResult->VID);
+-                        lock.unlock();
+-                        m_mergeLock.unlock();
+-
+-                        if (reassign) 
+-                        {
+-                            /* ReAssign */
+-                            if (currentLength > nextLength) 
+-                            {
+-                                /* ReAssign queryResult->VID*/
+-                                postingP = reinterpret_cast<uint8_t*>(&nextPostingList.front());
+-                                for (int j = 0; j < nextLength; j++) {
+-                                    uint8_t* vectorId = postingP + j * m_vectorInfoSize;
+-                                    // SizeType vid = *(reinterpret_cast<SizeType*>(vectorId));
+-                                    ValueType* vector = reinterpret_cast<ValueType*>(vectorId + m_metaDataSize);
+-                                    float origin_dist = p_index->ComputeDistance(p_index->GetSample(queryResult->VID), vector);
+-                                    float current_dist = p_index->ComputeDistance(p_index->GetSample(headID), vector);
+-                                    if (current_dist > origin_dist)
+-                                        ReassignAsync(p_index, std::make_shared<std::string>((char*)vectorId, m_vectorInfoSize), headID);
+-                                }
+-                            } else
+-                            {
+-                                /* ReAssign headID*/
+-                                postingP = reinterpret_cast<uint8_t*>(&currentPostingList.front());
+-                                for (int j = 0; j < currentLength; j++) {
+-                                    uint8_t* vectorId = postingP + j * m_vectorInfoSize;
+-                                    // SizeType vid = *(reinterpret_cast<SizeType*>(vectorId));
+-                                    ValueType* vector = reinterpret_cast<ValueType*>(vectorId + m_metaDataSize);
+-                                    float origin_dist = p_index->ComputeDistance(p_index->GetSample(headID), vector);
+-                                    float current_dist = p_index->ComputeDistance(p_index->GetSample(queryResult->VID), vector);
+-                                    if (current_dist > origin_dist)
+-                                        ReassignAsync(p_index, std::make_shared<std::string>((char*)vectorId, m_vectorInfoSize), queryResult->VID);
+-                                }
+-                            }
+-                        }
+-
+-                        m_mergeList.erase(headID);
+-                        m_stat.m_mergeNum++;
+-
+-                        return ErrorCode::Success;
+-                    }
+-                }
+-                m_postingSizes.UpdateSize(headID, currentLength);
+-                if (db->Put(headID, mergedPostingList) != ErrorCode::Success) {
+-                    LOG(Helper::LogLevel::LL_Info, "Merge Fail to write back postings\n");
+-                    exit(0);
+-                }
+-                m_mergeList.erase(headID);
+-                m_mergeLock.unlock();
+-            }
++            }
++            WriteMergePosting(headID, current);
++            m_mergeList.erase(headID);
+             return ErrorCode::Success;
++        }
++
++        std::string LiveMergePosting(SizeType head)
++        {
++            const auto posting = ReadPosting(head);
++            std::string live;
++            for (size_t offset = 0; offset < posting.size(); offset += m_vectorInfoSize) {
++                const auto record = posting.data() + offset;
++                const auto vid = PostingVID(record);
++                const auto version = static_cast<uint8_t>(record[sizeof(vid)]);
++                if (!m_versionMap->Deleted(vid) && m_versionMap->GetVersion(vid) == version)
++                    live.append(record, m_vectorInfoSize);
++            }
++            return live;
++        }
++
++        void WriteMergePosting(SizeType head, const std::string& posting)
++        {
++            if (m_serialLire) m_serialLire->Charge(posting.size());
++            if (db->Put(head, posting) != ErrorCode::Success)
++                throw std::runtime_error("SPFresh LIRE failed to write merged posting");
++            m_postingSizes.UpdateSize(head, static_cast<int>(posting.size() / m_vectorInfoSize));
+         }
+
+         inline void SplitAsync(VectorIndex* p_index, SizeType headID, std::function<void()> p_callback = nullptr)
+@@ -891,7 +853,7 @@
+
+         inline void MergeAsync(VectorIndex* p_index, SizeType headID, std::function<void()> p_callback = nullptr)
+         {
+-            if (!m_opt->m_update) return;
++            if (!m_opt->m_update && !m_serialLire) return;
+             tbb::concurrent_hash_map<SizeType, SizeType>::const_accessor headIDAccessor;
+             if (m_mergeList.find(headIDAccessor, headID)) {
+                 return;
+@@ -899,8 +861,9 @@
+             tbb::concurrent_hash_map<SizeType, SizeType>::value_type workPair(headID, headID);
+             m_mergeList.insert(workPair);
+
+-            auto* curJob = new MergeAsyncJob(p_index, this, headID, m_opt->m_disableReassign, p_callback);
+-            m_splitThreadPool->add(curJob);
++            auto job = std::make_unique<MergeAsyncJob>(p_index, this, headID, m_opt->m_disableReassign, p_callback);
++            if (m_serialLire) m_serialLire->Enqueue(std::move(job), 1);
++            else m_splitThreadPool->add(job.release());
+         }
+
+         inline void ReassignAsync(VectorIndex* p_index, std::shared_ptr<std::string> vectorInfo, SizeType HeadPrev, std::function<void()> p_callback = nullptr)

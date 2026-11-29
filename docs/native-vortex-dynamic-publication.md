@@ -36,6 +36,7 @@ taskset -c 6-11 cmake --build build/runtime --target ducklake_vortex_dynamic_dri
 python -I extension/test/vane/test_vane_vortex_dynamic_publication.py \
   --driver "$PWD/build/runtime/ducklake_vortex_dynamic_driver" \
   --sdk "$VORTEX_SPFRESH_NATIVE" \
+  --posting-probe "$PWD/build/spfresh-update-build/build/ducklake_spfresh_update_probe" \
   --cpus 6,7,8,9,10,11 --output-dir "$PWD/build/spfresh-dynamic-proof"
 ```
 
@@ -194,4 +195,18 @@ worker 按封存清单中的文件 ID 判断 inline 删除是否涉及 B，并�
 
 本地 SQL 用例把一条 posting 填到 1,328 条记录。追加三个 VID 并删除两个旧 VID 时，验证活跃 head 从 64 个增至 65 个、跨分区重分配的版本标记变化、可见 VID 与物理 RowRef 的对应，以及分裂两侧和过滤后的 top-k。取消或在分裂后、提交前终止进程时，重开仍读到旧 generation。提交后终止进程时，重开直接读到新 generation 和对应水位。后续普通推进可以继续使用分裂后的 checkpoint，已打开的旧查询在其原目录被 GC 后仍然完成。签名安装态重跑发布、重开和查询对照。后台 split／merge 并发和稳态验证继续暂缓。
 
-二维边界用例覆盖五种桥接向量，包括原 head 超出旧邻域范围，以及首选分区改变后获得新 head 或既有 head 作为次要副本。串行 split 逐条扫描其余活跃 posting，按每轮 64 MiB 读取预算计费并检查取消。对来自被分裂 posting 的存活 VID，原生重分配将完整 RNG 路由与现有当前版本副本对照。查询先检查 posting 版本，再对 VID 去重。五组固定查询在分裂前后都从 ANN 路径返回桥接行。
+串行分裂或合并改变活跃 head 后，候选扫描活跃 posting，按 VID 汇集当前版本的副本，再用完整的原生 RNG 路由核对。每条路由占一个队列操作额度，发现缺少副本时再为重分配预留最多四次追加。已经包含全部选中副本的 VID 保留版本。满 posting 会先执行压实或分裂，head 再次变化时以新路由重查。扫描按每轮 64 MiB 读预算计费并检查取消。
+
+二维边界用例覆盖五种桥接向量，包括原 head 超出旧邻域范围，以及首选分区改变后获得新 head 或既有 head 作为次要副本。查询先检查 posting 版本，再对 VID 去重。五组固定查询在分裂前后都从 ANN 路径返回桥接行。
+
+## 显式串行 LIRE 合并
+
+纯删除的手动推进可以传入同一个 `serial_lire => true`。候选保留本批次删除前的 VID 版本，按 head 槽位检查被这些当前版本触及的 posting。活跃记录达到原生稀疏阈值 10 条或以下时，尝试与容量允许的邻近 posting 合并。一次推进至多完成一次合并。保持至少一个活跃 head，全部行删除时保留已有 head 供后续增量写入。
+
+原生合并以过滤后的当前版本记录为输入，按 VID 合并重复副本，并清空退休 head 的 posting 和持久计数。删除 head 会改变原生路由的 32 个候选，原来只在其他 posting 的存活行也可能需要新副本。候选按分裂相同的规则核对选中副本，读写与串行操作沿用现有预算。合并后的 head、版本和 posting 只读重开通过后才发布 generation、增量游标和覆盖水位。
+
+固定 SQL 用例在 split 后提交纯删除，让一个 posting 只剩一条当前版本记录。该记录排在原始 posting 的删除前缀之后。使用原生组件的只读 RocksDB probe 核对退休 head、最近活跃分区中的当前版本和实际 RowRef。用例同时验证取消、合并后和提交前 SIGKILL、提交后重开、普通推进复用合并 checkpoint，以及旧 ReadView 在其 canonical generation 回收后完成查询。[原始组件反例](native-vortex-spfresh-lire.md#独立验收与缺陷对照)
+
+副本边界用例先经两次 split 得到 66 个活跃 head，再经纯删除合并降到 65 个。桥接行的首选 head 超出 64-head 查询范围，合并后的当前次要副本仍能返回正确的过滤 top-k。原始 posting 对照核对桥接行与同坐标的新写入具有相同副本，并验证副本已齐全的行保留其版本。
+
+合并触发分裂的用例在同一候选内退休稀疏 head，再因重分配分裂一个含 1,328 条当前记录的 posting。存活桥接行原先仅在另一个 posting，该 head 的查询排名从第 64 变为第 65。路由复查补齐新选中的既有 head，过滤 ANN 在发布前后均返回该行，其 VID 和物理 RowRef 保持一致。重开后同坐标的新写入使用同一组副本。
