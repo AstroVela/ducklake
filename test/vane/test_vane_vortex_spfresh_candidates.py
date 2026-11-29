@@ -66,6 +66,28 @@ def rejected(report, name, function, code):
     report["rejections"].append({"name": name, "code": code})
 
 
+def reject_registration_identity(report, registry, capture, revision):
+    file = capture["file_capture"]
+    fields = file["business_fields"]
+    cases = {
+        "table-uuid": {"table_uuid": 1},
+        "schema-version": {"schema_version": float(file["schema_version"])},
+        "field-id": {"field_id": float(file["field_id"])},
+        "dimension": {"dimension": float(file["dimension"])},
+        "business-fields": {"business_fields": list(fields)},
+        "business-id": {"business_fields": dict(fields, id=True)},
+        "business-category": {"business_fields": dict(fields, category=float(fields["category"]))},
+        "business-payload": {"business_fields": dict(fields, payload=float(fields["payload"]))},
+    }
+    require(fields["id"] == 1, "Expected business ID field to be numerically equal to true")
+    before = O.files(registry.root)
+    for label, change in cases.items():
+        invalid = deepcopy(capture)
+        invalid["file_capture"].update(change)
+        rejected(report, "identity-type-" + label, lambda: registry.register(invalid, revision), "CAPTURE_BINDING_CHANGED")
+        require(O.files(registry.root) == before, "Invalid ReadView identity changed durable registry")
+
+
 def inspect(report, label, registry, model):
     value = model.inspect(registry.root)
     report["states"].append({"phase": label, **value})
@@ -113,6 +135,12 @@ def invalid_registry(report, args, registry, handle):
     (root / "state.json").write_bytes(F.encoded(value))
     rejected(report, "old-registry-format", lambda: C.Registry(root).snapshot(), "REGISTRY_FORMAT")
     value = deepcopy(saved)
+    value["identity"]["schema_version"] = float(saved["identity"]["schema_version"])
+    (root / "state.json").write_bytes(F.encoded(value))
+    before = O.files(root)
+    rejected(report, "registry-identity-type", lambda: C.Registry(root).snapshot(), "REGISTRY_FORMAT")
+    require(O.files(root) == before, "Loading invalid registry identity changed files")
+    value = deepcopy(saved)
     record = value["records"][handle["id"]]
     record.update(
         phase="deleting",
@@ -149,7 +177,7 @@ def fault_child(config):
     registry = C.Registry(Path(config["registry"]))
     observe = lambda stage: point(stage, config)
     if config.get("gc") is not None:
-        registry.collect(config["gc"], 1, F.LIMIT, observe)
+        registry.collect(config["gc"], config["gc_objects"], F.LIMIT, observe)
         raise AssertionError("GC fault point not reached")
     session = C.Session(
         registry, Path(config["probe"]), config["capture"], config["revision"], Path(config["native_log"]), observe
@@ -173,7 +201,7 @@ def fault_child(config):
         session.stop()
 
 
-def fault(report, args, registry, model, capture, stage, gc=None, handoff=False):
+def fault(report, args, registry, model, capture, stage, *, gc=None, handoff=False, gc_objects=1):
     before = O.committed(registry.root)
     config = {
         "registry": str(registry.root),
@@ -182,6 +210,7 @@ def fault(report, args, registry, model, capture, stage, gc=None, handoff=False)
         "revision": before["head"]["revision"],
         "stage": stage,
         "gc": gc,
+        "gc_objects": gc_objects,
         "native_log": str(args.output_dir / (stage + "-native.log")),
     }
     with (args.output_dir / (stage + ".log")).open("wb") as log:
@@ -241,6 +270,21 @@ def fault(report, args, registry, model, capture, stage, gc=None, handoff=False)
             if stage == "publish-pre-rename":
                 rejected(report, "pending-metadata-blocks-write", lambda: registry.cancel(handle), "PENDING_METADATA")
                 require(O.committed(registry.root) == after, "Rejected write adopted pending metadata")
+            if stage == "gc-progress-pre-rename":
+                plan = after["records"][name]["gc"]
+                entries = [plan["entries"][i] for i in plan["pending"]]
+                require(
+                    len(entries) == 2 and all(entry["kind"] == "file" and entry["size"] > 0 for entry in entries),
+                    "Expected two real files in the committed GC plan",
+                )
+                first, second = [registry.generation(name) / entry["path"] for entry in entries]
+                require(not first.exists() and second.is_file(), "Expected one remaining planned file")
+                before_retry = O.files(registry.root)
+                require("state.pending" in before_retry, "GC test did not leave pending progress metadata")
+                rejected(
+                    report, "pending-metadata-blocks-GC", lambda: registry.collect(name, 2, F.LIMIT), "PENDING_METADATA"
+                )
+                require(O.files(registry.root) == before_retry, "Rejected GC changed files or registry metadata")
             if handoff:
                 require(
                     registry.recover(name) == {"phase": "building", "busy": True},
@@ -366,6 +410,7 @@ def exercise(args, report):
                 before = O.files(registry.root)
                 rejected(report, "snapshot-overflow", lambda: registry.register(overflow, 1), "SNAPSHOT_RANGE")
                 require(O.files(registry.root) == before, "Invalid snapshot changed durable registry")
+                reject_registration_identity(report, registry, captures[1], 1)
                 winner = C.Session(registry, args.probe, captures[1], 1, args.output_dir / "winner.log")
                 sessions.append(winner)
                 model.registered(winner.handle["id"], captures[1])
@@ -420,10 +465,24 @@ def exercise(args, report):
                 H.qualify(report, "initial-after-GC", old, initial)
 
         target = captures[2]
+        invalid = deepcopy(captures[1])
+        invalid["file_capture"]["dimension"] = float(invalid["file_capture"]["dimension"])
+        invalid_copy = args.output_dir / "view-invalid-identity"
+        before = O.files(registry.root)
+        rejected(
+            report,
+            "readview-identity-type",
+            lambda: views.append(
+                registry.read(args.probe, invalid, invalid_copy, args.output_dir / "view-invalid-identity.log")
+            ),
+            "INDEX_WATERMARK_MISMATCH",
+        )
+        require(O.files(registry.root) == before and not invalid_copy.exists(), "Rejected ReadView changed files")
         current = registry.read(
             args.probe, captures[1], args.output_dir / "view-before-LIRE", args.output_dir / "view-before-LIRE.log"
         )
         views.append(current)
+        H.qualify(report, "readview-after-identity-rejection", current, captures[1])
         require(len(registry.snapshot()["records"]) == 1, "Old candidate slots were not reclaimed")
         handles = []
         for _ in range(15):
@@ -454,10 +513,12 @@ def exercise(args, report):
             if stage == "publish-pre-rename":
                 require(not (registry.root / "state.pending").exists(), "Pending metadata survived explicit recovery")
             if stage == "mutated":
-                for gc_stage in ("gc-unlinked", "gc-progress-pre-rename"):
+                for gc_stage, pending_count in (("gc-unlinked", 1), ("gc-progress-pre-rename", 2)):
+                    if pending_count == 2:
+                        fault(report, args, registry, model, target, "gc-plan-committed", gc=name, gc_objects=2)
                     fault(report, args, registry, model, target, gc_stage, gc=name)
                     pending = O.committed(registry.root)["records"][name]["gc"]
-                    require(len(pending["pending"]) == 1, "GC crash did not leave one durable pending item")
+                    require(len(pending["pending"]) == pending_count, "GC crash changed the committed deletion plan")
                     planned = pending["entries"][pending["pending"][0]]
                     require(planned["kind"] == "file" and planned["size"] > 0, "GC test did not unlink a real file")
                     result = collect(report, registry, model, name, 1)
@@ -467,6 +528,10 @@ def exercise(args, report):
                         and report["gc"][-1]["physical_bytes"] == 0,
                         "Resumed missing entry was not conservatively charged",
                     )
+                    if pending_count == 2:
+                        resumed = O.committed(registry.root)["records"][name]["gc"]
+                        remaining = [resumed["entries"][i] for i in resumed["pending"]]
+                        require(remaining == [pending["entries"][pending["pending"][1]]], "GC lost the remaining item")
             clean(report, registry, model, name)
             H.qualify(report, "old-after-" + stage, current, captures[1])
 

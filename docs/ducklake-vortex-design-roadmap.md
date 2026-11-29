@@ -297,7 +297,7 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 
 #98 的本地组件在同一提交根保存发布 head、候选和退休状态，绑定 owner、表 UUID、源及目标 ReadView、水位与 revision。原生子进程继承候选文件锁。候选取消后继续保留构建源，直至候选完整回收。恢复根据持久状态判定已提交发布或取消孤儿候选。
 
-在 `eb2454a1` 上复验通过 315 次 ANN 比较、13 个 SIGKILL 边界、83 次 GC、21 项拒绝和 4 项 oracle 对照，最低 recall 为 1.0。水位必须为正整数且在 uint64 范围内，越界输入在登记落盘前拒绝。registry 保留 16 个登记和 1 MiB 上限，单轮 GC 仍按文件、目录、lease 及最后的登记计费，最多 16 项和 64 MiB。实验使用独立的 Python registry，原生动态 provider 与 DuckLake 元数据事务接线留待下一阶段。[持久候选与回收的验收](native-vortex-spfresh-candidates.md)
+在 `eb2454a1` 上复验通过 336 次 ANN 比较、14 个 SIGKILL 边界、84 次 GC、32 项拒绝和 4 项 oracle 对照，最低 recall 为 1.0。水位必须为正整数且在 uint64 范围内。身份类型不符的登记在落盘前拒绝，合法 ReadView 随后可查询同一快照。GC 返回 `PENDING_METADATA` 时保留文件和元数据，显式恢复后按预算继续。registry 上限为 16 个登记和 1 MiB，单轮 GC 按文件、目录、lease 及最后的登记计费，最多 16 项和 64 MiB。实验使用独立的 Python registry，原生动态 provider 与 DuckLake 元数据事务接线留待下一阶段。[持久候选与回收的验收](native-vortex-spfresh-candidates.md)
 
 ## 10. 统一 roadmap
 
