@@ -3676,7 +3676,7 @@ DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(
 	vector<DynamicRows::const_iterator> by_vid(seal.total, seal.rows.end());
 	auto visible = Member(capture, "visible");
 	Array(visible);
-	idx_t eligible = 0;
+	bool has_eligible_rows = false;
 	auto visible_iter = yyjson_arr_iter_with(visible);
 	while (auto row = yyjson_arr_iter_next(&visible_iter)) {
 		check("dynamic_visibility");
@@ -3696,18 +3696,15 @@ DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(
 		auto vid = covered->second.vid;
 		by_vid[vid] = covered;
 		allowed[vid / 8] |= uint8_t(1) << (vid % 8);
-		++eligible;
+		has_eligible_rows = true;
 	}
 	auto managed = ResolveLocalPath(view.managed_data_path);
 	WithDynamicIndex(context, head, seal, managed, view.generation_guard, check, [&](NativeIndex &index) {
-		if (!eligible) {
+		if (!has_eligible_rows) {
 			return;
 		}
 		auto hits = index.Search(std::vector<float>(request.query.begin(), request.query.end()), uint32_t(request.k),
 		                         allowed);
-		if (hits.size() != MinValue<idx_t>(request.k, eligible)) {
-			throw InvalidInputException("Dynamic Vortex returned an incomplete ANN result");
-		}
 		result.searched = true;
 		for (const auto &hit : hits) {
 			if (hit.vid >= by_vid.size() || by_vid[hit.vid] == seal.rows.end()) {

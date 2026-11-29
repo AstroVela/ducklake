@@ -157,8 +157,8 @@ FROM ducklake_vortex_search(
     dynamic => true, category => 'A');
 ```
 
-同一笔读取事务采集 DuckLake 查询快照，并绑定表 UUID、字段、动态 generation 和覆盖水位。B 只包含已覆盖且仍可见的物理 RowRef，按文件版本校验其身份。可见性遍历逐行检查取消。业务删除或替换后的旧 RowRef 在 SPFresh 选取候选前被排除，`category` 也在该阶段应用。动态 B 需要返回 `min(k, 可参与候选的 B 行数)` 个有限距离候选，数量不足时查询报错。其余可见文件行和内联行沿用 F/T 精确查询。现有重排和全局 top-k 从同一个 ReadView 读取向量和类型化业务列。
+同一笔读取事务采集 DuckLake 查询快照，并绑定表 UUID、字段、动态 generation 和覆盖水位。B 只包含已覆盖且仍可见的物理 RowRef，按文件版本校验其身份。可见性遍历逐行检查取消。业务删除或替换后的旧 RowRef 在 SPFresh 选取候选前被排除，`category` 也在该阶段应用。其余可见文件行和内联行沿用 F/T 精确查询。现有重排和全局 top-k 从同一个 ReadView 读取向量和类型化业务列。平方距离溢出的候选不参与排名。合并后的有限距离结果少于 `min(k, 过滤后可见行数)` 时，SQL 返回错误。
 
 动态 checkpoint 在 collection lock 下校验、复制到登记的私有查询目录，并以只读方式打开。没有合格 B 行时仍完成 checkpoint 校验，ANN 调用数为零。查询持有已捕获的源和 checkpoint，释放锁后可以与下一代发布及旧 generation 回收交错。诊断返回实际 `snapshot_id`、`dynamic` 中的 generation 与覆盖水位，以及命中物理 `row_refs`。校验并打开的动态 artifact 字节同时计入 `cost.artifact_bytes`。F/T、top-k、checkpoint 和回收沿用现有预算。
 
-确定性用例让 B 中的最近行在索引滞后时被删除或替换，同时保留新的 F 和 T 命中。用普通 DuckLake 历史 SQL 与物理 RowRef 对照结果，再在查询打开私有 checkpoint 后发布下一代、提交新写入并回收旧 generation。回归覆盖距离溢出、过滤后没有 B 候选时 checkpoint 缺失、稀疏过滤的有限候选数量、可见性遍历取消及重试，以及实际打开的 artifact 字节计账。[直接链接用例](../test/vane/test_vane_vortex_dynamic_publication.py) · [签名 wheel 查询用例](../test/vane/test_vane_vortex_dynamic_installed.py)
+确定性用例让 B 中的最近行在索引滞后时被删除或替换，同时保留新的 F 和 T 命中。用普通 DuckLake 历史 SQL 与物理 RowRef 对照结果，再在查询打开私有 checkpoint 后发布下一代、提交新写入并回收旧 generation。回归覆盖 B、F、T 的距离溢出及合并后有限候选充足和不足的情况、过滤后没有 B 候选时 checkpoint 缺失、稀疏过滤的有限候选数量、可见性遍历取消及重试，以及实际打开的 artifact 字节计账。[直接链接用例](../test/vane/test_vane_vortex_dynamic_publication.py) · [签名 wheel 查询用例](../test/vane/test_vane_vortex_dynamic_installed.py)

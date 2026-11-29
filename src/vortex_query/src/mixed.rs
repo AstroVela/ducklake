@@ -128,17 +128,29 @@ impl TopK {
             self.heap.push(candidate);
         }
     }
+
+    fn offer_vector(
+        &mut self,
+        row_ref: RowRef,
+        query: &[f32],
+        vector: &[f32],
+        skip_overflow: bool,
+    ) -> VortexResult<()> {
+        let distance = squared_l2(query, vector);
+        if distance.is_finite() {
+            self.offer(Candidate { row_ref, distance });
+        } else if !skip_overflow || distance != f32::INFINITY {
+            vortex_bail!("Squared L2 distance overflow");
+        }
+        Ok(())
+    }
 }
 
-fn squared_l2(query: &[f32], vector: &[f32]) -> VortexResult<f32> {
-    let distance = query.iter().zip(vector).fold(0.0f64, |total, (a, b)| {
+fn squared_l2(query: &[f32], vector: &[f32]) -> f32 {
+    query.iter().zip(vector).fold(0.0f64, |total, (a, b)| {
         let difference = f64::from(*a) - f64::from(*b);
         total + difference * difference
-    }) as f32;
-    if !distance.is_finite() {
-        vortex_bail!("Squared L2 distance overflow");
-    }
-    Ok(distance)
+    }) as f32
 }
 
 #[derive(Serialize)]
@@ -634,13 +646,16 @@ impl MixedView {
         self.search_plan(request, session, check, None).await
     }
 
-    async fn rerank(&self, query: &[f32], rows: &[RowAddress], top: &mut TopK) -> VortexResult<()> {
+    async fn rerank(
+        &self,
+        query: &[f32],
+        rows: &[RowAddress],
+        top: &mut TopK,
+        skip_overflow: bool,
+    ) -> VortexResult<()> {
         let vectors = self.source.take_vectors(rows).await?;
         for (row, vector) in rows.iter().zip(vectors.chunks_exact(query.len())) {
-            top.offer(Candidate {
-                row_ref: (*row).into(),
-                distance: squared_l2(query, vector)?,
-            });
+            top.offer_vector((*row).into(), query, vector, skip_overflow)?;
         }
         Ok(())
     }
@@ -728,7 +743,7 @@ impl MixedView {
                 }
             }
             ann_candidates += hits.len();
-            self.rerank(&request.query, &b_rows, &mut b).await?;
+            self.rerank(&request.query, &b_rows, &mut b, false).await?;
             check("segment_reranked")?;
         }
         if let Some(dynamic) = dynamic {
@@ -745,7 +760,8 @@ impl MixedView {
             }
             ann_candidates += dynamic.hits.len();
             if !dynamic.hits.is_empty() {
-                self.rerank(&request.query, &dynamic.hits, &mut b).await?;
+                self.rerank(&request.query, &dynamic.hits, &mut b, true)
+                    .await?;
                 check("segment_reranked")?;
             }
         }
@@ -805,13 +821,12 @@ impl MixedView {
                 let row_ref = RowRef::from(row);
                 if self.visible.contains(&row) && !covered(&row) && allowed(&row_ref) {
                     routes.scan_eligible_rows += 1;
-                    f.offer(Candidate {
+                    f.offer_vector(
                         row_ref,
-                        distance: squared_l2(
-                            &request.query,
-                            &values[offset * dimension..(offset + 1) * dimension],
-                        )?,
-                    });
+                        &request.query,
+                        &values[offset * dimension..(offset + 1) * dimension],
+                        dynamic.is_some(),
+                    )?;
                 }
             }
         }
@@ -820,10 +835,12 @@ impl MixedView {
         for (row_ref, row) in &self.inline {
             if allowed(row_ref) {
                 routes.inline_eligible_rows += 1;
-                t.offer(Candidate {
-                    row_ref: row_ref.clone(),
-                    distance: squared_l2(&request.query, &row.embedding)?,
-                });
+                t.offer_vector(
+                    row_ref.clone(),
+                    &request.query,
+                    &row.embedding,
+                    dynamic.is_some(),
+                )?;
             }
         }
         routes.merge_candidates = b.heap.len() + f.heap.len() + t.heap.len();
@@ -832,6 +849,14 @@ impl MixedView {
             merged.offer(candidate);
         }
         let ranked = merged.heap.into_sorted_vec();
+        if dynamic.is_some() {
+            let eligible_rows = allow
+                .as_ref()
+                .map_or_else(|| self.visible.len() + self.inline.len(), BTreeSet::len);
+            if ranked.len() != request.k.min(eligible_rows) {
+                vortex_bail!("Dynamic Vortex returned an incomplete finite top-k");
+            }
+        }
         let rows: Vec<_> = ranked.iter().map(|hit| hit.row_ref.clone()).collect();
         check("before_fetch")?;
         let business = self.fetch(&rows).await?;

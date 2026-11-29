@@ -309,6 +309,7 @@ class Fixture:
                 tie = ("inline", address["source"], address["row_id"])
             ranked.append((distance, tie, {**row, "distance": distance}, address))
         ranked.sort(key=lambda row: row[:2])
+        require(all(math.isfinite(row[0]) for row in ranked[:k]), "SQL oracle has an incomplete finite top-k")
         expected_hits = [row[2] for row in ranked[:k]]
         expected_refs = [row[3] for row in ranked[:k]]
         filter_arg = "" if category is None else f",category=>{quote(category)}"
@@ -362,9 +363,10 @@ class Fixture:
             reject="requires a published generation at or before the query snapshot",
         )
         first = self.sql(self.advance(0, covered_snapshot))[0]
-        overflow = f"{self.target},'knn',[2e19,0,0,0,0,0,0,0]::FLOAT[],2,dynamic=>true"
+        extreme = f"{self.target},'knn',[2e19,0,0,0,0,0,0,0]::FLOAT[]"
+        overflow = f"{extreme},2,dynamic=>true"
         for entry in ("ducklake_vortex_search", "ducklake_vortex_search_diagnostics"):
-            self.run(f"SELECT * FROM {entry}({overflow})", reject="Dynamic Vortex returned an incomplete ANN result")
+            self.run(f"SELECT * FROM {entry}({overflow})", reject="Dynamic Vortex returned an incomplete finite top-k")
         self.run(
             "BEGIN",
             f"SELECT * FROM ducklake_vortex_search({query},dynamic=>true)",
@@ -444,6 +446,28 @@ class Fixture:
         require(
             retried == latest and routes["scan_eligible_rows"] == 257,
             "The cancelled visibility walk changed the next query or its F inventory",
+        )
+
+        self.mutate(
+            "mixed-extreme-file",
+            "[{'id':3000,'embedding':[2e19,1,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':'extreme-f'}]",
+        )
+        self.flush()
+        self.mutate(
+            "mixed-extreme-inline",
+            "[{'id':3001,'embedding':[2e19,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':'extreme-t'},"
+            "{'id':3002,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL}]",
+        )
+        hits, routes = self.mixed_query(second, self.snapshot(), 2e19, 2)
+        require([row["id"] for row in hits] == [3001, 3000], "F/T did not complete the finite top-k")
+        require(
+            routes["ann_calls"] == 1 and routes["ann_candidates"] == 0 and routes["merge_candidates"] == 2,
+            "The finite top-k did not use the planned B/F/T routes",
+        )
+        require(self.sql(f"SELECT * FROM ducklake_vortex_search({overflow})") == hits, "Ordinary finite top-k differs")
+        self.run(
+            f"SELECT * FROM ducklake_vortex_search({extreme},3,dynamic=>true)",
+            reject="Dynamic Vortex returned an incomplete finite top-k",
         )
 
     def verify(self):
