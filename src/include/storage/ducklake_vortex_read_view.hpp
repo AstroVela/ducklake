@@ -3,6 +3,9 @@
 #include "duckdb/common/common.hpp"
 #include "duckdb/main/connection.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+#include "storage/ducklake_vortex_dynamic.hpp"
+#endif
 
 #include <functional>
 
@@ -24,6 +27,7 @@ struct DuckLakeVortexViewOptions {
 	optional_idx expected_field_id;
 	bool unindexed_only;
 	vector<string> merge_generations;
+	bool dynamic;
 };
 
 struct DuckLakeVortexSourceBuffer {
@@ -57,6 +61,9 @@ struct DuckLakeVortexReadView {
 	idx_t captured_business_rows = 0;
 	vector<DuckLakeVortexSourceBuffer> sources;
 	unique_ptr<DuckLakeVortexCollectionLock::Key> generation_guard;
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	unique_ptr<DuckLakeVortexDynamicHead> dynamic_head;
+#endif
 
 	static DuckLakeVortexReadView Acquire(Connection &reader, const DuckLakeVortexViewOptions &options,
 	                                      const std::function<void(const string &)> &observe = nullptr,

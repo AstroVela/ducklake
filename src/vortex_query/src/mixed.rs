@@ -167,6 +167,12 @@ pub struct MixedResult {
     pub routes: Routes,
 }
 
+pub struct DynamicCandidates {
+    pub covered: BTreeSet<RowAddress>,
+    pub hits: Vec<RowAddress>,
+    pub searched: bool,
+}
+
 pub struct MixedView {
     pub leases: Vec<IndexLease>,
     pub source: Arc<PhysicalSource>,
@@ -194,7 +200,7 @@ struct PreparedView {
     captured: MixedCapture,
     transport: SourceTransport,
     catalog: Option<admission::CatalogIndex>,
-    input: ViewInput,
+    input: Option<ViewInput>,
     digest: String,
 }
 
@@ -261,7 +267,7 @@ impl MixedView {
                     None => SourceTransport::Paths,
                 },
                 catalog,
-                input,
+                input: Some(input),
                 digest: file_version(bytes),
             },
             leases,
@@ -275,6 +281,7 @@ impl MixedView {
     pub async fn from_binary(
         bytes: &[u8],
         name: &str,
+        dynamic: bool,
         buffers: BTreeMap<u64, ByteBuffer>,
         leases: &Path,
         budget: ViewBudget,
@@ -282,15 +289,15 @@ impl MixedView {
         check: &dyn Fn(&str) -> VortexResult<()>,
     ) -> VortexResult<Self> {
         check("before_open")?;
-        let (captured, index) = admission::prepare_binary(bytes, name)?;
+        let (captured, catalog) = admission::prepare_binary(bytes, name, dynamic)?;
         Self::from_prepared(
             PreparedView {
                 captured,
                 transport: SourceTransport::Buffers(buffers),
-                catalog: Some(index),
-                input: ViewInput::Catalogued {
+                catalog,
+                input: (!dynamic).then(|| ViewInput::Catalogued {
                     index_name: name.to_owned(),
-                },
+                }),
                 digest: file_version(bytes),
             },
             leases,
@@ -376,7 +383,7 @@ impl MixedView {
         check("source_pinned")?;
         let catalog_revision = catalog.as_ref().map(|index| index.revision);
         let descriptors = match input {
-            ViewInput::Mixed { reference } | ViewInput::Admitted { reference } => {
+            Some(ViewInput::Mixed { reference } | ViewInput::Admitted { reference }) => {
                 if !reference.is_absolute() {
                     vortex_bail!("Retained view paths must be absolute");
                 }
@@ -387,7 +394,7 @@ impl MixedView {
                     .to_path_buf();
                 vec![(descriptor, root)]
             }
-            ViewInput::Catalogued { .. } => {
+            Some(ViewInput::Catalogued { .. }) => {
                 let index =
                     catalog.ok_or_else(|| vortex_err!("Catalogued index record required"))?;
                 index
@@ -397,6 +404,7 @@ impl MixedView {
                     .map(|segment| (segment.reference, segment.root))
                     .collect()
             }
+            None => Vec::new(),
         };
         let mut covered = BTreeSet::new();
         let mut generations = BTreeSet::new();
@@ -581,6 +589,7 @@ impl MixedView {
         category: Option<&str>,
         session: VortexSession,
         check: &dyn Fn(&str) -> VortexResult<()>,
+        dynamic: Option<&DynamicCandidates>,
     ) -> VortexResult<MixedResult> {
         self.validate_query(&query, k)?;
         let allow = if let Some(category) = category {
@@ -604,7 +613,7 @@ impl MixedView {
         } else {
             None
         };
-        self.search_checked(MixedRequest { query, k, allow }, session, check)
+        self.search_plan(MixedRequest { query, k, allow }, session, check, dynamic)
             .await
     }
 
@@ -621,6 +630,27 @@ impl MixedView {
         request: MixedRequest,
         session: VortexSession,
         check: &dyn Fn(&str) -> VortexResult<()>,
+    ) -> VortexResult<MixedResult> {
+        self.search_plan(request, session, check, None).await
+    }
+
+    async fn rerank(&self, query: &[f32], rows: &[RowAddress], top: &mut TopK) -> VortexResult<()> {
+        let vectors = self.source.take_vectors(rows).await?;
+        for (row, vector) in rows.iter().zip(vectors.chunks_exact(query.len())) {
+            top.offer(Candidate {
+                row_ref: (*row).into(),
+                distance: squared_l2(query, vector)?,
+            });
+        }
+        Ok(())
+    }
+
+    async fn search_plan(
+        &self,
+        request: MixedRequest,
+        session: VortexSession,
+        check: &dyn Fn(&str) -> VortexResult<()>,
+        dynamic: Option<&DynamicCandidates>,
     ) -> VortexResult<MixedResult> {
         self.validate_query(&request.query, request.k)?;
         let dimension = self.source.capture.dimension as usize;
@@ -698,20 +728,52 @@ impl MixedView {
                 }
             }
             ann_candidates += hits.len();
-            let b_vectors = self.source.take_vectors(&b_rows).await?;
-            for (row, vector) in b_rows.into_iter().zip(b_vectors.chunks_exact(dimension)) {
-                b.offer(Candidate {
-                    row_ref: row.into(),
-                    distance: squared_l2(&request.query, vector)?,
-                });
-            }
+            self.rerank(&request.query, &b_rows, &mut b).await?;
             check("segment_reranked")?;
         }
+        if let Some(dynamic) = dynamic {
+            if !dynamic.covered.is_subset(&self.visible)
+                || dynamic.hits.iter().collect::<BTreeSet<_>>().len() != dynamic.hits.len()
+                || dynamic
+                    .hits
+                    .iter()
+                    .any(|row| !dynamic.covered.contains(row) || !allowed(&RowRef::from(*row)))
+            {
+                vortex_bail!(
+                    "Dynamic ANN returned invalid coverage or candidates for this read view"
+                );
+            }
+            ann_candidates += dynamic.hits.len();
+            if !dynamic.hits.is_empty() {
+                self.rerank(&request.query, &dynamic.hits, &mut b).await?;
+                check("segment_reranked")?;
+            }
+        }
         check("after_ann")?;
+        let covered = |row: &RowAddress| dynamic.is_some_and(|plan| plan.covered.contains(row));
+        let (indexed_files, scan_files) = if let Some(dynamic) = dynamic {
+            let indexed_files: BTreeSet<_> =
+                dynamic.covered.iter().map(|row| row.file_id).collect();
+            let scan_files: BTreeSet<_> = self
+                .visible
+                .iter()
+                .filter(|row| !covered(row))
+                .map(|row| row.file_id)
+                .collect();
+            (
+                indexed_files.into_iter().collect(),
+                scan_files.into_iter().collect(),
+            )
+        } else {
+            (
+                self.indexed.files.iter().map(|file| file.id).collect(),
+                self.scan_files.clone(),
+            )
+        };
         let mut routes = Routes {
-            indexed_files: self.indexed.files.iter().map(|file| file.id).collect(),
-            scan_files: self.scan_files.clone(),
-            ann_calls: self.leases.len(),
+            indexed_files,
+            scan_files,
+            ann_calls: self.leases.len() + usize::from(dynamic.is_some_and(|plan| plan.searched)),
             ann_candidates,
             scanned_rows: 0,
             scan_eligible_rows: 0,
@@ -723,7 +785,7 @@ impl MixedView {
         let mut f = TopK::new(request.k);
         let mut stream = self
             .source
-            .scan(&self.scan_files, std::slice::from_ref(&self.source.field))?;
+            .scan(&routes.scan_files, std::slice::from_ref(&self.source.field))?;
         let mut context = session.create_execution_ctx();
         while let Some(batch) = stream.next().await {
             check("scan_batch")?;
@@ -741,7 +803,7 @@ impl MixedView {
             let values = elements.as_slice::<f32>();
             for (offset, row) in batch.rows.into_iter().enumerate() {
                 let row_ref = RowRef::from(row);
-                if self.visible.contains(&row) && allowed(&row_ref) {
+                if self.visible.contains(&row) && !covered(&row) && allowed(&row_ref) {
                     routes.scan_eligible_rows += 1;
                     f.offer(Candidate {
                         row_ref,

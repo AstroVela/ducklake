@@ -5,11 +5,15 @@ use std::path::Path;
 use std::ptr;
 use std::slice;
 use std::str;
-use std::{cell::RefCell, collections::BTreeMap, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 use crate::{
     lease::ViewBudget,
-    mixed::{MixedHit, MixedView},
+    mixed::{DynamicCandidates, MixedHit, MixedView},
 };
 use vortex::{
     VortexSessionDefault,
@@ -18,12 +22,28 @@ use vortex::{
     io::{runtime::single::block_on, session::RuntimeSessionExt},
     session::VortexSession,
 };
+use vortex_index::RowAddress;
 
 #[repr(C)]
 pub struct Source {
     file_id: u64,
     data: *const u8,
     size: u64,
+}
+
+#[repr(C)]
+pub struct QueryAddress {
+    file_id: u64,
+    row_offset: u64,
+}
+
+#[repr(C)]
+pub struct DynamicInput {
+    covered: *const QueryAddress,
+    covered_count: u64,
+    candidates: *const QueryAddress,
+    candidate_count: u64,
+    searched: u8,
 }
 
 #[repr(C)]
@@ -44,6 +64,7 @@ pub struct Input {
     filter_category: u8,
     control: extern "C" fn(*mut c_void, *const u8, u64) -> u8,
     context: *mut c_void,
+    dynamic: *const DynamicInput,
 }
 
 #[repr(C)]
@@ -106,6 +127,26 @@ pub(crate) unsafe fn copy_sources(
     Ok(buffers)
 }
 
+unsafe fn copy_addresses(
+    pointer: *const QueryAddress,
+    count: u64,
+    limit: u64,
+) -> VortexResult<Vec<RowAddress>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if pointer.is_null() || count > limit {
+        vortex_bail!("Invalid dynamic ANN address inventory");
+    }
+    Ok(unsafe { slice::from_raw_parts(pointer, count as usize) }
+        .iter()
+        .map(|row| RowAddress {
+            file_id: row.file_id,
+            row_offset: row.row_offset,
+        })
+        .collect())
+}
+
 // The caller keeps metadata/callbacks alive until return and source bytes until source_pinned.
 unsafe fn execute(input: &Input) -> VortexResult<Output> {
     if input.admission.is_null()
@@ -124,6 +165,27 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
     {
         vortex_bail!("Invalid native Vortex SQL query input");
     }
+    let dynamic = if let Some(plan) = unsafe { input.dynamic.as_ref() } {
+        if input.dimension != 8
+            || plan.searched > 1
+            || (plan.searched == 0 && plan.candidate_count != 0)
+        {
+            vortex_bail!("Invalid dynamic ANN query plan");
+        }
+        let covered = unsafe { copy_addresses(plan.covered, plan.covered_count, 100_000) }?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if covered.len() as u64 != plan.covered_count {
+            vortex_bail!("Duplicate dynamic ANN coverage address");
+        }
+        Some(DynamicCandidates {
+            covered,
+            hits: unsafe { copy_addresses(plan.candidates, plan.candidate_count, input.k) }?,
+            searched: plan.searched == 1,
+        })
+    } else {
+        None
+    };
     let bytes = unsafe { slice::from_raw_parts(input.admission, input.admission_len as usize) };
     let name = str::from_utf8(unsafe {
         slice::from_raw_parts(input.index_name, input.index_name_len as usize)
@@ -192,6 +254,7 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
             let view = MixedView::from_binary(
                 bytes,
                 name,
+                dynamic.is_some(),
                 buffers,
                 scratch.path(),
                 ViewBudget {
@@ -205,14 +268,30 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
             )
             .await?;
             let result = view
-                .search_category(query, input.k as usize, category, session, &check)
+                .search_category(
+                    query,
+                    input.k as usize,
+                    category,
+                    session,
+                    &check,
+                    dynamic.as_ref(),
+                )
                 .await?;
-            let diagnostics = serde_json::to_vec(&serde_json::json!({"routes":result.routes,
+            let mut diagnostics = serde_json::json!({"routes":result.routes,
             "index_revision":view.catalog_revision,"generation":view.generation(),"generations":view.generations(),
             "snapshot_id":view.source.capture.snapshot_id, "scratch_root":root, "cost":{"phases_us":phases.borrow().clone(),
             "projection_rows":view.source.projection_counts(),"source_bytes":view.source.pinned_bytes(),
-            "artifact_bytes":view.artifact_bytes(),"binary_handoff_bytes":handoff_bytes,"source_buffer_count":source_count,"source_staging_bytes":0,"elapsed_us":started.elapsed().as_micros() as u64}}))
-            .map_err(|e| vortex_err!("{e}"))?;
+            "artifact_bytes":view.artifact_bytes(),"binary_handoff_bytes":handoff_bytes,"source_buffer_count":source_count,"source_staging_bytes":0,"elapsed_us":started.elapsed().as_micros() as u64}});
+            if dynamic.is_some() {
+                diagnostics["row_refs"] = serde_json::json!(
+                    result
+                        .hits
+                        .iter()
+                        .map(|hit| &hit.row_ref)
+                        .collect::<Vec<_>>()
+                );
+            }
+            let diagnostics = serde_json::to_vec(&diagnostics).map_err(|e| vortex_err!("{e}"))?;
             Ok(Output {
                 hits: result.hits,
                 diagnostics: CString::new(diagnostics).map_err(|e| vortex_err!("{e}"))?,

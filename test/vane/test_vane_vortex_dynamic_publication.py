@@ -198,11 +198,14 @@ class Fixture:
         self.target = f"'lake','main',{quote(table)}"
         self.uuid = self.uuids[table]
 
-    def mutate(self, request, rows, deletes=()):
-        return self.sql(
+    def mutation(self, request, rows, deletes=()):
+        return (
             f"SELECT * FROM ducklake_mutate_vortex_batch({self.target},'knn',{quote(request)},{rows}::{ROWS},"
             f"{list(deletes)}::BIGINT[],1::UBIGINT,{quote(self.uuid)})"
         )
+
+    def mutate(self, request, rows, deletes=()):
+        return self.sql(self.mutation(request, rows, deletes))
 
     def flush(self):
         self.run(f"CALL ducklake_flush_inlined_data('lake',table_name=>{quote(self.table)})")
@@ -287,6 +290,120 @@ class Fixture:
                 )
         self.report["queries"].append({"snapshot": snapshot, "center": center, "k": k, "during_gc": bool(while_open)})
         return hits
+
+    def mixed_query(self, head, snapshot, center, k, category=None, while_open=None):
+        query = [center] + [0] * 7
+        expected = self.sql(f"SELECT id,embedding,category,payload FROM lake.{self.table} AT (VERSION => {snapshot})")
+        [capture] = self.sql(f"SELECT rows FROM ducklake_vortex_read_view({self.target},8,{LIMIT},100000)")
+        addresses = {item["row"]["id"]: item["row_ref"] for item in json.loads(capture["rows"])}
+        require(len(addresses) == len(expected), "SQL rows and physical ReadView inventory differ")
+        ranked = []
+        for row in expected:
+            address = addresses[row["id"]]
+            if category is not None and row["category"] != category:
+                continue
+            distance = float32(sum((a - float32(b)) ** 2 for a, b in zip(row["embedding"], query)))
+            if address["kind"] == "file":
+                tie = ("file", address["file_id"], address["row_offset"])
+            else:
+                tie = ("inline", address["source"], address["row_id"])
+            ranked.append((distance, tie, {**row, "distance": distance}, address))
+        ranked.sort(key=lambda row: row[:2])
+        expected_hits = [row[2] for row in ranked[:k]]
+        expected_refs = [row[3] for row in ranked[:k]]
+        filter_arg = "" if category is None else f",category=>{quote(category)}"
+        [result] = self.sql(
+            f"SELECT * FROM ducklake_vortex_search_diagnostics("
+            f"{self.target},'knn',{query}::FLOAT[],{k},dynamic=>true{filter_arg})",
+            while_open=while_open,
+        )
+        diagnostics = json.loads(result["diagnostics"])
+        require(result["hits"] == expected_hits, f"Mixed query differs from visible SQL top-k: {result['hits']}")
+        require(diagnostics["row_refs"] == expected_refs, "Mixed query used the wrong physical RowRefs")
+        require(
+            diagnostics["snapshot_id"] == diagnostics["native_capture"]["snapshot_id"] == snapshot,
+            "Mixed query did not record the bound ReadView snapshot",
+        )
+        require(
+            all(diagnostics["dynamic"][key] == head[key]
+                for key in ("generation", "revision", "applied_cursor", "covered_snapshot")),
+            "Mixed query changed the bound generation or watermark",
+        )
+        self.report.setdefault("mixed_queries", []).append(
+            {
+                "snapshot": snapshot,
+                "dynamic": diagnostics["dynamic"],
+                "routes": diagnostics["routes"],
+                "row_refs": expected_refs,
+                "ids": [row["id"] for row in result["hits"]],
+                "category": category,
+                "during_gc": bool(while_open),
+            }
+        )
+        return result["hits"], diagnostics["routes"]
+
+    def verify_mixed_read_view(self):
+        self.initialize()
+        seed = (
+            "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],"
+            "'category':CASE WHEN i%2=0 THEN 'A' ELSE 'B' END,'payload':'seed-'||i} FOR i IN range(100)]"
+        )
+        self.mutate("mixed-seed", seed)
+        covered_snapshot = self.flush()
+        query = f"{self.target},'knn',[0,0,0,0,0,0,0,0]::FLOAT[],6"
+        self.run(
+            f"SELECT * FROM ducklake_vortex_search({query},dynamic=>true)",
+            reject="requires a published generation at or before the query snapshot",
+        )
+        first = self.sql(self.advance(0, covered_snapshot))[0]
+        self.run(
+            "BEGIN",
+            f"SELECT * FROM ducklake_vortex_search({query},dynamic=>true)",
+            reject="Dynamic Vortex operations require autocommit",
+        )
+        changes = (
+            "[{'id':1,'embedding':[0.5,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':'replacement-f'},"
+            "{'id':1000,'embedding':[1.25,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':'append-f'}]"
+        )
+        self.mutate("mixed-files", changes, [0])
+        self.flush()
+        tail = (
+            "[{'id':2,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL},"
+            "{'id':1001,'embedding':[0.75,0,0,0,0,0,0,0]::FLOAT[],'category':'a','payload':'append-t'}]"
+        )
+        self.mutate("mixed-inline", tail)
+        snapshot = self.snapshot()
+        require(self.status() == first and snapshot > covered_snapshot, "Business commits advanced the R7 head")
+        hits, routes = self.mixed_query(first, snapshot, 0, 6, "A")
+        require([row["id"] for row in hits] == [2, 1, 1000, 4, 6, 8], "Expected mixed B/F/T hits")
+        require(
+            routes["ann_calls"] == 1 and routes["ann_candidates"] >= 3
+            and routes["scan_eligible_rows"] == 2 and routes["inline_eligible_rows"] == 1,
+            "The mixed query did not use all three routes",
+        )
+        require(
+            self.sql(f"SELECT * FROM ducklake_vortex_search({query},dynamic=>true,category=>'A')") == hits
+            and self.sql(f"SELECT * FROM ducklake_vortex_search({query},category=>'A')") == hits,
+            "The ordinary dynamic or static query differs from the deterministic SQL oracle",
+        )
+        self.mixed_query(first, snapshot, 0, 6)
+        hits, routes = self.mixed_query(first, snapshot, 0, 6, "a")
+        require([row["id"] for row in hits] == [1001] and routes["ann_calls"] == 0, "Empty B prefilter is incorrect")
+
+        publish = self.flush()
+        late = self.mutation(
+            "mixed-during-gc",
+            "[{'id':2,'embedding':[50,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':'late-replacement'}]",
+            [1],
+        )
+        pending = f"{self.advance(1, publish)}; {late}; SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})"
+        frozen, _ = self.mixed_query(first, publish, 0, 6, "A", while_open=pending)
+        require([row["id"] for row in frozen] == [2, 1, 1000, 4, 6, 8], "GC changed the frozen mixed ReadView")
+        require(not (self.indexes / first["generation"]).exists(), "Old dynamic generation was not collected")
+        second = self.status()
+        require(second["revision"] == 2 and second["covered_snapshot"] == publish, "Replacement head was not published")
+        latest, _ = self.mixed_query(second, self.snapshot(), 0, 6, "A")
+        require([row["id"] for row in latest] == [1000, 4, 6, 8, 10, 12], "New ReadView missed the later commit")
 
     def verify(self):
         self.initialize()
@@ -658,6 +775,7 @@ def main():
             ("posting-coverage", Fixture.verify_seed_posting_coverage),
             ("seed-and-distance-boundaries", Fixture.verify_seed_and_distance_boundaries),
             ("replacement-capacity", Fixture.verify_replacement_capacity),
+            ("mixed-read-view", Fixture.verify_mixed_read_view),
         ):
             fixture = root / name
             fixture.mkdir(mode=0o700)

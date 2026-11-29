@@ -1,4 +1,5 @@
 #include "storage/ducklake_vortex_index_catalog.hpp"
+#include "storage/ducklake_vortex_search.hpp"
 
 #include "common/ducklake_util.hpp"
 #include "common/ducklake_vortex_json.hpp"
@@ -3053,11 +3054,7 @@ using vortex_dynamic::NativeIndex;
 constexpr idx_t MAX_MUTATION_BYTES = 4 * 1024 * 1024;
 constexpr idx_t MAX_DYNAMIC_GENERATIONS = 16;
 
-struct DynamicHead {
-	string uuid, root, generation, reference, manifest, fields;
-	idx_t revision = 0, from = 0, cursor = 0, covered = 0, bytes = 0;
-	idx_t builds = 0, adds = 0, deletes = 0;
-};
+using DynamicHead = DuckLakeVortexDynamicHead;
 
 using DynamicAddress = std::pair<idx_t, idx_t>;
 struct DynamicRow {
@@ -3589,7 +3586,138 @@ struct DynamicScratch {
 	}
 };
 
+void WithDynamicIndex(ClientContext &context, const DynamicHead &head, const DynamicSeal &seal,
+                      const string &managed, unique_ptr<DuckLakeVortexCollectionLock::Key> &collection,
+                      const std::function<void(const string &)> &check,
+                      const std::function<void(NativeIndex &)> &search) {
+	CheckCollectibleDirectory(head.root, managed);
+	auto temporary = getenv("TMPDIR");
+	auto parent = ResolveLocalPath(temporary && *temporary ? temporary : "/tmp");
+	CheckBuildDirectoryAccess(context, parent);
+	std::function<void(const string &)> action = [&](const string &path) {
+		CheckBuildDirectoryAccess(context, path);
+		auto directory = OpenRoot(path, false);
+		CopyDynamicCheckpoint(context, head, directory->fd, check);
+		auto index = NativeIndex::Open(LocalChild(path, "artifacts"), true);
+		if (index->Total() != seal.total || index->Live() != seal.rows.size()) {
+			throw InvalidInputException("Dynamic Vortex checkpoint and ReadView VID inventory differ");
+		}
+		collection.reset();
+		check("dynamic_after_open");
+		search(*index);
+		check("dynamic_after_ann");
+	};
+	DynamicScratch scratch {check, action, nullptr};
+	DuckLakeVortexScratchInput input {reinterpret_cast<const uint8_t *>(managed.data()),
+	                                  managed.size(),
+	                                  reinterpret_cast<const uint8_t *>(parent.data()),
+	                                  parent.size(),
+	                                  0,
+	                                  0,
+	                                  DynamicScratch::Check,
+	                                  &scratch};
+	std::unique_ptr<DuckLakeVortexQueryOutput, decltype(&ducklake_vortex_query_free)> result(
+	    ducklake_vortex_with_query_scratch(&input, DynamicScratch::Run), ducklake_vortex_query_free);
+	if (scratch.failure) {
+		std::rethrow_exception(scratch.failure);
+	}
+	if (!result) {
+		throw InternalException("Dynamic Vortex scratch returned no result");
+	}
+	if (auto error = ducklake_vortex_query_error(result.get())) {
+		throw IOException("%s", error);
+	}
+}
+
 } // namespace
+
+DuckLakeVortexDynamicHead DuckLakeVortexDynamic::BindQuery(DuckLakeTransaction &transaction, DuckLakeTableEntry &table,
+                                                          idx_t snapshot, uint32_t dimension,
+                                                          const string &index_name) {
+	if (dimension != DIMENSION) {
+		throw InvalidInputException("Dynamic Vortex query requires the managed FLOAT[8] index");
+	}
+	DuckLakeVortexWriteBatch::RequireManagedTable(transaction, table, dimension, index_name);
+	auto head = DynamicLookup(transaction, table);
+	if (!head.revision || head.covered > snapshot) {
+		throw InvalidInputException("Dynamic Vortex requires a published generation at or before the query snapshot");
+	}
+	return head;
+}
+
+DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(
+    ClientContext &context, DuckLakeVortexReadView &view, const DuckLakeVortexSearchRequest &request,
+    const std::function<void(const string &)> &observe) {
+	if (!view.dynamic_head || !view.generation_guard || request.query.size() != DIMENSION) {
+		throw InvalidInputException("Dynamic Vortex query requires a bound FLOAT[8] ReadView");
+	}
+	auto dynamic_check = DynamicCheck(context);
+	std::function<void(const string &)> check = [&](const string &stage) {
+		if (observe) {
+			observe(stage);
+		}
+		dynamic_check(stage);
+	};
+	const auto &head = *view.dynamic_head;
+	const auto seal = DecodeDynamicSeal(head);
+	Parsed admission(view.admission_json);
+	auto capture = Member(Member(admission.Root(), "capture"), "file_capture");
+	auto files = ReadDynamicFiles(Member(capture, "files"));
+	for (const auto &file : files) {
+		auto covered = seal.files.find(file.first);
+		if (covered != seal.files.end() &&
+		    (covered->second.uri != file.second.uri || covered->second.version != file.second.version ||
+		     covered->second.row_count != file.second.row_count)) {
+			throw InvalidInputException("Dynamic Vortex covered source file identity changed");
+		}
+	}
+	DuckLakeVortexDynamicCandidates result;
+	std::vector<uint8_t> allowed((seal.total + 7) / 8);
+	vector<DynamicRows::const_iterator> by_vid(seal.total, seal.rows.end());
+	auto visible = Member(capture, "visible");
+	Array(visible);
+	idx_t eligible = 0;
+	for (idx_t i = 0; i < yyjson_arr_size(visible); ++i) {
+		check("dynamic_visibility");
+		auto row = yyjson_arr_get(visible, i);
+		DynamicAddress address {Number(row, "file_id"), Number(row, "row_offset")};
+		auto covered = seal.rows.find(address);
+		if (covered == seal.rows.end()) {
+			continue;
+		}
+		result.covered.push_back({address.first, address.second});
+		if (request.filter_category) {
+			Parsed business(covered->second.row);
+			auto category = Member(business.Root(), "category");
+			if (yyjson_is_null(category) || Text(category) != request.category) {
+				continue;
+			}
+		}
+		auto vid = covered->second.vid;
+		by_vid[vid] = covered;
+		allowed[vid / 8] |= uint8_t(1) << (vid % 8);
+		++eligible;
+	}
+	if (!eligible) {
+		view.generation_guard.reset();
+		return result;
+	}
+	auto managed = ResolveLocalPath(view.managed_data_path);
+	WithDynamicIndex(context, head, seal, managed, view.generation_guard, check, [&](NativeIndex &index) {
+		auto hits = index.Search(std::vector<float>(request.query.begin(), request.query.end()), uint32_t(request.k),
+		                         allowed);
+		result.searched = true;
+		for (const auto &hit : hits) {
+			if (hit.vid >= by_vid.size() || by_vid[hit.vid] == seal.rows.end()) {
+				throw InvalidInputException("Dynamic Vortex ANN returned an invisible or duplicate VID");
+			}
+			const auto &address = by_vid[hit.vid]->first;
+			result.hits.push_back({address.first, address.second});
+			by_vid[hit.vid] = seal.rows.end();
+		}
+	});
+	return result;
+}
 
 void DuckLakeVortexDynamic::Initialize(ClientContext &context, const string &catalog) {
 	auto binding = DynamicCatalog(context, catalog, true);
@@ -3831,27 +3959,14 @@ vector<vector<Value>> DuckLakeVortexDynamic::Search(ClientContext &context, cons
 	if (!head.revision || head.covered != expected_snapshot) {
 		throw InvalidInputException("Dynamic Vortex coverage watermark mismatch");
 	}
-	CheckCollectibleDirectory(head.root, managed);
 	auto seal = DecodeDynamicSeal(head);
 	map<idx_t, DynamicRows::const_iterator> rows;
 	for (auto item = seal.rows.cbegin(); item != seal.rows.cend(); ++item) {
 		rows.emplace(item->second.vid, item);
 	}
 	vector<vector<Value>> output;
-	auto temporary = getenv("TMPDIR");
-	auto parent = ResolveLocalPath(temporary && *temporary ? temporary : "/tmp");
-	CheckBuildDirectoryAccess(context, parent);
-	std::function<void(const string &)> action = [&](const string &path) {
-		CheckBuildDirectoryAccess(context, path);
-		auto directory = OpenRoot(path, false);
-		CopyDynamicCheckpoint(context, head, directory->fd, check);
-		auto index = NativeIndex::Open(LocalChild(path, "artifacts"), true);
-		if (index->Total() != seal.total || index->Live() != rows.size()) {
-			throw InvalidInputException("Dynamic Vortex checkpoint and ReadView VID inventory differ");
-		}
-		collection.reset();
-		check("dynamic_after_open");
-		auto hits = index->Search(std::vector<float>(query.begin(), query.end()), uint32_t(k));
+	WithDynamicIndex(context, head, seal, managed, collection, check, [&](NativeIndex &index) {
+		auto hits = index.Search(std::vector<float>(query.begin(), query.end()), uint32_t(k));
 		if (hits.size() != MinValue<idx_t>(k, rows.size())) {
 			throw InvalidInputException("Dynamic Vortex returned an incomplete ANN result");
 		}
@@ -3873,28 +3988,7 @@ vector<vector<Value>> DuckLakeVortexDynamic::Search(ClientContext &context, cons
 			values.push_back(Value::UBIGINT(head.covered));
 			output.push_back(std::move(values));
 		}
-		check("dynamic_after_ann");
-	};
-	DynamicScratch scratch {check, action, nullptr};
-	DuckLakeVortexScratchInput input {reinterpret_cast<const uint8_t *>(managed.data()),
-	                                  managed.size(),
-	                                  reinterpret_cast<const uint8_t *>(parent.data()),
-	                                  parent.size(),
-	                                  0,
-	                                  0,
-	                                  DynamicScratch::Check,
-	                                  &scratch};
-	std::unique_ptr<DuckLakeVortexQueryOutput, decltype(&ducklake_vortex_query_free)> result(
-	    ducklake_vortex_with_query_scratch(&input, DynamicScratch::Run), ducklake_vortex_query_free);
-	if (scratch.failure) {
-		std::rethrow_exception(scratch.failure);
-	}
-	if (!result) {
-		throw InternalException("Dynamic Vortex scratch returned no result");
-	}
-	if (auto error = ducklake_vortex_query_error(result.get())) {
-		throw IOException("%s", error);
-	}
+	});
 	return output;
 }
 #endif

@@ -374,12 +374,15 @@ void DuckLakeVortexWriteBatch::Manage(Connection &owner, ClientContext &caller, 
 }
 
 void DuckLakeVortexWriteBatch::RequireManagedTable(DuckLakeTransaction &transaction, DuckLakeTableEntry &table,
-                                                   uint32_t dimension) {
+                                                   uint32_t dimension, const string &index_name) {
 	Initialized(transaction);
 	auto row = ReadManagedTable(transaction, table.GetTableUUID());
 	if (!row || row->GetValue(1, 0).GetValue<uint32_t>() != dimension ||
 	    row->GetValue(2, 0).GetValue<idx_t>() != table.GetTableId().index) {
 		throw InvalidInputException("Dynamic Vortex requires a managed Vortex table with the same dimension");
+	}
+	if (!index_name.empty() && StringValue::Get(row->GetValue(0, 0)) != index_name) {
+		throw InvalidInputException("Dynamic Vortex requires a managed Vortex table with the requested index binding");
 	}
 }
 

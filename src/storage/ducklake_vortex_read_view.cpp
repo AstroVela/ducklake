@@ -149,6 +149,14 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 			index = make_uniq<DuckLakeVortexIndex>(DuckLakeVortexIndex::Lookup(transaction, table, options.index_name));
 			dimension = index->dimension;
 		}
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+		unique_ptr<DuckLakeVortexDynamicHead> dynamic_head;
+		if (options.dynamic) {
+			dynamic_head = make_uniq<DuckLakeVortexDynamicHead>(
+			    DuckLakeVortexDynamic::BindQuery(transaction, table, snapshot.snapshot_id, dimension,
+			                                    options.index_name));
+		}
+#endif
 		if (build_files && options.unindexed_only && index->segments.size() >= DuckLakeVortexIndex::MAX_SEGMENTS) {
 			throw InvalidInputException("RESOURCE_EXHAUSTED: Vortex segment count budget exceeded");
 		}
@@ -160,7 +168,7 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 		}
 		ViewJSON json;
 		auto admission = json.Object();
-		if (index && !build_files) {
+		if (index && !build_files && !options.dynamic) {
 			auto record = index->ToJSON();
 			std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> parsed(yyjson_read(record.data(), record.size(), 0),
 			                                                               yyjson_doc_free);
@@ -208,6 +216,9 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 		map<string, idx_t> by_path;
 		DuckLakeVortexReadView result;
 		result.generation_guard = std::move(generation_guard);
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+		result.dynamic_head = std::move(dynamic_head);
+#endif
 		result.snapshot_id = snapshot.snapshot_id;
 		auto &fs = FileSystem::GetFileSystem(*reader.context);
 		result.managed_data_path = fs.ExpandPath(catalog.DataPath());
@@ -277,7 +288,7 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 			}
 			checkpoint("after_pin");
 		}
-		if (index) {
+		if (index && !options.dynamic) {
 			index->ValidateCoverage(identities);
 		}
 		auto visible = json.Array();

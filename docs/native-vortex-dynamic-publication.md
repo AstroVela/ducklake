@@ -145,3 +145,20 @@ env -u LD_LIBRARY_PATH VANE_RUNNER=local taskset -c 6-11 \
 每次 SQL 调用在新进程中用 `vane.connect()` 和 `vane.load_installed_extension()` 加载签名 provider。对照覆盖初建、业务提交后旧水位仍可查、第二批两个原生新增与两个原生删除，以及重开后的 generation、游标、覆盖水位和物理 RowRef。两代 head 向量文件哈希一致。报告同时核对所装 DuckLake wheel 内的 oneTBB ITT、RocksDB xxHash 及 XXPH3 许可声明。
 
 在 CPU 6–11 上，用 Vane `0.4.0.dev3`、DuckLake `0.4.0.2.dev3` 和 Vortex `0.4.0.1.dev3` 的 wheel 完成 3 次查询对照。engine source ID 为 `9ef9d08eca`。首代覆盖快照 4，第二代重开后读到 `previous_cursor=4` 和 `applied_cursor=covered_snapshot=6`。重开 ANN 返回业务键 `1000`、`0`、`2`。
+
+## 常规查询接线
+
+在已发布动态 generation 的本地受管表上，`ducklake_vortex_search` 通过 `dynamic => true` 选择该表的动态索引。首版支持自动提交下的 Float32 8 维平方 L2，索引名使用该表的受管索引名。
+
+```sql
+SELECT id, payload, distance
+FROM ducklake_vortex_search(
+    'lake', 'main', 'items', 'knn', [0,0,0,0,0,0,0,0]::FLOAT[], 6,
+    dynamic => true, category => 'A');
+```
+
+同一笔读取事务采集 DuckLake 查询快照，并绑定表 UUID、字段、动态 generation 和覆盖水位。B 只包含已覆盖且仍可见的物理 RowRef，按文件版本校验其身份。业务删除或替换后的旧 RowRef 在 SPFresh 选取候选前被排除，`category` 也在该阶段应用。其余可见文件行和内联行沿用 F/T 精确查询。现有重排和全局 top-k 从同一个 ReadView 读取向量和类型化业务列。
+
+动态 checkpoint 在 collection lock 下被复制到登记的私有查询目录，并以只读方式打开。查询持有已捕获的源和 checkpoint，释放锁后可以与下一代发布及旧 generation 回收交错。诊断返回实际 `snapshot_id`、`dynamic` 中的 generation 与覆盖水位，以及命中物理 `row_refs`。F/T、top-k、checkpoint 和回收沿用现有预算。
+
+确定性用例让 B 中的最近行在索引滞后时被删除或替换，同时保留新的 F 和 T 命中。用普通 DuckLake 历史 SQL 与物理 RowRef 对照结果，再在查询打开私有 checkpoint 后发布下一代、提交新写入并回收旧 generation。[直接链接用例](../test/vane/test_vane_vortex_dynamic_publication.py) · [签名 wheel 查询用例](../test/vane/test_vane_vortex_dynamic_installed.py)

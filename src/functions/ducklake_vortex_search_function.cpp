@@ -35,6 +35,15 @@ static unique_ptr<FunctionData> BindSearch(ClientContext &, TableFunctionBindInp
 	if (data->options.index_name.empty()) {
 		throw InvalidInputException("Vortex SQL index name cannot be empty");
 	}
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	auto dynamic = input.named_parameters.find("dynamic");
+	if (dynamic != input.named_parameters.end()) {
+		if (dynamic->second.IsNull()) {
+			throw InvalidInputException("Vortex SQL dynamic option cannot be NULL");
+		}
+		data->options.dynamic = dynamic->second.GetValue<bool>();
+	}
+#endif
 	auto &query = ListValue::GetChildren(input.inputs[4]);
 	if (query.empty() || query.size() > 4096) {
 		throw InvalidInputException("Vortex SQL query dimension must be between 1 and 4096");
@@ -177,6 +186,9 @@ void RegisterDuckLakeVortexSearch(ExtensionLoader &loader) {
 		                        LogicalType::LIST(LogicalType::FLOAT), LogicalType::BIGINT},
 		                       ExecuteSearch, bind, InitSearch);
 		function.named_parameters["category"] = LogicalType::VARCHAR;
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+		function.named_parameters["dynamic"] = LogicalType::BOOLEAN;
+#endif
 		loader.RegisterFunction(function);
 	}
 }
