@@ -23,12 +23,29 @@ spec.loader.exec_module(L)
 F = L.F
 SLOTS = 16
 MAX_REVISION = (1 << 64) - 1
-IDENTITY = ("table_uuid", "schema_version", "field_id", "business_fields", "dimension")
+IDENTITY = {
+    "table_uuid": str,
+    "schema_version": int,
+    "field_id": int,
+    "business_fields": dict,
+    "dimension": int,
+}
 PHASES = {"building", "sealed", "published", "retired", "cancelled", "deleting"}
 
 
-def identity(capture):
-    return {k: deepcopy(capture["file_capture"][k]) for k in IDENTITY}
+def validate_identity(value, error):
+    F.require(type(value) is dict and value.keys() == IDENTITY.keys(), error)
+    F.require(all(type(value[key]) is kind for key, kind in IDENTITY.items()), error)
+    fields = value["business_fields"]
+    F.require(fields.keys() == {"id", "category", "payload"} and all(type(v) is int for v in fields.values()), error)
+
+
+def identity(capture, error):
+    file = capture.get("file_capture") if type(capture) is dict else None
+    F.require(type(file) is dict and IDENTITY.keys() <= file.keys(), error)
+    value = {key: file[key] for key in IDENTITY}
+    validate_identity(value, error)
+    return deepcopy(value)
 
 
 def target(capture):
@@ -64,7 +81,7 @@ class Registry:
         )
 
     @classmethod
-    def create(cls, root, seed):
+    def create(cls, root, seed, probe, log):
         root.mkdir(mode=0o700)
         for name in ("generations", "leases"):
             (root / name).mkdir(mode=0o700)
@@ -72,12 +89,14 @@ class Registry:
             (root / name).touch(mode=0o600)
         registry = cls(root)
         name = uuid.uuid4().hex
-        body = F.clone(seed, registry.generation(name))
+        generation = registry.generation(name)
+        body = F.clone(seed, generation)
         capture = body["capture"]
-        F.seal(registry.generation(name), capture, body["mapping"])
+        binding = identity(capture, "CAPTURE_BINDING_CHANGED")
+        F.seal(probe, generation, capture, body["mapping"], log, lire=True)
         F.sync(root / "generations")
         F.sync(root / "leases")
-        seal = F.sha((registry.generation(name) / "seal.json").read_bytes())
+        seal = F.sha((generation / "seal.json").read_bytes())
         record = {
             "owner": None,
             "phase": "published",
@@ -91,7 +110,7 @@ class Registry:
         }
         state = {
             "format_version": 1,
-            "identity": identity(capture),
+            "identity": binding,
             "head": {
                 "generation": name,
                 "revision": 1,
@@ -123,7 +142,8 @@ class Registry:
         state = json.loads(packet)
         F.require(F.encoded(state) == packet, "REGISTRY_FORMAT")
         F.require(set(state) == {"format_version", "identity", "head", "records"}, "REGISTRY_FORMAT")
-        F.require(state["format_version"] == 1 and set(state["identity"]) == set(IDENTITY), "REGISTRY_FORMAT")
+        F.require(state["format_version"] == 1, "REGISTRY_FORMAT")
+        validate_identity(state["identity"], "REGISTRY_FORMAT")
         records, head = state["records"], state["head"]
         F.require(type(records) is dict and 1 <= len(records) <= SLOTS, "REGISTRY_CAPACITY")
         F.require(set(head) == {"generation", "revision", "snapshot_id", "seal_sha256"}, "REGISTRY_FORMAT")
@@ -224,11 +244,15 @@ class Registry:
         F.require(sum(r["phase"] == "published" for r in records.values()) == 1, "REGISTRY_HEAD")
         return state
 
+    def _require_no_pending_metadata(self):
+        pending = self.root / "state.pending"
+        F.require(not pending.exists() and not pending.is_symlink(), "PENDING_METADATA")
+        return pending
+
     def _write(self, state, operation, observe):
         packet = F.encoded(state)
         F.require(len(packet) <= F.MIB, "REGISTRY_BUDGET")
-        pending = self.root / "state.pending"
-        F.require(not pending.exists() and not pending.is_symlink(), "PENDING_METADATA")
+        pending = self._require_no_pending_metadata()
         with pending.open("xb") as stream:
             stream.write(packet)
             stream.flush()
@@ -271,11 +295,14 @@ class Registry:
         path = self.generation(head["generation"])
         body = F.verify(path)
         F.require(F.sha((path / "seal.json").read_bytes()) == head["seal_sha256"], "SOURCE_CHANGED")
-        F.require(identity(body["capture"]) == state["identity"], "CAPTURE_BINDING_CHANGED")
+        error = "CAPTURE_BINDING_CHANGED"
+        F.require(identity(body["capture"], error) == state["identity"], error)
         F.require(target(body["capture"]) == state["records"][head["generation"]]["target"], "SOURCE_CHANGED")
         return body
 
     def register(self, capture, expected_revision, observe=lambda _: None):
+        error = "CAPTURE_BINDING_CHANGED"
+        binding = identity(capture, error)
         F.validate_capture(capture)
         F.require(type(expected_revision) is int and 1 <= expected_revision <= MAX_REVISION, "PUBLICATION_CONFLICT")
         F.require(len(F.encoded(capture)) <= F.MIB, "MANIFEST_BUDGET")
@@ -284,7 +311,7 @@ class Registry:
             state = self._load()
             F.require(len(state["records"]) < SLOTS, "REGISTRY_CAPACITY")
             F.require(state["head"]["revision"] == expected_revision, "PUBLICATION_CONFLICT")
-            F.require(identity(capture) == state["identity"], "CAPTURE_BINDING_CHANGED")
+            F.require(binding == state["identity"], error)
             F.require(capture["file_capture"]["snapshot_id"] > state["head"]["snapshot_id"], "STALE_SNAPSHOT")
             source = self._current_source(state)
             name, owner = uuid.uuid4().hex, uuid.uuid4().hex
@@ -339,11 +366,12 @@ class Registry:
             F.require(record["phase"] == "building", "CANDIDATE_STATE")
             self.check_base(state, record)
             body = F.verify(self.generation(handle["id"]))
+            error = "CANDIDATE_CAPTURE"
             F.require(
-                body["capture"] == capture
+                identity(capture, error) == state["identity"]
                 and target(capture) == record["target"]
-                and identity(capture) == state["identity"],
-                "CANDIDATE_CAPTURE",
+                and target(body["capture"]) == record["target"],
+                error,
             )
             record.update(phase="sealed", seal_sha256=F.sha((self.generation(handle["id"]) / "seal.json").read_bytes()))
             self._write(state, "sealed", observe)
@@ -356,9 +384,10 @@ class Registry:
             self.check_base(state, record)
             F.require(state["head"]["revision"] < MAX_REVISION, "REVISION_EXHAUSTED")
             body = F.verify(self.generation(handle["id"]))
+            error = "CANDIDATE_CAPTURE"
             F.require(
-                identity(body["capture"]) == state["identity"] and target(body["capture"]) == record["target"],
-                "CANDIDATE_CAPTURE",
+                identity(body["capture"], error) == state["identity"] and target(body["capture"]) == record["target"],
+                error,
             )
             F.require(
                 F.sha((self.generation(handle["id"]) / "seal.json").read_bytes()) == record["seal_sha256"],
@@ -429,15 +458,17 @@ class Registry:
     def read(self, probe, capture, private, log):
         with self.lock(False):
             state = self._load()
+            generation = state["head"]["generation"]
+            expected = state["records"][generation]["target"]
+            error = "INDEX_WATERMARK_MISMATCH"
             F.require(
-                identity(capture) == state["identity"]
-                and target(capture) == state["records"][state["head"]["generation"]]["target"],
-                "INDEX_WATERMARK_MISMATCH",
+                identity(capture, error) == state["identity"] and target(capture) == expected,
+                error,
             )
             self._current_source(state)
-            body = F.clone(self.generation(state["head"]["generation"]), private)
-            F.require(body["capture"] == capture, "READVIEW_CHANGED")
-            return L.View(probe, private, body, log)
+            body = F.clone(self.generation(generation), private)
+            F.require(target(body["capture"]) == expected, "READVIEW_CHANGED")
+            return F.ReadView(probe, private, body, log, lire=True)
 
     def _scan(self, name):
         root = self.generation(name)
@@ -488,6 +519,7 @@ class Registry:
             with self.try_lease(name, record) as acquired:
                 if not acquired:
                     return {"objects": 0, "bytes": 0, "blocked": "live-owner"}
+                self._require_no_pending_metadata()
                 if record["phase"] != "deleting":
                     record.update(phase="deleting", gc={"entries": self._scan(name), "pending": []})
                 gc = record["gc"]

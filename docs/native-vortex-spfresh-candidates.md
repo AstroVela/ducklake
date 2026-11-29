@@ -1,6 +1,6 @@
 # R7 动态候选持久登记、取消与崩溃回收
 
-本轮基于 [Draft #97](https://github.com/AstroVela/ducklake/pull/97) 的 `01ad28e868c9411689bfe50f4a1a7ec7d04f2744`，在[受控 LIRE](native-vortex-spfresh-lire.md)之后补齐本地动态候选的生命周期组件。统一入口为 [DuckLake＋Vortex 总设计与 roadmap](ducklake-vortex-design-roadmap.md)。
+当前移植基于 #97 的合入提交 `eb2454a1`，为受控 LIRE 增加本地动态候选的生命周期组件。原始 #98 提交 `73c4a4cc` 使用旧版 #97（`01ad28e8`），对应的运行记录见下文。[受控 LIRE](native-vortex-spfresh-lire.md) · [DuckLake＋Vortex 总设计与 roadmap](ducklake-vortex-design-roadmap.md)
 
 本轮在实际 SPFresh／RocksDB 文件上实现持久候选登记、源 checkpoint 引用、继承式进程锁、封存／发布／取消与分批 GC。业务仍由 DuckLake 原生受管事务提交数据和回执，显式 flush 后固定实际 Vortex 文件、ReadView snapshot 与 RowRef。生产 SQL／optimizer 仍使用静态 provider；本地组件 registry 尚未接入 DuckLake 元数据事务。
 
@@ -29,7 +29,7 @@ registry 最多 **16 个登记**，包括当前 head、退休、构建和清理�
 
 登记、lease 建立、数据复制和原生启动依次完成。候选数据不会先于持久 intent 出现，原生进程也不会先于持久 lease 绑定启动。取消与正常操作经 registry 锁串行化；即使候选已被取消，只要原生子进程仍持锁，GC 仍返回 `live-owner`。清理中的候选继续 pin 构建源，避免取消后过早删除仍可能被复制或使用的源版本。
 
-ReadView 在提交根锁下校验并复制完整不可变 checkpoint，再打开自己的只读原生副本。旧 canonical generation 与候选回收后，已打开视图继续查询其确切 snapshot。这里仍有 O(checkpoint 大小) 的复制 I/O，未证明生产低写放大或后台并发 serving。
+登记和读取都校验身份字段的精确类型。表 UUID 为字符串，schema 版本、向量字段 ID、维度和三个业务字段 ID 都为整数。ReadView 在提交根锁下校验并复制完整不可变 checkpoint，再打开自己的只读原生副本。旧 canonical generation 与候选回收后，已打开视图继续查询其确切 snapshot。这里仍有 O(checkpoint 大小) 的复制 I/O，未证明生产低写放大或后台并发 serving。
 
 ## 显式恢复与有预算 GC
 
@@ -37,7 +37,7 @@ ReadView 在提交根锁下校验并复制完整不可变 checkpoint，再打开
 
 GC 每次最多 **16 项／64 MiB**。本组件采用更细的计费：每个文件、目录、lease 和最后的登记删除各计一项，文件按声明字节计费，包含 seal；目录、lease 和登记按零字节计费。这比上一轮一个完整 canonical checkpoint 计一个逻辑对象更保守，生产 maintenance／GC 的单位和预算没有改变。
 
-1. 核对非当前 head、无构建源引用、无活跃 owner；拒绝 symlink、非受管文件和不匹配的 inode／内容。实验清单最多 4,096 个文件／目录节点，并受 1 MiB 元数据限制。
+1. 核对非当前 head、无构建源引用、无活跃 owner。GC 在 registry 独占锁内检查待恢复元数据，返回 `PENDING_METADATA` 时文件清单和元数据保持原样。检查删除清单时拒绝 symlink、非受管文件和不匹配的 inode／内容。实验清单最多 4,096 个文件／目录节点，并受 1 MiB 元数据限制。
 2. 记录文件／目录身份、大小和文件 SHA，先持久提交本批 `pending` 删除 intent，再逐项 unlink／rmdir 并 fsync 父目录。
 3. 提交本批进度；未完成时保留剩余清单和源引用。崩溃重开后，只有已记录在 pending 的缺失项可以继续。
 4. 对重入时已经缺失的计划项仍保守计原对象／字节；更小的本次预算不能被旧 intent 扩大。预算不足则明确暂缓，不隐式提高预算或递归删除未知数据。
@@ -47,6 +47,8 @@ GC 每次最多 **16 项／64 MiB**。本组件采用更细的计费：每个文
 ## 确定性验证
 
 [协调器](../test/vane/test_vane_vortex_spfresh_candidates.py)使用实际 DuckLake 事务、请求回执、flush、Vortex 与捕获的 ReadView；[独立事件模型](../test/vane/vortex_spfresh_candidate_oracle.py)不导入 registry，实现对提交 head、候选状态、目标绑定、源引用和物理删除的独立核对。原生查询沿用历史 SQL、实际 Vortex、IEEE／typed 行、距离／排序／recall 检查，并独立解码最终原生 posting／version／head。
+
+### 原始提交 `73c4a4cc` 的历史结果
 
 正式专项通过 **315 次实际 ANN 查询比较**（含 135 次分区边界查询），最低 recall **1.0**；**13 个实际 SIGKILL 边界、83 次 GC 调用、21 项明确拒绝、4 项故意错误 registry 结果**均符合预期。
 
@@ -74,6 +76,14 @@ GC 共记 **305 项／5,414,900 字节**，单次实测最大 **16 项／686,022
 同一新 checkout 重跑 #97 通过 **252 次 ANN 查询、388 次 LIRE drain、10 项拒绝、3 个实际 SIGKILL**，merge 同输入控制仍失败而修正版通过；#96 通过 **156 次查询、23 项拒绝、6 个实际 SIGKILL**，两项 fixture 最低 recall 均为 1.0。
 
 Vane 基础 launcher 分非 Ray／Ray 进程通过 **1,222＋32＝1,254 项**，可选依赖缺失跳过 **11＋4＝15 项**，日志 `/tmp/ducklake-r7-candidates-base-20261107.log`。`checkout-audit.json` 核对新专项 24 份已加载源码、两份旧专项源码、每份 SDK 的全部 342 个文件、原生构建／运行库及三个已安装构件。format-check、Python AST、workflow YAML／shell、文档链接、copyleft 和 diff 检查通过；elapsed time 只作观测，没有延迟／吞吐通过条件。
+
+### 开发基线 `eb2454a1` 的复验
+
+使用 #97 合入时的原生探针重跑候选专项，完成 336 次 ANN 比较、14 个 SIGKILL 边界、84 次 GC、32 项拒绝和 4 项 oracle 对照，最低 recall 为 1.0。GC 共计 305 项和 7,252,091 字节，单轮最大 16 项和 1,139,901 字节。候选的原生队列和暂缓追加均完成后才封存。封存时的只读重开沿用逐 VID 和文件清单校验，并继承候选锁。
+
+GC 遇到待恢复的进度元数据时，提交根、待恢复元数据和剩余文件均原样保留。显式恢复后，GC 按原计划及当次预算继续。身份类型不符的登记和读取均被拒绝，合法 ReadView 随后在同一快照完成 21 次 ANN 比较。
+
+相同源码和构件下，#96 原生增删完成 156 次 ANN 比较、47 项拒绝和 6 个 SIGKILL 边界，#97 LIRE 完成 252 次 ANN 比较、676 轮 drain、11 项拒绝和 3 个 SIGKILL 边界。两项最低 recall 均为 1.0。运行固定在 CPU 6–11，每套沿用 180 秒期限。
 
 ## 复现与后续
 
