@@ -625,9 +625,6 @@ impl MixedView {
         } else {
             None
         };
-        if dynamic.is_some() {
-            check("after_category_filter")?;
-        }
         self.search_plan(MixedRequest { query, k, allow }, session, check, dynamic)
             .await
     }
@@ -763,6 +760,7 @@ impl MixedView {
             }
             ann_candidates += dynamic.hits.len();
             if !dynamic.hits.is_empty() {
+                check("before_rerank")?;
                 self.rerank(&request.query, &dynamic.hits, &mut b, true)
                     .await?;
                 check("segment_reranked")?;

@@ -10,6 +10,7 @@
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <exception>
 
@@ -117,11 +118,13 @@ DuckLakeVortexSearchResult DuckLakeVortexSearch::Execute(ClientContext &context,
 #ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
 	DuckLakeVortexDynamicCandidates candidates;
 	DuckLakeVortexDynamicQueryInput dynamic_input {};
+	std::chrono::steady_clock::time_point dynamic_started;
 	if (view.dynamic_head) {
+		dynamic_started = std::chrono::steady_clock::now();
 		candidates = DuckLakeVortexDynamic::SearchReadView(context, view, request, observe);
 		dynamic_input = {candidates.covered.data(), candidates.covered.size(), candidates.hits.data(),
 		                 candidates.hits.size(), candidates.filter_us, candidates.index_open_us, candidates.ann_us,
-		                 candidates.elapsed_us, uint8_t(candidates.searched)};
+		                 uint8_t(candidates.searched)};
 		dynamic = &dynamic_input;
 	}
 #endif
@@ -196,8 +199,11 @@ DuckLakeVortexSearchResult DuckLakeVortexSearch::Execute(ClientContext &context,
 	if (view.dynamic_head) {
 		const auto &head = *view.dynamic_head;
 		auto cost = yyjson_mut_obj_get(details, "cost");
-		if (!yyjson_mut_set_uint(yyjson_mut_obj_get(cost, "artifact_bytes"), head.bytes)) {
-			throw InternalException("Missing Vortex query artifact byte accounting");
+		const auto elapsed = std::chrono::steady_clock::now() - dynamic_started;
+		const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+		if (!yyjson_mut_set_uint(yyjson_mut_obj_get(cost, "artifact_bytes"), head.bytes) ||
+		    !yyjson_mut_set_uint(yyjson_mut_obj_get(cost, "elapsed_us"), idx_t(elapsed_us))) {
+			throw InternalException("Missing dynamic Vortex query cost accounting");
 		}
 		auto bound = json.Object();
 		json.Text(bound, "generation", head.generation);

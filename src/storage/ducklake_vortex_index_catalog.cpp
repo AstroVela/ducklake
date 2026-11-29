@@ -3726,7 +3726,6 @@ DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(
 		}
 		result.ann_us = micros(Clock::now() - opened);
 	});
-	result.elapsed_us = micros(Clock::now() - started);
 	return result;
 }
 

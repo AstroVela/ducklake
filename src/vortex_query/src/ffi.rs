@@ -46,7 +46,6 @@ pub struct DynamicInput {
     filter_us: u64,
     index_open_us: u64,
     ann_us: u64,
-    elapsed_us: u64,
     searched: u8,
 }
 
@@ -170,6 +169,7 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
         vortex_bail!("Invalid native Vortex SQL query input");
     }
     let dynamic_input = unsafe { input.dynamic.as_ref() };
+    let dynamic_started = dynamic_input.map(|_| Instant::now());
     let dynamic = if let Some(plan) = dynamic_input {
         if input.dimension != 8
             || plan.searched > 1
@@ -207,7 +207,7 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
     } else {
         None
     };
-    let started = Instant::now();
+    let started = dynamic_started.unwrap_or_else(Instant::now);
     let last = RefCell::new(started);
     let phases = RefCell::new(BTreeMap::<&str, u64>::new());
     let check = |stage: &str| {
@@ -216,10 +216,10 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
             "sources_staged" => Some("metadata_prepare_us"),
             "source_pinned" => Some("source_open_us"),
             "after_open" => Some("index_open_us"),
-            "before_ann" | "after_category_filter" => Some("filter_us"),
+            "before_ann" | "before_rerank" => Some("filter_us"),
             "segment_searched" | "after_ann" if dynamic.is_none() => Some("ann_us"),
-            "segment_reranked" => Some("rerank_us"),
-            "before_scan" => Some("rerank_us"),
+            "before_scan" if dynamic.is_some() => Some("filter_us"),
+            "segment_reranked" | "before_scan" => Some("rerank_us"),
             "inline_top_k" => Some("file_scan_us"),
             "before_fetch" => Some("inline_merge_us"),
             "after_fetch" => Some("ranked_take_us"),
@@ -282,13 +282,13 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
                     dynamic.as_ref(),
                 )
                 .await?;
-            let mut elapsed_us = started.elapsed().as_micros() as u64;
+            let elapsed_us = started.elapsed().as_micros() as u64;
             let mut phase_times = phases.borrow_mut();
             if let Some(plan) = dynamic_input {
                 *phase_times.entry("filter_us").or_default() += plan.filter_us;
                 *phase_times.entry("index_open_us").or_default() += plan.index_open_us;
                 *phase_times.entry("ann_us").or_default() += plan.ann_us;
-                elapsed_us += plan.elapsed_us;
+                phase_times.entry("rerank_us").or_default();
             }
             let mut diagnostics = serde_json::json!({"routes":result.routes,
             "index_revision":view.catalog_revision,"generation":view.generation(),"generations":view.generations(),

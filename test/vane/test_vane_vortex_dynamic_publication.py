@@ -330,16 +330,22 @@ class Fixture:
                 for key in ("generation", "revision", "applied_cursor", "covered_snapshot")),
             "Mixed query changed the bound generation or watermark",
         )
-        artifact_bytes = diagnostics["cost"]["artifact_bytes"]
+        cost = diagnostics["cost"]
+        routes = diagnostics["routes"]
+        artifact_bytes = cost["artifact_bytes"]
         require(
             artifact_bytes == diagnostics["dynamic"]["artifact_bytes"] > 0,
             "Mixed query did not account for its opened dynamic checkpoint",
         )
+        if routes["ann_candidates"] == 0:
+            require(cost["phases_us"]["rerank_us"] == 0, "Reranking was measured without ANN candidates")
+        if routes["ann_calls"] == 0:
+            require(cost["phases_us"]["ann_us"] == 0, "ANN time was recorded without an ANN call")
         self.report.setdefault("mixed_queries", []).append(
             {
                 "snapshot": snapshot,
                 "dynamic": diagnostics["dynamic"],
-                "routes": diagnostics["routes"],
+                "routes": routes,
                 "accounted_artifact_bytes": artifact_bytes,
                 "row_refs": expected_refs,
                 "ids": [row["id"] for row in result["hits"]],
@@ -347,7 +353,7 @@ class Fixture:
                 "during_gc": bool(while_open),
             }
         )
-        return result["hits"], diagnostics["routes"]
+        return result["hits"], routes
 
     def verify_finite_distance_boundary(self, head):
         query = [1e19, 1.55010436e19, 0, 0, 0, 0, 0, 0]

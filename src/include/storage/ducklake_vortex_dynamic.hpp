@@ -23,7 +23,7 @@ struct DuckLakeVortexDynamicHead {
 struct DuckLakeVortexDynamicCandidates {
 	vector<DuckLakeVortexQueryAddress> covered;
 	vector<DuckLakeVortexQueryAddress> hits;
-	idx_t filter_us = 0, index_open_us = 0, ann_us = 0, elapsed_us = 0;
+	idx_t filter_us = 0, index_open_us = 0, ann_us = 0;
 	bool searched = false;
 };
 
