@@ -12,8 +12,13 @@ parallel=${CMAKE_BUILD_PARALLEL_LEVEL:-2}
 prefix="$build_root/prefix"
 export CCACHE_DIR=${CCACHE_DIR:-"$build_root/ccache"}
 export CCACHE_TEMPDIR=${CCACHE_TEMPDIR:-"$build_root/ccache-tmp"}
-for library in snappy lz4 z bz2 zstd; do
-    test -f "$codecs/lib/lib$library.a"
+for input in lib/lib{snappy,lz4,z,bz2,zstd}.a \
+    include/{bzlib,lz4,lz4hc,snappy,snappy-stubs-public,zlib,zconf,zstd,zstd_errors,zdict}.h \
+    share/snappy/SnappyConfig.cmake; do
+    if [[ ! -f "$codecs/$input" ]]; then
+        printf 'Missing codec input: %s\n' "$codecs/$input" >&2
+        exit 1
+    fi
 done
 exec {build_lock}>"$build_root/.build.lock"
 flock "$build_lock"
@@ -77,12 +82,23 @@ cp "$build_root/sources/onetbb/third-party-programs.txt" "$build_root/notices/on
     xxhash_notice "$build_root/sources/rocksdb/util/xxph3.h" 2
 } > "$build_root/notices/RocksDB-xxHash.txt"
 
+install_root=$(mktemp -d "$build_root/.install.XXXXXX")
+cleanup_install() {
+    if [[ ! -e "$prefix" && ! -L "$prefix" ]] &&
+        [[ -e "$install_root/previous" || -L "$install_root/previous" ]]; then
+        mv -T --no-copy -- "$install_root/previous" "$prefix" || return
+    fi
+    rm -rf -- "$install_root"
+}
+trap cleanup_install EXIT
+
 cmake -G Ninja -S "$build_root/sources/onetbb" -B "$build_root/onetbb-build" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
     -DBUILD_SHARED_LIBS=OFF -DTBB_TEST=OFF -DTBB_STRICT=OFF -DTBBMALLOC_BUILD=OFF
 cmake --build "$build_root/onetbb-build" --parallel "$parallel"
-cmake --install "$build_root/onetbb-build"
+cmake --install "$build_root/onetbb-build" --prefix "$install_root/prefix"
 
 cmake -G Ninja -S "$build_root/sources/rocksdb" -B "$build_root/rocksdb-build" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
@@ -98,4 +114,15 @@ cmake -G Ninja -S "$build_root/sources/rocksdb" -B "$build_root/rocksdb-build" \
     -DBZIP2_INCLUDE_DIR="$codecs/include" -DBZIP2_LIBRARY_RELEASE="$codecs/lib/libbz2.a" \
     -Dzstd_INCLUDE_DIRS="$codecs/include" -Dzstd_LIBRARIES="$codecs/lib/libzstd.a"
 cmake --build "$build_root/rocksdb-build" --target rocksdb --parallel "$parallel"
-cmake --install "$build_root/rocksdb-build"
+cmake --install "$build_root/rocksdb-build" --prefix "$install_root/prefix"
+
+if [[ -d "$prefix" && ! -L "$prefix" ]] &&
+    diff -qr --no-dereference -- "$install_root/prefix" "$prefix" >/dev/null; then
+    exit 0
+fi
+# A changed installed header can carry the same archive timestamp as the old one.
+find "$install_root/prefix" -type f -exec touch -- {} +
+if [[ -e "$prefix" || -L "$prefix" ]]; then
+    mv -T --no-copy -- "$prefix" "$install_root/previous"
+fi
+mv -T --no-copy -- "$install_root/prefix" "$prefix"

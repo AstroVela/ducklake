@@ -71,7 +71,9 @@ R7 动态 SDK 用正无穷初始化空候选的距离上界。BKT 路由把溢�
 
 ## 安装态验收
 
-安装态使用 Linux x86-64 的测试签名 wheel 和 `VANE_RUNNER=local`。先按原生 provider 流程准备匹配的 Vane runtime、Vortex wheel 和 `build/notices`。DuckLake wheel 包含 R7 provider 及其 RocksDB／oneTBB 静态依赖。依赖脚本校验 RocksDB 8.9.1 和 oneTBB 2021.11.0 的归档，并与已有源码逐次比对。恢复缺失的源码时，先使对应的 CMake 构建缓存失效。RocksDB 从指定的 Vane vcpkg 前缀获取静态 codec 的头文件和库，并显式关闭 liburing。这个 oneTBB 静态配置仅用于本地测试签名验收。[原生 provider 打包流程](vane-native-vortex-proof.md#fixed-inputs-and-packaging) · [依赖构建脚本](../scripts/build_vane_vortex_dynamic_deps.sh)
+安装态使用 Linux x86-64 的测试签名 wheel 和 `VANE_RUNNER=local`。先按原生 provider 流程准备匹配的 Vane runtime、Vortex wheel 和 `build/notices`。DuckLake wheel 包含 R7 provider 及其 RocksDB／oneTBB 静态依赖。依赖脚本校验 RocksDB 8.9.1 和 oneTBB 2021.11.0 的归档，并与已有源码逐次比对。恢复缺失的源码时，先使对应的 CMake 构建缓存失效。oneTBB 配置将 CMake policy 下限设为 3.5。这个 oneTBB 静态配置仅用于本地测试签名验收。[原生 provider 打包流程](vane-native-vortex-proof.md#fixed-inputs-and-packaging) · [依赖构建脚本](../scripts/build_vane_vortex_dynamic_deps.sh)
+
+脚本在配置前核对指定 Vane vcpkg 前缀中的 codec 头文件和静态库，RocksDB 显式关闭 liburing。两个依赖都安装到同一个空的暂存前缀。安装完成后比对内容，内容相同则复用已有前缀。发布有变化的前缀时更新时间戳，使下游构建重新读取依赖。
 
 沿用上述已配置的 Vane native profile 和已验证 SDK，在同一组固定输入上准备安装包。
 
