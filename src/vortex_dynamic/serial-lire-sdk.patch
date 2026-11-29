@@ -83,14 +83,37 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
  #include "ExtraStaticSearcher.h"
  #include "inc/Core/Common/TruthSet.h"
  #include "inc/Helper/KeyValueIO.h"
-@@ -142,5 +143,6 @@
+@@ -90,16 +91,19 @@
+             ExtraDynamicSearcher<ValueType>* m_extraIndex;
+             std::shared_ptr<std::string> vectorInfo;
+             SizeType HeadPrev;
++            std::pair<SizeType, SizeType> m_newReplicas;
+             std::function<void()> m_callback;
+         public:
+             ReassignAsyncJob(VectorIndex* headIndex, ExtraDynamicSearcher<ValueType>* extraIndex,
+-                std::shared_ptr<std::string> vectorInfo, SizeType HeadPrev, std::function<void()> p_callback)
+-                : m_index(headIndex), m_extraIndex(extraIndex), vectorInfo(std::move(vectorInfo)), HeadPrev(HeadPrev), m_callback(std::move(p_callback)) {}
++                std::shared_ptr<std::string> vectorInfo, SizeType HeadPrev, std::function<void()> p_callback,
++                std::pair<SizeType, SizeType> newReplicas)
++                : m_index(headIndex), m_extraIndex(extraIndex), vectorInfo(std::move(vectorInfo)), HeadPrev(HeadPrev),
++                  m_newReplicas(newReplicas), m_callback(std::move(p_callback)) {}
+
+             ~ReassignAsyncJob() {}
+
+             void exec(IAbortOperation* p_abort) override {
+-                m_extraIndex->Reassign(m_index, vectorInfo, HeadPrev);
++                m_extraIndex->Reassign(m_index, vectorInfo, HeadPrev, m_newReplicas);
+                 if (m_callback != nullptr) {
+                     m_callback();
+                 }
+@@ -142,5 +146,6 @@
 
          COMMON::VersionLabel* m_versionMap;
          Options* m_opt;
 +        SerialLire* m_serialLire = nullptr;
 
          std::mutex m_dataAddLock;
-@@ -186,6 +188,19 @@
+@@ -186,6 +191,19 @@
          }
 
          ~ExtraDynamicSearcher() {}
@@ -110,7 +133,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
 
          //headCandidates: search data structrue for "vid" vector
          //headID: the head vector that stands for vid
-@@ -478,6 +493,7 @@
+@@ -478,6 +496,7 @@
                  std::string postingList;
                  auto splitGetBegin = std::chrono::high_resolution_clock::now();
                  if (db->Get(headID, &postingList) != ErrorCode::Success) {
@@ -118,7 +141,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                      LOG(Helper::LogLevel::LL_Info, "Split fail to get oversized postings\n");
                      exit(0);
                  }
-@@ -510,7 +526,7 @@
+@@ -510,7 +529,7 @@
                  }
                  // double gcEndTime = sw.getElapsedMs();
                  // m_splitGcCost += gcEndTime;
@@ -127,7 +150,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                  {
                      char* ptr = (char*)(postingList.c_str());
                      for (int j = 0; j < index; j++, ptr += m_vectorInfoSize)
-@@ -520,8 +536,10 @@
+@@ -520,8 +539,10 @@
                          //Serialize(ptr, localIndicesInsert[j], localIndicesInsertVersion[j], smallSample[j]);
                      }
                      postingList.resize(index * m_vectorInfoSize);
@@ -138,7 +161,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                          LOG(Helper::LogLevel::LL_Info, "Split Fail to write back postings\n");
                          exit(0);
                      }
-@@ -543,9 +561,11 @@
+@@ -543,9 +564,11 @@
                  auto clusterBegin = std::chrono::high_resolution_clock::now();
                  // k = 2, maybe we can change the split number, now it is fixed
                  SPTAG::COMMON::KmeansArgs<ValueType> args(2, smallSample.C(), (SizeType)localIndices.size(), 1, p_index->GetDistCalcMethod());
@@ -153,7 +176,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
 
                  auto clusterEnd = std::chrono::high_resolution_clock::now();
                  elapsedMSeconds = std::chrono::duration_cast<std::chrono::microseconds>(clusterEnd - clusterBegin).count();
-@@ -554,6 +574,7 @@
+@@ -554,6 +577,7 @@
                  // exit(0);
                  if (numClusters <= 1)
                  {
@@ -161,7 +184,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                      LOG(Helper::LogLevel::LL_Info, "Cluserting Failed (The same vector), Only Keep one\n");
                      std::string newpostingList(1 * m_vectorInfoSize, '\0');
                      char* ptr = (char*)(newpostingList.c_str());
-@@ -588,12 +609,24 @@
+@@ -588,12 +612,24 @@
                          memcpy(ptr, postingList.c_str() + localIndices[first + j] * m_vectorInfoSize, m_vectorInfoSize);
                          //Serialize(ptr, localIndicesInsert[localIndices[first + j]], localIndicesInsertVersion[localIndices[first + j]], smallSample[localIndices[first + j]]);
                      }
@@ -187,7 +210,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                              LOG(Helper::LogLevel::LL_Info, "Fail to override postings\n");
                              exit(0);
                          }
-@@ -603,12 +636,15 @@
+@@ -603,12 +639,15 @@
                          m_stat.m_theSameHeadNum++;
                      }
                      else {
@@ -205,7 +228,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                              LOG(Helper::LogLevel::LL_Info, "Fail to add new postings\n");
                              exit(0);
                          }
-@@ -616,13 +652,16 @@
+@@ -616,13 +655,16 @@
                          elapsedMSeconds = std::chrono::duration_cast<std::chrono::microseconds>(splitPutEnd - splitPutBegin).count();
                          m_stat.m_putCost += elapsedMSeconds;
                          auto updateHeadBegin = std::chrono::high_resolution_clock::now();
@@ -223,7 +246,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                              LOG(Helper::LogLevel::LL_Info, "MemoryOverFlow: NnewHeadVID: %d, Map Size:%d\n", newHeadVID, m_postingSizes.BufferSize());
                              exit(1);
                          }
-@@ -632,7 +671,9 @@
+@@ -632,7 +674,9 @@
                      m_postingSizes.UpdateSize(newHeadVID, args.counts[k]);
                  }
                  if (!theSameHead) {
@@ -234,14 +257,14 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                      m_postingSizes.UpdateSize(headID, 0);
                  }
              }
-@@ -642,5 +683,6 @@
+@@ -642,5 +686,6 @@
                  m_splitList.erase(headID);
              }
              m_stat.m_splitNum++;
 +            if (m_serialLire) m_serialLire->Check("dynamic_lire_split");
              if (reassign) {
                  auto reassignScanBegin = std::chrono::high_resolution_clock::now();
-@@ -840,7 +882,8 @@
+@@ -840,7 +885,8 @@
                  m_splitList.insert(headID);
              }
 
@@ -252,35 +275,47 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
 +            else m_splitThreadPool->add(job.release());
              // LOG(Helper::LogLevel::LL_Info, "Add to thread pool\n");
          }
-@@ -861,8 +904,9 @@
+@@ -859,10 +905,12 @@
+             m_splitThreadPool->add(curJob);
+         }
 
-         inline void ReassignAsync(VectorIndex* p_index, std::shared_ptr<std::string> vectorInfo, SizeType HeadPrev, std::function<void()> p_callback = nullptr)
-         {
+-        inline void ReassignAsync(VectorIndex* p_index, std::shared_ptr<std::string> vectorInfo, SizeType HeadPrev, std::function<void()> p_callback = nullptr)
+-        {
 -            auto* curJob = new ReassignAsyncJob(p_index, this, std::move(vectorInfo), HeadPrev, p_callback);
 -            m_splitThreadPool->add(curJob);
-+            auto job = std::make_unique<ReassignAsyncJob>(p_index, this, std::move(vectorInfo), HeadPrev, p_callback);
++        inline void ReassignAsync(VectorIndex* p_index, std::shared_ptr<std::string> vectorInfo, SizeType HeadPrev,
++            std::function<void()> p_callback = nullptr, std::pair<SizeType, SizeType> newReplicas = {-1, -1})
++        {
++            auto job = std::make_unique<ReassignAsyncJob>(p_index, this, std::move(vectorInfo), HeadPrev, p_callback, newReplicas);
 +            if (m_serialLire) m_serialLire->Enqueue(std::move(job), 1 + m_opt->m_replicaCount);
 +            else m_splitThreadPool->add(job.release());
          }
 
          ErrorCode CollectReAssign(VectorIndex* p_index, SizeType headID, std::vector<std::string>& postingLists, std::vector<SizeType>& newHeadsID) {
-@@ -884,61 +928,80 @@
+@@ -871,6 +919,11 @@
+             std::set<SizeType> reAssignVectorsTopK;
+             newHeadsDist.push_back(p_index->ComputeDistance(p_index->GetSample(headID), p_index->GetSample(newHeadsID[0])));
+             newHeadsDist.push_back(p_index->ComputeDistance(p_index->GetSample(headID), p_index->GetSample(newHeadsID[1])));
++            auto couldSelectReplica = [&](SizeType current, SizeType candidate, const ValueType* vector) {
++                const auto* sample = p_index->GetSample(candidate);
++                const auto separation = p_index->ComputeDistance(p_index->GetSample(current), sample);
++                return m_opt->m_rngFactor * separation > p_index->ComputeDistance(sample, vector);
++            };
+             for (int i = 0; i < postingLists.size(); i++) {
+                 auto& postingList = postingLists[i];
+                 size_t postVectorNum = postingList.size() / m_vectorInfoSize;
+@@ -884,61 +937,78 @@
                      if (reAssignVectorsTopK.find(vid) == reAssignVectorsTopK.end() && !m_versionMap->Deleted(vid) && m_versionMap->GetVersion(vid) == version) {
                          m_stat.m_reAssignScanNum++;
                          float dist = p_index->ComputeDistance(p_index->GetSample(newHeadsID[i]), vector);
 -                        if (CheckIsNeedReassign(p_index, newHeadsID, vector, headID, newHeadsDist[i], dist, true, newHeadsID[i])) {
 -                            ReassignAsync(p_index, std::make_shared<std::string>((char*)vectorId, m_vectorInfoSize), newHeadsID[i]);
 +                        // Splitting assigns one child. A sibling may still satisfy the RNG replica rule.
-+                        bool siblingReplica = false;
-+                        if (m_serialLire) {
-+                            const auto* current = p_index->GetSample(newHeadsID[i]);
-+                            const auto* sibling = p_index->GetSample(newHeadsID[1 - i]);
-+                            const auto separation = p_index->ComputeDistance(current, sibling);
-+                            siblingReplica = m_opt->m_rngFactor * separation > p_index->ComputeDistance(sibling, vector);
-+                        }
++                        const auto sibling = newHeadsID[1 - i];
++                        const bool siblingReplica = m_serialLire && couldSelectReplica(newHeadsID[i], sibling, vector);
 +                        if (siblingReplica || CheckIsNeedReassign(p_index, newHeadsID, vector, headID, newHeadsDist[i], dist, true, newHeadsID[i])) {
 +                            ReassignAsync(p_index, std::make_shared<std::string>((char*)vectorId, m_vectorInfoSize),
-+                                siblingReplica ? -1 : newHeadsID[i]);
++                                newHeadsID[i], nullptr, {siblingReplica ? sibling : -1, -1});
                              reAssignVectorsTopK.insert(vid);
                          }
                      }
@@ -306,8 +341,11 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
 +                    m_stat.m_reAssignScanNum++;
 +                    std::memcpy(vector.data(), record + m_metaDataSize, m_vectorInfoSize - m_metaDataSize);
 +                    const auto dist = p_index->ComputeDistance(p_index->GetSample(head), vector.data());
-+                    if (CheckIsNeedReassign(p_index, newHeadsID, vector.data(), headID, 0, dist, false, head)) {
-+                        ReassignAsync(p_index, std::make_shared<std::string>(record, m_vectorInfoSize), head);
++                    const bool newReplica = m_serialLire && (couldSelectReplica(head, newHeadsID[0], vector.data()) ||
++                                                              couldSelectReplica(head, newHeadsID[1], vector.data()));
++                    if (newReplica || CheckIsNeedReassign(p_index, newHeadsID, vector.data(), headID, 0, dist, false, head)) {
++                        ReassignAsync(p_index, std::make_shared<std::string>(record, m_vectorInfoSize), head, nullptr,
++                            {newReplica ? newHeadsID[0] : -1, newReplica ? newHeadsID[1] : -1});
 +                        reAssignVectorsTopK.insert(vid);
 +                    }
 +                }
@@ -390,7 +428,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
              }
              // exit(1);
              return ErrorCode::Success;
-@@ -972,12 +1035,26 @@
+@@ -972,12 +1042,26 @@
                  selections[replicaCount].node = queryResult->VID;
                  selections[replicaCount].tonode = p_fullID;
                  selections[replicaCount].distance = queryResult->Dist;
@@ -418,7 +456,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
          }
 
          ErrorCode Append(VectorIndex* p_index, SizeType headID, int appendNum, std::string& appendPosting, int reassignThreshold = 0)
-@@ -1020,6 +1097,7 @@
+@@ -1020,6 +1104,7 @@
                      return ErrorCode::PostingCapacityExceeded;
                  }
                  auto appendIOBegin = std::chrono::high_resolution_clock::now();
@@ -426,14 +464,41 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                  const auto status = db->Merge(headID, appendPosting);
                  if (status != ErrorCode::Success) {
                      if (!m_opt->m_update) return status;
-@@ -1081,13 +1159,25 @@
+@@ -1056,7 +1141,8 @@
+             return ErrorCode::Success;
+         }
+         
+-        void Reassign(VectorIndex* p_index, std::shared_ptr<std::string> vectorInfo, SizeType HeadPrev)
++        void Reassign(VectorIndex* p_index, std::shared_ptr<std::string> vectorInfo, SizeType HeadPrev,
++            std::pair<SizeType, SizeType> newReplicas)
+         {
+             SizeType VID = *((SizeType*)vectorInfo->c_str());
+             uint8_t version = *((uint8_t*)(vectorInfo->c_str() + sizeof(VID)));
+@@ -1072,7 +1158,15 @@
+             auto selectBegin = std::chrono::high_resolution_clock::now();
+             std::vector<Edge> selections(static_cast<size_t>(m_opt->m_replicaCount));
+             int replicaCount;
+-            bool isNeedReassign = RNGSelection(selections, (ValueType*)(vectorInfo->c_str() + m_metaDataSize), p_index, VID, replicaCount, HeadPrev);
++            const bool testReplicas = newReplicas.first >= 0;
++            bool isNeedReassign = RNGSelection(selections, (ValueType*)(vectorInfo->c_str() + m_metaDataSize),
++                p_index, VID, replicaCount, testReplicas ? -1 : HeadPrev);
++            if (testReplicas && replicaCount > 0) {
++                isNeedReassign = selections[0].node != HeadPrev ||
++                    std::any_of(selections.begin(), selections.begin() + replicaCount, [&](const Edge& selected) {
++                        return selected.node == newReplicas.first || selected.node == newReplicas.second;
++                    });
++            }
+             auto selectEnd = std::chrono::high_resolution_clock::now();
+             auto elapsedMSeconds = std::chrono::duration_cast<std::chrono::microseconds>(selectEnd - selectBegin).count();
+             m_stat.m_selectCost += elapsedMSeconds;
+@@ -1081,13 +1175,25 @@
              // LOG(Helper::LogLevel::LL_Info, "Need ReAssign\n");
              if (isNeedReassign && m_versionMap->GetVersion(VID) == version) {
                  // LOG(Helper::LogLevel::LL_Info, "Update Version: VID: %d, version: %d, current version: %d\n", VID, version, m_versionMap.GetVersion(VID));
 -                m_versionMap->IncVersion(VID, &version);
 +                if (m_serialLire) {
 +                    if (DeferFullPosting(p_index, selections, replicaCount)) {
-+                        ReassignAsync(p_index, vectorInfo, HeadPrev);
++                        ReassignAsync(p_index, vectorInfo, HeadPrev, nullptr, newReplicas);
 +                        return;
 +                    }
 +                    // Older replicas still carry their original version.
@@ -454,7 +519,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                          // LOG(Helper::LogLevel::LL_Info, "Head Miss: VID: %d, current version: %d, another re-assign\n", VID, version);
                          break;
                      }
-@@ -1231,7 +1321,8 @@
+@@ -1231,7 +1337,8 @@
                  for (int i = 0; i < vectorNum; i++) {
                      char* vectorInfo = postingList.data() + i * m_vectorInfoSize;
                      int vectorID = *(reinterpret_cast<int*>(vectorInfo));
@@ -464,7 +529,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
                          realNum--;
                          listElements--;
                          continue;
-@@ -1573,7 +1664,14 @@
+@@ -1573,7 +1680,14 @@
                  SizeType VID = begin + v;
                  std::vector<Edge> selections(static_cast<size_t>(m_opt->m_replicaCount));
                  int replicaCount;

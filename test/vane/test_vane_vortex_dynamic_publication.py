@@ -1633,9 +1633,9 @@ class Fixture:
 
         heads, _, active = lire_layout(artifacts(initial))
         ordered = sorted(range(len(heads)), key=heads.__getitem__)
-        hot = ordered[{"adjacent": -2, "distant": 0, "centroid": -1}[placement]]
+        hot = ordered[{"adjacent": -2, "secondary": -2, "distant": 0, "centroid": -1}[placement]]
         neighbor = ordered[-1]
-        bridge_y = {"adjacent": 500, "distant": 10000, "centroid": 0.0052}[placement]
+        bridge_y = {"adjacent": 500, "secondary": 250, "distant": 10000, "centroid": 0.0052}[placement]
         offset = "" if centroid else "+(i%64)/8192"
         upper, lower = (0.0008, 0.01) if centroid else (500, 0)
 
@@ -1856,6 +1856,7 @@ def main():
             ("replacement-capacity", Fixture.verify_replacement_capacity),
             ("serial-lire", Fixture.verify_serial_lire),
             ("serial-lire-adjacent", Fixture.verify_serial_lire_reassign),
+            ("serial-lire-secondary", lambda fixture: fixture.verify_serial_lire_reassign("secondary")),
             ("serial-lire-distant", lambda fixture: fixture.verify_serial_lire_reassign("distant")),
             ("serial-lire-centroid", lambda fixture: fixture.verify_serial_lire_reassign("centroid")),
             ("mixed-read-view", Fixture.verify_mixed_read_view),
