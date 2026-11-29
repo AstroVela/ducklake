@@ -71,7 +71,7 @@ R7 动态 SDK 用正无穷初始化空候选的距离上界。BKT 路由把溢�
 
 ## 安装态验收
 
-安装态使用 Linux x86-64 的测试签名 wheel 和 `VANE_RUNNER=local`。先按原生 provider 流程准备匹配的 Vane runtime、Vortex wheel 和 `build/notices`。DuckLake wheel 包含 R7 provider 及其 RocksDB／oneTBB 静态依赖。依赖脚本校验 RocksDB 8.9.1 和 oneTBB 2021.11.0 的源码归档，并把已有源码目录与校验后的归档逐次比对。RocksDB 使用既有 Vane vcpkg 的静态 codec，显式关闭 liburing。这个 oneTBB 静态配置仅用于本地测试签名验收。[原生 provider 打包流程](vane-native-vortex-proof.md#fixed-inputs-and-packaging) · [依赖构建脚本](../scripts/build_vane_vortex_dynamic_deps.sh)
+安装态使用 Linux x86-64 的测试签名 wheel 和 `VANE_RUNNER=local`。先按原生 provider 流程准备匹配的 Vane runtime、Vortex wheel 和 `build/notices`。DuckLake wheel 包含 R7 provider 及其 RocksDB／oneTBB 静态依赖。依赖脚本校验 RocksDB 8.9.1 和 oneTBB 2021.11.0 的归档，并与已有源码逐次比对。恢复缺失的源码时，先使对应的 CMake 构建缓存失效。RocksDB 从指定的 Vane vcpkg 前缀获取静态 codec 的头文件和库，并显式关闭 liburing。这个 oneTBB 静态配置仅用于本地测试签名验收。[原生 provider 打包流程](vane-native-vortex-proof.md#fixed-inputs-and-packaging) · [依赖构建脚本](../scripts/build_vane_vortex_dynamic_deps.sh)
 
 沿用上述已配置的 Vane native profile 和已验证 SDK，在同一组固定输入上准备安装包。
 
@@ -139,6 +139,6 @@ env -u LD_LIBRARY_PATH VANE_RUNNER=local taskset -c 6-11 \
   --cpus 6,7,8,9,10,11 --output-dir "$proof_root/proof"
 ```
 
-每次 SQL 调用在新进程中用 `vane.connect()` 和 `vane.load_installed_extension()` 加载签名 provider。对照覆盖初建、业务提交后旧水位仍可查、第二批两个原生新增与两个原生删除，以及重开后的 generation、游标、覆盖水位和物理 RowRef。两代 head 向量文件哈希一致。报告同时核对所装 DuckLake wheel 内的 oneTBB ITT 和 RocksDB xxHash 许可声明。
+每次 SQL 调用在新进程中用 `vane.connect()` 和 `vane.load_installed_extension()` 加载签名 provider。对照覆盖初建、业务提交后旧水位仍可查、第二批两个原生新增与两个原生删除，以及重开后的 generation、游标、覆盖水位和物理 RowRef。两代 head 向量文件哈希一致。报告同时核对所装 DuckLake wheel 内的 oneTBB ITT、RocksDB xxHash 及 XXPH3 许可声明。
 
 在 CPU 6–11 上，用 Vane `0.4.0.dev3`、DuckLake `0.4.0.2.dev3` 和 Vortex `0.4.0.1.dev3` 的 wheel 完成 3 次查询对照。engine source ID 为 `9ef9d08eca`。首代覆盖快照 4，第二代重开后读到 `previous_cursor=4` 和 `applied_cursor=covered_snapshot=6`。重开 ANN 返回业务键 `1000`、`0`、`2`。

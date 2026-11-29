@@ -52,7 +52,13 @@ def verify_wheel_notices():
             b"Intel(R) Instrumentation and Tracing Technology (ITT)",
             b"Copyright (c) 2022 Intel Corporation.",
         ),
-        "RocksDB-xxHash.txt": (b"2012-2020 Yann Collet", b"2012-2021 Yann Collet", b"BSD 2-Clause License"),
+        "RocksDB-xxHash.txt": (
+            b"2012-2020 Yann Collet",
+            b"2012-2021 Yann Collet",
+            b"2012-2016, Yann Collet",
+            b"2019-present, Yann Collet",
+            b"BSD 2-Clause License",
+        ),
     }
     for name, markers in expected.items():
         require(name in notices, f"Installed DuckLake wheel omitted {name}")

@@ -15,20 +15,26 @@ export CCACHE_TEMPDIR=${CCACHE_TEMPDIR:-"$build_root/ccache-tmp"}
 for library in snappy lz4 z bz2 zstd; do
     test -f "$codecs/lib/lib$library.a"
 done
+exec {build_lock}>"$build_root/.build.lock"
+flock "$build_lock"
 mkdir -p "$build_root/inputs" "$build_root/sources" "$CCACHE_DIR" "$CCACHE_TEMPDIR"
 
 prepare_source() (
     local name=$1 repository=$2 revision=$3 expected=$4
     local archive="$build_root/inputs/$name.tar.gz"
     local source="$build_root/sources/$name"
+    local build="$build_root/$name-build"
+    local staging extraction
     if [[ ! -f "$archive" ]]; then
         curl --fail --location --silent --show-error \
             "https://codeload.github.com/$repository/tar.gz/$revision" --output "$archive.partial"
         mv "$archive.partial" "$archive"
     fi
     printf '%s  %s\n' "$expected" "$archive" | sha256sum --check
-    extraction=$(mktemp -d "$build_root/sources/$name.XXXXXX")
-    trap 'rm -rf -- "$extraction"' EXIT
+    staging=$(mktemp -d "$build_root/sources/$name.XXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    extraction="$staging/source"
+    mkdir "$extraction"
     tar -xzf "$archive" --strip-components=1 -C "$extraction"
     if [[ -e "$source" || -L "$source" ]]; then
         if [[ ! -d "$source" || -L "$source" ]] ||
@@ -37,6 +43,11 @@ prepare_source() (
             exit 1
         fi
     else
+        # Restored archive timestamps can be older than the cached objects.
+        if [[ -e "$build" || -L "$build" ]]; then
+            mv -T -- "$build" "$staging/previous-build"
+            printf 'Invalidated the %s build cache before restoring its sources\n' "$name"
+        fi
         mv -T -- "$extraction" "$source"
     fi
 )
@@ -46,18 +57,24 @@ prepare_source rocksdb facebook/rocksdb 49ce8a1064dd1ad89117899839bf136365e49e79
     381c67bc3d0d2332a0b5201dcc7d3b9be5575f1537ac1a4fa324cdef046f2ecb
 
 xxhash_notice() {
-    awk '
-        /^ \* xxHash - Extremely Fast Hash algorithm$/ { notice = 1 }
-        notice && /^ \*\// { exit }
-        notice { sub(/^ \* ?/, ""); print }
+    awk -v expected="$2" '
+        /^( \* |   )xxHash - Extremely Fast Hash algorithm$/ {
+            if (count++) print ""
+            notice = 1
+        }
+        notice && /^ ?\*\// { notice = 0 }
+        notice { sub(/^( \* ?|   )/, ""); print }
+        END { if (notice || count != expected) exit 1 }
     ' "$1"
 }
 mkdir -p "$build_root/notices"
 cp "$build_root/sources/onetbb/third-party-programs.txt" "$build_root/notices/oneTBB-third-party-programs.txt"
 {
-    xxhash_notice "$build_root/sources/rocksdb/util/xxhash.cc"
+    xxhash_notice "$build_root/sources/rocksdb/util/xxhash.cc" 1
     printf '\n'
-    xxhash_notice "$build_root/sources/rocksdb/util/xxhash.h"
+    xxhash_notice "$build_root/sources/rocksdb/util/xxhash.h" 1
+    printf '\n'
+    xxhash_notice "$build_root/sources/rocksdb/util/xxph3.h" 2
 } > "$build_root/notices/RocksDB-xxHash.txt"
 
 cmake -G Ninja -S "$build_root/sources/onetbb" -B "$build_root/onetbb-build" \
@@ -74,8 +91,11 @@ cmake -G Ninja -S "$build_root/sources/rocksdb" -B "$build_root/rocksdb-build" \
     -DFAIL_ON_WARNINGS=OFF -DWITH_GFLAGS=OFF -DWITH_LIBURING=OFF -DWITH_TESTS=OFF \
     -DWITH_BENCHMARK_TOOLS=OFF -DWITH_CORE_TOOLS=OFF -DWITH_TOOLS=OFF \
     -DWITH_SNAPPY=ON -DWITH_LZ4=ON -DWITH_ZLIB=ON -DWITH_BZ2=ON -DWITH_ZSTD=ON \
-    -DSnappy_DIR="$codecs/share/snappy" -Dlz4_LIBRARIES="$codecs/lib/liblz4.a" \
-    -DZLIB_USE_STATIC_LIBS=ON -DZLIB_LIBRARY_RELEASE="$codecs/lib/libz.a" \
-    -DBZIP2_LIBRARY_RELEASE="$codecs/lib/libbz2.a" -Dzstd_LIBRARIES="$codecs/lib/libzstd.a"
+    -DSnappy_DIR="$codecs/share/snappy" \
+    -Dlz4_INCLUDE_DIRS="$codecs/include" -Dlz4_LIBRARIES="$codecs/lib/liblz4.a" \
+    -DZLIB_INCLUDE_DIR="$codecs/include" -DZLIB_USE_STATIC_LIBS=ON \
+    -DZLIB_LIBRARY_RELEASE="$codecs/lib/libz.a" \
+    -DBZIP2_INCLUDE_DIR="$codecs/include" -DBZIP2_LIBRARY_RELEASE="$codecs/lib/libbz2.a" \
+    -Dzstd_INCLUDE_DIRS="$codecs/include" -Dzstd_LIBRARIES="$codecs/lib/libzstd.a"
 cmake --build "$build_root/rocksdb-build" --target rocksdb --parallel "$parallel"
 cmake --install "$build_root/rocksdb-build"
