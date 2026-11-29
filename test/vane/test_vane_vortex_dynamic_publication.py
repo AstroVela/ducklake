@@ -311,13 +311,19 @@ class Fixture:
         self.report["generation_gc"].append(result)
         return result
 
-    def enable_background(self):
+    def enable_background(self, index_rows=1):
         return (
             f"SELECT * FROM ducklake_enable_vortex_optimizer({self.target},'knn',{quote(self.indexes)},"
-            f"8,2,{4 * 1024 * 1024},1,{LIMIT},dynamic=>true)"
+            f"8,2,{4 * 1024 * 1024},{index_rows},{LIMIT},dynamic=>true)"
         )
 
-    def seed_background(self, check_unseeded=False):
+    def set_budget(self, max_unindexed_rows):
+        self.sql(
+            f"SELECT * FROM ducklake_set_vortex_write_budget({self.target},'knn',"
+            f"2,{4 * 1024 * 1024},{max_unindexed_rows},{LIMIT})"
+        )
+
+    def seed_background(self, check_unseeded=False, index_rows=1):
         self.initialize()
         if check_unseeded:
             self.sql(self.enable_background(), reject="requires a published generation")
@@ -326,12 +332,13 @@ class Fixture:
             "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL} FOR i IN range(100)]",
         )
         [head] = self.sql(self.advance(0, self.flush()))
-        self.sql(self.enable_background())
+        self.sql(self.enable_background(index_rows))
         return head
 
     def verify_background_advance(self):
         first = self.seed_background(check_unseeded=True)
         head_hash = sha(self.indexes / first["generation"] / "artifacts/HeadIndex/vectors.bin")
+        self.sql("SELECT * FROM ducklake_set_vortex_source_retention('lake',true,1,0)")
         with OptimizerSession(self, "optimizer_flushed") as worker:
             require(worker.request("resume-optimizer") == ["idle"], "Dynamic optimizer policy did not reopen")
             worker.sql(
@@ -353,6 +360,11 @@ class Fixture:
                 )
             )
             [latest] = worker.sql("SELECT id FROM ducklake_current_snapshot('lake')")
+            [source_gc] = worker.sql(f"SELECT * FROM ducklake_collect_vortex_sources('lake',16,{LIMIT})")
+            require(
+                source_gc["blocked_by_transactions"] and source_gc["expired_snapshots"] == 0,
+                "Source GC could expire the scheduled snapshot before ReadView capture",
+            )
             worker.request("continue-optimizer")
             task = worker.wait("published", 2)
             [second] = worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})")
@@ -419,6 +431,7 @@ class Fixture:
         self.report["background_advance"] = {
             "flush_snapshot": target["id"],
             "newer_inline_snapshot": latest["id"],
+            "source_gc_blocked_before_capture": source_gc["blocked_by_transactions"],
             "native_adds": second["native_adds"],
             "native_deletes": second["native_deletes"],
             "deletion_only_revision": deleted["revision"],
@@ -426,13 +439,106 @@ class Fixture:
             "refilled_revision": refilled["revision"],
         }
 
+    def verify_background_static_coexistence(self):
+        self.initialize()
+        for start in (0, 100):
+            self.mutate(
+                f"static-source-{start}",
+                "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL} "
+                f"FOR i IN range({start},{start+100})]",
+            )
+            snapshot = self.flush()
+        reference = quote(self.root / "static" / "coexist.json")
+        [static] = self.sql(f"SELECT revision FROM ducklake_build_vortex_index({self.target},'knn',{reference},8,1)")
+        require(static == {"revision": 2}, "Expected a ready static index")
+        [dynamic] = self.sql(self.advance(0, snapshot))
+        self.sql(self.enable_background())
+        self.set_budget(1024)
+
+        inventory_sql = f"SELECT data_file_id,path FROM {META}.ducklake_data_file WHERE end_snapshot IS NULL ORDER BY 1"
+        inventory = self.sql(inventory_sql)
+        require(len(inventory) == 2, "Static protection needs a merge of two indexed files")
+        query = f"SELECT id FROM ducklake_vortex_search({self.target},'knn',{[0] * 8}::FLOAT[],1)"
+        require(self.sql(query) == [{"id": 0}], "Initial default static search did not use a ready index")
+        self.run("CALL ducklake_merge_adjacent_files('lake','items')", reject="cannot replace an indexed source")
+        require(
+            self.sql(query) == [{"id": 0}]
+            and self.sql(inventory_sql) == inventory
+            and self.status() == dynamic,
+            "A rejected compaction changed the indexed files or search",
+        )
+        self.report["background_static_coexistence"] = {"indexed_sources": len(inventory), "static_search_id": 0}
+
+    def verify_background_budget(self, flush_due=False):
+        # With T due, F is deliberately below its indexing threshold but must still drain.
+        index_rows = 3 if flush_due else 2
+        first = self.seed_background(index_rows=index_rows)
+        self.set_budget(2)
+
+        def batch(start, stop):
+            return (
+                "[{'id':1000+i,'embedding':[(i+1)*0.25,0,0,0,0,0,0,0]::FLOAT[],"
+                f"'category':'A','payload':NULL}} FOR i IN range({start},{stop})]"
+            )
+
+        self.mutate("budget-f", batch(0, 2))
+        self.flush()
+        inline_rows = 2 if flush_due else 1
+        self.mutate("budget-t", batch(2, 2 + inline_rows))
+        target = self.snapshot()
+        with OptimizerSession(self, "optimizer_before_dynamic_advance") as worker:
+            worker.request("resume-optimizer")
+            worker.pause()
+            [status] = worker.sql(worker.STATUS)
+            require(
+                status["task_kind"] == "advance" and status["run_count"] == 1
+                and status["unindexed_rows"] == 2 and status["inline_rows"] == inline_rows,
+                "The optimizer attempted to flush before draining full F",
+            )
+            worker.request("continue-optimizer")
+            worker.wait("flushed" if flush_due else "published")
+            [drained] = worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})")
+            require(
+                drained["revision"] == 2 and drained["previous_cursor"] == first["applied_cursor"]
+                and drained["covered_snapshot"] == drained["applied_cursor"] == target
+                and (drained["native_builds"], drained["native_adds"], drained["native_deletes"]) == (0, 2, 0),
+                "Advance should index only the two materialized rows at the selected snapshot",
+            )
+            [result] = worker.sql(
+                f"SELECT * FROM ducklake_vortex_search_diagnostics({self.target},'knn',{[0] * 8}::FLOAT[],4,dynamic=>true)"
+            )
+            routes = json.loads(result["diagnostics"])["routes"]
+            require(
+                [row["id"] for row in result["hits"]] == [0, 1000, 1001, 1002] and routes["ann_calls"] == 1
+                and routes["scan_eligible_rows"] == (2 if flush_due else 0)
+                and routes["inline_eligible_rows"] == (0 if flush_due else 1),
+                "The ordinary query lost a row whose materialization was outside the pinned snapshot",
+            )
+            if not flush_due:
+                worker.sql(self.mutation("budget-t-final", batch(3, 4)))
+                worker.wait("published", 3)
+                [flushed] = worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})")
+                require(
+                    flushed["covered_snapshot"] > target
+                    and (flushed["native_builds"], flushed["native_adds"], flushed["native_deletes"]) == (0, 2, 0),
+                    "T did not flush and advance after F reclaimed enough quota",
+                )
+        key = "background_budget_flush_due" if flush_due else "background_budget_inline"
+        self.report[key] = {"drained_snapshot": target, "reopened_head": self.status()["revision"], "routes": routes}
+
     def verify_background_cancel(self):
         first = self.seed_background()
+        self.sql("SELECT * FROM ducklake_set_vortex_source_retention('lake',true,1,0)")
         self.mutate("pre-cancel", "[{'id':1000,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]")
         target = self.flush()
         with OptimizerSession(self, "dynamic_native_mutated") as worker:
             worker.request("resume-optimizer")
             worker.pause()
+            [source_gc] = worker.sql(f"SELECT * FROM ducklake_collect_vortex_sources('lake',16,{LIMIT})")
+            require(
+                not source_gc["blocked_by_transactions"] and source_gc["expired_snapshots"] > 0,
+                "The native build retained the planning transaction after ReadView capture",
+            )
             worker.sql(f"SELECT * FROM ducklake_cancel_vortex_optimizer({self.target},'knn')")
             worker.request("continue-optimizer")
             cancelled = worker.wait("cancelled")
@@ -446,7 +552,11 @@ class Fixture:
         resumed = self.status()
         require(resumed["covered_snapshot"] == target and resumed["native_adds"] == 1,
                 "Resume did not retry the same flushed state")
-        self.report["background_cancel"] = {"covered_snapshot": target, "candidate_collected": True}
+        self.report["background_cancel"] = {
+            "covered_snapshot": target,
+            "candidate_collected": True,
+            "source_gc_expired_after_capture": source_gc["expired_snapshots"],
+        }
 
         self.mutate("competing-task", "[{'id':1001,'embedding':[0.125,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]")
         target = self.flush()
@@ -1166,6 +1276,9 @@ def main():
             ("replacement-capacity", Fixture.verify_replacement_capacity),
             ("mixed-read-view", Fixture.verify_mixed_read_view),
             ("background-advance", Fixture.verify_background_advance),
+            ("background-static-coexistence", Fixture.verify_background_static_coexistence),
+            ("background-budget-inline", Fixture.verify_background_budget),
+            ("background-budget-flush-due", lambda fixture: fixture.verify_background_budget(flush_due=True)),
             ("background-cancel", Fixture.verify_background_cancel),
             ("background-before-commit", lambda fixture: fixture.verify_background_crash("dynamic_before_commit", False)),
             ("background-after-commit", lambda fixture: fixture.verify_background_crash("dynamic_after_commit", True)),

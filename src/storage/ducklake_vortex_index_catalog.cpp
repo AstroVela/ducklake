@@ -3430,8 +3430,9 @@ void SealDynamicCheckpoint(DynamicHead &head, const DynamicSeal &sealed, int32_t
 	SyncDirectory(workspace);
 }
 
-DynamicSeal CaptureDynamic(DuckLakeVortexReadView &view, const DynamicHead &head) {
-	if (view.inline_rows || view.snapshot_id != head.covered || (head.revision == 1 && !view.visible_rows) ||
+DynamicSeal CaptureDynamic(DuckLakeVortexReadView &view, const DynamicHead &head, bool materialized_only) {
+	if ((!materialized_only && view.inline_rows) || view.snapshot_id != head.covered ||
+	    (head.revision == 1 && !view.visible_rows) ||
 	    view.visible_rows > MAX_VIDS) {
 		throw InvalidInputException("Dynamic Vortex requires the requested committed, flushed ReadView");
 	}
@@ -3454,7 +3455,11 @@ DynamicSeal CaptureDynamic(DuckLakeVortexReadView &view, const DynamicHead &head
 	auto rows_iter = yyjson_arr_iter_with(rows.Root());
 	while (auto entry = yyjson_arr_iter_next(&rows_iter)) {
 		auto ref = Member(entry, "row_ref");
-		if (Text(ref, "kind") != "file") {
+		const auto kind = Text(ref, "kind");
+		if (materialized_only && kind == "inline") {
+			continue;
+		}
+		if (kind != "file") {
 			throw InvalidInputException("Dynamic Vortex requires physical file RowRefs");
 		}
 		DynamicAddress address {Number(ref, "file_id"), Number(ref, "row_offset")};
@@ -3463,7 +3468,7 @@ DynamicSeal CaptureDynamic(DuckLakeVortexReadView &view, const DynamicHead &head
 			throw InvalidInputException("Duplicate dynamic Vortex RowRef");
 		}
 	}
-	if (result.rows.size() != view.visible_rows) {
+	if (result.rows.size() != view.visible_rows - view.inline_rows) {
 		throw InvalidInputException("Dynamic Vortex captured RowRef count changed");
 	}
 	return result;
@@ -3875,10 +3880,10 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 		DuckLakeVortexViewOptions options {catalog, schema, table_name, DIMENSION, MAX_ARTIFACTS, MAX_VIDS, ""};
 		options.expected_table_uuid = uuid;
 		if (task) {
-			options.snapshot_version = expected_snapshot;
+			options.pinned_snapshot = expected_snapshot;
 		}
-		auto view = DuckLakeVortexReadView::Acquire(owner, options, check, &context, &binding);
-		auto snapshot = CaptureDynamic(view, next);
+		auto view = DuckLakeVortexReadView::Acquire(task ? task->source : owner, options, check, &context, &binding);
+		auto snapshot = CaptureDynamic(view, next, bool(task));
 		view = DuckLakeVortexReadView();
 		ApplyDynamic(context, previous, next, snapshot, workspace->fd, LocalChild(workspace_path, "artifacts"), check);
 		CheckBuildDirectoryAccess(context, root);

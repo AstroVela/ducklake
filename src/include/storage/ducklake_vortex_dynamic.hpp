@@ -10,6 +10,7 @@
 namespace duckdb {
 class ExtensionLoader;
 class ClientContext;
+class Connection;
 class DuckLakeTableEntry;
 class DuckLakeTransaction;
 struct DuckLakeVortexReadView;
@@ -20,6 +21,7 @@ struct DuckLakeVortexDynamicTask {
 	const DuckLakeVortexCatalogIdentity &identity;
 	const string &index_name;
 	const string &run_id;
+	Connection &source;
 	const std::function<void(const string &)> &observe;
 };
 

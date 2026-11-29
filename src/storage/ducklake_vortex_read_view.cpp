@@ -6,7 +6,6 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
-#include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -94,8 +93,10 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 	    options.max_rows == 0 || options.max_rows > 100000) {
 		throw InvalidInputException("Invalid native Vortex read view budgets or dimension");
 	}
-	if (reader.context->transaction.HasActiveTransaction()) {
-		throw InvalidInputException("Read view acquisition requires an idle dedicated connection");
+	const auto scheduled = options.pinned_snapshot.IsValid();
+	if (scheduled != reader.context->transaction.HasActiveTransaction()) {
+		throw InvalidInputException(scheduled ? "Scheduled Vortex ReadView requires its pinned transaction"
+		                                     : "Read view acquisition requires an idle dedicated connection");
 	}
 	auto interrupt = [&] {
 		if (reader.context->IsInterrupted() || (owner && owner->IsInterrupted())) {
@@ -115,12 +116,17 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 	const auto binding = identity ? *identity
 	                              : DuckLakeVortexIndex::ResolveCatalog(*reader.context, options.catalog, false,
 	                                                                    "Native Vortex read view");
-	checkpoint("before_source_admission");
-	// BEGIN can start DuckLake transactions eagerly on every attached catalog.
-	auto guard = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(interrupt);
+	unique_ptr<DuckLakeVortexCollectionLock::Key> guard;
+	if (!scheduled) {
+		checkpoint("before_source_admission");
+		// BEGIN can start DuckLake transactions eagerly on every attached catalog.
+		guard = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(interrupt);
+	}
 	DuckLakeVortexReadCaptureScope capture(*reader.context);
 	try {
-		reader.BeginTransaction();
+		if (!scheduled) {
+			reader.BeginTransaction();
+		}
 		auto &resolved = Catalog::GetCatalog(*reader.context, options.catalog);
 		if (resolved.GetAttached().oid != binding.lake_oid) {
 			throw TransactionException("Vortex catalog attachment changed");
@@ -134,16 +140,12 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 		}
 		auto &transaction = DuckLakeTransaction::Get(*reader.context, catalog);
 		DuckLakeVortexIndex::CheckCatalogIdentity(transaction, binding);
-		unique_ptr<BoundAtClause> at;
-		if (options.snapshot_version.IsValid()) {
-			at = make_uniq<BoundAtClause>("version", Value::UBIGINT(options.snapshot_version.GetIndex()));
-		}
-		auto snapshot = transaction.GetSnapshot(at.get());
-		if (at && snapshot.snapshot_id != options.snapshot_version.GetIndex()) {
+		auto snapshot = transaction.GetSnapshot();
+		if (scheduled && snapshot.snapshot_id != options.pinned_snapshot.GetIndex()) {
 			throw TransactionException("Scheduled Vortex ReadView snapshot changed");
 		}
 		checkpoint("after_snapshot");
-		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, options.table, at.get(), QueryErrorContext());
+		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, options.table, QueryErrorContext());
 		auto entry = catalog.GetEntry(*reader.context, options.schema, lookup, OnEntryNotFound::THROW_EXCEPTION);
 		auto &table = entry->Cast<DuckLakeTableEntry>();
 		if ((!options.expected_table_uuid.empty() && options.expected_table_uuid != table.GetTableUUID()) ||

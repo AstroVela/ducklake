@@ -28,7 +28,8 @@ struct DuckLakeVortexViewOptions {
 	bool unindexed_only;
 	vector<string> merge_generations;
 	bool dynamic;
-	optional_idx snapshot_version;
+	// A scheduled advance consumes the dedicated, already admitted planning transaction.
+	optional_idx pinned_snapshot;
 };
 
 struct DuckLakeVortexSourceBuffer {

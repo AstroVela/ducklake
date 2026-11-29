@@ -817,7 +817,11 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 			throw InvalidInputException("Optimizer requires unencrypted Vortex files");
 		}
 		if (replaced.count(file.file_id.index)) {
-			if (!p.config.dynamic && covered.count(file.file_id.index)) {
+			// Dynamic coverage governs the F charge. Static RowRefs still prohibit source replacement.
+			const bool protected_source = p.config.dynamic ? VortexCatalog::CoversFile(meta.transaction, table,
+			                                                                           file.file_id.index)
+			                                               : covered.count(file.file_id.index) != 0;
+			if (protected_source) {
 				throw InvalidInputException("Vortex write budget cannot replace an indexed source");
 			}
 			continue;
@@ -844,7 +848,7 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 	if (p.config.dynamic) {
 		p.dynamic_deletions |= found != covered;
 #ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
-		if (select_compaction && !p.t_rows && p.target_snapshot > p.covered_snapshot && !p.dynamic_deletions) {
+		if (select_compaction && p.target_snapshot > p.covered_snapshot && !p.dynamic_deletions) {
 			p.dynamic_deletions = HasNewInlinedDeletions(meta, table, snapshot, p.covered_snapshot);
 		}
 #endif
@@ -863,30 +867,43 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 	}
 }
 
-void Probe(DatabaseInstance &db, Policy &p, const std::function<void()> &check,
-           const DuckLakeVortexCatalogIdentity &identity) {
-	unique_ptr<DuckLakeVortexCollectionLock::Key> admission;
-	if (p.compaction_enabled) {
-		admission = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(check);
-	}
-	Metadata meta(db, p.config.catalog, true, &identity);
-	Probe(meta, p, true);
-	meta.Commit();
-}
-
 bool Active(const string &state) {
 	return state == "flushing" || state == "building" || state == "merging" || state == "rewriting" ||
 	       state == "retiring" || state == "publishing" || state == "cancelling";
 }
-bool FlushDue(const Policy &p) {
+bool FlushThresholdReached(const Policy &p) {
 	return p.t_rows >= p.config.flush_rows || p.t_bytes >= p.config.flush_bytes;
 }
 bool IndexDue(const Policy &p) {
 	const bool due = p.f_rows >= p.config.index_rows || p.f_bytes >= p.config.index_bytes;
 	if (p.config.dynamic) {
-		return !p.t_rows && p.target_snapshot > p.covered_snapshot && (due || p.dynamic_deletions);
+		// Drain existing F first when a flush would have to add to it. With only T and
+		// deletes pending, flush first so one advance can apply the whole replacement.
+		return p.target_snapshot > p.covered_snapshot &&
+		       (FlushThresholdReached(p) ? (p.f_rows || p.f_bytes) : due || p.dynamic_deletions);
 	}
 	return p.f_rows >= VortexCatalog::MIN_BUILD_ROWS && due;
+}
+
+bool FlushDue(const Policy &p) {
+	return FlushThresholdReached(p) && (!p.config.dynamic || !IndexDue(p));
+}
+
+unique_ptr<Metadata> Probe(DatabaseInstance &db, Policy &p, const std::function<void()> &check,
+                           const DuckLakeVortexCatalogIdentity &identity) {
+	unique_ptr<DuckLakeVortexCollectionLock::Key> admission;
+	if (p.compaction_enabled || p.config.dynamic) {
+		admission = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(check);
+	}
+	auto meta = make_uniq<Metadata>(db, p.config.catalog, true, &identity);
+	Probe(*meta, p, true);
+	if (p.config.dynamic && IndexDue(p)) {
+		// The admitted transaction pins the exact file and visibility snapshot through
+		// capture. Source admission can be released before taking publication locks.
+		return meta;
+	}
+	meta->Commit();
+	return nullptr;
 }
 
 bool IsCompactionTask(const string &kind) {
@@ -1447,11 +1464,12 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 		std::function<void(const string &)> stage = [&](const string &name) {
 			Stage(db, *pending, p, name, identity, profile.get());
 		};
-		auto probe = [&] {
-			PhaseTimer timer(profile.get(), Phase::OPTIMIZER_PROBE);
-			Probe(db, metrics, check, identity);
-		};
 		try {
+			unique_ptr<Metadata> source;
+			auto probe = [&] {
+				PhaseTimer timer(profile.get(), Phase::OPTIMIZER_PROBE);
+				source = Probe(db, metrics, check, identity);
+			};
 			stage("optimizer_before_probe");
 			probe();
 			rewrite = metrics.rewrite_reason == "eligible";
@@ -1463,7 +1481,7 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 					PhaseTimer timer(profile.get(), Phase::OPTIMIZER_PROBE);
 					writer = DuckLakeVortexWriteBatch::WriterLock().GetExclusiveLock(check);
 					// A managed writer can change T or the live rows of the selected B while we wait.
-					Probe(db, metrics, check, identity);
+					source = Probe(db, metrics, check, identity);
 				}
 				rewrite = metrics.rewrite_reason == "eligible";
 				flush = !rewrite && FlushDue(metrics);
@@ -1584,7 +1602,7 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 					}
 				}
 				if (flush && p.config.dynamic) {
-					// Bind the flush's fully materialized snapshot before managed writers can append more T.
+					// Pin the flush's committed snapshot before releasing the managed writer.
 					metrics = p;
 					probe();
 				}
@@ -1618,11 +1636,12 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 #ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
 					if (p.config.dynamic) {
 						stage("optimizer_before_dynamic_advance");
-						DuckLakeVortexDynamicTask task {identity, p.config.index, p.run, stage};
+						DuckLakeVortexDynamicTask task {identity, p.config.index, p.run, source->connection, stage};
 						superseded =
 						    DuckLakeVortexDynamic::Advance(*job.context, p.config.catalog, p.config.schema, p.config.table,
 						                                  p.config.root, p.uuid, p.expected, metrics.target_snapshot, &task)
 						        .empty();
+						source.reset();
 					} else
 #endif
 					{
