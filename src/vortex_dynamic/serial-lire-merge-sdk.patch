@@ -1,7 +1,7 @@
 diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
 --- a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
 +++ b/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
-@@ -710,167 +710,155 @@
+@@ -710,167 +710,168 @@
              return ErrorCode::Success;
          }
 
@@ -91,15 +91,17 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
 +                    mergeLock.unlock();
 +
 +                    if (reassign) {
-+                        std::vector<ValueType> vector(m_opt->m_dim);
++                        std::vector<ValueType> vector(m_serialLire ? 0 : m_opt->m_dim);
 +                        for (size_t offset = 0; offset < retiredPosting.size(); offset += m_vectorInfoSize) {
 +                            const auto record = retiredPosting.data() + offset;
-+                            std::memcpy(vector.data(), record + m_metaDataSize, m_vectorInfoSize - m_metaDataSize);
-+                            const auto before = p_index->ComputeDistance(p_index->GetSample(retired), vector.data());
-+                            const auto after = p_index->ComputeDistance(p_index->GetSample(keeper), vector.data());
-+                            // Reassign filtered live records using the retired head as HeadPrev.
-+                            if (after > before)
-+                                ReassignAsync(p_index, std::make_shared<std::string>(record, m_vectorInfoSize), retired);
++                            if (!m_serialLire) {
++                                std::memcpy(vector.data(), record + m_metaDataSize, m_vectorInfoSize - m_metaDataSize);
++                                const auto before = p_index->ComputeDistance(p_index->GetSample(retired), vector.data());
++                                const auto after = p_index->ComputeDistance(p_index->GetSample(keeper), vector.data());
++                                if (!(after > before)) continue;
++                            }
++                            // The smaller posting retires. Its live rows can need new replicas even when the keeper is nearer.
++                            ReassignAsync(p_index, std::make_shared<std::string>(record, m_vectorInfoSize), retired);
 +                        }
 +                    }
 +                    m_mergeList.erase(headID);
@@ -290,6 +292,17 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
 +            return posting;
 +        }
 +
++        bool HasCurrentMergePosting(SizeType head, SizeType vid, uint8_t version)
++        {
++            const auto posting = ReadMergePosting(head);
++            for (size_t offset = 0; offset < posting.size(); offset += m_vectorInfoSize) {
++                const auto record = posting.data() + offset;
++                if (MergePostingVID(record) == vid && static_cast<uint8_t>(record[sizeof(vid)]) == version)
++                    return true;
++            }
++            return false;
++        }
++
 +        std::string LiveMergePosting(SizeType head)
 +        {
 +            const auto posting = ReadMergePosting(head);
@@ -313,7 +326,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
          }
 
          inline void SplitAsync(VectorIndex* p_index, SizeType headID, std::function<void()> p_callback = nullptr)
-@@ -900,7 +888,7 @@
+@@ -900,7 +901,7 @@
 
          inline void MergeAsync(VectorIndex* p_index, SizeType headID, std::function<void()> p_callback = nullptr)
          {
@@ -322,7 +335,7 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
              tbb::concurrent_hash_map<SizeType, SizeType>::const_accessor headIDAccessor;
              if (m_mergeList.find(headIDAccessor, headID)) {
                  return;
-@@ -908,8 +896,9 @@
+@@ -908,8 +909,9 @@
              tbb::concurrent_hash_map<SizeType, SizeType>::value_type workPair(headID, headID);
              m_mergeList.insert(workPair);
 
@@ -334,3 +347,17 @@ diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/C
          }
 
          inline void ReassignAsync(VectorIndex* p_index, std::shared_ptr<std::string> vectorInfo, SizeType HeadPrev,
+@@ -1188,7 +1190,12 @@
+             const bool testReplicas = newReplicas.first >= 0;
+             bool isNeedReassign = RNGSelection(selections, (ValueType*)(vectorInfo->c_str() + m_metaDataSize),
+                 p_index, VID, replicaCount, testReplicas ? -1 : HeadPrev);
+-            if (placement && replicaCount > 0 && placement->splitCount == m_stat.m_splitNum) {
++            if (m_serialLire && HeadPrev >= 0 && !p_index->ContainSample(HeadPrev) && replicaCount > 0) {
++                // Resolve the current selection even if a full posting triggered a split before this retry.
++                isNeedReassign = std::any_of(selections.begin(), selections.begin() + replicaCount, [&](const Edge& selected) {
++                    return !HasCurrentMergePosting(selected.node, VID, version);
++                });
++            } else if (placement && replicaCount > 0 && placement->splitCount == m_stat.m_splitNum) {
+                 isNeedReassign = std::any_of(selections.begin(), selections.begin() + replicaCount, [&](const Edge& selected) {
+                     return std::find(placement->heads.begin(), placement->heads.end(), selected.node) == placement->heads.end();
+                 });

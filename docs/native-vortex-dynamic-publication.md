@@ -201,6 +201,8 @@ worker 按封存清单中的文件 ID 判断 inline 删除是否涉及 B，并�
 
 纯删除的手动推进可以传入同一个 `serial_lire => true`。候选保留本批次删除前的 VID 版本，按 head 槽位检查被这些当前版本触及的 posting。活跃记录达到原生稀疏阈值 10 条或以下时，尝试与容量允许的邻近 posting 合并。一次推进至多完成一次合并。保持至少一个活跃 head，全部行删除时保留已有 head 供后续增量写入。
 
-原生合并以过滤后的当前版本记录为输入，按 VID 合并重复副本。重分配使用实际退休的 head 作为原路由，清空该 head 的 posting 和持久计数。扫描与重分配沿用候选的读写字节预算、串行队列和现有 DuckLake 发布条件。合并后的 head、版本和 posting 只读重开通过后才发布 generation、增量游标和覆盖水位。
+原生合并以过滤后的当前版本记录为输入，按 VID 合并重复副本。清空退休 head 的 posting 和持久计数后，对该 posting 的每条存活记录重算原生 RNG 路由，并检查选中 head 是否已有当前版本。仅在缺少副本时更新版本并重分配。扫描与重分配沿用候选的读写字节预算、串行队列和现有 DuckLake 发布条件。合并后的 head、版本和 posting 只读重开通过后才发布 generation、增量游标和覆盖水位。
 
 固定 SQL 用例在 split 后提交纯删除，让一个 posting 只剩一条当前版本记录。该记录排在原始 posting 的删除前缀之后。使用原生组件的只读 RocksDB probe 核对退休 head、最近活跃分区中的当前版本和实际 RowRef。用例同时验证取消、合并后和提交前 SIGKILL、提交后重开、普通推进复用合并 checkpoint，以及旧 ReadView 在其 canonical generation 回收后完成查询。[原始组件反例](native-vortex-spfresh-lire.md#独立验收与缺陷对照)
+
+副本边界用例先经两次 split 得到 66 个活跃 head，再经纯删除合并降到 65 个。桥接行的首选 head 超出 64-head 查询范围，合并后的当前次要副本仍能返回正确的过滤 top-k。原始 posting 对照核对桥接行与同坐标的新写入具有相同副本，并验证副本已齐全的行保留其版本。

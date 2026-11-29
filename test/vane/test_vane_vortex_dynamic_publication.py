@@ -58,6 +58,15 @@ def lire_layout(artifacts):
     return coords, sizes[2:], count - deleted
 
 
+def load_lire_oracle():
+    spec = importlib.util.spec_from_file_location(
+        "physical_lire", Path(__file__).with_name("vortex_spfresh_lire_oracle.py")
+    )
+    oracle = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(oracle)
+    return oracle
+
+
 def verify_sdk_export(sdk, root):
     repo = Path(__file__).resolve().parents[2]
     dynamic = repo / "src/vortex_dynamic"
@@ -1629,11 +1638,7 @@ class Fixture:
         self.report["serial_lire"] = evidence
 
     def verify_serial_lire_merge(self, probe):
-        spec = importlib.util.spec_from_file_location(
-            "physical_lire", Path(__file__).with_name("vortex_spfresh_lire_oracle.py")
-        )
-        oracle = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(oracle)
+        oracle = load_lire_oracle()
         split, center, full_path, _ = self.prepare_serial_lire_split(faults=False)
         split_path = self.indexes / split["generation"]
         split_manifest = (split_path / "manifest.json").read_bytes()
@@ -1653,7 +1658,8 @@ class Fixture:
         before = inspect(split_path, old["rows"])
         coords, _, _ = lire_layout(split_path / "artifacts")
         sparse = sorted(range(64), key=coords.__getitem__)[33]
-        bridge = next(row["vid"] for row in old["rows"] if row["row"]["id"] == 128)
+        # This row keeps its nearest head but gains a replica after the donor retires.
+        bridge = next(row["vid"] for row in old["rows"] if row["row"]["id"] == 125)
         current = before["current_postings"][str(sparse)]
         raw = dict(oracle.read_postings(probe, split_path / "artifacts"))[sparse]
         stored = [(vid, version) for vid, version, *_ in struct.iter_unpack("<iB8f", bytes.fromhex(raw))]
@@ -1743,6 +1749,130 @@ class Fixture:
             "bridge_vid": bridge,
             "bridge_versions": [before["native_versions"][bridge], after["native_versions"][bridge]],
             "watermark": target,
+        }
+
+    def verify_serial_lire_merge_replicas(self, probe):
+        oracle = load_lire_oracle()
+        posting_limit = 12 * 4096 // struct.calcsize("<iB8f")
+        self.initialize()
+        # The penultimate head is closer to the outermost head than to its left neighbor.
+        self.mutate(
+            "merge-replica-seed",
+            "[{'id':i,'embedding':[CASE WHEN i>244 THEN 928+(i-244)/4 ELSE (i-128)*8 END,0,0,0,0,0,0,0]::FLOAT[],"
+            "'category':'seed','payload':NULL} FOR i IN range(256)]",
+        )
+        [head] = self.sql(self.advance(0, self.flush()))
+
+        def artifacts(generation):
+            return self.indexes / generation["generation"] / "artifacts"
+
+        def inventory(generation):
+            root = artifacts(generation)
+            _, versions = oracle.labels(root / "versions.bin")
+            _, retired_labels = oracle.labels(root / "HeadIndex/deletes.bin")
+            manifest = json.loads((root.parent / "manifest.json").read_bytes())
+            by_vid = {row["vid"]: row["row"]["id"] for row in manifest["rows"]}
+            postings = {}
+            for partition, payload in oracle.read_postings(probe, root):
+                postings[partition] = {
+                    by_vid[vid] for vid, tag, *_ in struct.iter_unpack("<iB8f", bytes.fromhex(payload))
+                    if vid in by_vid and versions[vid] == tag
+                }
+            return postings, {i for i, tag in enumerate(retired_labels) if tag != 1}, versions, by_vid
+
+        coords, _, _ = lire_layout(artifacts(head))
+        ordered = sorted(range(len(coords)), key=coords.__getitem__)
+        secondary, donor, keeper = ordered[-3:]
+        require(
+            coords[keeper] - coords[donor] < coords[donor] - coords[secondary],
+            "Sparse edge partition would merge into the wrong head",
+        )
+
+        def dense_rows(x, start, count):
+            return (
+                f"[{{'id':i,'embedding':[{x},CASE WHEN i%2=0 THEN -32 ELSE 32 END,0,0,0,0,0,0]::FLOAT[],"
+                f"'category':'dense','payload':NULL}} FOR i IN range({start},{start + count})]"
+            )
+
+        # Two independent splits leave the subsequent merge with more active heads than the 64-head probe.
+        for index, hot in enumerate((ordered[18], ordered[36])):
+            start = 2000 + index * 2000
+            self.mutate(f"merge-replica-warm-{index}", dense_rows(coords[hot], start, 800))
+            [head] = self.sql(self.advance(head["revision"], self.flush()))
+            remaining = posting_limit - len(inventory(head)[0][hot])
+            require(0 < remaining < 1000, "Unexpected hot posting occupancy")
+            self.mutate(f"merge-replica-split-{index}", dense_rows(coords[hot], start + 800, remaining + 1))
+            [head] = self.sql(self.advance(head["revision"], self.flush(), serial_lire=True))
+
+        bridge = 9000
+        marker = 9001
+        control = 9002
+        x = coords[donor] + (coords[keeper] - coords[donor]) * 0.75
+
+        def row(key, coordinate, category):
+            return (
+                f"{{'id':{key},'embedding':[{coordinate},0,0,0,0,0,0,0]::FLOAT[],"
+                f"'category':'{category}','payload':NULL}}"
+            )
+
+        self.mutate(
+            "merge-replica-bridge",
+            "[" + row(bridge, x, "bridge") + "," + row(marker, coords[donor], "delete") + "] || "
+            f"[{{'id':i,'embedding':[{coords[keeper]},0,0,0,0,0,0,0]::FLOAT[],"
+            "'category':'keeper','payload':NULL} FOR i IN range(9100,9120)]",
+        )
+        [head] = self.sql(self.advance(head["revision"], self.flush()))
+        before, active, versions_before, ids_before = inventory(head)
+        bridge_vid = next(vid for vid, key in ids_before.items() if key == bridge)
+        require(
+            len(active) == 66 and {h for h, rows in before.items() if bridge in rows} == {donor, keeper},
+            "Bridge did not start with its current primary and the retiring replica",
+        )
+        removed = sorted({marker} | {key for key in before[donor] if 244 <= key < 255})
+        require(0 < len(before[donor] - set(removed)) <= 10, "Delete batch did not make the donor sparse")
+        self.mutate("merge-replica-delete", "[]", removed)
+        target = self.flush()
+        [merged] = self.sql(self.advance(head["revision"], target, serial_lire=True))
+        query = [min(coords), 0, 0, 0, 0, 0, 0, 0]
+        hits, route = self.mixed_query(merged, target, query, 1, "bridge")
+        require(
+            [hit["id"] for hit in hits] == [bridge] and route["ann_calls"] == 1,
+            "Reopened filtered query did not find the bridge from its new replica",
+        )
+        after, active, versions_after, ids_after = inventory(merged)
+        require(
+            len(active) == 65
+            and donor not in active
+            and {h for h, rows in after.items() if bridge in rows} == {secondary, keeper}
+            and ids_after[bridge_vid] == bridge
+            and versions_after[bridge_vid] != versions_before[bridge_vid],
+            "Merge did not replace the obsolete secondary route for the surviving VID",
+        )
+        unchanged = next(vid for vid, key in ids_before.items() if key == 243)
+        require(
+            {h for h, rows in before.items() if 243 in rows} == {secondary, donor}
+            and {h for h, rows in after.items() if 243 in rows} == {secondary, keeper}
+            and versions_before[unchanged] == versions_after[unchanged],
+            "Merge rewrote a routed record whose required replicas were already present",
+        )
+
+        self.mutate("merge-replica-control", "[" + row(control, x, "control") + "]")
+        [same] = self.sql(self.advance(merged["revision"], self.flush()))
+        postings, _, _, _ = inventory(same)
+        hits, _ = self.mixed_query(same, same["covered_snapshot"], query, 1, "control")
+        require(
+            [hit["id"] for hit in hits] == [control]
+            and {h for h, rows in postings.items() if control in rows} == {secondary, keeper}
+            and {h for h, rows in postings.items() if bridge in rows} == {secondary, keeper},
+            "A same-vector append and the merged row use different current replicas",
+        )
+        self.report["serial_lire_merge_replicas"] = {
+            "active_heads": [66, 65],
+            "head_retired": donor,
+            "old_replicas": sorted((donor, keeper)),
+            "current_replicas": sorted((secondary, keeper)),
+            "bridge_vid": bridge_vid,
+            "unchanged_vid": unchanged,
         }
 
     def verify_serial_lire_reassign(self, placement="adjacent"):
@@ -1986,6 +2116,7 @@ def main():
             ("replacement-capacity", Fixture.verify_replacement_capacity),
             ("serial-lire", Fixture.verify_serial_lire),
             ("serial-lire-merge", lambda fixture: fixture.verify_serial_lire_merge(args.posting_probe.resolve(strict=True))),
+            ("serial-lire-merge-replicas", lambda fixture: fixture.verify_serial_lire_merge_replicas(args.posting_probe.resolve(strict=True))),
             ("serial-lire-adjacent", Fixture.verify_serial_lire_reassign),
             ("serial-lire-secondary", lambda fixture: fixture.verify_serial_lire_reassign("secondary")),
             ("serial-lire-distant", lambda fixture: fixture.verify_serial_lire_reassign("distant")),
