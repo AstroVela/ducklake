@@ -13,7 +13,6 @@ import struct
 import subprocess
 
 LIMIT = 64 * 1024 * 1024
-TABLE = "'lake','main','items'"
 META = "__ducklake_metadata_lake"
 ROWS = "STRUCT(id BIGINT,embedding FLOAT[],category VARCHAR,payload VARCHAR)[]"
 THREAD_ENV = """OMP_NUM_THREADS OMP_DYNAMIC OMP_PROC_BIND OMP_PLACES GOMP_CPU_AFFINITY KMP_AFFINITY
@@ -110,7 +109,7 @@ class Fixture:
         return self.sql("SELECT id FROM ducklake_current_snapshot('lake')")[0]["id"]
 
     def status(self):
-        head = self.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({TABLE})")[0]
+        head = self.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})")[0]
         # This SELECT reads the committed row, ref and generation in one metastore snapshot.
         stored = self.sql(
             f"SELECT h.generation,h.revision,h.previous_cursor,h.applied_cursor,h.covered_snapshot,"
@@ -118,39 +117,55 @@ class Fixture:
             f"FROM {META}.ducklake_vortex_dynamic_heads_v1 h JOIN {META}.ducklake_vortex_generation_refs_v1 r "
             f"ON h.table_uuid=r.table_uuid AND h.index_root=r.index_root AND h.generation=r.generation "
             f"JOIN {META}.ducklake_vortex_generations_v1 g ON h.index_root=g.index_root AND h.generation=g.generation "
-            "WHERE r.index_name='' AND g.state='active'"
+            f"WHERE h.table_uuid={quote(self.uuid)} AND r.index_name='' AND g.state='active'"
         )
         require(stored == [head], "SQL status and committed generation/ref/watermark differ")
         return head
 
-    def initialize(self):
+    def initialize(self, tables=("items",)):
         self.run(
-            "CREATE TABLE lake.items(id BIGINT,embedding FLOAT[],category VARCHAR,payload VARCHAR)",
-            "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'items')",
             "SELECT * FROM ducklake_initialize_vortex_indexes('lake')",
-            f"SELECT * FROM ducklake_create_vortex_index({TABLE},'knn',{quote(self.root/'static')},8)",
             "SELECT * FROM ducklake_initialize_vortex_writes('lake')",
-            f"SELECT * FROM ducklake_manage_vortex_writes({TABLE},'knn')",
             "SELECT * FROM ducklake_initialize_vortex_optimizer('lake')",
             "SELECT * FROM ducklake_initialize_vortex_dynamic('lake')",
         )
-        self.uuid = self.sql(
-            f"SELECT table_uuid::VARCHAR AS uuid FROM {META}.ducklake_table WHERE table_name='items' AND end_snapshot IS NULL"
-        )[0]["uuid"]
+        statements = []
+        for table in tables:
+            target = f"'lake','main',{quote(table)}"
+            statements.extend(
+                (
+                    f"CREATE TABLE lake.{table}(id BIGINT,embedding FLOAT[],category VARCHAR,payload VARCHAR)",
+                    "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',"
+                    f"table_name=>{quote(table)})",
+                    f"SELECT * FROM ducklake_create_vortex_index({target},'knn',{quote(self.root/'static')},8)",
+                    f"SELECT * FROM ducklake_manage_vortex_writes({target},'knn')",
+                )
+            )
+        self.run(*statements)
+        table_rows = self.sql(
+            f"SELECT table_name,table_uuid::VARCHAR AS uuid FROM {META}.ducklake_table WHERE end_snapshot IS NULL"
+        )
+        self.uuids = {row["table_name"]: row["uuid"] for row in table_rows}
+        self.use_table(tables[0])
+
+    def use_table(self, table):
+        self.table = table
+        self.target = f"'lake','main',{quote(table)}"
+        self.uuid = self.uuids[table]
 
     def mutate(self, request, rows, deletes=()):
         return self.sql(
-            f"SELECT * FROM ducklake_mutate_vortex_batch({TABLE},'knn',{quote(request)},{rows}::{ROWS},"
+            f"SELECT * FROM ducklake_mutate_vortex_batch({self.target},'knn',{quote(request)},{rows}::{ROWS},"
             f"{list(deletes)}::BIGINT[],1::UBIGINT,{quote(self.uuid)})"
         )
 
     def flush(self):
-        self.run("CALL ducklake_flush_inlined_data('lake',table_name=>'items')")
+        self.run(f"CALL ducklake_flush_inlined_data('lake',table_name=>{quote(self.table)})")
         return self.snapshot()
 
     def advance(self, revision, snapshot, uuid=None):
         return (
-            f"SELECT * FROM ducklake_advance_vortex_dynamic({TABLE},{quote(self.indexes)},"
+            f"SELECT * FROM ducklake_advance_vortex_dynamic({self.target},{quote(self.indexes)},"
             f"{quote(uuid or self.uuid)},{revision}::UBIGINT,{snapshot}::UBIGINT)"
         )
 
@@ -160,14 +175,19 @@ class Fixture:
         self.report["build_gc"].append(self.sql(f"SELECT * FROM ducklake_collect_vortex_builds('lake',16,{LIMIT})")[0])
         require(not self.sql("SELECT * FROM ducklake_vortex_build_status('lake')"), "Build ownership remains")
 
+    def collect_generations(self):
+        result = self.sql(f"SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})")[0]
+        self.report["generation_gc"].append(result)
+        return result
+
     def query(self, head, center, k, while_open=None):
         snapshot = head["covered_snapshot"]
         expected = self.sql(
-            f"SELECT id,embedding,category,payload FROM lake.items AT (VERSION => {snapshot}) ORDER BY id"
+            f"SELECT id,embedding,category,payload FROM lake.{self.table} AT (VERSION => {snapshot}) ORDER BY id"
         )
         query = [center] + [0] * 7
         address_rows = (
-            self.sql(f"SELECT rows FROM ducklake_vortex_read_view('lake','main','items',8,{LIMIT},100000)")[0]["rows"]
+            self.sql(f"SELECT rows FROM ducklake_vortex_read_view({self.target},8,{LIMIT},100000)")[0]["rows"]
             if snapshot == self.snapshot()
             else None
         )
@@ -176,7 +196,7 @@ class Fixture:
         else:
             addresses = {}
         hits = self.sql(
-            f"SELECT * FROM ducklake_vortex_dynamic_search({TABLE},{snapshot}::UBIGINT,{query}::FLOAT[],"
+            f"SELECT * FROM ducklake_vortex_dynamic_search({self.target},{snapshot}::UBIGINT,{query}::FLOAT[],"
             f"{k}::UBIGINT) ORDER BY distance,id",
             while_open=while_open,
         )
@@ -232,6 +252,13 @@ class Fixture:
         head_hash = sha(first_path / "artifacts/HeadIndex/vectors.bin")
         initial_manifest = json.loads((first_path / "manifest.json").read_text())
 
+        self.run("CREATE TABLE lake.unrelated(id BIGINT)")
+        ddl_snapshot = self.snapshot()
+        schema = self.sql(f"SELECT schema_version FROM {META}.ducklake_snapshot " f"WHERE snapshot_id={ddl_snapshot}")[
+            0
+        ]["schema_version"]
+        require(schema > initial_manifest["schema_version"], "Unrelated DDL did not change the catalog schema")
+
         changes = (
             "[{'id':0,'embedding':[-0.5,0,0,0,0,0,0,0]::FLOAT[],'category':'改','payload':'替换'},"
             "{'id':10000,'embedding':[-0.25,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':'新'||chr(0)}]"
@@ -250,7 +277,7 @@ class Fixture:
         self.sql(self.advance(1, s1, uuid="00000000-0000-0000-0000-000000000000"), reject="requested table")
         self.sql(self.advance(0, s1), reject="revision, cursor or root conflict")
         self.sql(
-            f"SELECT * FROM ducklake_vortex_dynamic_search({TABLE},{s1}::UBIGINT,{[0]*8}::FLOAT[],3::UBIGINT)",
+            f"SELECT * FROM ducklake_vortex_dynamic_search({self.target},{s1}::UBIGINT,{[0]*8}::FLOAT[],3::UBIGINT)",
             reject="watermark",
         )
 
@@ -278,6 +305,9 @@ class Fixture:
         )
         second_path = self.indexes / second["generation"]
         second_manifest = json.loads((second_path / "manifest.json").read_text())
+        require(
+            second_manifest["field_ids"] == initial_manifest["field_ids"], "Unrelated DDL changed the field binding"
+        )
         require(
             sha(second_path / "artifacts/HeadIndex/vectors.bin") == head_hash
             and second_manifest["next_vid"] == initial_manifest["next_vid"] + 2,
@@ -307,9 +337,7 @@ class Fixture:
         self.sql(self.advance(1, s1), reject="revision, cursor or root conflict")
         self.cleanup(0)
         # Reclaim generation 1 before testing generation 2's independent query lease.
-        self.report["generation_gc"].append(
-            self.sql(f"SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})")[0]
-        )
+        self.collect_generations()
         require(not first_path.exists(), "Retired initial checkpoint survived GC")
 
         third_rows = "[{'id':20000,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':'B','payload':'第三笔'}]"
@@ -335,19 +363,123 @@ class Fixture:
         self.query(third, 0, 10)
         self.cleanup(0)
         require(
-            self.sql(f"SELECT retired FROM ducklake_retire_vortex_table({TABLE},{quote(self.uuid)})")
+            self.sql(f"SELECT retired FROM ducklake_retire_vortex_table({self.target},{quote(self.uuid)})")
             == [{"retired": True}],
             "Managed retirement did not commit",
         )
         require(not self.sql(f"SELECT * FROM {META}.ducklake_vortex_dynamic_heads_v1"), "Retired dynamic head remains")
-        self.report["generation_gc"].append(
-            self.sql(f"SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})")[0]
-        )
+        self.collect_generations()
         require(not list(self.indexes.iterdir()), "Managed retirement retained a dynamic checkpoint after GC")
         self.report["published"] = [first, second, third]
         self.report["head_vectors_sha256"] = head_hash
         self.report["second_native_labels"] = {"total": total, "tombstones": deleted}
+        self.report["unrelated_ddl"] = {
+            "previous_schema_version": initial_manifest["schema_version"],
+            "ddl_schema_version": schema,
+            "ddl_snapshot": ddl_snapshot,
+            "covered_snapshot": second["covered_snapshot"],
+        }
         self.report["retired"] = True
+
+    def verify_seed_posting_coverage(self):
+        self.initialize()
+        for offset in (0, 700):
+            rows = (
+                "[{'id':i,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL} "
+                f"FOR i IN range({offset},{offset + 700})]"
+            )
+            self.mutate(f"equal-{offset}", rows)
+            snapshot = self.flush()
+
+        self.sql(self.advance(0, snapshot), reject="SPFresh posting coverage is incomplete")
+        self.sql(
+            f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})",
+            reject="No published dynamic Vortex generation",
+        )
+        require(self.sql("SELECT count(*) AS rows FROM lake.items") == [{"rows": 1400}], "Seed rejection changed rows")
+        require(
+            not self.sql(f"SELECT * FROM {META}.ducklake_vortex_generations_v1"), "Rejected seed published a generation"
+        )
+        self.cleanup(0)
+        require(not list(self.indexes.iterdir()), "Rejected seed checkpoint survived build GC")
+
+        # The 12-page posting holds 1,328 records of eight Float32 components.
+        self.mutate("fit-posting", "[]", range(1328, 1400))
+        snapshot = self.flush()
+        head = self.sql(self.advance(0, snapshot))[0]
+        require(head["revision"] == head["native_builds"] == 1, "Seed at the posting boundary failed")
+        manifest = json.loads((self.indexes / head["generation"] / "manifest.json").read_text())
+        require(
+            len(manifest["rows"]) == manifest["next_vid"] == 1328, "Seed at the boundary did not cover all live rows"
+        )
+        hits = self.sql(
+            f"SELECT id,distance FROM ducklake_vortex_dynamic_search({self.target},{snapshot}::UBIGINT,"
+            f"{[0]*8}::FLOAT[],1::UBIGINT)"
+        )
+        require(
+            len(hits) == 1 and 0 <= hits[0]["id"] < 1328 and hits[0]["distance"] == 0,
+            "Posting boundary SQL hit differs",
+        )
+        self.report["seed_posting_coverage"] = {"rejected_rows": 1400, "accepted_rows": 1328}
+
+    def verify_replacement_capacity(self):
+        tables = [f"items_{i:02}" for i in range(16)]
+        self.initialize(tables)
+        seed = "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL} " "FOR i IN range(100)]"
+        for table in tables[:-1]:
+            self.use_table(table)
+            self.mutate("seed", seed)
+            first = self.sql(self.advance(0, self.flush()))[0]
+            require(first["revision"] == 1 and first["native_builds"] == 1, f"Could not seed {table}")
+
+        budget_error = "candidate and generation budget exceeded"
+        self.use_table(tables[-1])
+        self.mutate("seed", seed)
+        self.sql(self.advance(0, self.flush()), reject=budget_error)
+
+        added = "[{'id':1000,'embedding':[-1,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]"
+        self.use_table(tables[0])
+        old = self.status()
+        self.mutate("add", added)
+        target = self.flush()
+        replacement = self.sql(self.advance(1, target))[0]
+        require(
+            self.status() == replacement
+            and replacement["generation"] != old["generation"]
+            and replacement["previous_cursor"] == old["covered_snapshot"]
+            and replacement["covered_snapshot"] == target,
+            "Spare slot was not usable",
+        )
+        require(
+            replacement["revision"] == 2 and replacement["native_builds"] == 0 and replacement["native_adds"] == 1,
+            "Replacement at the live-head limit was not incremental",
+        )
+        occupied = self.sql(
+            f"SELECT state,count(*) AS n FROM {META}.ducklake_vortex_generations_v1 GROUP BY state ORDER BY state"
+        )
+        require(occupied == [{"state": "active", "n": 15}, {"state": "retired", "n": 1}], "Generation budget changed")
+
+        self.use_table(tables[1])
+        self.mutate("add", added)
+        target = self.flush()
+        self.sql(self.advance(1, target), reject=budget_error)
+        self.cleanup(0)
+        require(self.collect_generations()["collected_generations"] == 1, "Could not reclaim the replacement slot")
+        require(not (self.indexes / old["generation"]).exists(), "Retired checkpoint still occupies the slot")
+        reused = self.sql(self.advance(1, target))[0]
+        require(
+            self.status() == reused
+            and reused["revision"] == 2
+            and reused["native_adds"] == 1
+            and reused["covered_snapshot"] == target,
+            "Slot was not reusable",
+        )
+        self.query(reused, -1, 1)
+        self.report["replacement_capacity"] = {
+            "active_heads": 15,
+            "peak_generations": 16,
+            "incremental_publications": 2,
+        }
 
 
 def main():
@@ -375,7 +507,15 @@ def main():
     }
     try:
         os.sched_setaffinity(0, cpus)
-        Fixture(args.driver.resolve(), root, report).verify()
+        driver = args.driver.resolve()
+        Fixture(driver, root, report).verify()
+        for name, verify in (
+            ("posting-coverage", Fixture.verify_seed_posting_coverage),
+            ("replacement-capacity", Fixture.verify_replacement_capacity),
+        ):
+            fixture = root / name
+            fixture.mkdir(mode=0o700)
+            verify(Fixture(driver, fixture, report))
         require(threads == {key: os.environ.get(key) for key in THREAD_ENV}, "Thread environment changed")
         report["status"] = "passed"
     except BaseException as error:

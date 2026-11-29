@@ -369,7 +369,7 @@ jobs:
           path: |
             build/logs
             build/spfresh-dynamic-proof/report.json
-            build/spfresh-dynamic-proof/*.log
+            build/spfresh-dynamic-proof/**/*.log
             build/spfresh-update-build/build.json
             build/spfresh-merge-control-build/build.json
             build/spfresh-lire-proof

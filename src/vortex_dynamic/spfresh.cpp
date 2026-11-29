@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <stdexcept>
@@ -208,6 +209,31 @@ std::vector<Hit> NativeIndex::Search(const std::vector<float> &query, uint32_t k
 void NativeIndex::Checkpoint(const std::string &root) {
 	Check(state->index.GetDiskIndex()->Checkpoint(), "CheckpointPostings");
 	Check(state->index.SaveIndex(root), "SaveIndex");
+}
+
+void NativeIndex::VerifyPostingCoverage() const {
+	auto disk = state->index.GetDiskIndex();
+	const auto total = Total();
+	// The pinned SDK serializes each posting record as VID, version byte and vector.
+	const auto record_bytes = sizeof(SPTAG::SizeType) + sizeof(uint8_t) + state->index.GetValueSize();
+	std::vector<bool> posted(total);
+	for (uint32_t head = 0; head < HEADS; ++head) {
+		std::string posting;
+		disk->GetWritePosting(head, posting, false);
+		const bool has_records = !posting.empty();
+		Check(has_records == disk->CheckValidPosting(head) && posting.size() <= PAGES * SPTAG::PageSize &&
+		          posting.size() % record_bytes == 0,
+		      "Invalid SPFresh posting record length");
+		for (std::size_t offset = 0; offset < posting.size(); offset += record_bytes) {
+			SPTAG::SizeType vid;
+			std::memcpy(&vid, posting.data() + offset, sizeof(vid));
+			Check(vid >= 0 && uint32_t(vid) < total, "SPFresh posting VID is out of bounds");
+			posted[vid] = true;
+		}
+	}
+	for (uint32_t vid = 0; vid < total; ++vid) {
+		Check(posted[vid] || Deleted(vid), "SPFresh posting coverage is incomplete for live VIDs");
+	}
 }
 
 } // namespace vortex_dynamic

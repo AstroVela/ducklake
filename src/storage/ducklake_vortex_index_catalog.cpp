@@ -3051,6 +3051,7 @@ using vortex_dynamic::MAX_MUTATIONS;
 using vortex_dynamic::MAX_VIDS;
 using vortex_dynamic::NativeIndex;
 constexpr idx_t MAX_MUTATION_BYTES = 4 * 1024 * 1024;
+constexpr idx_t MAX_DYNAMIC_GENERATIONS = 16;
 
 struct DynamicHead {
 	string uuid, root, generation, reference, manifest, fields;
@@ -3475,9 +3476,6 @@ void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHe
 	DynamicSeal old;
 	if (previous.revision) {
 		old = DecodeDynamicSeal(previous);
-		if (old.schema_version != snapshot.schema_version) {
-			throw InvalidInputException("Dynamic Vortex schema snapshot changed");
-		}
 		for (auto &item : snapshot.files) {
 			auto before = old.files.find(item.first);
 			auto &file = item.second;
@@ -3563,6 +3561,7 @@ void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHe
 			throw InvalidInputException("Reopened dynamic Vortex checkpoint deleted a visible VID");
 		}
 	}
+	native->VerifyPostingCoverage();
 }
 
 struct DynamicScratch {
@@ -3668,7 +3667,9 @@ vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const strin
 			        "FROM {METADATA_CATALOG}." +
 			        GENERATIONS +
 			        " WHERE starts_with(reference,'{\"format_version\":1,\"backend\":\"spfresh.dynamic\",'))");
-			if (occupancy->Fetch()->GetValue(0, 0).GetValue<idx_t>() >= 16) {
+			// Initial publication leaves room for a replacement candidate alongside the active head.
+			const auto limit = previous.revision ? MAX_DYNAMIC_GENERATIONS : MAX_DYNAMIC_GENERATIONS - 1;
+			if (occupancy->Fetch()->GetValue(0, 0).GetValue<idx_t>() >= limit) {
 				throw InvalidInputException("Dynamic Vortex candidate and generation budget exceeded");
 			}
 			next.from = previous.cursor;

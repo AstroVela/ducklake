@@ -303,6 +303,8 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 
 本地验证构建在受管表的已 flush 快照上推进。初建后按物理 RowRef 差集调用原生 SPFresh Add/Delete。当前 generation、增量游标和覆盖水位由同一 DuckLake 元数据事务发布。查询显式指定覆盖快照，打开私有副本后持有该 ReadView。候选恢复、退休和回收沿用现有事务保护和预算。[SQL 发布与恢复验收](native-vortex-dynamic-publication.md)
 
+发布前逐个核对可见 VID 的 posting。确定性验收覆盖初建 posting 达到上限、同一 catalog 的其他表 DDL，以及 16 项预算下的替换和回收。[边界回归](native-vortex-dynamic-publication.md#确定性验收)
+
 ## 10. 统一 roadmap
 
 本表按 DuckLake 实际路线编号。R0–R3 已合入 `dev/ducklake-vortex`，验证范围以第 1、8、9 节为准。R4 的退出条件包括持续写入期间的清理进展。

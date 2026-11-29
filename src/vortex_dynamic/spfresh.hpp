@@ -30,6 +30,7 @@ public:
 	void Delete(uint32_t vid);
 	std::vector<Hit> Search(const std::vector<float> &query, uint32_t k);
 	void Checkpoint(const std::string &path);
+	void VerifyPostingCoverage() const;
 
 private:
 	struct State;
