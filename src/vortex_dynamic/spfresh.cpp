@@ -75,7 +75,8 @@ NativeIndex::NativeIndex(std::unique_ptr<State> state_p) : state(std::move(state
 
 NativeIndex::~NativeIndex() = default;
 
-std::unique_ptr<NativeIndex> NativeIndex::Seed(const std::string &root, const std::vector<float> &vectors) {
+std::unique_ptr<NativeIndex> NativeIndex::Seed(const std::string &root, const std::vector<float> &vectors,
+                                               const std::function<void()> &after_first_posting_writer) {
 	const auto count = Rows(vectors, MAX_VIDS);
 	Check(count > HEADS, "SPFresh initial build requires at least 65 vectors");
 	std::lock_guard<std::mutex> lock(open_lock);
@@ -116,7 +117,10 @@ std::unique_ptr<NativeIndex> NativeIndex::Seed(const std::string &root, const st
 	Set(index, "BuildSSDIndex", "ReplicaCount", "4");
 	Set(index, "BuildSSDIndex", "InternalResultNum", "32");
 	Set(index, "BuildSSDIndex", "SearchInternalResultNum", "64");
+	auto &posting_check = index.GetOptions()->m_afterFirstPostingWriter;
+	posting_check = after_first_posting_writer;
 	Check(index.BuildIndex(vectors.data(), count, DIMENSION, false, false), "BuildIndex");
+	posting_check = {};
 	return std::unique_ptr<NativeIndex>(new NativeIndex(std::move(state)));
 }
 

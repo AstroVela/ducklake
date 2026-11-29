@@ -3524,7 +3524,7 @@ void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHe
 	}
 	if (!previous.revision) {
 		MakeDynamicDirectory(workspace, "artifacts");
-		native = NativeIndex::Seed(path, adds);
+		native = NativeIndex::Seed(path, adds, [&] { check("dynamic_after_first_posting_writer"); });
 		next.builds = 1;
 		check("dynamic_native_build");
 	} else {

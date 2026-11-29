@@ -8,7 +8,7 @@ import sys
 import tarfile
 import tempfile
 
-sdk, output, update_overlay, search_overlay = map(Path, sys.argv[1:])
+sdk, output, update_overlay, dynamic_overlay = map(Path, sys.argv[1:])
 source = Path((sdk / "source.txt").read_text().strip())
 revision = "5893eb61ee3b18610b6b00f1939be7dae1af8904"
 
@@ -24,7 +24,7 @@ if (
     or hashlib.sha256(static_patch).hexdigest() != (sdk / "patch-sha256.txt").read_text().strip()
 ):
     raise SystemExit("Expected the qualified SPFresh source for the static SDK")
-patches = (static_patch, update_overlay.read_bytes(), search_overlay.read_bytes())
+patches = (static_patch, update_overlay.read_bytes(), dynamic_overlay.read_bytes())
 key = hashlib.sha256(Path(__file__).read_bytes() + b"".join(patches)).hexdigest()
 target = output / ("source-" + key)
 if not target.exists():

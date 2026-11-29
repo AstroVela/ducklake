@@ -9,7 +9,7 @@ find_package(
 
 set(overlays
     "${CMAKE_CURRENT_SOURCE_DIR}/../../test/vane/spfresh_update/native-update.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/search-bound.patch")
+    "${CMAKE_CURRENT_SOURCE_DIR}/dynamic-sdk.patch")
 set_property(
   DIRECTORY
   APPEND

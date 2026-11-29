@@ -2,6 +2,7 @@
 """Qualify synchronous SPFresh publication through DuckLake's native SQL entry points."""
 
 import argparse
+from ctypes import c_float
 import hashlib
 import json
 import math
@@ -35,7 +36,7 @@ def sha(path):
 
 
 def float32(value):
-    return struct.unpack("<f", struct.pack("<f", value))[0]
+    return c_float(value).value
 
 
 def select(sql):
@@ -58,7 +59,7 @@ def verify_sdk_export(sdk, root):
                 str(sdk),
                 str(build),
                 str(repo / "test/vane/spfresh_update/native-update.patch"),
-                str(dynamic / "search-bound.patch"),
+                str(dynamic / "dynamic-sdk.patch"),
             ],
             text=True,
         ).strip()
@@ -69,6 +70,10 @@ def verify_sdk_export(sdk, root):
         ("inc/Core/SPANN/ExtraRocksDBController.h", ("static bool ReadOnly",)),
         ("inc/Core/Common.h", ("MaxDist = std::numeric_limits<float>::infinity()",)),
         ("src/Core/BKT/BKTIndex.cpp", ("InitSearchTrees<T>(m_pSamples, routingDistance,",)),
+        (
+            "inc/Core/SPANN/ExtraDynamicSearcher.h",
+            ("std::async(std::launch::async, func)", "m_afterFirstPostingWriter"),
+        ),
     ):
         source = (prepared / "AnnService" / path).read_text()
         require(all(marker in source for marker in markers), f"Git worktree SDK export skipped an overlay for {path}")
@@ -89,11 +94,13 @@ class Fixture:
         self.serial += 1
         return self.root / f"{self.serial:03d}-{label}.log"
 
-    def run(self, *statements, reject=None, while_open=None):
+    def run(self, *statements, reject=None, while_open=None, stage=None):
         prefix = [] if while_open is None else [while_open]
         argv = [str(self.driver), str(self.root)]
         if while_open is not None:
-            argv.append("during-open")
+            stage = "during-open"
+        if stage is not None:
+            argv.append(stage)
         request = "\n".join(prefix + list(statements)) + "\n"
         ran = subprocess.run(argv, input=request.encode(), capture_output=True, timeout=75)
         self.log("sql").write_bytes(ran.stdout + ran.stderr)
@@ -241,13 +248,31 @@ class Fixture:
         )
 
         def distance(row):
-            return sum((float32(a) - b) ** 2 for a, b in zip(row["embedding"], query_float32))
+            deltas = (float32(float32(a) - b) for a, b in zip(row["embedding"], query_float32))
+            squares = [float32(delta * delta) for delta in deltas]
+            score = 0.0
+            # The eight-component x86 kernel sums the two groups of four lane-wise.
+            for low, high in zip(squares[:4], squares[4:]):
+                score = float32(score + float32(low + high))
+            return score
 
-        exact = sorted(expected, key=lambda row: (distance(row), row["id"]))[:k]
-        require(len(hits) == len(exact), "SPFresh returned incomplete SQL results")
-        for hit, row in zip(hits, exact):
+        rows = {row["id"]: row for row in expected}
+        require(len(rows) == len(expected), "DuckLake ReadView contains duplicate IDs")
+        scores = {row_id: distance(row) for row_id, row in rows.items()}
+        top_scores = sorted(scores.values())[:k]
+        require(len(hits) == len(top_scores), "SPFresh returned incomplete SQL results")
+        seen = set()
+        for hit, score in zip(hits, top_scores):
+            row_id = hit["id"]
+            require(row_id in rows and row_id not in seen, "SPFresh returned a duplicate or invisible row")
+            seen.add(row_id)
+            row = rows[row_id]
             require({key: hit[key] for key in row} == row, f"SQL ReadView row differs: {hit} vs {row}")
-            require(math.isclose(hit["distance"], distance(row), rel_tol=1e-5, abs_tol=1e-5), "ANN distance differs")
+            require(scores[row_id] == score, "SPFresh returned a row outside the Float32 top-k")
+            require(
+                math.isfinite(hit["distance"]) and math.isclose(hit["distance"], score, rel_tol=1e-5, abs_tol=1e-5),
+                "ANN distance differs",
+            )
             require(
                 all(hit[key] == head[key] for key in ("generation", "applied_cursor", "covered_snapshot")),
                 "SQL result combined a generation and cursor from different commits",
@@ -474,12 +499,43 @@ class Fixture:
         )
         self.report["seed_posting_coverage"] = {"rejected_rows": 1400, "accepted_rows": 1328}
 
-    def verify_routing_distance_overflow(self):
+    def verify_seed_and_distance_boundaries(self):
         self.initialize()
         seed = "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL} FOR i IN range(100)]"
         self.mutate("seed", seed)
-        first = self.sql(self.advance(0, self.flush()))[0]
-        require(first["revision"] == first["native_builds"] == 1, "Could not seed routing heads")
+        snapshot = self.flush()
+        rows = self.run(
+            select(self.advance(0, snapshot)),
+            select("SELECT count(*) AS rows FROM lake.items"),
+            stage="posting-writer-start-failure",
+        )
+        require(rows == [{"rows": 100}] and snapshot == self.snapshot(), "Worker start failure changed business data")
+        require(
+            not self.sql(f"SELECT * FROM {META}.ducklake_vortex_dynamic_heads_v1"), "Worker failure published a head"
+        )
+        require(
+            self.sql("SELECT state FROM ducklake_vortex_build_status('lake')") == [{"state": "abandoned"}],
+            "Worker failure did not abandon its candidate",
+        )
+        self.cleanup(0)
+        require(not list(self.indexes.iterdir()), "Worker failure left a candidate after build GC")
+        first = self.sql(self.advance(0, snapshot))[0]
+        require(
+            first["revision"] == first["native_builds"] == 1 and first["covered_snapshot"] == snapshot,
+            "Could not seed routing heads at the same snapshot after worker failure",
+        )
+        self.report["posting_writer_start_failure"] = {
+            "sql_session_continued": True,
+            "candidate_collected": True,
+            "retried_snapshot": snapshot,
+        }
+        ties = self.query(first, 1e10, 3)
+        require({float32(hit["distance"]) for hit in ties} == {float32(1e20)}, "Float32 tie distance changed")
+        self.report["float32_boundary_tie"] = {
+            "center": 1e10,
+            "hits": len(ties),
+            "distance": float32(1e20),
+        }
 
         added = "[{'id':1000,'embedding':[1e19,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]"
         self.mutate("far-append", added)
@@ -600,7 +656,7 @@ def main():
         Fixture(driver, root, report).verify()
         for name, verify in (
             ("posting-coverage", Fixture.verify_seed_posting_coverage),
-            ("routing-distance-overflow", Fixture.verify_routing_distance_overflow),
+            ("seed-and-distance-boundaries", Fixture.verify_seed_and_distance_boundaries),
             ("replacement-capacity", Fixture.verify_replacement_capacity),
         ):
             fixture = root / name

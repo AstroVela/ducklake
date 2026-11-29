@@ -5,6 +5,7 @@
 #include "vortex_extension.hpp"
 
 #include <iostream>
+#include <system_error>
 
 using namespace duckdb;
 using namespace duckdb::vortex_test;
@@ -14,6 +15,8 @@ int main(int32_t argc, char *argv[]) {
 		Require(argc == 2 || argc == 3, "Usage: ducklake_vortex_dynamic_driver ROOT [stage|during-open]");
 		const string root(argv[1]);
 		const string stage = argc == 3 ? argv[2] : "";
+		const bool fail_posting_writer = stage == "posting-writer-start-failure";
+		const string posting_writer_error = "Injected posting writer start failure";
 		DuckDB database(nullptr);
 		database.LoadStaticExtension<DucklakeExtension>();
 		database.LoadStaticExtension<VortexExtension>();
@@ -34,6 +37,10 @@ int main(int32_t argc, char *argv[]) {
 					reached = true;
 					Connection other(database);
 					SQL(other, pending);
+				} else if (!reached && fail_posting_writer && point == "dynamic_after_first_posting_writer") {
+					reached = true;
+					throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),
+					                        posting_writer_error);
 				} else if (!reached && point == stage) {
 					reached = true;
 					std::cout << "R7 PAUSE " << point << std::endl;
@@ -46,6 +53,15 @@ int main(int32_t argc, char *argv[]) {
 		}
 		string request;
 		while (std::getline(std::cin, request)) {
+			if (fail_posting_writer && !reached) {
+				auto rejected = caller.Query(request);
+				Require(reached && rejected->HasError() &&
+				            rejected->GetError().find(posting_writer_error) != string::npos,
+				        "Expected a SQL error after the first posting writer started");
+				std::cerr << rejected->GetError() << std::endl;
+				std::cout << "R7 null" << std::endl;
+				continue;
+			}
 			auto result = SQL(caller, request);
 			auto value =
 			    result->RowCount() == 1 && result->ColumnCount() == 1 && result->types[0] == LogicalType::JSON()

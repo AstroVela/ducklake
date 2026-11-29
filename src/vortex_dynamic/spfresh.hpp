@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -19,7 +20,8 @@ struct Hit {
 
 class NativeIndex {
 public:
-	static std::unique_ptr<NativeIndex> Seed(const std::string &path, const std::vector<float> &vectors);
+	static std::unique_ptr<NativeIndex> Seed(const std::string &path, const std::vector<float> &vectors,
+	                                         const std::function<void()> &after_first_posting_writer);
 	static std::unique_ptr<NativeIndex> Open(const std::string &path, bool read_only);
 	~NativeIndex();
 

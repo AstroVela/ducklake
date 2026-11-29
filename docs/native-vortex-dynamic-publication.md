@@ -28,7 +28,7 @@ SQL 查询在 collection lock 下核对封存文件并打开只读私有副本�
 
 ## 验证构建
 
-在已配置好的 Vane 原生构建中显式开启 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=ON`，并沿用 `DUCKDB_DUCKLAKE_DIRECTORY`、`DUCKDB_VORTEX_DIRECTORY` 和 `VORTEX_SPFRESH_NATIVE`。该配置使用固定 SPFresh 源码、#96 的 RocksDB 同步更新补丁和动态 SDK 的距离修复。SDK 准备在独立 Git 工作树中应用补丁，源码缓存键覆盖准备脚本和全部补丁。原生代码通过直接链接进入测试驱动。静态 provider 与动态 SDK 的 C++ 命名空间隔离。Linux 验证配置链接 RocksDB 8.9.1 和 TBB。CI 先生成已签名发行 provider，再配置此验证构建。
+在已配置好的 Vane 原生构建中显式开启 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=ON`，并沿用 `DUCKDB_DUCKLAKE_DIRECTORY`、`DUCKDB_VORTEX_DIRECTORY` 和 `VORTEX_SPFRESH_NATIVE`。该配置使用固定 SPFresh 源码、#96 的 RocksDB 同步更新补丁和 DuckLake 动态 SDK 补丁。SDK 准备在独立 Git 工作树中应用补丁，源码缓存键覆盖准备脚本和全部补丁。原生代码通过直接链接进入测试驱动。静态 provider 与动态 SDK 的 C++ 命名空间隔离。Linux 验证配置链接 RocksDB 8.9.1 和 TBB。CI 先生成已签名发行 provider，再配置此验证构建。
 
 ```bash
 taskset -c 6-11 cmake -S vane -B build/runtime -DDUCKLAKE_ENABLE_VORTEX_DYNAMIC=ON
@@ -43,11 +43,13 @@ python -I extension/test/vane/test_vane_vortex_dynamic_publication.py \
 
 head 选取、head 构建、SSD 构建和搜索各配置 1 线程。固定 SDK 初建写入 posting 时另启动 20 个写线程。DuckDB 使用 2 线程。初建至少需要 65 条向量以选取 64 个 head。单表扫描按原 100,000 物理行和 64 MiB 源字节约束，累计 VID 上限为 100,000。延续 1,000 操作／4 MiB 增删、64 MiB artifact、1 MiB manifest、12 posting pages 和每轮 16 项／64 MiB GC。同步模式在 posting 达到上限时拒绝。本轮复制完整 checkpoint，后台并发和复制成本留待单独验收。[SDK 线程配置](native-vortex-spfresh-updates.md) · [LIRE 串行重平衡](native-vortex-spfresh-lire.md)
 
+任一写线程启动失败时，SDK 先等待已启动的写线程退出，再将异常传给 SQL，候选由现有 build GC 回收。
+
 R7 动态 SDK 用正无穷初始化空候选的距离上界。BKT 路由把溢出的 head 距离限制到 Float32 的最大有限值，保留对应的 posting 供搜索。posting 按实际 Float32 平方 L2 为命中打分。所请求的 top-k 无法形成完整的有限距离结果时，SQL 返回错误。
 
 ## 确定性验收
 
-在 CPU 6–11 上用固定依赖和实际 SQL 驱动运行。测试对照普通 DuckLake 历史 SQL 的可见行，按 Float32 舍入向量和查询坐标后独立计算平方 L2。对照涵盖类型、值、距离、ReadView 水位，以及当前视图下的物理 RowRef。每轮包含 15 次查询对照、11 次拒绝检查和 3 次对 SQL 子进程的真实 `SIGKILL`。
+在 CPU 6–11 上用固定依赖和实际 SQL 驱动运行。测试对照普通 DuckLake 历史 SQL 的可见行，独立计算 Float32 平方 L2。top-k 对照按分数接受并列行，逐条核对类型、值、ReadView 水位，以及当前视图下的物理 RowRef。每轮包含 16 次查询对照、11 次拒绝检查、1 次线程启动故障注入和 3 次对 SQL 子进程的真实 `SIGKILL`。
 
 | 发布 | `previous_cursor` | `applied_cursor`／`covered_snapshot` | 原生初建／新增／删除 |
 | --- | --- | --- | --- |
@@ -61,6 +63,8 @@ R7 动态 SDK 用正无穷初始化空候选的距离上界。BKT 路由把溢�
 - 快照 5 创建另一张表，catalog 的 `schema_version` 从 1 变为 2。本表字段绑定保持一致，随后原生增删发布到快照 7。
 - 第 16 张表的初建被拒绝。已有表在 15 个活跃 generation 时使用剩余一项完成替换。16 项占满时拒绝下一次替换，只运行 generation GC 回收一代后，同一快照的替换请求成功。
 - 查询首分量为 `5e18`、`7e18`、`1.8e19` 时，返回的平方 L2 分别约为 `2.50e37`、`4.90e37` 和 `3.24e38`。查询首分量为 `2e19` 时，所需的距离超出有限 Float32 范围，SQL 拒绝该查询。
+- 在第一个 posting 写线程启动后注入启动失败。原 SQL 连接收到错误后仍能读取全部 100 条业务行，动态 head 为空。build GC 回收候选后，同一快照成功初建。
+- 用 `1e10` 查询首分量为 0–99 的 100 条向量，Float32 平方 L2 全部并列。请求 `k=3` 时核对三条不同的有效命中、距离和 RowRef。
 - 用 100 条首分量为 0–99 的向量初建，再通过原生 Add 发布首分量为 `1e19` 的向量。用 `1e19` 查询该行的平方 L2 为 0。用 `2e19` 查询时，64 个 head 的距离均溢出，`k=1` 仍返回该行及约 `1e38` 的平方 L2。请求 `k=2` 时，第二个命中的距离超出有限 Float32 范围，SQL 拒绝。
 - 在临时 Git 工作树内准备 SDK，核对静态 SDK、同步更新和距离补丁都进入生成源码。
 - 用上一版驱动复现单表只保留一个活跃 generation、积累 16 份已完成登记后拒绝发布快照 36。在同一目录用新驱动重试该快照，发布第 17 代，并由 generation GC 回收旧代。
