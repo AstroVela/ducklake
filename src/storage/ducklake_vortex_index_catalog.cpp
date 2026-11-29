@@ -3217,6 +3217,7 @@ vector<Value> DynamicBusiness(yyjson_val *row, const std::vector<float> &compone
 
 struct DynamicSeal {
 	idx_t total = 0, schema_version = 0;
+	idx_t uncovered_inline_rows = 0;
 	DynamicFiles files;
 	DynamicRows rows;
 };
@@ -3226,7 +3227,8 @@ DynamicSeal DecodeDynamicSeal(const DynamicHead &head) {
 	Plan(head.reference, head.manifest, head.bytes);
 	Parsed json(head.manifest);
 	auto seal = json.Root();
-	Object(seal, 11);
+	auto inline_rows = yyjson_obj_get(seal, "uncovered_inline_rows");
+	Object(seal, inline_rows ? 12 : 11);
 	if (Number(seal, "format_version") != 1 || Text(seal, "backend") != DYNAMIC_BACKEND ||
 	    Text(seal, "generation") != head.generation || Text(seal, "table_uuid") != head.uuid ||
 	    Text(seal, "field_ids") != head.fields || Number(seal, "snapshot_id") != head.covered) {
@@ -3235,11 +3237,15 @@ DynamicSeal DecodeDynamicSeal(const DynamicHead &head) {
 	DynamicSeal result;
 	result.total = Number(seal, "next_vid");
 	result.schema_version = Number(seal, "schema_version");
+	result.uncovered_inline_rows = inline_rows ? Number(inline_rows) : 0;
 	result.files = ReadDynamicFiles(Member(seal, "files"));
 	auto rows = Member(seal, "rows");
 	Array(rows);
 	if (result.total > MAX_VIDS || yyjson_arr_size(rows) > result.total) {
 		throw InvalidInputException("Dynamic Vortex VID budget exceeded");
+	}
+	if (inline_rows && (!result.uncovered_inline_rows || result.uncovered_inline_rows > MAX_VIDS - yyjson_arr_size(rows))) {
+		throw InvalidInputException("Invalid dynamic Vortex inline coverage");
 	}
 	set<idx_t> vids;
 	auto rows_iter = yyjson_arr_iter_with(rows);
@@ -3356,6 +3362,9 @@ void SealDynamicCheckpoint(DynamicHead &head, const DynamicSeal &sealed, int32_t
 	json.Number(seal, "snapshot_id", head.covered);
 	json.Number(seal, "schema_version", sealed.schema_version);
 	json.Number(seal, "next_vid", sealed.total);
+	if (sealed.uncovered_inline_rows) {
+		json.Number(seal, "uncovered_inline_rows", sealed.uncovered_inline_rows);
+	}
 	auto files = json.Array();
 	json.Add(seal, "files", files);
 	for (auto &item : sealed.files) {
@@ -3450,6 +3459,7 @@ DynamicSeal CaptureDynamic(DuckLakeVortexReadView &view, const DynamicHead &head
 	}
 	DynamicSeal result;
 	result.schema_version = Number(capture, "schema_version");
+	result.uncovered_inline_rows = view.inline_rows;
 	result.files = ReadDynamicFiles(Member(capture, "files"));
 	Parsed rows(view.rows_json);
 	auto rows_iter = yyjson_arr_iter_with(rows.Root());
@@ -4026,6 +4036,9 @@ vector<vector<Value>> DuckLakeVortexDynamic::Search(ClientContext &context, cons
 		throw InvalidInputException("Dynamic Vortex coverage watermark mismatch");
 	}
 	auto seal = DecodeDynamicSeal(head);
+	if (seal.uncovered_inline_rows) {
+		throw InvalidInputException("Dynamic Vortex direct search requires a fully materialized checkpoint");
+	}
 	map<idx_t, DynamicRows::const_iterator> rows;
 	for (auto item = seal.rows.cbegin(); item != seal.rows.cend(); ++item) {
 		rows.emplace(item->second.vid, item);

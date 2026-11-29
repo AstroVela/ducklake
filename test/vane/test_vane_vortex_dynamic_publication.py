@@ -526,6 +526,105 @@ class Fixture:
         key = "background_budget_flush_due" if flush_due else "background_budget_inline"
         self.report[key] = {"drained_snapshot": target, "reopened_head": self.status()["revision"], "routes": routes}
 
+    def verify_background_uncovered_deletion(self):
+        self.seed_background(index_rows=3)
+        self.mutate(
+            "partial-replacement",
+            "[{'id':1000,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL}]",
+            [0],
+        )
+        mixed = f"SELECT id FROM ducklake_vortex_search({self.target},'knn',{[0] * 8}::FLOAT[],1,dynamic=>true)"
+        with OptimizerSession(self) as worker:
+            worker.request("resume-optimizer")
+            worker.wait("published", 2)
+            require(worker.sql(mixed) == [{"id": 1000}], "Mixed search lost the inline replacement")
+        partial = self.status()
+        cutoff = partial["covered_snapshot"]
+        require(partial["native_deletes"] == 1 and partial["native_adds"] == 0, "Expected partial coverage of the B row")
+        self.sql(
+            f"SELECT * FROM ducklake_vortex_dynamic_search({self.target},{cutoff}::UBIGINT,{[0] * 8}::FLOAT[],1)",
+            reject="requires a fully materialized checkpoint",
+        )
+        self.mutate(
+            "another-inline",
+            "[{'id':1001,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL}]",
+        )
+        self.flush()
+        [flushed] = self.sql(
+            f"SELECT begin_snapshot,record_count FROM {META}.ducklake_data_file "
+            "WHERE end_snapshot IS NULL ORDER BY data_file_id DESC LIMIT 1"
+        )
+        require(flushed == {"begin_snapshot": cutoff, "record_count": 2}, "Expected F to backdate to the partial head")
+        self.mutate("delete-only-f", "[]", [1000])
+        with OptimizerSession(self) as worker:
+            worker.request("resume-optimizer")
+            deadline = time.monotonic() + 60
+            while True:
+                [row] = worker.sql(worker.STATUS)
+                require(row["run_count"] == 1 and row["state"] == "idle", "Deleting an uncovered F row scheduled work")
+                if row["unindexed_rows"] == 2:
+                    break
+                require(time.monotonic() < deadline, "The worker did not probe the backdated F file")
+                time.sleep(0.02)
+            require(worker.sql(mixed) == [{"id": 1001}], "Mixed search lost the visible F row")
+        require(self.status() == partial, "An uncovered F delete advanced the dynamic head")
+        self.report["background_uncovered_deletion"] = {"partial_watermark": cutoff, "revision": partial["revision"]}
+
+    def verify_static_provider_policy(self, driver):
+        first = self.seed_background()
+        self.set_budget(2)
+        root = quote(self.root / "static")
+        self.sql(f"SELECT * FROM ducklake_create_vortex_index({self.target},'static_proof',{root},8)")
+        self.sql(
+            f"SELECT * FROM ducklake_enable_vortex_optimizer({self.target},'static_proof',{root},8,2,4194304,1000,{LIMIT})"
+        )
+        status = "ducklake_vortex_optimizer_status('lake')"
+        unsupported = "requires a dynamic provider"
+        cases = (
+            (
+                "static_status",
+                f"SELECT CASE WHEN count(*)=1 THEN true ELSE error('Static policy is missing') END "
+                f"FROM {status} WHERE index_name='static_proof' AND enabled",
+                None,
+            ),
+            ("dynamic_resume", f"SELECT * FROM ducklake_resume_vortex_optimizer({self.target},'knn')", unsupported),
+            (
+                "dynamic_budget_write",
+                self.mutation(
+                    "provider-off",
+                    "[{'id':1000,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]",
+                ),
+                unsupported,
+            ),
+            ("dynamic_cancel", f"SELECT * FROM ducklake_cancel_vortex_optimizer({self.target},'knn')", None),
+            (
+                "cancelled_status",
+                f"SELECT CASE WHEN count(*)=1 THEN true ELSE error('Dynamic policy is still enabled') END "
+                f"FROM {status} WHERE index_name='knn' AND state='cancelled' AND NOT enabled",
+                None,
+            ),
+        )
+        responses = self.root / "responses"
+        responses.mkdir(mode=0o700)
+        commands = []
+        for label, statement, _ in cases:
+            path = self.root / f"{label}.sql"
+            path.write_text(statement)
+            commands.append(f"{label}\tsql\t{path}")
+        commands.append("done\tshutdown")
+        result = subprocess.run(
+            [str(driver), str(self.root), "resume"], input="\n".join(commands) + "\n",
+            text=True, capture_output=True, timeout=60,
+        )
+        self.log("static-provider").write_text(result.stdout + result.stderr)
+        require(result.returncode == 0, "The static-only catalog driver failed")
+        for label, _, error in cases:
+            response = json.loads((responses / f"{label}.json").read_text())
+            require(response["ok"] if error is None else (not response["ok"] and error in response["error"]),
+                    f"Unexpected static-only provider response for {label}: {response}")
+        require(self.status() == first, "The static-only provider changed the dynamic head")
+        self.report["static_provider_policy"] = [label for label, _, _ in cases]
+
     def verify_background_cancel(self):
         first = self.seed_background()
         self.sql("SELECT * FROM ducklake_set_vortex_source_retention('lake',true,1,0)")
@@ -1268,6 +1367,7 @@ class Fixture:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--driver", type=Path, required=True)
+    parser.add_argument("--static-driver", type=Path, help="Catalog driver built with the dynamic provider disabled")
     parser.add_argument("--sdk", type=Path, required=True)
     parser.add_argument("--cpus", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -1303,6 +1403,7 @@ def main():
             ("background-static-coexistence", Fixture.verify_background_static_coexistence),
             ("background-budget-inline", Fixture.verify_background_budget),
             ("background-budget-flush-due", lambda fixture: fixture.verify_background_budget(flush_due=True)),
+            ("background-uncovered-deletion", Fixture.verify_background_uncovered_deletion),
             ("background-cancel", Fixture.verify_background_cancel),
             ("background-before-commit", lambda fixture: fixture.verify_background_crash("dynamic_before_commit", False)),
             ("background-after-commit", lambda fixture: fixture.verify_background_crash("dynamic_after_commit", True)),
@@ -1310,6 +1411,10 @@ def main():
             fixture = root / name
             fixture.mkdir(mode=0o700)
             verify(Fixture(driver, fixture, report))
+        if args.static_driver:
+            fixture = root / "static-provider-policy"
+            fixture.mkdir(mode=0o700)
+            Fixture(driver, fixture, report).verify_static_provider_policy(args.static_driver.resolve(strict=True))
         require(threads == {key: os.environ.get(key) for key in THREAD_ENV}, "Thread environment changed")
         report["status"] = "passed"
     except BaseException as error:

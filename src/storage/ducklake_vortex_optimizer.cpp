@@ -79,6 +79,16 @@ struct Policy {
 
 void Validate(const Policy &p);
 
+void RequireProvider(const Policy &p) {
+#ifndef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	if (p.config.dynamic) {
+		throw InvalidInputException("Dynamic Vortex optimizer requires a dynamic provider");
+	}
+#else
+	(void)p;
+#endif
+}
+
 struct Metadata {
 	Connection connection;
 	DuckLakeTransaction &transaction;
@@ -686,24 +696,28 @@ void SelectCompaction(Metadata &meta, Policy &p, DuckLakeTableEntry &table, cons
 }
 
 #ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
-bool HasNewInlinedDeletions(Metadata &meta, DuckLakeTableEntry &table, DuckLakeSnapshot snapshot, idx_t covered) {
+bool HasNewInlinedDeletions(Metadata &meta, DuckLakeTableEntry &table, DuckLakeSnapshot snapshot, idx_t watermark,
+                            const std::set<idx_t> &covered) {
+	if (covered.empty()) {
+		return false;
+	}
 	auto inlined = meta.transaction.GetMetadataManager().GetInlinedDeletionTableName(table.GetTableId(), snapshot);
 	if (inlined.empty()) {
 		return false;
 	}
-	auto cutoff = to_string(covered);
 	auto result = meta.transaction.Query(
-	    snapshot, "SELECT 1 FROM {METADATA_CATALOG}." + inlined +
-	                  " AS del JOIN {METADATA_CATALOG}.ducklake_data_file AS data ON data.data_file_id=del.file_id "
-	                  "WHERE data.table_id=" +
-	                  to_string(table.GetTableId().index) + " AND data.begin_snapshot<=" + cutoff +
-	                  " AND (data.end_snapshot IS NULL OR data.end_snapshot>{SNAPSHOT_ID}) "
-	                  "AND del.begin_snapshot>" +
-	                  cutoff + " AND del.begin_snapshot<={SNAPSHOT_ID} LIMIT 1");
+	    snapshot, "SELECT DISTINCT file_id FROM {METADATA_CATALOG}." + inlined +
+	                  " WHERE begin_snapshot>" + to_string(watermark) + " AND begin_snapshot<={SNAPSHOT_ID}");
 	if (result->HasError()) {
 		result->ThrowError();
 	}
-	return bool(result->Fetch());
+	// Flushing T backdates the file's begin snapshot to its oldest row.
+	for (auto &row : *result) {
+		if (covered.count(row.GetValue<idx_t>(0))) {
+			return true;
+		}
+	}
+	return false;
 }
 #endif
 
@@ -712,6 +726,7 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
            optional_ptr<const vector<FlushedInlinedTableInfo>> flushed = nullptr,
            optional_ptr<const unordered_map<string, DataFileIndex>> dropped = nullptr,
            optional_ptr<const DuckLakeVortexRewriteState> rewrite = nullptr) {
+	RequireProvider(p);
 	auto &table = Table(meta, p);
 	FlushConfiguration(*meta.connection.context, table);
 	auto snapshot = meta.transaction.GetSnapshot();
@@ -850,7 +865,7 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 		p.dynamic_deletions |= found != covered;
 #ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
 		if (select_compaction && p.target_snapshot > p.covered_snapshot && !p.dynamic_deletions) {
-			p.dynamic_deletions = HasNewInlinedDeletions(meta, table, snapshot, p.covered_snapshot);
+			p.dynamic_deletions = HasNewInlinedDeletions(meta, table, snapshot, p.covered_snapshot, covered);
 		}
 #endif
 	} else if (found != covered) {
@@ -1860,11 +1875,6 @@ void Validate(const Policy &p) {
 	if (c.dynamic && (c.dimension != 8 || p.compaction_enabled)) {
 		throw InvalidInputException("Dynamic Vortex optimizer requires FLOAT[8] with static compaction disabled");
 	}
-#ifndef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
-	if (c.dynamic) {
-		throw InvalidInputException("Dynamic Vortex optimizer requires a dynamic provider");
-	}
-#endif
 }
 
 bool HasWriteBudgetTable(Metadata &meta) {
@@ -2319,6 +2329,7 @@ void DuckLakeVortexOptimizer::Enable(ClientContext &context, const Config &confi
 		p = Identify(meta, config.catalog, config.schema, config.table, config.index);
 		p.config = config;
 		Validate(p);
+		RequireProvider(p);
 		auto &table = Table(meta, p);
 		FlushConfiguration(*meta.connection.context, table);
 		if (ReadyRevision(meta, p)) {
@@ -2374,7 +2385,7 @@ string DuckLakeVortexOptimizer::Resume(ClientContext &context, const string &cat
 		std::lock_guard<std::mutex> guard(owner->runtime->io);
 		Metadata meta(*context.db, catalog, true, &binding);
 		p = Load(meta, Identify(meta, catalog, schema, table, index));
-		Validate(p);
+		RequireProvider(p);
 		FlushConfiguration(*meta.connection.context, Table(meta, p));
 		if (owner->runtime->IsActive(p.Id(binding))) {
 			throw InvalidInputException("Optimizer task is still running");

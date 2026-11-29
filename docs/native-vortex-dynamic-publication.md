@@ -18,7 +18,7 @@
 | `applied_cursor` | 本次增量扫描到的已提交快照 |
 | `covered_snapshot` | checkpoint 精确覆盖该快照的可见物理行 |
 
-本轮按可见物理 RowRef 的完整差集推进，所以 `applied_cursor` 和 `covered_snapshot` 相等。状态查询从同一个事务读取元组。直接查询 checkpoint 时显式给出覆盖快照，失配返回错误。常规查询根据自己的 DuckLake 快照合并匹配的动态版本和精确 F/T。
+本轮按可见物理 RowRef 的完整差集推进，所以 `applied_cursor` 和 `covered_snapshot` 相等。状态查询从同一个事务读取元组。直接查询 checkpoint 要求匹配覆盖快照，并要求发布时的快照已经完整落盘。封存清单记录仍未覆盖的 inline 行数。常规查询根据自己的 DuckLake 快照合并匹配的动态版本和精确 F/T。
 
 SQL 查询在 collection lock 下核对封存文件并打开只读私有副本，随后释放锁。该副本和对应 RowRef 及有类型的业务行构成这一条查询的 ReadView。回收原 generation 目录后，已经打开的查询继续使用该 ReadView。查询临时目录使用现有登记与回收协议。受管表退休在原有事务内删除动态 head 并退休 generation。
 
@@ -179,5 +179,9 @@ SELECT * FROM ducklake_vortex_optimizer_status('lake');
 任务在源 GC 准入保护下选定快照，随后使用同一个 DuckLake 读事务完成 ReadView 采集。源 GC 在事务结束前暂缓，采集完成后即可继续。构建期间的后续业务提交可以完成，常规查询按自己的 ReadView 合并已发布的 B 与可见 F/T。发布校验当前表 UUID、字段、原 head 和 revision，再在一笔事务中提交 generation、游标和覆盖水位。其他发布者已推进同一 head 时，本次候选由现有回收协议处理，worker 从新 head 重排任务。
 
 确定性验收在采集前暂停 worker，追加 T 后触发源 GC，并在另一用例的原生增删阶段验证 GC 可继续。静态与动态索引共存时，受预算保护的 merge 被拒绝，两种索引及查询可用。F 满额的用例覆盖 T 低于和达到 flush 阈值两种情况，并核对 F/T 的精确查询和释放额度后的 flush。另验证未配置写入配额、只剩一个 generation 槽位时，一次推进即可纳入已有 F 和本次 flush 的行。
+
+仅删除未覆盖 F 的行时，worker 按封存清单中的文件 ID 判断该删除是否涉及 B。回归用例让新 flush 文件的 `begin_snapshot` 回溯到原覆盖水位，核对该删除保留原 generation，混合查询仍按新快照过滤。该用例也核对直接查询要求完整落盘的 checkpoint。
+
+可将使用 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=OFF` 构建的 `ducklake_vortex_catalog_driver` 传给上述验证脚本的 `--static-driver`。静态 provider 可以查看和取消持久化的动态策略。恢复动态策略和核算动态写入预算需要动态 provider。
 
 后台任务和候选共享持久 run ID，状态表以 `task_kind='advance'` 记录推进。取消沿用原优化器的禁用及中断流程。数据库重开后显式执行 `ducklake_resume_vortex_optimizer`。发布事务写入现有优化器的发布回执，resume 核对 run ID、revision 和 generation。即使已发布的候选被较新 head 取代并回收，resume 仍可识别成功发布。删除最后一个存活行后，checkpoint 保留训练好的 head、VID 和删除标记，后续新增继续调用原生 Add。同步 posting 和现有变更、源、artifact、GC 预算继续适用。后台 LIRE 和稳态成本单独验收。
