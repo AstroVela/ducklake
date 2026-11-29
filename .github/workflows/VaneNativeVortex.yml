@@ -359,6 +359,7 @@ jobs:
             2>&1 | tee build/logs/spfresh-dynamic-build.log
           python -I extension/test/vane/test_vane_vortex_dynamic_publication.py \
             --driver "$PWD/build/runtime/ducklake_vortex_dynamic_driver" \
+            --sdk "$VORTEX_SPFRESH_NATIVE" \
             --cpus "$r7_cpus" --output-dir "$PWD/build/spfresh-dynamic-proof" \
             2>&1 | tee build/logs/spfresh-dynamic-publication.log
       - name: Retain build and qualification evidence

@@ -11,6 +11,7 @@ import selectors
 import signal
 import struct
 import subprocess
+import sys
 
 LIMIT = 64 * 1024 * 1024
 META = "__ducklake_metadata_lake"
@@ -33,8 +34,45 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def float32(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
 def select(sql):
     return "SELECT to_json(coalesce(list(t),[])) FROM (" + sql + ") t"
+
+
+def verify_sdk_export(sdk, root):
+    repo = Path(__file__).resolve().parents[2]
+    dynamic = repo / "src/vortex_dynamic"
+    worktree = root / "sdk-worktree"
+    build = worktree / "build"
+    build.mkdir(parents=True)
+    subprocess.run(["git", "init", "--quiet", str(worktree)], check=True)
+    prepared = Path(
+        subprocess.check_output(
+            [
+                sys.executable,
+                "-I",
+                str(dynamic / "prepare_sdk.py"),
+                str(sdk),
+                str(build),
+                str(repo / "test/vane/spfresh_update/native-update.patch"),
+                str(dynamic / "search-bound.patch"),
+            ],
+            text=True,
+        ).strip()
+    )
+    require(prepared.parent == build, "SDK prepared outside the requested Git worktree")
+    for path, markers in (
+        ("inc/Core/SPANN/Index.h", ("SearchIndexFiltered(", "GetNumVids()")),
+        ("inc/Core/SPANN/ExtraRocksDBController.h", ("static bool ReadOnly",)),
+        ("inc/Core/Common.h", ("MaxDist = std::numeric_limits<float>::infinity()",)),
+        ("src/Core/BKT/BKTIndex.cpp", ("InitSearchTrees<T>(m_pSamples, routingDistance,",)),
+    ):
+        source = (prepared / "AnnService" / path).read_text()
+        require(all(marker in source for marker in markers), f"Git worktree SDK export skipped an overlay for {path}")
+    return prepared.name
 
 
 class Fixture:
@@ -186,6 +224,7 @@ class Fixture:
             f"SELECT id,embedding,category,payload FROM lake.{self.table} AT (VERSION => {snapshot}) ORDER BY id"
         )
         query = [center] + [0] * 7
+        query_float32 = [float32(value) for value in query]
         address_rows = (
             self.sql(f"SELECT rows FROM ducklake_vortex_read_view({self.target},8,{LIMIT},100000)")[0]["rows"]
             if snapshot == self.snapshot()
@@ -202,7 +241,7 @@ class Fixture:
         )
 
         def distance(row):
-            return sum((a - b) ** 2 for a, b in zip(row["embedding"], query))
+            return sum((float32(a) - b) ** 2 for a, b in zip(row["embedding"], query_float32))
 
         exact = sorted(expected, key=lambda row: (distance(row), row["id"]))[:k]
         require(len(hits) == len(exact), "SPFresh returned incomplete SQL results")
@@ -435,6 +474,40 @@ class Fixture:
         )
         self.report["seed_posting_coverage"] = {"rejected_rows": 1400, "accepted_rows": 1328}
 
+    def verify_routing_distance_overflow(self):
+        self.initialize()
+        seed = "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL} FOR i IN range(100)]"
+        self.mutate("seed", seed)
+        first = self.sql(self.advance(0, self.flush()))[0]
+        require(first["revision"] == first["native_builds"] == 1, "Could not seed routing heads")
+
+        added = "[{'id':1000,'embedding':[1e19,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]"
+        self.mutate("far-append", added)
+        snapshot = self.flush()
+        second = self.sql(self.advance(first["revision"], snapshot))[0]
+        require(
+            second == self.status()
+            and second["revision"] == 2
+            and second["previous_cursor"] == first["applied_cursor"]
+            and second["covered_snapshot"] == snapshot
+            and (second["native_builds"], second["native_adds"], second["native_deletes"]) == (0, 1, 0),
+            "Far vector was not published with native Add",
+        )
+
+        same = self.query(second, 1e19, 1)[0]
+        far = self.query(second, 2e19, 1)[0]
+        require(same["id"] == far["id"] == 1000 and same["distance"] == 0, "Far vector did not survive routing")
+        self.sql(
+            f"SELECT * FROM ducklake_vortex_dynamic_search({self.target},{snapshot}::UBIGINT,"
+            f"{[2e19] + [0] * 7}::FLOAT[],2::UBIGINT)",
+            reject="Dynamic Vortex returned an incomplete ANN result",
+        )
+        self.report["routing_distance_overflow"] = {
+            "hit_id": far["id"],
+            "distance_at_1e19": same["distance"],
+            "distance_at_2e19": far["distance"],
+        }
+
     def verify_replacement_capacity(self):
         tables = [f"items_{i:02}" for i in range(16)]
         self.initialize(tables)
@@ -499,6 +572,7 @@ class Fixture:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--driver", type=Path, required=True)
+    parser.add_argument("--sdk", type=Path, required=True)
     parser.add_argument("--cpus", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
@@ -522,9 +596,11 @@ def main():
     try:
         os.sched_setaffinity(0, cpus)
         driver = args.driver.resolve()
+        report["sdk_worktree_export"] = verify_sdk_export(args.sdk.resolve(), root)
         Fixture(driver, root, report).verify()
         for name, verify in (
             ("posting-coverage", Fixture.verify_seed_posting_coverage),
+            ("routing-distance-overflow", Fixture.verify_routing_distance_overflow),
             ("replacement-capacity", Fixture.verify_replacement_capacity),
         ):
             fixture = root / name
