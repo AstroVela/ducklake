@@ -78,6 +78,7 @@ R7 动态 SDK 用正无穷初始化空候选的距离上界。BKT 路由把溢�
 沿用上述已配置的 Vane native profile 和已验证 SDK，在同一组固定输入上准备安装包。
 
 ```bash
+set -euo pipefail
 codecs="$VCPKG_INSTALLED_DIR/$VCPKG_TARGET_TRIPLET"
 dynamic_deps="$PWD/build/r7-dynamic-deps"
 taskset -c 6-11 bash extension/scripts/build_vane_vortex_dynamic_deps.sh "$dynamic_deps" "$codecs"
