@@ -67,22 +67,31 @@ void VerifySerialLireBudget() {
 
 	rounds.clear();
 	SerialLire bytes(observe);
-	auto charge_round = [&] {
+	const auto byte_job_steps = ROUND_STEPS / 2;
+	auto charge_first_job = [&] {
 		bytes.ChargeRead(ROUND_BYTES - 1);
+		bytes.Charge(ROUND_BYTES - 1);
+		rounds.back() += byte_job_steps;
+	};
+	auto charge_second_job = [&] {
 		bytes.ChargeRead(1);
 		RequireBudgetError([&] { bytes.ChargeRead(1); }, "SPFresh serial LIRE posting read budget exceeded");
-		bytes.Charge(ROUND_BYTES - 1);
 		bytes.Charge(1);
 		RequireBudgetError([&] { bytes.Charge(1); }, "SPFresh serial LIRE posting byte budget exceeded");
+		rounds.back() += byte_job_steps;
 	};
-	bytes.Enqueue(charge_round, ROUND_STEPS);
-	bytes.Enqueue(charge_round, ROUND_STEPS);
+	for (int round = 0; round < 2; ++round) {
+		bytes.Enqueue(charge_first_job, byte_job_steps);
+		bytes.Enqueue(charge_second_job, byte_job_steps);
+	}
 	bytes.Drain();
-	Require(rounds.size() == 2, "The serial LIRE byte checks did not run in separate rounds");
+	Require(rounds == std::vector<uint32_t> {ROUND_STEPS, ROUND_STEPS},
+	        "The serial LIRE byte checks did not execute two jobs in each of two rounds");
 
 	std::cout << "R7 {\"candidate_steps\":" << candidate_steps << ",\"step_rounds\":" << step_rounds
 	          << ",\"peak_round_steps\":" << peak_round_steps << ",\"round_read_bytes\":" << ROUND_BYTES
 	          << ",\"round_write_bytes\":" << ROUND_BYTES << ",\"byte_rounds\":" << rounds.size()
+	          << ",\"byte_jobs_per_round\":2"
 	          << ",\"rejected_candidate_extra_steps\":1,\"rejected_round_extra_steps\":1"
 	          << ",\"rejected_round_extra_read_bytes\":1,\"rejected_round_extra_write_bytes\":1}" << std::endl;
 }
