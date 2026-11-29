@@ -11,6 +11,7 @@ namespace duckdb {
 class ExtensionLoader;
 class DuckLakeTransaction;
 class DuckLakeCatalog;
+class DuckLakeTableEntry;
 
 struct DuckLakeVortexWriteResult {
 	string table_uuid, request_id, payload_hash;
@@ -67,6 +68,7 @@ struct DuckLakeVortexWriteBatch {
 	static void Initialize(Connection &owner, ClientContext &caller, const string &catalog);
 	static void Manage(Connection &owner, ClientContext &caller, const string &catalog, const string &schema,
 	                   const string &table, const string &index);
+	static void RequireManagedTable(DuckLakeTransaction &transaction, DuckLakeTableEntry &table, uint32_t dimension);
 	static void CheckManagedWrites(DuckLakeTransaction &fresh, const set<TableIndex> &tables, ClientContext &context);
 	static DuckLakeVortexRequestStatus RequestStatus(Connection &owner, ClientContext &caller, const string &catalog,
 	                                                 const string &schema, const string &table, const string &index);

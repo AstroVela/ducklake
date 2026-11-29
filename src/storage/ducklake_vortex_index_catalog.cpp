@@ -26,6 +26,13 @@
 #include "storage/ducklake_vortex.hpp"
 #include "mbedtls_wrapper.hpp"
 
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+#include "storage/ducklake_vortex_dynamic.hpp"
+#include "storage/ducklake_vortex_write.hpp"
+#include "../vortex_dynamic/spfresh.hpp"
+#include <cmath>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -166,6 +173,8 @@ const char *GENERATIONS = "ducklake_vortex_generations_v1";
 const char *GENERATION_REFS = "ducklake_vortex_generation_refs_v1";
 const char *BUILDS = "ducklake_vortex_builds_v1";
 const char *REWRITES = "ducklake_vortex_rewrites_v1";
+const char *DYNAMIC_HEADS = "ducklake_vortex_dynamic_heads_v1";
+const char *DYNAMIC_BACKEND = "spfresh.dynamic";
 const idx_t MAX_MANIFEST = 1024 * 1024;
 const idx_t MAX_ARTIFACTS = 64 * 1024 * 1024;
 const idx_t MAX_BUILD_CLEANUP_ENTRIES = 4096;
@@ -380,6 +389,31 @@ DuckLakeVortexIndex ParseReference(const string &bytes, const string &uuid, idx_
 string JSON(yyjson_val *value) {
 	ViewJSON copy;
 	return copy.Finish(yyjson_val_mut_copy(copy.doc.get(), value));
+}
+
+void CheckGenerationReference(const string &reference, const string &generation) {
+	CheckRelative(generation, true);
+	Parsed parsed(reference);
+	auto value = parsed.Root();
+	if (yyjson_obj_get(value, "backend")) {
+		Object(value, 3);
+		if (Text(value, "backend") != DYNAMIC_BACKEND || Number(value, "format_version") != 1) {
+			throw InvalidInputException("Unsupported Vortex generation backend");
+		}
+		auto descriptor = Member(value, "generation");
+		Object(descriptor, 2);
+		auto manifest = Member(descriptor, "manifest");
+		Object(manifest, 3);
+		if (Text(descriptor, "generation") == generation && Text(manifest, "path") == "manifest.json") {
+			return;
+		}
+	} else {
+		auto index = ParseReference(reference, Text(value, "table_uuid"), Number(value, "field_id"));
+		if (index.generation == generation) {
+			return;
+		}
+	}
+	throw InvalidInputException("Registered Vortex generation identity changed");
 }
 
 void Compose(DuckLakeVortexIndex &index, vector<DuckLakeVortexIndexSegment> segments, const string &uuid,
@@ -1701,12 +1735,7 @@ DuckLakeVortexGCResult DuckLakeVortexIndex::Collect(ClientContext &context, cons
 			CheckRelative(generation, true);
 			generation_path = LocalChild(root, generation);
 			CheckDirectoryAccess(context, generation_path);
-			Parsed parsed(reference);
-			auto index =
-			    ParseReference(reference, Text(parsed.Root(), "table_uuid"), Number(parsed.Root(), "field_id"));
-			if (index.generation != generation) {
-				throw InvalidInputException("Registered Vortex generation identity changed");
-			}
+			CheckGenerationReference(reference, generation);
 			auto plan = Plan(reference, manifest, bytes);
 			auto directory = OpenRoot(root, resume);
 			auto stored = directory ? OpenDirectory(directory->fd, generation, resume) : nullptr;
@@ -2072,6 +2101,11 @@ void DuckLakeVortexIndex::RetireTableMetadata(DuckLakeTransaction &transaction, 
 	}
 	Query(transaction, "DELETE FROM {METADATA_CATALOG}." + string(GENERATION_REFS) + where);
 	Query(transaction, "DELETE FROM {METADATA_CATALOG}." + string(CATALOG_TABLE) + where);
+	auto &catalog = transaction.GetCatalog();
+	if (transaction.GetConnection().TableInfo(catalog.MetadataDatabaseName(), catalog.MetadataSchemaName(),
+	                                          DYNAMIC_HEADS)) {
+		Query(transaction, "DELETE FROM {METADATA_CATALOG}." + string(DYNAMIC_HEADS) + where);
+	}
 	RetireUnreferencedGenerations(transaction, generations);
 }
 
@@ -3010,4 +3044,859 @@ DuckLakeVortexIndex DuckLakeVortexIndex::Publish(
 		throw;
 	}
 }
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+namespace {
+using vortex_dynamic::DIMENSION;
+using vortex_dynamic::MAX_MUTATIONS;
+using vortex_dynamic::MAX_VIDS;
+using vortex_dynamic::NativeIndex;
+constexpr idx_t MAX_MUTATION_BYTES = 4 * 1024 * 1024;
+constexpr idx_t MAX_DYNAMIC_GENERATIONS = 16;
+
+struct DynamicHead {
+	string uuid, root, generation, reference, manifest, fields;
+	idx_t revision = 0, from = 0, cursor = 0, covered = 0, bytes = 0;
+	idx_t builds = 0, adds = 0, deletes = 0;
+};
+
+using DynamicAddress = std::pair<idx_t, idx_t>;
+struct DynamicRow {
+	string row;
+	idx_t vid;
+};
+using DynamicRows = std::map<DynamicAddress, DynamicRow>;
+using DynamicFiles = std::map<idx_t, DuckLakeVortexIndexFile>;
+
+string DynamicFields(DuckLakeTableEntry &table) {
+	ViewJSON json;
+	auto result = json.Array();
+	for (auto name : {"id", "embedding", "category", "payload"}) {
+		auto &field = DuckLakeVortexReadView::ResolveField(table, name);
+		yyjson_mut_arr_append(result, yyjson_mut_uint(json.doc.get(), field.GetFieldIndex().index));
+	}
+	return json.Finish(result);
+}
+
+std::function<void(const string &)> DynamicCheck(ClientContext &context) {
+	return [&](const string &stage) {
+		CheckInterrupted(context);
+		auto state = context.registered_state->Get<DuckLakeVortexDynamicObserver>(DuckLakeVortexDynamicObserver::KEY);
+		if (state && state->observe) {
+			state->observe(stage);
+		}
+		CheckInterrupted(context);
+	};
+}
+
+DuckLakeVortexCatalogIdentity DynamicCatalog(ClientContext &context, const string &catalog, bool write) {
+	if (!context.transaction.IsAutoCommit()) {
+		throw InvalidInputException("Dynamic Vortex operations require autocommit");
+	}
+	return DuckLakeVortexIndex::ResolveCatalog(context, catalog, write, "Dynamic Vortex");
+}
+
+DuckLakeTableEntry &DynamicTable(Connection &owner, DuckLakeTransaction &transaction, const string &schema,
+                                 const string &name) {
+	return transaction.GetCatalog()
+	    .GetEntry(*owner.context, CatalogType::TABLE_ENTRY, schema, name, OnEntryNotFound::THROW_EXCEPTION)
+	    ->Cast<DuckLakeTableEntry>();
+}
+
+DynamicHead DynamicLookup(DuckLakeTransaction &transaction, DuckLakeTableEntry &table) {
+	DynamicHead head;
+	head.uuid = table.GetTableUUID();
+	auto query = DuckLakeVortexIndex::Query(
+	    transaction,
+	    "SELECT h.revision,h.index_root,h.generation,h.previous_cursor,h.applied_cursor,h.covered_snapshot,"
+	    "h.field_ids,h.builds,h.adds,h.deletes,g.reference,g.manifest,g.artifact_bytes,g.state "
+	    "FROM {METADATA_CATALOG}." +
+	        string(DYNAMIC_HEADS) + " h LEFT JOIN {METADATA_CATALOG}." + GENERATION_REFS +
+	        " r ON h.table_uuid COLLATE C=r.table_uuid AND r.index_name='' "
+	        "AND h.index_root COLLATE C=r.index_root AND h.generation COLLATE C=r.generation "
+	        "LEFT JOIN {METADATA_CATALOG}." +
+	        GENERATIONS +
+	        " g ON r.index_root COLLATE C=g.index_root AND r.generation COLLATE C=g.generation "
+	        "WHERE h.table_uuid COLLATE C=" +
+	        Value(head.uuid).ToSQLString());
+	auto row = query->Fetch();
+	if (!row || !row->size()) {
+		return head;
+	}
+	if (row->size() != 1 || row->GetValue(13, 0).IsNull() || StringValue::Get(row->GetValue(13, 0)) != "active") {
+		throw InvalidInputException("Dynamic Vortex head references an invalid generation");
+	}
+	head.revision = row->GetValue(0, 0).GetValue<idx_t>();
+	head.root = StringValue::Get(row->GetValue(1, 0));
+	head.generation = StringValue::Get(row->GetValue(2, 0));
+	head.from = row->GetValue(3, 0).GetValue<idx_t>();
+	head.cursor = row->GetValue(4, 0).GetValue<idx_t>();
+	head.covered = row->GetValue(5, 0).GetValue<idx_t>();
+	head.fields = StringValue::Get(row->GetValue(6, 0));
+	head.builds = row->GetValue(7, 0).GetValue<idx_t>();
+	head.adds = row->GetValue(8, 0).GetValue<idx_t>();
+	head.deletes = row->GetValue(9, 0).GetValue<idx_t>();
+	head.reference = StringValue::Get(row->GetValue(10, 0));
+	head.manifest = StringValue::Get(row->GetValue(11, 0));
+	head.bytes = row->GetValue(12, 0).GetValue<idx_t>();
+	if (head.covered != head.cursor || head.cursor <= head.from || head.fields != DynamicFields(table)) {
+		throw InvalidInputException("Dynamic Vortex head watermark or field binding mismatch");
+	}
+	return head;
+}
+
+vector<Value> DynamicStatus(const DynamicHead &head) {
+	return {Value(head.generation),      Value::UBIGINT(head.revision), Value::UBIGINT(head.from),
+	        Value::UBIGINT(head.cursor), Value::UBIGINT(head.covered),  Value::UBIGINT(head.builds),
+	        Value::UBIGINT(head.adds),   Value::UBIGINT(head.deletes)};
+}
+
+DynamicFiles ReadDynamicFiles(yyjson_val *files) {
+	Array(files);
+	DynamicFiles result;
+	idx_t rows = 0;
+	for (idx_t i = 0; i < yyjson_arr_size(files); ++i) {
+		auto entry = yyjson_arr_get(files, i);
+		Object(entry, 4);
+		DuckLakeVortexIndexFile file {Number(entry, "id"), Text(entry, "uri"), Text(entry, "version"),
+		                              Number(entry, "row_count")};
+		if (file.row_count > MAX_VIDS - rows || !result.emplace(file.id, file).second) {
+			throw InvalidInputException("Invalid dynamic Vortex source inventory");
+		}
+		rows += file.row_count;
+	}
+	return result;
+}
+
+void CheckAddress(const DynamicFiles &files, const DynamicAddress &address) {
+	auto file = files.find(address.first);
+	if (file == files.end() || address.second >= file->second.row_count) {
+		throw InvalidInputException("Dynamic Vortex RowRef lies outside its captured file");
+	}
+}
+
+std::vector<float> DynamicVector(yyjson_val *vector) {
+	Array(vector);
+	if (yyjson_arr_size(vector) != DIMENSION) {
+		throw InvalidInputException("Dynamic Vortex requires FLOAT[8] vectors");
+	}
+	std::vector<float> result;
+	for (idx_t i = 0; i < DIMENSION; ++i) {
+		auto component = yyjson_arr_get(vector, i);
+		auto value = float(yyjson_get_num(component));
+		if (!yyjson_is_num(component) || !std::isfinite(value)) {
+			throw InvalidInputException("Dynamic Vortex requires finite Float32 components");
+		}
+		result.push_back(value);
+	}
+	return result;
+}
+
+vector<Value> DynamicBusiness(yyjson_val *row, const std::vector<float> &components) {
+	Object(row, 4);
+	auto id = Member(row, "id");
+	Value key;
+	if (yyjson_is_sint(id)) {
+		key = Value::BIGINT(yyjson_get_sint(id));
+	} else if (yyjson_is_uint(id) && yyjson_get_uint(id) <= idx_t(NumericLimits<int64_t>::Maximum())) {
+		key = Value::BIGINT(int64_t(yyjson_get_uint(id)));
+	} else {
+		throw InvalidInputException("Dynamic Vortex requires a non-NULL BIGINT id");
+	}
+	vector<Value> embedding;
+	for (auto value : components) {
+		embedding.push_back(Value::FLOAT(value));
+	}
+	vector<Value> result {key, Value::LIST(LogicalType::FLOAT, std::move(embedding))};
+	for (auto name : {"category", "payload"}) {
+		auto value = Member(row, name);
+		result.push_back(yyjson_is_null(value) ? Value(LogicalType::VARCHAR) : Value(Text(value)));
+	}
+	return result;
+}
+
+struct DynamicSeal {
+	idx_t total = 0, schema_version = 0;
+	DynamicFiles files;
+	DynamicRows rows;
+};
+
+DynamicSeal DecodeDynamicSeal(const DynamicHead &head) {
+	CheckGenerationReference(head.reference, head.generation);
+	Plan(head.reference, head.manifest, head.bytes);
+	Parsed json(head.manifest);
+	auto seal = json.Root();
+	Object(seal, 11);
+	if (Number(seal, "format_version") != 1 || Text(seal, "backend") != DYNAMIC_BACKEND ||
+	    Text(seal, "generation") != head.generation || Text(seal, "table_uuid") != head.uuid ||
+	    Text(seal, "field_ids") != head.fields || Number(seal, "snapshot_id") != head.covered) {
+		throw InvalidInputException("Dynamic Vortex checkpoint seal or binding mismatch");
+	}
+	DynamicSeal result;
+	result.total = Number(seal, "next_vid");
+	result.schema_version = Number(seal, "schema_version");
+	result.files = ReadDynamicFiles(Member(seal, "files"));
+	auto rows = Member(seal, "rows");
+	Array(rows);
+	if (result.total > MAX_VIDS || yyjson_arr_size(rows) > result.total) {
+		throw InvalidInputException("Dynamic Vortex VID budget exceeded");
+	}
+	set<idx_t> vids;
+	for (idx_t i = 0; i < yyjson_arr_size(rows); ++i) {
+		auto entry = yyjson_arr_get(rows, i);
+		Object(entry, 4);
+		DynamicAddress address {Number(entry, "file_id"), Number(entry, "row_offset")};
+		CheckAddress(result.files, address);
+		auto vid = Number(entry, "vid");
+		if (vid >= result.total || !vids.insert(vid).second ||
+		    !result.rows.emplace(address, DynamicRow {JSON(Member(entry, "row")), vid}).second) {
+			throw InvalidInputException("Duplicate or invalid dynamic Vortex VID or RowRef");
+		}
+	}
+	return result;
+}
+
+string ReadDynamicArtifact(int32_t root, const string &path, idx_t limit, bool sync) {
+	auto parent = OpenParent(root, path, false);
+	auto fd = openat(parent.directory->fd, parent.name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0) {
+		throw IOException("Cannot open dynamic Vortex artifact: %s", path);
+	}
+	Descriptor owned(fd);
+	struct stat info;
+	if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != getuid() || info.st_nlink != 1 ||
+	    info.st_size < 0 || idx_t(info.st_size) > limit) {
+		throw InvalidInputException("Invalid or over-budget dynamic Vortex artifact: %s", path);
+	}
+	string bytes(idx_t(info.st_size), '\0');
+	for (idx_t offset = 0; offset < bytes.size();) {
+		auto count = pread(fd, &bytes[offset], bytes.size() - offset, offset);
+		if (count < 0 && errno == EINTR) {
+			continue;
+		}
+		if (count <= 0) {
+			throw IOException("Cannot read dynamic Vortex artifact: %s", path);
+		}
+		offset += idx_t(count);
+	}
+	if (sync && fsync(fd)) {
+		throw IOException("Cannot sync dynamic Vortex artifact: %s", path);
+	}
+	return bytes;
+}
+
+void MakeDynamicDirectory(int32_t fd, const string &name) {
+	if (mkdirat(fd, name.c_str(), 0700)) {
+		throw IOException("Cannot create exclusive dynamic Vortex directory: %s", name);
+	}
+}
+
+void WriteDynamicFile(int32_t root, const string &path, const string &bytes, bool sync) {
+	auto parent = OpenParent(root, path, false);
+	auto fd =
+	    openat(parent.directory->fd, parent.name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		throw IOException("Cannot create dynamic Vortex file: %s", path);
+	}
+	Descriptor owned(fd);
+	for (idx_t offset = 0; offset < bytes.size();) {
+		auto count = write(fd, bytes.data() + offset, bytes.size() - offset);
+		if (count < 0 && errno == EINTR) {
+			continue;
+		}
+		if (count <= 0) {
+			throw IOException("Cannot write dynamic Vortex file: %s", path);
+		}
+		offset += idx_t(count);
+	}
+	if (sync && fsync(fd)) {
+		throw IOException("Cannot sync dynamic Vortex file: %s", path);
+	}
+}
+
+void CopyDynamicCheckpoint(ClientContext &context, const DynamicHead &head, int32_t into,
+                           const std::function<void(const string &)> &check) {
+	CheckGenerationReference(head.reference, head.generation);
+	auto plan = Plan(head.reference, head.manifest, head.bytes);
+	CheckBuildDirectoryAccess(context, LocalChild(head.root, head.generation));
+	auto directory = OpenRoot(head.root, false);
+	auto generation = OpenDirectory(directory->fd, head.generation, false);
+	InspectDirectory(generation->fd, "", plan);
+	for (auto &path : plan.directories) {
+		auto parent = OpenParent(into, path, false);
+		MakeDynamicDirectory(parent.directory->fd, parent.name);
+	}
+	for (const auto &file : plan.files) {
+		check("dynamic_copy_artifact");
+		auto bytes = ReadDynamicArtifact(generation->fd, file.path, file.size, false);
+		if (bytes.size() != file.size || Hash(bytes) != file.checksum) {
+			throw InvalidInputException("Dynamic Vortex artifact verification failed: %s", file.path);
+		}
+		if (file.path != "manifest.json") {
+			WriteDynamicFile(into, file.path, bytes, false);
+		}
+	}
+}
+
+void SealDynamicCheckpoint(DynamicHead &head, const DynamicSeal &sealed, int32_t workspace,
+                           const std::function<void(const string &)> &check) {
+	auto artifacts = OpenDirectory(workspace, "artifacts", false);
+	CollectionPlan inventory;
+	InspectBuild(artifacts->fd, "artifacts", inventory, check);
+	if (inventory.files.empty()) {
+		throw InvalidInputException("Dynamic Vortex checkpoint has no artifacts");
+	}
+	ViewJSON json;
+	auto seal = json.Object();
+	json.Number(seal, "format_version", 1);
+	json.Text(seal, "backend", DYNAMIC_BACKEND);
+	json.Text(seal, "generation", head.generation);
+	json.Text(seal, "table_uuid", head.uuid);
+	json.Text(seal, "field_ids", head.fields);
+	json.Number(seal, "snapshot_id", head.covered);
+	json.Number(seal, "schema_version", sealed.schema_version);
+	json.Number(seal, "next_vid", sealed.total);
+	auto files = json.Array();
+	json.Add(seal, "files", files);
+	for (auto &item : sealed.files) {
+		auto file = json.Object();
+		json.Number(file, "id", item.first);
+		json.Text(file, "uri", item.second.uri);
+		json.Text(file, "version", item.second.version);
+		json.Number(file, "row_count", item.second.row_count);
+		yyjson_mut_arr_append(files, file);
+	}
+	auto rows = json.Array();
+	json.Add(seal, "rows", rows);
+	idx_t row_bytes = 0;
+	for (auto &item : sealed.rows) {
+		auto &entry = item.second;
+		if (entry.row.size() > MAX_MANIFEST - row_bytes) {
+			throw InvalidInputException("Dynamic Vortex checkpoint row mapping exceeds the manifest budget");
+		}
+		row_bytes += entry.row.size();
+		auto row = json.Object();
+		json.Number(row, "file_id", item.first.first);
+		json.Number(row, "row_offset", item.first.second);
+		json.Number(row, "vid", entry.vid);
+		Parsed parsed(entry.row);
+		json.Add(row, "row", yyjson_val_mut_copy(json.doc.get(), parsed.Root()));
+		yyjson_mut_arr_append(rows, row);
+	}
+	auto declared = json.Array();
+	json.Add(seal, "artifacts", declared);
+	std::sort(inventory.files.begin(), inventory.files.end(),
+	          [](const CollectedFile &left, const CollectedFile &right) { return left.path < right.path; });
+	for (auto &file : inventory.files) {
+		if (file.size > MAX_ARTIFACTS - head.bytes) {
+			throw InvalidInputException("Dynamic Vortex checkpoint exceeds the artifact budget");
+		}
+		auto bytes = ReadDynamicArtifact(workspace, file.path, file.size, true);
+		if (bytes.size() != file.size) {
+			throw InvalidInputException("Dynamic Vortex checkpoint changed during sealing");
+		}
+		head.bytes += file.size;
+		auto entry = json.Object();
+		json.Text(entry, "path", file.path.substr(strlen("artifacts/")));
+		json.Number(entry, "size", file.size);
+		json.Text(entry, "checksum", Hash(bytes));
+		yyjson_mut_arr_append(declared, entry);
+	}
+	head.manifest = json.Finish(seal);
+	if (head.manifest.size() > MAX_MANIFEST) {
+		throw InvalidInputException("Dynamic Vortex checkpoint exceeds the manifest budget");
+	}
+	ViewJSON ref;
+	auto reference = ref.Object();
+	ref.Number(reference, "format_version", 1);
+	ref.Text(reference, "backend", DYNAMIC_BACKEND);
+	auto gen = ref.Object();
+	ref.Add(reference, "generation", gen);
+	ref.Text(gen, "generation", head.generation);
+	auto manifest = ref.Object();
+	ref.Add(gen, "manifest", manifest);
+	ref.Text(manifest, "path", "manifest.json");
+	ref.Number(manifest, "size", head.manifest.size());
+	ref.Text(manifest, "checksum", Hash(head.manifest));
+	head.reference = ref.Finish(reference);
+	auto plan = Plan(head.reference, head.manifest, head.bytes);
+	WriteDynamicFile(workspace, "manifest.json", head.manifest, true);
+	InspectDirectory(workspace, "", plan);
+	for (auto dir = plan.directories.rbegin(); dir != plan.directories.rend(); ++dir) {
+		auto parent = OpenParent(workspace, *dir, false);
+		auto owned = OpenDirectory(parent.directory->fd, parent.name, false);
+		SyncDirectory(owned->fd);
+	}
+	SyncDirectory(workspace);
+}
+
+DynamicSeal CaptureDynamic(DuckLakeVortexReadView &view, const DynamicHead &head) {
+	if (view.inline_rows || view.snapshot_id != head.covered || !view.visible_rows || view.visible_rows > MAX_VIDS) {
+		throw InvalidInputException("Dynamic Vortex requires the requested committed, flushed ReadView");
+	}
+	Parsed admission(view.admission_json);
+	auto capture = Member(Member(admission.Root(), "capture"), "file_capture");
+	auto business = Member(capture, "business_fields");
+	ViewJSON fields;
+	auto ids = fields.Array();
+	for (auto value : {Number(business, "id"), Number(capture, "field_id"), Number(business, "category"),
+	                   Number(business, "payload")}) {
+		yyjson_mut_arr_append(ids, yyjson_mut_uint(fields.doc.get(), value));
+	}
+	if (Text(capture, "table_uuid") != head.uuid || fields.Finish(ids) != head.fields) {
+		throw TransactionException("Dynamic Vortex captured table or field identity changed");
+	}
+	DynamicSeal result;
+	result.schema_version = Number(capture, "schema_version");
+	result.files = ReadDynamicFiles(Member(capture, "files"));
+	Parsed rows(view.rows_json);
+	for (idx_t i = 0; i < yyjson_arr_size(rows.Root()); ++i) {
+		auto entry = yyjson_arr_get(rows.Root(), i);
+		auto ref = Member(entry, "row_ref");
+		if (Text(ref, "kind") != "file") {
+			throw InvalidInputException("Dynamic Vortex requires physical file RowRefs");
+		}
+		DynamicAddress address {Number(ref, "file_id"), Number(ref, "row_offset")};
+		CheckAddress(result.files, address);
+		if (!result.rows.emplace(address, DynamicRow {JSON(Member(entry, "row")), 0}).second) {
+			throw InvalidInputException("Duplicate dynamic Vortex RowRef");
+		}
+	}
+	if (result.rows.size() != view.visible_rows) {
+		throw InvalidInputException("Dynamic Vortex captured RowRef count changed");
+	}
+	return result;
+}
+
+void ApplyDynamic(ClientContext &context, const DynamicHead &previous, DynamicHead &next, DynamicSeal &snapshot,
+                  int32_t workspace, const string &path, const std::function<void(const string &)> &check) {
+	std::unique_ptr<NativeIndex> native;
+	std::vector<float> adds;
+	vector<uint32_t> deletes;
+	idx_t mutation_bytes = 0;
+	DynamicSeal old;
+	if (previous.revision) {
+		old = DecodeDynamicSeal(previous);
+		for (auto &item : snapshot.files) {
+			auto before = old.files.find(item.first);
+			auto &file = item.second;
+			if (before != old.files.end() &&
+			    (before->second.version != file.version || before->second.uri != file.uri ||
+			     before->second.row_count != file.row_count)) {
+				throw InvalidInputException("Dynamic Vortex source file identity changed");
+			}
+		}
+		for (auto &item : old.rows) {
+			if (!snapshot.rows.count(item.first)) {
+				deletes.push_back(uint32_t(item.second.vid));
+			}
+		}
+		snapshot.total = old.total;
+	}
+	for (auto &item : snapshot.rows) {
+		auto before = old.rows.find(item.first);
+		auto &row = item.second;
+		if (before != old.rows.end()) {
+			if (row.row != before->second.row) {
+				throw InvalidInputException("Dynamic Vortex physical row values changed");
+			}
+			row.vid = before->second.vid;
+			continue;
+		}
+		if (snapshot.total >= MAX_VIDS) {
+			throw InvalidInputException("Dynamic Vortex VID budget exceeded");
+		}
+		row.vid = snapshot.total++;
+		if (previous.revision) {
+			const auto bytes = row.row.size() + 3 * sizeof(uint64_t);
+			if (adds.size() / DIMENSION + deletes.size() >= MAX_MUTATIONS ||
+			    bytes > MAX_MUTATION_BYTES - mutation_bytes) {
+				throw InvalidInputException("Dynamic Vortex mutation budget exceeded");
+			}
+			mutation_bytes += bytes;
+		}
+		Parsed parsed(row.row);
+		auto vector = DynamicVector(Member(parsed.Root(), "embedding"));
+		DynamicBusiness(parsed.Root(), vector);
+		adds.insert(adds.end(), vector.begin(), vector.end());
+	}
+	if (deletes.size() > MAX_MUTATIONS || mutation_bytes + deletes.size() * sizeof(uint32_t) > MAX_MUTATION_BYTES) {
+		throw InvalidInputException("Dynamic Vortex mutation budget exceeded");
+	}
+	if (!previous.revision) {
+		MakeDynamicDirectory(workspace, "artifacts");
+		native = NativeIndex::Seed(path, adds, [&] { check("dynamic_after_first_posting_writer"); });
+		next.builds = 1;
+		check("dynamic_native_build");
+	} else {
+		CopyDynamicCheckpoint(context, previous, workspace, check);
+		native = NativeIndex::Open(path, false);
+		if (native->Total() != old.total || native->Live() != old.rows.size()) {
+			throw InvalidInputException("Dynamic Vortex base VID inventory mismatch");
+		}
+		for (auto vid : deletes) {
+			check("dynamic_before_delete");
+			native->Delete(vid);
+			++next.deletes;
+		}
+		if (!adds.empty()) {
+			check("dynamic_before_add");
+			next.adds = native->Add(adds);
+		}
+		check("dynamic_native_mutated");
+	}
+	if (native->Total() != snapshot.total || native->Live() != snapshot.rows.size()) {
+		throw InvalidInputException("Dynamic Vortex final VID inventory mismatch");
+	}
+	native->Checkpoint(path);
+	native.reset();
+	SealDynamicCheckpoint(next, snapshot, workspace, check);
+	check("dynamic_verify_checkpoint");
+	native = NativeIndex::Open(path, true);
+	if (native->Total() != snapshot.total || native->Live() != snapshot.rows.size()) {
+		throw InvalidInputException("Reopened dynamic Vortex checkpoint has a different VID inventory");
+	}
+	// With matching cardinality, checking each mapped VID also verifies the unmapped VIDs are tombstones.
+	for (auto &item : snapshot.rows) {
+		if (native->Deleted(uint32_t(item.second.vid))) {
+			throw InvalidInputException("Reopened dynamic Vortex checkpoint deleted a visible VID");
+		}
+	}
+	native->VerifyPostingCoverage();
+}
+
+struct DynamicScratch {
+	const std::function<void(const string &)> &check;
+	const std::function<void(const string &)> &action;
+	std::exception_ptr failure;
+
+	static uint8_t Invoke(DynamicScratch &state, const std::function<void(const string &)> &function,
+	                      const uint8_t *ptr, uint64_t size) {
+		try {
+			function(string(reinterpret_cast<const char *>(ptr), size));
+			return 0;
+		} catch (...) {
+			state.failure = std::current_exception();
+			return 1;
+		}
+	}
+	static uint8_t Check(void *context, const uint8_t *ptr, uint64_t size) {
+		auto &state = *static_cast<DynamicScratch *>(context);
+		return Invoke(state, state.check, ptr, size);
+	}
+	static uint8_t Run(void *context, const uint8_t *ptr, uint64_t size) {
+		auto &state = *static_cast<DynamicScratch *>(context);
+		return Invoke(state, state.action, ptr, size);
+	}
+};
+
+} // namespace
+
+void DuckLakeVortexDynamic::Initialize(ClientContext &context, const string &catalog) {
+	auto binding = DynamicCatalog(context, catalog, true);
+	auto guard = DuckLakeVortexIndex::PublicationLock().GetExclusiveLock([&] { CheckInterrupted(context); });
+	Connection owner(*context.db);
+	try {
+		auto &transaction = DuckLakeVortexIndex::Begin(owner, catalog, &binding);
+		DuckLakeVortexIndex::Initialized(transaction);
+		DuckLakeVortexIndex::Query(
+		    transaction,
+		    "CREATE TABLE {METADATA_CATALOG}." + string(DYNAMIC_HEADS) +
+		        "(table_uuid VARCHAR PRIMARY KEY,revision UBIGINT NOT NULL CHECK(revision>0),"
+		        "index_root VARCHAR NOT NULL,generation VARCHAR NOT NULL,previous_cursor UBIGINT NOT NULL,"
+		        "applied_cursor UBIGINT NOT NULL,covered_snapshot UBIGINT NOT NULL,field_ids VARCHAR NOT NULL,"
+		        "builds UBIGINT NOT NULL,adds UBIGINT NOT NULL,deletes UBIGINT NOT NULL,"
+		        "CHECK(applied_cursor=covered_snapshot AND previous_cursor<applied_cursor))");
+		CheckInterrupted(context);
+		owner.Commit();
+	} catch (...) {
+		DuckLakeVortexIndex::Rollback(owner);
+		throw;
+	}
+}
+
+vector<Value> DuckLakeVortexDynamic::Advance(ClientContext &context, const string &catalog, const string &schema,
+                                             const string &table_name, const string &root, const string &uuid,
+                                             idx_t expected_revision, idx_t expected_snapshot) {
+	if (!expected_snapshot || expected_revision >= idx_t(NumericLimits<int64_t>::Maximum()) || root.empty() ||
+	    root[0] != '/' || root.size() > 65536 || root.find('\0') != string::npos) {
+		throw InvalidInputException("Invalid dynamic Vortex root, revision or snapshot");
+	}
+	auto binding = DynamicCatalog(context, catalog, true);
+	auto observe = DynamicCheck(context);
+	std::function<void(const string &)> check = [&](const string &stage) {
+		observe(stage);
+		CheckBuildDirectoryAccess(context, root);
+	};
+	auto interrupt = [&] {
+		CheckInterrupted(context);
+	};
+	auto collection = DuckLakeVortexIndex::CollectionLock().GetSharedLock(interrupt);
+	Connection owner(*context.db);
+	auto claim = UUID::ToString(UUID::GenerateRandomUUID());
+	auto work_name = ".build-" + claim;
+	auto workspace_path = LocalChild(root, work_name);
+	DynamicHead next;
+	next.uuid = uuid;
+	next.root = root;
+	next.generation = "generation-" + claim;
+	next.revision = expected_revision + 1;
+	next.cursor = next.covered = expected_snapshot;
+	bool registered = false, commit_attempted = false, committed = false;
+	try {
+		DynamicHead previous;
+		unique_ptr<Descriptor> directory;
+		{
+			auto publish = DuckLakeVortexIndex::PublicationLock().GetExclusiveLock(interrupt);
+			auto &transaction = DuckLakeVortexIndex::Begin(owner, catalog, &binding);
+			DuckLakeVortexIndex::Initialized(transaction);
+			auto &table = DynamicTable(owner, transaction, schema, table_name);
+			if (table.GetTableUUID() != uuid || transaction.GetSnapshot().snapshot_id != expected_snapshot) {
+				throw TransactionException("Dynamic Vortex requested table or committed snapshot changed");
+			}
+			DuckLakeVortexWriteBatch::RequireManagedTable(transaction, table, DIMENSION);
+			next.fields = DynamicFields(table);
+			previous = DynamicLookup(transaction, table);
+			if (previous.revision != expected_revision || previous.covered >= expected_snapshot ||
+			    (previous.revision && previous.root != root)) {
+				throw TransactionException("Dynamic Vortex publication revision, cursor or root conflict");
+			}
+			auto occupancy = DuckLakeVortexIndex::Query(
+			    transaction,
+			    "SELECT count(*) FROM (SELECT index_root,generation FROM {METADATA_CATALOG}." + string(BUILDS) +
+			        " WHERE index_name='' AND NOT keep_generation UNION SELECT index_root,generation "
+			        "FROM {METADATA_CATALOG}." +
+			        GENERATIONS +
+			        " WHERE starts_with(reference,'{\"format_version\":1,\"backend\":\"spfresh.dynamic\",'))");
+			// Initial publication leaves room for a replacement candidate alongside the active head.
+			const auto limit = previous.revision ? MAX_DYNAMIC_GENERATIONS : MAX_DYNAMIC_GENERATIONS - 1;
+			if (occupancy->Fetch()->GetValue(0, 0).GetValue<idx_t>() >= limit) {
+				throw InvalidInputException("Dynamic Vortex candidate and generation budget exceeded");
+			}
+			next.from = previous.cursor;
+			auto &fs = FileSystem::GetFileSystem(context);
+			auto managed = ResolveLocalPath(fs.ExpandPath(transaction.GetCatalog().DataPath()));
+			Canonical(root);
+			CheckBuildDirectoryAccess(context, root);
+			CheckCollectibleDirectory(root, managed);
+			directory = OpenRoot(root, false);
+			struct stat info;
+			if (fstat(directory->fd, &info) || info.st_uid != getuid() || (info.st_mode & 0777) != 0700) {
+				throw InvalidInputException("Dynamic Vortex requires a private index root");
+			}
+			auto generation_path = LocalChild(root, next.generation);
+			CheckBuildOwnership(transaction, root, next.generation, {workspace_path, generation_path});
+			if (fs.DirectoryExists(workspace_path) || fs.FileExists(workspace_path) ||
+			    fs.DirectoryExists(generation_path) || fs.FileExists(generation_path)) {
+				throw InvalidInputException("Dynamic Vortex candidate path already exists");
+			}
+			DuckLakeVortexIndex::Query(transaction, "INSERT INTO {METADATA_CATALOG}." + string(BUILDS) + " VALUES(" +
+			                                            Value(claim).ToSQLString() + "," + Value(uuid).ToSQLString() +
+			                                            ",''," + to_string(expected_revision) + "," +
+			                                            Value(root).ToSQLString() + "," +
+			                                            Value(next.generation).ToSQLString() + "," +
+			                                            Value(workspace_path).ToSQLString() + ",'','allocated',false)");
+			interrupt();
+			owner.Commit();
+			registered = true;
+		}
+		check("dynamic_registered");
+		MakeDynamicDirectory(directory->fd, work_name);
+		SyncDirectory(directory->fd);
+		auto workspace = OpenDirectory(directory->fd, work_name, false);
+		BuildState(owner, catalog, claim, "building", &binding);
+		DuckLakeVortexViewOptions options {catalog, schema, table_name, DIMENSION, MAX_ARTIFACTS, MAX_VIDS, ""};
+		options.expected_table_uuid = uuid;
+		auto view = DuckLakeVortexReadView::Acquire(owner, options, check, &context, &binding);
+		auto snapshot = CaptureDynamic(view, next);
+		view = DuckLakeVortexReadView();
+		ApplyDynamic(context, previous, next, snapshot, workspace->fd, LocalChild(workspace_path, "artifacts"), check);
+		CheckBuildDirectoryAccess(context, root);
+		auto current_root = OpenRoot(root, false);
+		struct stat saved, current;
+		if (fstat(directory->fd, &saved) || fstat(current_root->fd, &current) || saved.st_dev != current.st_dev ||
+		    saved.st_ino != current.st_ino ||
+		    renameat2(directory->fd, work_name.c_str(), directory->fd, next.generation.c_str(), RENAME_NOREPLACE)) {
+			throw IOException("Cannot seal dynamic Vortex candidate without replacing an existing path");
+		}
+		SyncDirectory(directory->fd);
+		BuildState(owner, catalog, claim, "sealed", &binding);
+		check("dynamic_sealed");
+
+		auto publish = DuckLakeVortexIndex::PublicationLock().GetExclusiveLock(interrupt);
+		auto &transaction = DuckLakeVortexIndex::Begin(owner, catalog, &binding);
+		auto &table = DynamicTable(owner, transaction, schema, table_name);
+		auto current_head = DynamicLookup(transaction, table);
+		if (table.GetTableUUID() != uuid || transaction.GetSnapshot().snapshot_id != expected_snapshot ||
+		    DynamicFields(table) != next.fields || current_head.revision != expected_revision ||
+		    current_head.generation != previous.generation || current_head.cursor != next.from) {
+			throw TransactionException("Dynamic Vortex publication lost its table, ReadView or revision");
+		}
+		DuckLakeVortexIndex generation {};
+		// The empty reference name is reserved here because named static indexes require a nonempty name.
+		generation.root = root;
+		generation.generation = next.generation;
+		generation.reference = next.reference;
+		generation.segments.push_back({root, next.generation, next.reference, {}});
+		RegisterGeneration(transaction, generation, next.manifest, next.bytes);
+		UpdateGenerationRefs(transaction, uuid, generation);
+		auto status = DynamicStatus(next);
+		if (previous.revision) {
+			auto updated = DuckLakeVortexIndex::Query(
+			    transaction,
+			    "UPDATE {METADATA_CATALOG}." + string(DYNAMIC_HEADS) + " SET revision=" + status[1].ToSQLString() +
+			        ",generation=" + status[0].ToSQLString() + ",previous_cursor=" + status[2].ToSQLString() +
+			        ",applied_cursor=" + status[3].ToSQLString() + ",covered_snapshot=" + status[4].ToSQLString() +
+			        ",builds=" + status[5].ToSQLString() + ",adds=" + status[6].ToSQLString() +
+			        ",deletes=" + status[7].ToSQLString() + " WHERE table_uuid COLLATE C=" + Value(uuid).ToSQLString() +
+			        " AND revision=" + to_string(expected_revision) + " RETURNING revision");
+			if (!updated->Fetch()) {
+				throw TransactionException("Dynamic Vortex publication ownership changed");
+			}
+		} else {
+			DuckLakeVortexIndex::Query(
+			    transaction,
+			    "INSERT INTO {METADATA_CATALOG}." + string(DYNAMIC_HEADS) + " VALUES(" + Value(uuid).ToSQLString() +
+			        "," + status[1].ToSQLString() + "," + Value(root).ToSQLString() + "," + status[0].ToSQLString() +
+			        "," + status[2].ToSQLString() + "," + status[3].ToSQLString() + "," + status[4].ToSQLString() +
+			        "," + Value(next.fields).ToSQLString() + "," + status[5].ToSQLString() + "," +
+			        status[6].ToSQLString() + "," + status[7].ToSQLString() + ")");
+		}
+		// The sealed generation takes ownership after the workspace has been renamed.
+		auto completed = DuckLakeVortexIndex::Query(
+		    transaction, "DELETE FROM {METADATA_CATALOG}." + string(BUILDS) +
+		                     " WHERE build_id=" + Value(claim).ToSQLString() +
+		                     " AND state='published' AND keep_generation RETURNING build_id");
+		if (!completed->Fetch()) {
+			throw TransactionException("Dynamic Vortex build ownership changed");
+		}
+		check("dynamic_before_commit");
+		commit_attempted = true;
+		owner.Commit();
+		committed = true;
+		check("dynamic_after_commit");
+		return status;
+	} catch (...) {
+		DuckLakeVortexIndex::Rollback(owner);
+		if (commit_attempted) {
+			throw IOException(committed ? "Dynamic Vortex committed before acknowledgement; inspect SQL status"
+			                            : "Dynamic Vortex commit outcome unknown; inspect SQL status");
+		}
+		if (registered) {
+			ReconcileBuild(owner, catalog, claim, &binding);
+		}
+		throw;
+	}
+}
+
+vector<Value> DuckLakeVortexDynamic::Status(ClientContext &context, const string &catalog, const string &schema,
+                                            const string &table) {
+	auto binding = DynamicCatalog(context, catalog, false);
+	Connection owner(*context.db);
+	try {
+		auto &transaction = DuckLakeVortexIndex::Begin(owner, catalog, &binding);
+		auto head = DynamicLookup(transaction, DynamicTable(owner, transaction, schema, table));
+		owner.Commit();
+		if (!head.revision) {
+			throw InvalidInputException("No published dynamic Vortex generation");
+		}
+		return DynamicStatus(head);
+	} catch (...) {
+		DuckLakeVortexIndex::Rollback(owner);
+		throw;
+	}
+}
+
+vector<vector<Value>> DuckLakeVortexDynamic::Search(ClientContext &context, const string &catalog, const string &schema,
+                                                    const string &table, idx_t expected_snapshot,
+                                                    const vector<float> &query, idx_t k) {
+	if (!expected_snapshot || k < 1 || k > 64 || query.size() != DIMENSION ||
+	    !std::all_of(query.begin(), query.end(), [](float v) { return std::isfinite(v); })) {
+		throw InvalidInputException("Invalid dynamic Vortex snapshot, FLOAT[8] query or k");
+	}
+	auto binding = DynamicCatalog(context, catalog, false);
+	auto check = DynamicCheck(context);
+	auto collection = DuckLakeVortexIndex::CollectionLock().GetSharedLock([&] { CheckInterrupted(context); });
+	Connection owner(*context.db);
+	DynamicHead head;
+	string managed;
+	try {
+		auto &transaction = DuckLakeVortexIndex::Begin(owner, catalog, &binding);
+		head = DynamicLookup(transaction, DynamicTable(owner, transaction, schema, table));
+		managed = ResolveLocalPath(FileSystem::GetFileSystem(context).ExpandPath(transaction.GetCatalog().DataPath()));
+		owner.Commit();
+	} catch (...) {
+		DuckLakeVortexIndex::Rollback(owner);
+		throw;
+	}
+	if (!head.revision || head.covered != expected_snapshot) {
+		throw InvalidInputException("Dynamic Vortex coverage watermark mismatch");
+	}
+	CheckCollectibleDirectory(head.root, managed);
+	auto seal = DecodeDynamicSeal(head);
+	map<idx_t, DynamicRows::const_iterator> rows;
+	for (auto item = seal.rows.cbegin(); item != seal.rows.cend(); ++item) {
+		rows.emplace(item->second.vid, item);
+	}
+	vector<vector<Value>> output;
+	auto temporary = getenv("TMPDIR");
+	auto parent = ResolveLocalPath(temporary && *temporary ? temporary : "/tmp");
+	CheckBuildDirectoryAccess(context, parent);
+	std::function<void(const string &)> action = [&](const string &path) {
+		CheckBuildDirectoryAccess(context, path);
+		auto directory = OpenRoot(path, false);
+		CopyDynamicCheckpoint(context, head, directory->fd, check);
+		auto index = NativeIndex::Open(LocalChild(path, "artifacts"), true);
+		if (index->Total() != seal.total || index->Live() != rows.size()) {
+			throw InvalidInputException("Dynamic Vortex checkpoint and ReadView VID inventory differ");
+		}
+		collection.reset();
+		check("dynamic_after_open");
+		auto hits = index->Search(std::vector<float>(query.begin(), query.end()), uint32_t(k));
+		if (hits.size() != MinValue<idx_t>(k, rows.size())) {
+			throw InvalidInputException("Dynamic Vortex returned an incomplete ANN result");
+		}
+		set<idx_t> seen;
+		for (auto &hit : hits) {
+			auto found = rows.find(hit.vid);
+			if (found == rows.end() || !seen.insert(hit.vid).second) {
+				throw InvalidInputException("Dynamic Vortex returned a duplicate or invisible VID");
+			}
+			auto &item = *found->second;
+			Parsed parsed(item.second.row);
+			auto embedding = DynamicVector(Member(parsed.Root(), "embedding"));
+			auto values = DynamicBusiness(parsed.Root(), embedding);
+			values.push_back(Value::FLOAT(hit.distance));
+			values.push_back(Value::UBIGINT(item.first.first));
+			values.push_back(Value::UBIGINT(item.first.second));
+			values.push_back(Value(head.generation));
+			values.push_back(Value::UBIGINT(head.cursor));
+			values.push_back(Value::UBIGINT(head.covered));
+			output.push_back(std::move(values));
+		}
+		check("dynamic_after_ann");
+	};
+	DynamicScratch scratch {check, action, nullptr};
+	DuckLakeVortexScratchInput input {reinterpret_cast<const uint8_t *>(managed.data()),
+	                                  managed.size(),
+	                                  reinterpret_cast<const uint8_t *>(parent.data()),
+	                                  parent.size(),
+	                                  0,
+	                                  0,
+	                                  DynamicScratch::Check,
+	                                  &scratch};
+	std::unique_ptr<DuckLakeVortexQueryOutput, decltype(&ducklake_vortex_query_free)> result(
+	    ducklake_vortex_with_query_scratch(&input, DynamicScratch::Run), ducklake_vortex_query_free);
+	if (scratch.failure) {
+		std::rethrow_exception(scratch.failure);
+	}
+	if (!result) {
+		throw InternalException("Dynamic Vortex scratch returned no result");
+	}
+	if (auto error = ducklake_vortex_query_error(result.get())) {
+		throw IOException("%s", error);
+	}
+	return output;
+}
+#endif
+
 } // namespace duckdb

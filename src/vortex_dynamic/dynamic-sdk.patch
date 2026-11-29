@@ -1,0 +1,70 @@
+diff --git a/AnnService/inc/Core/Common.h b/AnnService/inc/Core/Common.h
+--- a/AnnService/inc/Core/Common.h
++++ b/AnnService/inc/Core/Common.h
+@@ -126,6 +126,6 @@ typedef std::int32_t DimensionType;
+ const SizeType MaxSize = (std::numeric_limits<SizeType>::max)();
+ const float MinDist = (std::numeric_limits<float>::min)();
+-const float MaxDist = (std::numeric_limits<float>::max)() / 10;
++const float MaxDist = std::numeric_limits<float>::infinity();
+ const float Epsilon = 0.000001f;
+ const std::uint16_t PageSize = 4096;
+ const int PageSizeEx = 12;
+diff --git a/AnnService/src/Core/BKT/BKTIndex.cpp b/AnnService/src/Core/BKT/BKTIndex.cpp
+--- a/AnnService/src/Core/BKT/BKTIndex.cpp
++++ b/AnnService/src/Core/BKT/BKTIndex.cpp
+@@ -249,4 +249,8 @@
+             std::shared_lock<std::shared_timed_mutex> lock(*(m_pTrees.m_lock));
+-            m_pTrees.InitSearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space);
+-            m_pTrees.SearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space, m_iNumberOfInitialDynamicPivots);
++            // Keep overflowing head distances eligible for routing. Posting scores use ComputeDistance.
++            const auto routingDistance = [this](const T* lhs, const T* rhs, DimensionType dim) {
++                return std::min(m_fComputeDistance(lhs, rhs, dim), (std::numeric_limits<float>::max)());
++            };
++            m_pTrees.InitSearchTrees<T>(m_pSamples, routingDistance, p_query, p_space);
++            m_pTrees.SearchTrees<T>(m_pSamples, routingDistance, p_query, p_space, m_iNumberOfInitialDynamicPivots);
+             const DimensionType checkPos = m_pGraph.m_iNeighborhoodSize - 1;
+@@ -313,3 +317,3 @@
+                     if (p_space.CheckAndSet(nn_index)) continue;
+-                    float distance2leaf = m_fComputeDistance(p_query.GetQuantizedTarget(), (m_pSamples)[nn_index], GetFeatureDim());
++                    float distance2leaf = routingDistance(p_query.GetQuantizedTarget(), (m_pSamples)[nn_index], GetFeatureDim());
+                     p_space.m_iNumberOfCheckedLeaves++;
+@@ -322,3 +326,3 @@
+                 {
+-                    m_pTrees.SearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space, m_iNumberOfOtherDynamicPivots + p_space.m_iNumberOfCheckedLeaves);
++                    m_pTrees.SearchTrees<T>(m_pSamples, routingDistance, p_query, p_space, m_iNumberOfOtherDynamicPivots + p_space.m_iNumberOfCheckedLeaves);
+                 }
+diff --git a/AnnService/inc/Core/SPANN/Options.h b/AnnService/inc/Core/SPANN/Options.h
+--- a/AnnService/inc/Core/SPANN/Options.h
++++ b/AnnService/inc/Core/SPANN/Options.h
+@@ -9,2 +9,3 @@
+ #include "inc/Helper/CommonHelper.h"
++#include <functional>
+ #include <string>
+@@ -80,2 +81,3 @@
+             int m_iSSDNumberOfThreads;
++            std::function<void()> m_afterFirstPostingWriter;
+             bool m_enableDeltaEncoding;
+diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
+--- a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
++++ b/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
+@@ -1502,3 +1502,2 @@
+     // #pragma omp parallel for num_threads(10)
+-            std::vector<std::thread> threads;
+             std::atomic_size_t vectorsSent(0);
+@@ -1536,5 +1535,13 @@
+             };
+-
+-            for (int j = 0; j < 20; j++) { threads.emplace_back(func); }
+-            for (auto& thread : threads) { thread.join(); }
++            // Async futures wait during unwinding while the posting inputs remain in scope.
++            constexpr int writerCount = 20;
++            std::vector<std::future<void>> writers;
++            writers.reserve(writerCount);
++            for (int j = 0; j < writerCount; ++j) {
++                writers.emplace_back(std::async(std::launch::async, func));
++                if (j == 0 && m_opt->m_afterFirstPostingWriter) {
++                    m_opt->m_afterFirstPostingWriter();
++                }
++            }
++            for (auto& writer : writers) { writer.get(); }
+         }

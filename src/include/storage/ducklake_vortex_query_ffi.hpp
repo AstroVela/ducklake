@@ -52,6 +52,9 @@ struct DuckLakeVortexScratchInput {
 	void *context;
 };
 DuckLakeVortexQueryOutput *ducklake_vortex_collect_query_scratch(const DuckLakeVortexScratchInput *input);
+// The callback runs with a registered private workspace and must close native handles before returning.
+DuckLakeVortexQueryOutput *ducklake_vortex_with_query_scratch(const DuckLakeVortexScratchInput *input,
+                                                              uint8_t (*action)(void *, const uint8_t *, uint64_t));
 struct DuckLakeVortexPrepared;
 struct DuckLakeVortexBindInput {
 	const DuckLakeVortexPrepared *prepared;

@@ -60,7 +60,8 @@ struct DuckLakeVortexReadView {
 
 	static DuckLakeVortexReadView Acquire(Connection &reader, const DuckLakeVortexViewOptions &options,
 	                                      const std::function<void(const string &)> &observe = nullptr,
-	                                      optional_ptr<ClientContext> owner = nullptr);
+	                                      optional_ptr<ClientContext> owner = nullptr,
+	                                      optional_ptr<const DuckLakeVortexCatalogIdentity> identity = nullptr);
 	static DuckLakeVortexReadView AcquireQuery(Connection &reader, const DuckLakeVortexViewOptions &options,
 	                                           const std::function<void(const string &)> &observe = nullptr,
 	                                           optional_ptr<ClientContext> owner = nullptr);

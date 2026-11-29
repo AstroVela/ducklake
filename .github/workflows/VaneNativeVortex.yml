@@ -347,6 +347,21 @@ jobs:
           env -u VORTEX_SPFRESH_NATIVE python -I extension/test/vane/test_vane_vortex_sustained_load.py \
             --fixtures automatic --rows 4096 32768 --dimensions 8 128 --seconds 12 --capture-stalls --output-dir "$PWD/build/load-proof" \
             2>&1 | tee build/logs/vane-vortex-sustained-load.log
+      - name: Verify native R7 incremental publication and SQL recovery
+        env:
+          DUCKDB_DUCKLAKE_DIRECTORY: ${{ github.workspace }}/extension
+          DUCKDB_VORTEX_DIRECTORY: ${{ github.workspace }}/vortex-extension
+        run: |
+          r7_cpus="$(python -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))')"
+          taskset -c "$r7_cpus" cmake -S vane -B build/runtime -DDUCKLAKE_ENABLE_VORTEX_DYNAMIC=ON \
+            2>&1 | tee build/logs/spfresh-dynamic-configure.log
+          taskset -c "$r7_cpus" cmake --build build/runtime --target ducklake_vortex_dynamic_driver --parallel 2 \
+            2>&1 | tee build/logs/spfresh-dynamic-build.log
+          python -I extension/test/vane/test_vane_vortex_dynamic_publication.py \
+            --driver "$PWD/build/runtime/ducklake_vortex_dynamic_driver" \
+            --sdk "$VORTEX_SPFRESH_NATIVE" \
+            --cpus "$r7_cpus" --output-dir "$PWD/build/spfresh-dynamic-proof" \
+            2>&1 | tee build/logs/spfresh-dynamic-publication.log
       - name: Retain build and qualification evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -354,6 +369,8 @@ jobs:
           name: vane-native-vortex-proof
           path: |
             build/logs
+            build/spfresh-dynamic-proof/report.json
+            build/spfresh-dynamic-proof/**/*.log
             build/spfresh-update-build/build.json
             build/spfresh-merge-control-build/build.json
             build/spfresh-lire-proof
