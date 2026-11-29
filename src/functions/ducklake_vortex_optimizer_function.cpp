@@ -29,6 +29,7 @@ enum class Operation {
 struct OptimizerBind : public TableFunctionData {
 	Operation operation;
 	vector<Value> args;
+	bool dynamic = false;
 };
 
 struct OptimizerState : public GlobalTableFunctionState {
@@ -89,6 +90,17 @@ unique_ptr<FunctionData> Bind(ClientContext &, TableFunctionBindInput &input, ve
 	auto bind = make_uniq<OptimizerBind>();
 	bind->operation = OP;
 	bind->args = input.inputs;
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	if (OP == Operation::ENABLE) {
+		auto dynamic = input.named_parameters.find("dynamic");
+		if (dynamic != input.named_parameters.end()) {
+			if (dynamic->second.IsNull()) {
+				throw InvalidInputException("Vortex optimizer dynamic option cannot be NULL");
+			}
+			bind->dynamic = dynamic->second.GetValue<bool>();
+		}
+	}
+#endif
 	if (OP == Operation::STATUS) {
 		names = {"table_uuid",
 		         "schema_name",
@@ -222,6 +234,7 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 			config.flush_bytes = args[7].GetValue<idx_t>();
 			config.index_rows = args[8].GetValue<idx_t>();
 			config.index_bytes = args[9].GetValue<idx_t>();
+			config.dynamic = bind.dynamic;
 			DuckLakeVortexOptimizer::Enable(context, config);
 			result = "enabled";
 			break;
@@ -329,11 +342,15 @@ void RegisterDuckLakeVortexOptimizer(ExtensionLoader &loader) {
 	                                      Bind<Operation::MAINTENANCE_PROFILE>, Init));
 	loader.RegisterFunction(TableFunction("ducklake_initialize_vortex_optimizer", {LogicalType::VARCHAR}, Execute,
 	                                      Bind<Operation::INITIALIZE>, Init));
-	loader.RegisterFunction(TableFunction(
+	TableFunction enable(
 	    "ducklake_enable_vortex_optimizer",
 	    {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
 	     LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT},
-	    Execute, Bind<Operation::ENABLE>, Init));
+	    Execute, Bind<Operation::ENABLE>, Init);
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	enable.named_parameters["dynamic"] = LogicalType::BOOLEAN;
+#endif
+	loader.RegisterFunction(enable);
 	for (auto &name : {"ducklake_resume_vortex_optimizer", "ducklake_cancel_vortex_optimizer"}) {
 		auto bind =
 		    string(name) == "ducklake_resume_vortex_optimizer" ? Bind<Operation::RESUME> : Bind<Operation::CANCEL>;

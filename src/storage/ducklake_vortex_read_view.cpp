@@ -1,5 +1,6 @@
 #include "storage/ducklake_vortex_read_view.hpp"
 
+#include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -12,6 +13,7 @@
 #include "mbedtls_wrapper.hpp"
 #include "common/ducklake_vortex_json.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
+#include "storage/ducklake_vortex_source_retention.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,7 +29,9 @@ namespace {
 
 constexpr const char *READ_CAPTURE = "ducklake_vortex_read_capture";
 
-struct ReadCaptureContext final : public ClientContextState {};
+struct ReadCaptureContext final : public ClientContextState {
+	unique_ptr<DuckLakeVortexCollectionLock::Key> source_pin;
+};
 
 yyjson_mut_val *Business(ViewJSON &json, const vector<Value> &values, uint32_t dimension) {
 	auto row = json.Object();
@@ -54,8 +58,18 @@ yyjson_mut_val *Business(ViewJSON &json, const vector<Value> &values, uint32_t d
 
 } // namespace
 
-DuckLakeVortexReadCaptureScope::DuckLakeVortexReadCaptureScope(ClientContext &context_p) : context(context_p) {
-	context.registered_state->GetOrCreate<ReadCaptureContext>(READ_CAPTURE);
+DuckLakeVortexReadCaptureScope::DuckLakeVortexReadCaptureScope(ClientContext &context_p, bool pin_sources)
+    : context(context_p) {
+	auto state = context.registered_state->GetOrCreate<ReadCaptureContext>(READ_CAPTURE);
+	if (pin_sources) {
+		// Admission is held at registration. Keep physical sources alive across SQL aliases
+		// while allowing the scheduled worker to take publication before capture.
+		state->source_pin = DuckLakeVortexSourceRetention::TransactionGate().GetSharedLock([&] {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
+		});
+	}
 }
 
 DuckLakeVortexReadCaptureScope::~DuckLakeVortexReadCaptureScope() {
@@ -92,8 +106,15 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 	    options.max_rows == 0 || options.max_rows > 100000) {
 		throw InvalidInputException("Invalid native Vortex read view budgets or dimension");
 	}
-	if (reader.context->transaction.HasActiveTransaction()) {
-		throw InvalidInputException("Read view acquisition requires an idle dedicated connection");
+	const auto scheduled = options.pinned_snapshot.IsValid();
+	shared_ptr<ReadCaptureContext> scheduled_capture;
+	if (scheduled) {
+		scheduled_capture = reader.context->registered_state->Get<ReadCaptureContext>(READ_CAPTURE);
+	}
+	if (scheduled != reader.context->transaction.HasActiveTransaction() ||
+	    (scheduled && (!scheduled_capture || !scheduled_capture->source_pin))) {
+		throw InvalidInputException(scheduled ? "Scheduled Vortex ReadView requires its pinned transaction"
+		                                     : "Read view acquisition requires an idle dedicated connection");
 	}
 	auto interrupt = [&] {
 		if (reader.context->IsInterrupted() || (owner && owner->IsInterrupted())) {
@@ -113,12 +134,18 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 	const auto binding = identity ? *identity
 	                              : DuckLakeVortexIndex::ResolveCatalog(*reader.context, options.catalog, false,
 	                                                                    "Native Vortex read view");
-	checkpoint("before_source_admission");
-	// BEGIN can start DuckLake transactions eagerly on every attached catalog.
-	auto guard = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(interrupt);
-	DuckLakeVortexReadCaptureScope capture(*reader.context);
+	unique_ptr<DuckLakeVortexCollectionLock::Key> guard;
+	unique_ptr<DuckLakeVortexReadCaptureScope> capture;
+	if (!scheduled) {
+		checkpoint("before_source_admission");
+		// BEGIN can start DuckLake transactions eagerly on every attached catalog.
+		guard = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(interrupt);
+		capture = make_uniq<DuckLakeVortexReadCaptureScope>(*reader.context);
+	}
 	try {
-		reader.BeginTransaction();
+		if (!scheduled) {
+			reader.BeginTransaction();
+		}
 		auto &resolved = Catalog::GetCatalog(*reader.context, options.catalog);
 		if (resolved.GetAttached().oid != binding.lake_oid) {
 			throw TransactionException("Vortex catalog attachment changed");
@@ -133,9 +160,12 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 		auto &transaction = DuckLakeTransaction::Get(*reader.context, catalog);
 		DuckLakeVortexIndex::CheckCatalogIdentity(transaction, binding);
 		auto snapshot = transaction.GetSnapshot();
+		if (scheduled && snapshot.snapshot_id != options.pinned_snapshot.GetIndex()) {
+			throw TransactionException("Scheduled Vortex ReadView snapshot changed");
+		}
 		checkpoint("after_snapshot");
-		auto entry = catalog.GetEntry(*reader.context, CatalogType::TABLE_ENTRY, options.schema, options.table,
-		                              OnEntryNotFound::THROW_EXCEPTION);
+		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, options.table, QueryErrorContext());
+		auto entry = catalog.GetEntry(*reader.context, options.schema, lookup, OnEntryNotFound::THROW_EXCEPTION);
 		auto &table = entry->Cast<DuckLakeTableEntry>();
 		if ((!options.expected_table_uuid.empty() && options.expected_table_uuid != table.GetTableUUID()) ||
 		    (options.expected_field_id.IsValid() &&
@@ -485,6 +515,11 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 		result.admission_json = json.Finish(admission);
 		if (result.admission_json.size() > idx_t(oracle_rows ? 160 : 32) * 1024 * 1024) {
 			throw InvalidInputException("Read view admission byte budget exceeded");
+		}
+		if (scheduled_capture) {
+			// The view owns all source bytes and rows now. Release before ending the
+			// transaction so a deferred collector can proceed when it wakes.
+			scheduled_capture->source_pin.reset();
 		}
 		reader.Commit();
 		return result;

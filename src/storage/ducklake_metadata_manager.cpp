@@ -2120,7 +2120,7 @@ DuckLakeMetadataManager::GetExtendedFilesForTable(DuckLakeTableEntry &table, Duc
                                                   const FilterPushdownInfo *filter_info) {
 	auto table_id = table.GetTableId();
 	string select_list = GetFileSelectList("data") + ", data.row_id_start, data.mapping_id, " +
-	                     GetDeleteFileSelectList("del") + ", del.begin_snapshot";
+	                     GetDeleteFileSelectList("del") + ", del.begin_snapshot, del.partial_max";
 
 	string query;
 	string where_clause;
@@ -2189,6 +2189,9 @@ WHERE data.table_id=%d AND {SNAPSHOT_ID} >= data.begin_snapshot AND ({SNAPSHOT_I
 			file_entry.delete_file_begin_snapshot = row.GetValue<idx_t>(col_idx);
 		}
 		col_idx++;
+		if (!row.IsNull(col_idx)) {
+			file_entry.delete_file_partial_max = row.GetValue<idx_t>(col_idx);
+		}
 		files.push_back(std::move(file_entry));
 	}
 	return files;

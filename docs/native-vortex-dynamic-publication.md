@@ -1,6 +1,6 @@
 # R7 原生 SPFresh 增量发布
 
-本轮从 `dev/ducklake-vortex` 提交 `6ad7f927` 开始，包含 #98 的持久候选组件验证。验证范围是 Linux x86-64 上的本地 DuckDB 元数据和文件系统、每个受管写入表一个动态索引、固定字段的 Float32 8 维平方 L2，以及仍有可见行的已 flush ReadView。通过 SQL 显式推进覆盖水位。[开发基线](https://github.com/AstroVela/ducklake/commit/6ad7f9272b9f7d812b80ca980b91791a58508a87)
+本轮从 `dev/ducklake-vortex` 提交 `6ad7f927` 开始，包含 #98 的持久候选组件验证。验证范围是 Linux x86-64 上的本地 DuckDB 元数据和文件系统、每个受管写入表一个动态索引，以及固定字段的 Float32 8 维平方 L2。显式初建和手动推进需要已 flush 的 ReadView。初建至少需要 65 个可见行。[开发基线](https://github.com/AstroVela/ducklake/commit/6ad7f9272b9f7d812b80ca980b91791a58508a87)
 
 业务提交通过既有受管写入入口和请求回执。原生推进捕获指定的已提交快照，核对表 UUID、字段 ID 和类型、源文件版本与物理 RowRef。快照记录 catalog 的 `schema_version`，推进依据本表的字段绑定。初建产生第一个 checkpoint。后续推进验证并复制上一代 checkpoint，用两个快照的可见 RowRef 差集调用 SPFresh `DeleteIndex` 和 `AddIndexSPFresh`。存留 RowRef 保留 VID，新增 RowRef 追加 VID。同一业务键的替换按实际旧行删除和新行追加处理。
 
@@ -16,9 +16,9 @@
 | `revision` | 每次成功发布增加一次 |
 | `previous_cursor` | 该次增量的已应用起点，初建为零 |
 | `applied_cursor` | 本次增量扫描到的已提交快照 |
-| `covered_snapshot` | checkpoint 的可见行映射精确覆盖的快照 |
+| `covered_snapshot` | checkpoint 精确覆盖该快照的可见物理行 |
 
-本轮按完整快照差集推进，所以 `applied_cursor` 和 `covered_snapshot` 相等。状态查询从同一个事务读取元组；查询时显式给出覆盖快照，失配返回错误。业务快照先于索引推进时，仍可按发布水位查询已封存的动态版本。常规 SQL 根据自身 DuckLake 快照读取业务数据。
+本轮按可见物理 RowRef 的完整差集推进，所以 `applied_cursor` 和 `covered_snapshot` 相等。状态查询从同一个事务读取元组。直接查询 checkpoint 要求匹配覆盖快照，并要求发布时的快照已经完整落盘。封存清单记录仍未覆盖的 inline 行数。常规查询根据自己的 DuckLake 快照合并匹配的动态版本和精确 F/T。
 
 SQL 查询在 collection lock 下核对封存文件并打开只读私有副本，随后释放锁。该副本和对应 RowRef 及有类型的业务行构成这一条查询的 ReadView。回收原 generation 目录后，已经打开的查询继续使用该 ReadView。查询临时目录使用现有登记与回收协议。受管表退休在原有事务内删除动态 head 并退休 generation。
 
@@ -162,3 +162,26 @@ FROM ducklake_vortex_search(
 动态 checkpoint 在 collection lock 下校验、复制到登记的私有查询目录，并以只读方式打开。没有合格 B 行时仍完成 checkpoint 校验，ANN 调用数为零。查询持有已捕获的源和 checkpoint，释放锁后可以与下一代发布及旧 generation 回收交错。诊断返回实际 `snapshot_id`、`dynamic` 中的 generation 与覆盖水位，以及命中物理 `row_refs`。已打开的动态 artifact 字节计入 `cost.artifact_bytes`。原生过滤和 ANN 分别计入 `cost.phases_us`。`index_open_us` 记录原生 checkpoint 的校验、复制和打开。数据源的缓冲复制、打开和移交计入 `source_open_us`。RowRef 接收计入准备阶段，分路准备计入过滤阶段，重排只计实际向量读取和打分。`cost.elapsed_us` 从 ReadView 采集完成计到查询诊断生成。F/T、top-k、checkpoint 和回收沿用现有预算。
 
 确定性用例让 B 中的最近行在索引滞后时被删除或替换，同时保留新的 F 和 T 命中。用普通 DuckLake 历史 SQL 与物理 RowRef 对照结果，再在查询打开私有 checkpoint 后发布下一代、提交新写入并回收旧 generation。回归覆盖最大有限 Float32 距离、B/F/T 溢出后有限候选充足和不足的情况、空过滤下的 checkpoint 校验、稀疏过滤、可见性遍历取消及重试、打开的 artifact 字节，以及注入固定延时的分阶段计时。[直接链接用例](../test/vane/test_vane_vortex_dynamic_publication.py) · [签名 wheel 查询用例](../test/vane/test_vane_vortex_dynamic_installed.py)
+
+## 后台自动推进
+
+显式初建动态 generation 后，为同一个受管索引启用 `dynamic => true` 的优化器策略。路径使用初建时的私有索引目录。阈值依次为维度、T 行数与字节、F 行数与字节。
+
+```sql
+SELECT * FROM ducklake_enable_vortex_optimizer(
+    'lake', 'main', 'items', 'knn', '/private/dynamic',
+    8, 128, 4194304, 128, 67108864, dynamic => true);
+SELECT * FROM ducklake_vortex_optimizer_status('lake');
+```
+
+现有单 worker 按 T 阈值做事务性 flush，随后在释放受管写入锁前选定提交后的快照。F 的行数或字节达到任一阈值时可以推进，未 flush 的 T 仍走精确查询。配置写入配额时，T 达到 flush 阈值且已有 F，worker 先推进 F，释放其行数和字节额度供下一次 flush。合并推进可能超过原生操作数上限时，worker 核对两侧实际的物理 RowRef 差集，决定是否分两次推进。可以在一代内完成的任务合并推进。已覆盖物理文件被移除、外部删除文件更新或出现新的 inline 删除时也会调度推进。动态写入配额按动态覆盖计算，同表的静态索引继续保护其引用的源文件。
+
+任务在源 GC 准入保护下选定快照，随后使用同一个 DuckLake 读事务完成 ReadView 采集。已有的全局事务门保护源文件，即使回收从同一元数据的另一个 SQL 别名发起，源 GC 和原生物理清理也会暂缓到采集完成。原生快照过期可以提交，已选定的事务仍能读取该快照和源文件。构建期间的后续业务提交可以完成，常规查询按自己的 ReadView 合并已发布的 B 与可见 F/T。发布校验当前表 UUID、字段、原 head 和 revision，再在一笔事务中提交 generation、游标和覆盖水位。其他发布者已推进同一 head 时，本次候选由现有回收协议处理，worker 从新 head 重排任务。
+
+确定性验收在采集前暂停 worker，追加 T 后触发源 GC，并在另一用例的原生增删阶段验证 GC 可继续。静态与动态索引共存时，受预算保护的 merge 被拒绝，两种索引及查询可用。F 满额的用例覆盖 T 低于和达到 flush 阈值两种情况，并核对 F/T 的精确查询和释放额度后的 flush。另验证未配置写入配额、只剩一个 generation 槽位时，一次推进即可纳入已有 F 和本次 flush 的行。
+
+worker 按封存清单中的文件 ID 判断 inline 删除是否涉及 B，并检查外部删除文件包含的最新删除版本。回归用例让新 F 文件的 `begin_snapshot` 回溯到原覆盖水位，核对仅删除 F 时保留原 generation，混合查询仍按新快照过滤。另将已经应用和待应用的 B 删除合入同一个文件，核对下一次原生推进应用最新删除。直接查询要求完整落盘的 checkpoint。
+
+将使用 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=OFF` 构建的同一个 `ducklake_vortex_dynamic_driver` 传给上述验证脚本的 `--static-driver`，可验证静态 provider 能查看和取消持久化的动态策略。恢复动态策略和核算动态写入预算需要动态 provider。
+
+后台任务和候选共享持久 run ID，状态表以 `task_kind='advance'` 记录推进。同一元数据 schema 的 SQL 别名共享策略状态、取消和恢复，实际任务固定在启动时的 DuckLake attachment。数据库重开后显式执行 `ducklake_resume_vortex_optimizer`。发布事务写入现有优化器的发布回执，resume 核对 run ID、revision 和 generation。即使已发布的候选被较新 head 取代并回收，resume 仍可识别成功发布。删除最后一个存活行后，checkpoint 保留训练好的 head、VID 和删除标记，后续新增继续调用原生 Add。同步 posting 和现有变更、源、artifact、GC 预算继续适用。后台 LIRE 和稳态成本单独验收。

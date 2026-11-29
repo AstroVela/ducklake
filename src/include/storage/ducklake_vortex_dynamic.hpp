@@ -5,14 +5,32 @@
 #include "storage/ducklake_vortex_query_ffi.hpp"
 
 #include <functional>
+#include <set>
 
 namespace duckdb {
 class ExtensionLoader;
 class ClientContext;
+class Connection;
 class DuckLakeTableEntry;
 class DuckLakeTransaction;
 struct DuckLakeVortexReadView;
 struct DuckLakeVortexSearchRequest;
+struct DuckLakeVortexCatalogIdentity;
+
+struct DuckLakeVortexDynamicTask {
+	const DuckLakeVortexCatalogIdentity &identity;
+	const string &index_name;
+	const string &run_id;
+	Connection &source;
+	const std::function<void(const string &)> &observe;
+};
+
+struct DuckLakeVortexDynamicCoverage {
+	idx_t revision;
+	idx_t snapshot;
+	idx_t live_rows;
+	std::set<idx_t> files;
+};
 
 struct DuckLakeVortexDynamicHead {
 	string uuid, root, generation, reference, manifest, fields;
@@ -31,7 +49,13 @@ struct DuckLakeVortexDynamic {
 	static void Initialize(ClientContext &context, const string &catalog);
 	static vector<Value> Advance(ClientContext &context, const string &catalog, const string &schema,
 	                             const string &table, const string &root, const string &table_uuid,
-	                             idx_t expected_revision, idx_t expected_snapshot);
+	                             idx_t expected_revision, idx_t expected_snapshot,
+	                             optional_ptr<const DuckLakeVortexDynamicTask> task = nullptr);
+	static DuckLakeVortexDynamicCoverage OptimizerCoverage(DuckLakeTransaction &transaction, DuckLakeTableEntry &table,
+	                                                       const string &index_name, const string &root);
+	static bool ShouldAdvanceBeforeFlush(Connection &reader, DuckLakeTransaction &transaction, DuckLakeTableEntry &table,
+	                                     const string &index_name, idx_t inline_rows,
+	                                     const std::function<void()> &check);
 	static vector<Value> Status(ClientContext &context, const string &catalog, const string &schema,
 	                            const string &table);
 	static vector<vector<Value>> Search(ClientContext &context, const string &catalog, const string &schema,

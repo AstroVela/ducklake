@@ -178,6 +178,13 @@ void DuckLakeCleanupExecute(ClientContext &context, TableFunctionInput &data_p, 
 		}
 		if (!data.dry_run) {
 			admission_guard = DuckLakeVortexReadView::AdmissionLock().GetExclusiveLock(interrupt);
+			// Do not wait under publication ownership. Admission prevents a new source
+			// pin after this check, including a capture opened through another SQL alias.
+			if (lake && !DuckLakeVortexSourceRetention::TransactionGate().TryGetExclusiveLock()) {
+				state.files.clear();
+				state.executed = true;
+				return;
+			}
 		}
 		if (protect_sources) {
 			auto &transaction = DuckLakeVortexIndex::Begin(*fresh, data.native_catalog, data.native_identity.get());

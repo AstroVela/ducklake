@@ -1,16 +1,87 @@
 #include "native_vortex_fixture.hpp"
 #include "ducklake_extension.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "storage/ducklake_vortex_dynamic.hpp"
+#include "storage/ducklake_vortex_optimizer.hpp"
 #include "vortex_extension.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <iostream>
+#include <mutex>
 #include <system_error>
 #include <thread>
 
 using namespace duckdb;
 using namespace duckdb::vortex_test;
+
+static string RunStatement(Connection &caller, const string &request) {
+	auto result = SQL(caller, request);
+	return result->RowCount() == 1 && result->ColumnCount() == 1 && result->types[0] == LogicalType::JSON()
+	           ? result->GetValue(0, 0).ToString()
+	           : "null";
+}
+
+struct OptimizerGate {
+	explicit OptimizerGate(string stage_p) : stage(std::move(stage_p)) {
+	}
+	void Observe(const string &point) {
+		if (point != stage) {
+			return;
+		}
+		std::unique_lock<std::mutex> guard(lock);
+		if (!released) {
+			std::cout << "R7 PAUSE " << point << std::endl;
+			changed.wait(guard, [&] { return released; });
+		}
+	}
+	void Release() {
+		std::lock_guard<std::mutex> guard(lock);
+		released = true;
+		changed.notify_all();
+	}
+	void Reply(const string &value) {
+		std::lock_guard<std::mutex> guard(lock);
+		std::cout << "R7 " << value << std::endl;
+	}
+	const string stage;
+	std::mutex lock;
+	std::condition_variable changed;
+	bool released = false;
+};
+
+static void RunOptimizerCommands(Connection &caller, const string &stage) {
+	auto gate = std::make_shared<OptimizerGate>(stage);
+	const string reject_prefix = "expect-error:";
+	try {
+		string request;
+		while (std::getline(std::cin, request)) {
+			if (request == "resume-optimizer") {
+				auto state = DuckLakeVortexOptimizer::Resume(
+				    *caller.context, "lake", "main", "items", "knn", [gate](const string &point) { gate->Observe(point); });
+				gate->Reply("[\"" + state + "\"]");
+			} else if (request == "continue-optimizer") {
+				gate->Release();
+				gate->Reply("null");
+			} else if (StringUtil::StartsWith(request, reject_prefix)) {
+				const auto separator = request.find('\t', reject_prefix.size());
+				Require(separator != string::npos, "Expected a SQL error and statement");
+				const auto expected = request.substr(reject_prefix.size(), separator - reject_prefix.size());
+				auto result = caller.Query(request.substr(separator + 1));
+				Require(result->HasError() && StringUtil::Contains(result->GetError(), expected),
+				        "Unexpected optimizer SQL result: " + result->ToString());
+				gate->Reply("null");
+			} else {
+				gate->Reply(RunStatement(caller, request));
+			}
+		}
+	} catch (...) {
+		gate->Release();
+		throw;
+	}
+	gate->Release();
+}
 
 int main(int32_t argc, char *argv[]) {
 	try {
@@ -27,6 +98,11 @@ int main(int32_t argc, char *argv[]) {
 		            "LOAD parquet; LOAD json; ATTACH " +
 		                Value("ducklake:" + root + "/metadata.ducklake").ToSQLString() + " AS lake(DATA_PATH " +
 		                Value(root + "/data").ToSQLString() + ",DATA_INLINING_ROW_LIMIT 1000)");
+		const string optimizer_prefix = "optimizer:";
+		if (StringUtil::StartsWith(stage, optimizer_prefix)) {
+			RunOptimizerCommands(caller, stage.substr(optimizer_prefix.size()));
+			return 0;
+		}
 		auto observer = make_shared_ptr<DuckLakeVortexDynamicObserver>();
 		bool reached = false;
 		idx_t visible_rows = 0;
@@ -72,11 +148,7 @@ int main(int32_t argc, char *argv[]) {
 				std::cout << "R7 null" << std::endl;
 				continue;
 			}
-			auto result = SQL(caller, request);
-			auto value =
-			    result->RowCount() == 1 && result->ColumnCount() == 1 && result->types[0] == LogicalType::JSON()
-			        ? result->GetValue(0, 0).ToString()
-			        : "null";
+			auto value = RunStatement(caller, request);
 			std::cout << "R7 " << value << std::endl;
 		}
 		Require(stage.empty() || reached, "Requested dynamic Vortex observation was not reached");

@@ -353,12 +353,18 @@ jobs:
           DUCKDB_VORTEX_DIRECTORY: ${{ github.workspace }}/vortex-extension
         run: |
           r7_cpus="$(python -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))')"
+          taskset -c "$r7_cpus" cmake -S vane -B build/runtime -DDUCKLAKE_ENABLE_VORTEX_DYNAMIC=OFF \
+            2>&1 | tee build/logs/spfresh-static-control-configure.log
+          taskset -c "$r7_cpus" cmake --build build/runtime --target ducklake_vortex_dynamic_driver --parallel 2 \
+            2>&1 | tee build/logs/spfresh-static-control-build.log
+          cp build/runtime/ducklake_vortex_dynamic_driver build/ducklake_vortex_static_control
           taskset -c "$r7_cpus" cmake -S vane -B build/runtime -DDUCKLAKE_ENABLE_VORTEX_DYNAMIC=ON \
             2>&1 | tee build/logs/spfresh-dynamic-configure.log
           taskset -c "$r7_cpus" cmake --build build/runtime --target ducklake_vortex_dynamic_driver --parallel 2 \
             2>&1 | tee build/logs/spfresh-dynamic-build.log
           python -I extension/test/vane/test_vane_vortex_dynamic_publication.py \
             --driver "$PWD/build/runtime/ducklake_vortex_dynamic_driver" \
+            --static-driver "$PWD/build/ducklake_vortex_static_control" \
             --sdk "$VORTEX_SPFRESH_NATIVE" \
             --cpus "$r7_cpus" --output-dir "$PWD/build/spfresh-dynamic-proof" \
             2>&1 | tee build/logs/spfresh-dynamic-publication.log

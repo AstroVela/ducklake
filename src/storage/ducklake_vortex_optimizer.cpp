@@ -1,5 +1,9 @@
 #include "storage/ducklake_vortex_optimizer.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+#include "storage/ducklake_vortex_dynamic.hpp"
+#include "../vortex_dynamic/spfresh.hpp"
+#endif
 #include "storage/ducklake_vortex_profile.hpp"
 #include "storage/ducklake_vortex_source_retention.hpp"
 #include "common/ducklake_vortex_json.hpp"
@@ -52,7 +56,7 @@ const idx_t INLINE_LIMIT = 4 * 1024 * 1024;
 
 struct Policy {
 	Config config;
-	string uuid;
+	string uuid, metadata_schema;
 	idx_t field_id = 0;
 	bool enabled = false;
 	string state = "idle", run, generation, reference, error;
@@ -60,6 +64,9 @@ struct Policy {
 	vector<string> selected, merge_candidates;
 	idx_t expected = 0, published = 0, t_rows = 0, t_bytes = 0, f_rows = 0, f_bytes = 0, runs = 0;
 	idx_t source_rows = 0, source_bytes = 0;
+	idx_t target_snapshot = 0, covered_snapshot = 0, covered_rows = 0;
+	bool dynamic_deletions = false;
+	bool advance_before_flush = false;
 	idx_t pending_rows = 0, pending_bytes = 0;
 	bool compaction_enabled = false;
 	idx_t min_deleted_rows = 1, min_deleted_percent = 50;
@@ -67,14 +74,25 @@ struct Policy {
 	idx_t rewrite_deleted = 0, rewrite_remaining = 0;
 	bool rewrite_prune = false;
 	Key Id(const DuckLakeVortexCatalogIdentity &identity) const {
-		return {identity.lake_oid, identity.metadata_oid, uuid, config.index};
+		return {identity.metadata_oid, metadata_schema, uuid, config.index};
 	}
 };
 
 void Validate(const Policy &p);
 
+void RequireProvider(const Policy &p) {
+#ifndef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	if (p.config.dynamic) {
+		throw InvalidInputException("Dynamic Vortex optimizer requires a dynamic provider");
+	}
+#else
+	(void)p;
+#endif
+}
+
 struct Metadata {
 	Connection connection;
+	unique_ptr<DuckLakeVortexReadCaptureScope> capture;
 	DuckLakeTransaction &transaction;
 	static DuckLakeTransaction &Begin(Connection &connection, const string &catalog, bool require_index,
 	                                  optional_ptr<const DuckLakeVortexCatalogIdentity> identity) {
@@ -90,8 +108,10 @@ struct Metadata {
 		}
 	}
 	Metadata(DatabaseInstance &db, const string &catalog, bool require_index = true,
-	         optional_ptr<const DuckLakeVortexCatalogIdentity> identity = nullptr)
-	    : connection(db), transaction(Begin(connection, catalog, require_index, identity)) {
+	         optional_ptr<const DuckLakeVortexCatalogIdentity> identity = nullptr, bool capture_sources = false)
+	    : connection(db),
+	      capture(capture_sources ? make_uniq<DuckLakeVortexReadCaptureScope>(*connection.context, true) : nullptr),
+	      transaction(Begin(connection, catalog, require_index, identity)) {
 	}
 	unique_ptr<QueryResult> Query(const string &sql) {
 		return VortexCatalog::Query(transaction, sql);
@@ -104,6 +124,12 @@ struct Metadata {
 string Quote(const string &value) {
 	return Value(value).ToSQLString();
 }
+
+string PolicyMetadataSchema(const DuckLakeCatalog &catalog) {
+	const auto &schema = catalog.MetadataSchemaName();
+	return schema.empty() ? "main" : StringUtil::Lower(schema);
+}
+
 string Where(const Policy &p) {
 	return " WHERE table_uuid=" + Quote(p.uuid) + " AND index_name=" + Quote(p.config.index);
 }
@@ -268,6 +294,9 @@ string Encode(const Policy &p) {
 	json.Add(value, "compaction_enabled", yyjson_mut_bool(json.doc.get(), p.compaction_enabled));
 	json.Number(value, "min_deleted_rows", p.min_deleted_rows);
 	json.Number(value, "min_deleted_percent", p.min_deleted_percent);
+	if (p.config.dynamic) {
+		json.Add(value, "dynamic", yyjson_mut_bool(json.doc.get(), true));
+	}
 	return json.Finish(value);
 }
 
@@ -275,9 +304,12 @@ void Decode(Policy &p, const string &bytes) {
 	std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(yyjson_read(bytes.data(), bytes.size(), 0),
 	                                                            yyjson_doc_free);
 	auto root = doc ? yyjson_doc_get_root(doc.get()) : nullptr;
-	if (!root || !yyjson_is_obj(root) || yyjson_obj_size(root) != 13) {
+	auto dynamic = root ? yyjson_obj_get(root, "dynamic") : nullptr;
+	if (!yyjson_is_obj(root) || yyjson_obj_size(root) != 13 + size_t(dynamic != nullptr) ||
+	    (dynamic && (!yyjson_is_bool(dynamic) || !yyjson_get_bool(dynamic)))) {
 		throw InvalidInputException("Invalid Vortex optimizer policy shape");
 	}
+	p.config.dynamic = dynamic != nullptr;
 	auto number = [&](const char *name) -> idx_t {
 		auto value = yyjson_obj_get(root, name);
 		if (!value || !yyjson_is_uint(value)) {
@@ -345,7 +377,7 @@ vector<string> ReadSelection(const string &bytes) {
 	return result;
 }
 
-Policy Read(DataChunk &chunk, idx_t row, const string &catalog) {
+Policy Read(DataChunk &chunk, idx_t row, DuckLakeCatalog &catalog) {
 	Policy p;
 	auto text = [&](idx_t i) {
 		return StringValue::Get(chunk.GetValue(i, row));
@@ -354,7 +386,8 @@ Policy Read(DataChunk &chunk, idx_t row, const string &catalog) {
 		return chunk.GetValue(i, row).GetValue<idx_t>();
 	};
 	p.uuid = text(0);
-	p.config.catalog = catalog;
+	p.metadata_schema = PolicyMetadataSchema(catalog);
+	p.config.catalog = catalog.GetName();
 	p.config.index = text(1);
 	Decode(p, text(2));
 	p.enabled = chunk.GetValue(3, row).GetValue<bool>();
@@ -387,7 +420,7 @@ Policy Load(Metadata &meta, const Policy &key) {
 	if (!chunk || chunk->size() != 1) {
 		throw InvalidInputException("No Vortex optimizer policy with this table identity");
 	}
-	return Read(*chunk, 0, key.config.catalog);
+	return Read(*chunk, 0, meta.transaction.GetCatalog());
 }
 
 void Save(Metadata &meta, const Policy &p, const string &previous_run) {
@@ -673,15 +706,46 @@ void SelectCompaction(Metadata &meta, Policy &p, DuckLakeTableEntry &table, cons
 	p.rewrite_reason = !eligible.empty() ? "eligible" : blocked.empty() ? "no_deletions" : reason;
 }
 
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+bool HasNewInlinedDeletions(Metadata &meta, DuckLakeTableEntry &table, DuckLakeSnapshot snapshot, idx_t watermark,
+                            const std::set<idx_t> &covered) {
+	if (covered.empty()) {
+		return false;
+	}
+	auto inlined = meta.transaction.GetMetadataManager().GetInlinedDeletionTableName(table.GetTableId(), snapshot);
+	if (inlined.empty()) {
+		return false;
+	}
+	auto result = meta.transaction.Query(
+	    snapshot, "SELECT DISTINCT file_id FROM {METADATA_CATALOG}." + inlined +
+	                  " WHERE begin_snapshot>" + to_string(watermark) + " AND begin_snapshot<={SNAPSHOT_ID}");
+	if (result->HasError()) {
+		result->ThrowError();
+	}
+	// Flushing T backdates the file's begin snapshot to its oldest row.
+	for (auto &row : *result) {
+		if (covered.count(row.GetValue<idx_t>(0))) {
+			return true;
+		}
+	}
+	return false;
+}
+#endif
+
 void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
            optional_ptr<const LocalTableDataChanges> changes = nullptr,
            optional_ptr<const vector<FlushedInlinedTableInfo>> flushed = nullptr,
            optional_ptr<const unordered_map<string, DataFileIndex>> dropped = nullptr,
            optional_ptr<const DuckLakeVortexRewriteState> rewrite = nullptr) {
+	RequireProvider(p);
 	auto &table = Table(meta, p);
 	FlushConfiguration(*meta.connection.context, table);
 	auto snapshot = meta.transaction.GetSnapshot();
 	auto &manager = meta.transaction.GetMetadataManager();
+	p.target_snapshot = snapshot.snapshot_id;
+	p.covered_snapshot = 0;
+	p.covered_rows = 0;
+	p.dynamic_deletions = false;
 	p.t_rows = p.t_bytes = p.f_rows = p.f_bytes = 0;
 	p.source_rows = p.source_bytes = 0;
 	for (auto &source : table.GetInlinedDataTables()) {
@@ -724,20 +788,29 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 		p.t_rows += values->GetValue(0, 0).GetValue<idx_t>();
 		p.t_bytes += values->GetValue(1, 0).GetValue<idx_t>();
 	}
-	auto revision = ReadyRevision(meta, p);
+	idx_t revision = 0;
 	unique_ptr<DuckLakeVortexIndex> index;
-	p.merge_candidates.clear();
-	if (revision) {
-		index = make_uniq<DuckLakeVortexIndex>(VortexCatalog::Lookup(meta.transaction, table, p.config.index));
-		CheckIndexVectorSpecification(p, *index);
-		if (index->segments.size() == VortexCatalog::MAX_SEGMENTS) {
-			p.merge_candidates = index->SmallestSegments();
-		}
-	}
 	std::set<idx_t> covered, found;
-	if (index) {
-		for (auto &file : index->files) {
-			covered.insert(file.id);
+	p.merge_candidates.clear();
+	if (p.config.dynamic) {
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+		auto coverage = DuckLakeVortexDynamic::OptimizerCoverage(meta.transaction, table, p.config.index, p.config.root);
+		revision = coverage.revision;
+		p.covered_snapshot = coverage.snapshot;
+		p.covered_rows = coverage.live_rows;
+		covered = std::move(coverage.files);
+#endif
+	} else {
+		revision = ReadyRevision(meta, p);
+		if (revision) {
+			index = make_uniq<DuckLakeVortexIndex>(VortexCatalog::Lookup(meta.transaction, table, p.config.index));
+			CheckIndexVectorSpecification(p, *index);
+			if (index->segments.size() == VortexCatalog::MAX_SEGMENTS) {
+				p.merge_candidates = index->SmallestSegments();
+			}
+			for (const auto &file : index->files) {
+				covered.insert(file.id);
+			}
 		}
 	}
 	if (rewrite) {
@@ -773,7 +846,11 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 			throw InvalidInputException("Optimizer requires unencrypted Vortex files");
 		}
 		if (replaced.count(file.file_id.index)) {
-			if (covered.count(file.file_id.index)) {
+			// Dynamic coverage governs the F charge. Static RowRefs still prohibit source replacement.
+			const bool protected_source = p.config.dynamic ? VortexCatalog::CoversFile(meta.transaction, table,
+			                                                                           file.file_id.index)
+			                                               : covered.count(file.file_id.index) != 0;
+			if (protected_source) {
 				throw InvalidInputException("Vortex write budget cannot replace an indexed source");
 			}
 			continue;
@@ -785,14 +862,29 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 			p.f_bytes += file.file.file_size_bytes;
 		} else {
 			found.insert(file.file_id.index);
-			for (auto &old : index->files) {
-				if (old.id == file.file_id.index && (old.uri != file.file.path || old.row_count != file.row_count)) {
-					throw InvalidInputException("Optimizer indexed source identity changed");
+			if (p.config.dynamic) {
+				// A flushed mask begins at its oldest delete and can contain newer versions.
+				const auto &begin = file.delete_file_begin_snapshot;
+				const auto &partial_max = file.delete_file_partial_max;
+				p.dynamic_deletions |= (begin.IsValid() && begin.GetIndex() > p.covered_snapshot) ||
+				                       (partial_max.IsValid() && partial_max.GetIndex() > p.covered_snapshot);
+			} else {
+				for (const auto &old : index->files) {
+					if (old.id == file.file_id.index && (old.uri != file.file.path || old.row_count != file.row_count)) {
+						throw InvalidInputException("Optimizer indexed source identity changed");
+					}
 				}
 			}
 		}
 	}
-	if (found != covered) {
+	if (p.config.dynamic) {
+		p.dynamic_deletions |= found != covered;
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+		if (select_compaction && p.target_snapshot > p.covered_snapshot && !p.dynamic_deletions) {
+			p.dynamic_deletions = HasNewInlinedDeletions(meta, table, snapshot, p.covered_snapshot, covered);
+		}
+#endif
+	} else if (found != covered) {
 		throw InvalidInputException("Optimizer indexed source was replaced; explicit rebuild required");
 	}
 	p.expected = revision;
@@ -807,27 +899,58 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 	}
 }
 
-void Probe(DatabaseInstance &db, Policy &p, const std::function<void()> &check,
-           const DuckLakeVortexCatalogIdentity &identity) {
-	unique_ptr<DuckLakeVortexCollectionLock::Key> admission;
-	if (p.compaction_enabled) {
-		admission = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(check);
-	}
-	Metadata meta(db, p.config.catalog, true, &identity);
-	Probe(meta, p, true);
-	meta.Commit();
-}
-
 bool Active(const string &state) {
 	return state == "flushing" || state == "building" || state == "merging" || state == "rewriting" ||
 	       state == "retiring" || state == "publishing" || state == "cancelling";
 }
-bool FlushDue(const Policy &p) {
+bool FlushThresholdReached(const Policy &p) {
 	return p.t_rows >= p.config.flush_rows || p.t_bytes >= p.config.flush_bytes;
 }
 bool IndexDue(const Policy &p) {
-	return p.f_rows >= VortexCatalog::MIN_BUILD_ROWS &&
-	       (p.f_rows >= p.config.index_rows || p.f_bytes >= p.config.index_bytes);
+	const bool due = p.f_rows >= p.config.index_rows || p.f_bytes >= p.config.index_bytes;
+	if (p.config.dynamic) {
+		// Make room for a flush when the write quota or native mutation ceiling requires it.
+		return p.target_snapshot > p.covered_snapshot &&
+		       (FlushThresholdReached(p) ? p.advance_before_flush : due || p.dynamic_deletions);
+	}
+	return p.f_rows >= VortexCatalog::MIN_BUILD_ROWS && due;
+}
+
+bool FlushDue(const Policy &p) {
+	return FlushThresholdReached(p) && (!p.config.dynamic || !IndexDue(p));
+}
+
+unique_ptr<Metadata> Probe(DatabaseInstance &db, Policy &p, const std::function<void()> &check,
+                           const DuckLakeVortexCatalogIdentity &identity, bool plan_flush = false) {
+	unique_ptr<DuckLakeVortexCollectionLock::Key> admission;
+	if (p.compaction_enabled || p.config.dynamic) {
+		admission = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(check);
+	}
+	auto meta = make_uniq<Metadata>(db, p.config.catalog, true, &identity, p.config.dynamic);
+	Probe(*meta, p, true);
+	p.advance_before_flush =
+	    p.config.dynamic && FlushThresholdReached(p) && (p.f_rows || p.f_bytes) &&
+	    meta->Query("SELECT 1 FROM {METADATA_CATALOG}." + string(WRITE_BUDGETS) + Where(p))->Fetch();
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+	// The cheap upper bound avoids reading RowRefs for the usual small flush. If it
+	// exceeds the cap, count the actual differences under the managed writer lock.
+	const auto upper_changes = p.f_rows + p.t_rows + (p.dynamic_deletions ? p.covered_rows : 0);
+	if (plan_flush && p.config.dynamic && !p.advance_before_flush && FlushThresholdReached(p) &&
+	    p.t_rows <= vortex_dynamic::MAX_MUTATIONS && upper_changes > vortex_dynamic::MAX_MUTATIONS) {
+		auto &table = Table(*meta, p);
+		p.advance_before_flush = DuckLakeVortexDynamic::ShouldAdvanceBeforeFlush(
+		    meta->connection, meta->transaction, table, p.config.index, p.t_rows, check);
+	}
+#else
+	(void)plan_flush;
+#endif
+	if (p.config.dynamic && IndexDue(p)) {
+		// The admitted transaction pins the exact file and visibility snapshot through
+		// capture. Source admission can be released before taking publication locks.
+		return meta;
+	}
+	meta->Commit();
+	return nullptr;
 }
 
 bool IsCompactionTask(const string &kind) {
@@ -835,7 +958,7 @@ bool IsCompactionTask(const string &kind) {
 }
 
 bool Published(Metadata &meta, const Policy &p) {
-	if (IsCompactionTask(p.kind)) {
+	if (IsCompactionTask(p.kind) || p.kind == "advance") {
 		auto result = meta.Query("SELECT revision FROM {METADATA_CATALOG}." + string(REWRITE_RECEIPTS) + Where(p) +
 		                         " AND run_id=" + Quote(p.run) + " AND generation=" + Quote(p.generation));
 		auto chunk = result->Fetch();
@@ -885,12 +1008,12 @@ struct Pending {
 		return policy.Id(identity);
 	}
 
-	bool MatchesRetirement(DatabaseManager &manager, const DuckLakeVortexTableRetirement &retirement) const {
+	bool MatchesRetirement(DatabaseManager &manager, const DuckLakeVortexTableRetirement &retirement,
+	                       const string &metadata_schema) const {
 		if (policy.uuid != retirement.uuid) {
 			return false;
 		}
-		return (identity.lake_oid == retirement.identity.lake_oid &&
-		        identity.metadata_oid == retirement.identity.metadata_oid) ||
+		return (identity.metadata_oid == retirement.identity.metadata_oid && policy.metadata_schema == metadata_schema) ||
 		       !CatalogIsAttached(manager, policy.config.catalog, identity);
 	}
 };
@@ -957,6 +1080,7 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 			// Invalidate an in-flight probe, even when the thresholds return to earlier values.
 			auto replacement = std::make_shared<Pending>(*found->second);
 			replacement->policy = p;
+			replacement->policy.config.catalog = found->second->policy.config.catalog;
 			found->second = std::move(replacement);
 		}
 		changed.notify_all();
@@ -1305,7 +1429,7 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 	}
 	void Stage(DatabaseInstance &db, const Pending &pending, Policy &p, const string &stage,
 	           const DuckLakeVortexCatalogIdentity &identity, DuckLakeVortexMaintenanceProfile *profile) {
-		if (stage == "before_build_publish" ||
+		if (stage == "before_build_publish" || (p.kind == "advance" && stage == "dynamic_sealed") ||
 		    (IsCompactionTask(p.kind) &&
 		     stage == (p.kind == "retire" ? "retire_before_commit" : "rewrite_before_commit"))) {
 			PhaseTimer timer(profile, Phase::OPTIMIZER_METADATA);
@@ -1317,7 +1441,7 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 			}
 			if (p.kind == "prune") {
 				current.generation = "generation-" + p.run;
-			} else if (p.kind != "retire" && p.kind != "rewrite_f") {
+			} else if (p.kind != "retire" && p.kind != "rewrite_f" && p.kind != "advance") {
 				current.generation = Candidate(meta.connection, p.reference);
 			}
 			current.state = "publishing";
@@ -1381,18 +1505,19 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 		}
 		Check(key);
 		auto metrics = p;
-		bool owns_task = false, rewrite = false;
+		bool owns_task = false, rewrite = false, superseded = false;
 		auto check = [&] {
 			Check(key);
 		};
-		auto stage = [&](const string &name) {
+		std::function<void(const string &)> stage = [&](const string &name) {
 			Stage(db, *pending, p, name, identity, profile.get());
 		};
-		auto probe = [&] {
-			PhaseTimer timer(profile.get(), Phase::OPTIMIZER_PROBE);
-			Probe(db, metrics, check, identity);
-		};
 		try {
+			unique_ptr<Metadata> source;
+			auto probe = [&] {
+				PhaseTimer timer(profile.get(), Phase::OPTIMIZER_PROBE);
+				source = Probe(db, metrics, check, identity);
+			};
 			stage("optimizer_before_probe");
 			probe();
 			rewrite = metrics.rewrite_reason == "eligible";
@@ -1404,7 +1529,7 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 					PhaseTimer timer(profile.get(), Phase::OPTIMIZER_PROBE);
 					writer = DuckLakeVortexWriteBatch::WriterLock().GetExclusiveLock(check);
 					// A managed writer can change T or the live rows of the selected B while we wait.
-					Probe(db, metrics, check, identity);
+					source = Probe(db, metrics, check, identity, true);
 				}
 				rewrite = metrics.rewrite_reason == "eligible";
 				flush = !rewrite && FlushDue(metrics);
@@ -1447,9 +1572,10 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 					               : rewrite && metrics.rewrite_prune                                     ? "prune"
 					               : rewrite                                                              ? "rewrite"
 					               : flush                                                                ? "flush"
+					               : current.config.dynamic                                               ? "advance"
 					               : metrics.merge_candidates.empty()                                     ? "build"
 					                                                                                      : "merge";
-					if (current.kind == "retire" || current.kind == "rewrite_f") {
+					if (current.config.dynamic || current.kind == "retire" || current.kind == "rewrite_f") {
 						current.reference.clear();
 					}
 					current.selected = rewrite                   ? vector<string> {metrics.rewrite_candidate}
@@ -1523,11 +1649,18 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 						throw;
 					}
 				}
+				if (flush && p.config.dynamic) {
+					// Pin the flush's committed snapshot before releasing the managed writer.
+					metrics = p;
+					probe();
+				}
 				writer.reset();
 				if (flush) {
 					stage("optimizer_flushed");
-					metrics = p;
-					probe();
+					if (!p.config.dynamic) {
+						metrics = p;
+						probe();
+					}
 					build = metrics.rewrite_reason != "eligible" && IndexDue(metrics);
 				}
 				if (build) {
@@ -1537,23 +1670,42 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 						Metadata meta(db, p.config.catalog, true, &identity);
 						auto current = Load(meta, p);
 						current.expected = metrics.expected;
-						current.kind = metrics.merge_candidates.empty() ? "build" : "merge";
+						current.kind = current.config.dynamic           ? "advance"
+						               : metrics.merge_candidates.empty() ? "build"
+						                                                  : "merge";
+						if (current.config.dynamic) {
+							current.generation = "generation-" + current.run;
+						}
 						current.selected = metrics.merge_candidates;
 						current.state = current.kind == "merge" ? "merging" : "building";
 						Save(meta, current, p.run);
 						p = current;
 					}
-					stage(p.kind == "merge" ? "optimizer_before_merge" : "optimizer_before_build");
-					VortexCatalog::BuildAndPublish(*job.context, p.config.catalog, p.config.schema, p.config.table,
-					                               p.config.index, p.reference, p.config.dimension, p.expected, stage,
-					                               p.uuid, optional_idx(p.field_id),
-					                               p.kind == "merge" ? DuckLakeVortexIndexOperation::MERGE
-					                               : p.expected      ? DuckLakeVortexIndexOperation::APPEND
-					                                                 : DuckLakeVortexIndexOperation::REPLACE,
-					                               p.selected, &identity);
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+					if (p.config.dynamic) {
+						stage("optimizer_before_dynamic_advance");
+						DuckLakeVortexDynamicTask task {identity, p.config.index, p.run, source->connection, stage};
+						superseded =
+						    DuckLakeVortexDynamic::Advance(*job.context, p.config.catalog, p.config.schema, p.config.table,
+						                                  p.config.root, p.uuid, p.expected, metrics.target_snapshot, &task)
+						        .empty();
+						source.reset();
+					} else
+#endif
+					{
+						stage(p.kind == "merge" ? "optimizer_before_merge" : "optimizer_before_build");
+						VortexCatalog::BuildAndPublish(
+						    *job.context, p.config.catalog, p.config.schema, p.config.table, p.config.index, p.reference,
+						    p.config.dimension, p.expected, stage, p.uuid, optional_idx(p.field_id),
+						    p.kind == "merge" ? DuckLakeVortexIndexOperation::MERGE
+						    : p.expected      ? DuckLakeVortexIndexOperation::APPEND
+						                      : DuckLakeVortexIndexOperation::REPLACE,
+						    p.selected, &identity);
+					}
 				}
 			}
-			Finish(db, pending, p, build || rewrite ? "published" : "flushed", "", true, identity, profile.get());
+			Finish(db, pending, p, superseded ? "interrupted" : (build || rewrite ? "published" : "flushed"), "", true,
+			       identity, profile.get());
 		} catch (const std::exception &error) {
 			const bool cancelled_job = Cancelled(key);
 			Finish(db, pending, p, cancelled_job ? "cancelled" : "failed", error.what(), owns_task, identity,
@@ -1717,6 +1869,7 @@ string Canonical(const string &path) {
 
 Policy Identify(Metadata &meta, const string &catalog, const string &schema, const string &table, const string &index) {
 	Policy p;
+	p.metadata_schema = PolicyMetadataSchema(meta.transaction.GetCatalog());
 	p.config.catalog = catalog;
 	p.config.schema = schema;
 	p.config.table = table;
@@ -1728,8 +1881,9 @@ Policy Identify(Metadata &meta, const string &catalog, const string &schema, con
 }
 
 void Validate(const Policy &p) {
-	if ((p.kind != "none" && p.kind != "flush" && p.kind != "build" && p.kind != "merge" && p.kind != "rewrite" &&
-	     !IsCompactionTask(p.kind)) ||
+	const bool index_task = p.config.dynamic ? p.kind == "advance"
+	                                        : p.kind == "build" || p.kind == "merge" || IsCompactionTask(p.kind);
+	if ((p.kind != "none" && p.kind != "flush" && !index_task) ||
 	    (p.kind == "merge"          ? p.selected.size() != 2 || p.selected[0] == p.selected[1]
 	     : IsCompactionTask(p.kind) ? p.selected.size() != 1
 	                                : !p.selected.empty())) {
@@ -1748,6 +1902,9 @@ void Validate(const Policy &p) {
 	}
 	if (!p.min_deleted_rows || p.min_deleted_rows > 100000 || !p.min_deleted_percent || p.min_deleted_percent > 100) {
 		throw InvalidInputException("Invalid Vortex compaction thresholds");
+	}
+	if (c.dynamic && (c.dimension != 8 || p.compaction_enabled)) {
+		throw InvalidInputException("Dynamic Vortex optimizer requires FLOAT[8] with static compaction disabled");
 	}
 }
 
@@ -2033,14 +2190,15 @@ void DuckLakeVortexOptimizer::CheckTableRetirement(ClientContext &context, DuckL
 	{
 		std::lock_guard<std::mutex> running(runtime->lock);
 		auto &manager = DatabaseManager::Get(*context.db);
+		const auto metadata_schema = PolicyMetadataSchema(transaction.GetCatalog());
 		// The metadata lock keeps these registrations stable until the native transaction finishes.
 		for (const auto &entry : runtime->policies) {
-			if (entry.second->MatchesRetirement(manager, retirement)) {
+			if (entry.second->MatchesRetirement(manager, retirement, metadata_schema)) {
 				retirement.optimizer_registrations.push_back(entry.first);
 			}
 		}
 		auto &task = runtime->in_flight;
-		if (task && task->MatchesRetirement(manager, retirement)) {
+		if (task && task->MatchesRetirement(manager, retirement, metadata_schema)) {
 			throw InvalidInputException("Vortex table retirement is blocked by an in-flight optimizer task");
 		}
 	}
@@ -2072,6 +2230,8 @@ void DuckLakeVortexOptimizer::SetWriteBudget(ClientContext &context, const strin
 		}
 	};
 	auto owner = GetOwner(*context.db);
+	// Keep budget changes outside the optimizer's selection and flush under the managed writer lock.
+	auto writer = DuckLakeVortexWriteBatch::WriterLock().GetExclusiveLock(interrupt);
 	auto admission = owner->write_admission.GetExclusiveLock(interrupt);
 	auto publication = VortexCatalog::PublicationLock().GetSharedLock(interrupt);
 	std::lock_guard<std::mutex> guard(owner->runtime->io);
@@ -2201,11 +2361,17 @@ void DuckLakeVortexOptimizer::Enable(ClientContext &context, const Config &confi
 		p = Identify(meta, config.catalog, config.schema, config.table, config.index);
 		p.config = config;
 		Validate(p);
+		RequireProvider(p);
 		auto &table = Table(meta, p);
 		FlushConfiguration(*meta.connection.context, table);
 		if (ReadyRevision(meta, p)) {
 			CheckIndexVectorSpecification(p, VortexCatalog::Lookup(meta.transaction, table, config.index));
 		}
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+		if (config.dynamic) {
+			DuckLakeVortexDynamic::OptimizerCoverage(meta.transaction, table, config.index, config.root);
+		}
+#endif
 		auto root = Canonical(config.root);
 		auto &fs = FileSystem::GetFileSystem(context);
 		if (!fs.DirectoryExists(root)) {
@@ -2251,7 +2417,7 @@ string DuckLakeVortexOptimizer::Resume(ClientContext &context, const string &cat
 		std::lock_guard<std::mutex> guard(owner->runtime->io);
 		Metadata meta(*context.db, catalog, true, &binding);
 		p = Load(meta, Identify(meta, catalog, schema, table, index));
-		Validate(p);
+		RequireProvider(p);
 		FlushConfiguration(*meta.connection.context, Table(meta, p));
 		if (owner->runtime->IsActive(p.Id(binding))) {
 			throw InvalidInputException("Optimizer task is still running");
@@ -2325,22 +2491,34 @@ void DuckLakeVortexOptimizer::ConfigureCompaction(ClientContext &context, const 
 	owner->runtime->Reconfigure(p, binding);
 }
 
-void DuckLakeVortexOptimizer::RecordRewritePublication(DuckLakeTransaction &transaction,
-                                                       const DuckLakeVortexRewriteState &plan) {
-	// Keep the last committed compaction per policy outside the mutable task row.
-	// The source and index commit makes the receipt visible at the same time.
-	auto kind = plan.retire ? "retire" : plan.to_f ? "rewrite_f" : plan.prune ? "prune" : "rewrite";
+static void RecordOptimizerPublication(DuckLakeTransaction &transaction, const string &table_uuid, const string &index,
+                                       const string &run_id, const string &kind, const string &generation,
+                                       idx_t expected_revision, idx_t revision) {
+	// Keep the last publication per policy beside the task row and commit it with the index.
 	auto result = VortexCatalog::Query(
 	    transaction, "INSERT OR REPLACE INTO {METADATA_CATALOG}." + string(REWRITE_RECEIPTS) +
-	                     " SELECT table_uuid,index_name,run_id," +
-	                     Quote(plan.retire || plan.to_f ? "" : plan.candidate.generation) + "," +
-	                     to_string(plan.candidate.revision) + " FROM {METADATA_CATALOG}." + POLICIES +
-	                     " WHERE table_uuid=" + Quote(plan.table_uuid) + " AND index_name=" + Quote(plan.before.name) +
-	                     " AND task_kind=" + Quote(kind) + " AND run_id=" + Quote(plan.optimizer_run_id) +
-	                     " AND expected_revision=" + to_string(plan.before.revision) + " RETURNING run_id");
+	                     " SELECT table_uuid,index_name,run_id," + Quote(generation) + "," + to_string(revision) +
+	                     " FROM {METADATA_CATALOG}." + POLICIES + " WHERE table_uuid=" + Quote(table_uuid) +
+	                     " AND index_name=" + Quote(index) + " AND task_kind=" + Quote(kind) +
+	                     " AND run_id=" + Quote(run_id) + " AND expected_revision=" +
+	                     to_string(expected_revision) + " RETURNING run_id");
 	if (!result->Fetch()) {
-		throw TransactionException("Optimizer rewrite publication ownership changed");
+		throw TransactionException("Optimizer %s publication ownership changed", kind);
 	}
+}
+
+void DuckLakeVortexOptimizer::RecordRewritePublication(DuckLakeTransaction &transaction,
+                                                       const DuckLakeVortexRewriteState &plan) {
+	auto kind = plan.retire ? "retire" : plan.to_f ? "rewrite_f" : plan.prune ? "prune" : "rewrite";
+	RecordOptimizerPublication(transaction, plan.table_uuid, plan.before.name, plan.optimizer_run_id, kind,
+	                           plan.retire || plan.to_f ? "" : plan.candidate.generation, plan.before.revision,
+	                           plan.candidate.revision);
+}
+
+void DuckLakeVortexOptimizer::RecordDynamicPublication(DuckLakeTransaction &transaction, const string &table_uuid,
+                                                        const string &index, const string &run_id,
+                                                        const string &generation, idx_t revision) {
+	RecordOptimizerPublication(transaction, table_uuid, index, run_id, "advance", generation, revision - 1, revision);
 }
 
 void DuckLakeVortexOptimizer::EnableMaintenance(ClientContext &context, const string &catalog, idx_t max_objects,
@@ -2466,7 +2644,7 @@ vector<vector<Value>> DuckLakeVortexOptimizer::Status(ClientContext &context, co
 		vector<vector<Value>> rows;
 		while (auto chunk = result->Fetch()) {
 			for (idx_t r = 0; r < chunk->size(); r++) {
-				auto p = Read(*chunk, r, catalog);
+				auto p = Read(*chunk, r, transaction.GetCatalog());
 				const auto key = p.Id(identity);
 				auto local_error = owner->runtime->Error(key);
 				rows.push_back({Value(p.uuid), Value(p.config.schema), Value(p.config.table), Value(p.config.index),

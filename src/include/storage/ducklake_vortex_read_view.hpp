@@ -28,6 +28,8 @@ struct DuckLakeVortexViewOptions {
 	bool unindexed_only;
 	vector<string> merge_generations;
 	bool dynamic;
+	// A scheduled advance consumes the dedicated, already admitted planning transaction.
+	optional_idx pinned_snapshot;
 };
 
 struct DuckLakeVortexSourceBuffer {
@@ -38,7 +40,7 @@ struct DuckLakeVortexSourceBuffer {
 // Register a dedicated read connection under shared admission before it opens transactions.
 class DuckLakeVortexReadCaptureScope {
 public:
-	explicit DuckLakeVortexReadCaptureScope(ClientContext &context);
+	explicit DuckLakeVortexReadCaptureScope(ClientContext &context, bool pin_sources = false);
 	~DuckLakeVortexReadCaptureScope();
 	DuckLakeVortexReadCaptureScope(const DuckLakeVortexReadCaptureScope &) = delete;
 	DuckLakeVortexReadCaptureScope &operator=(const DuckLakeVortexReadCaptureScope &) = delete;
