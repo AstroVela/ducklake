@@ -56,7 +56,7 @@ const idx_t INLINE_LIMIT = 4 * 1024 * 1024;
 
 struct Policy {
 	Config config;
-	string uuid;
+	string uuid, metadata_schema;
 	idx_t field_id = 0;
 	bool enabled = false;
 	string state = "idle", run, generation, reference, error;
@@ -74,7 +74,7 @@ struct Policy {
 	idx_t rewrite_deleted = 0, rewrite_remaining = 0;
 	bool rewrite_prune = false;
 	Key Id(const DuckLakeVortexCatalogIdentity &identity) const {
-		return {identity.lake_oid, identity.metadata_oid, uuid, config.index};
+		return {identity.metadata_oid, metadata_schema, uuid, config.index};
 	}
 };
 
@@ -124,6 +124,12 @@ struct Metadata {
 string Quote(const string &value) {
 	return Value(value).ToSQLString();
 }
+
+string PolicyMetadataSchema(const DuckLakeCatalog &catalog) {
+	const auto &schema = catalog.MetadataSchemaName();
+	return schema.empty() ? "main" : StringUtil::Lower(schema);
+}
+
 string Where(const Policy &p) {
 	return " WHERE table_uuid=" + Quote(p.uuid) + " AND index_name=" + Quote(p.config.index);
 }
@@ -371,7 +377,7 @@ vector<string> ReadSelection(const string &bytes) {
 	return result;
 }
 
-Policy Read(DataChunk &chunk, idx_t row, const string &catalog) {
+Policy Read(DataChunk &chunk, idx_t row, DuckLakeCatalog &catalog) {
 	Policy p;
 	auto text = [&](idx_t i) {
 		return StringValue::Get(chunk.GetValue(i, row));
@@ -380,7 +386,8 @@ Policy Read(DataChunk &chunk, idx_t row, const string &catalog) {
 		return chunk.GetValue(i, row).GetValue<idx_t>();
 	};
 	p.uuid = text(0);
-	p.config.catalog = catalog;
+	p.metadata_schema = PolicyMetadataSchema(catalog);
+	p.config.catalog = catalog.GetName();
 	p.config.index = text(1);
 	Decode(p, text(2));
 	p.enabled = chunk.GetValue(3, row).GetValue<bool>();
@@ -413,7 +420,7 @@ Policy Load(Metadata &meta, const Policy &key) {
 	if (!chunk || chunk->size() != 1) {
 		throw InvalidInputException("No Vortex optimizer policy with this table identity");
 	}
-	return Read(*chunk, 0, key.config.catalog);
+	return Read(*chunk, 0, meta.transaction.GetCatalog());
 }
 
 void Save(Metadata &meta, const Policy &p, const string &previous_run) {
@@ -1001,12 +1008,12 @@ struct Pending {
 		return policy.Id(identity);
 	}
 
-	bool MatchesRetirement(DatabaseManager &manager, const DuckLakeVortexTableRetirement &retirement) const {
+	bool MatchesRetirement(DatabaseManager &manager, const DuckLakeVortexTableRetirement &retirement,
+	                       const string &metadata_schema) const {
 		if (policy.uuid != retirement.uuid) {
 			return false;
 		}
-		return (identity.lake_oid == retirement.identity.lake_oid &&
-		        identity.metadata_oid == retirement.identity.metadata_oid) ||
+		return (identity.metadata_oid == retirement.identity.metadata_oid && policy.metadata_schema == metadata_schema) ||
 		       !CatalogIsAttached(manager, policy.config.catalog, identity);
 	}
 };
@@ -1073,6 +1080,7 @@ struct Runtime : public std::enable_shared_from_this<Runtime> {
 			// Invalidate an in-flight probe, even when the thresholds return to earlier values.
 			auto replacement = std::make_shared<Pending>(*found->second);
 			replacement->policy = p;
+			replacement->policy.config.catalog = found->second->policy.config.catalog;
 			found->second = std::move(replacement);
 		}
 		changed.notify_all();
@@ -1861,6 +1869,7 @@ string Canonical(const string &path) {
 
 Policy Identify(Metadata &meta, const string &catalog, const string &schema, const string &table, const string &index) {
 	Policy p;
+	p.metadata_schema = PolicyMetadataSchema(meta.transaction.GetCatalog());
 	p.config.catalog = catalog;
 	p.config.schema = schema;
 	p.config.table = table;
@@ -2181,14 +2190,15 @@ void DuckLakeVortexOptimizer::CheckTableRetirement(ClientContext &context, DuckL
 	{
 		std::lock_guard<std::mutex> running(runtime->lock);
 		auto &manager = DatabaseManager::Get(*context.db);
+		const auto metadata_schema = PolicyMetadataSchema(transaction.GetCatalog());
 		// The metadata lock keeps these registrations stable until the native transaction finishes.
 		for (const auto &entry : runtime->policies) {
-			if (entry.second->MatchesRetirement(manager, retirement)) {
+			if (entry.second->MatchesRetirement(manager, retirement, metadata_schema)) {
 				retirement.optimizer_registrations.push_back(entry.first);
 			}
 		}
 		auto &task = runtime->in_flight;
-		if (task && task->MatchesRetirement(manager, retirement)) {
+		if (task && task->MatchesRetirement(manager, retirement, metadata_schema)) {
 			throw InvalidInputException("Vortex table retirement is blocked by an in-flight optimizer task");
 		}
 	}
@@ -2634,7 +2644,7 @@ vector<vector<Value>> DuckLakeVortexOptimizer::Status(ClientContext &context, co
 		vector<vector<Value>> rows;
 		while (auto chunk = result->Fetch()) {
 			for (idx_t r = 0; r < chunk->size(); r++) {
-				auto p = Read(*chunk, r, catalog);
+				auto p = Read(*chunk, r, transaction.GetCatalog());
 				const auto key = p.Id(identity);
 				auto local_error = owner->runtime->Error(key);
 				rows.push_back({Value(p.uuid), Value(p.config.schema), Value(p.config.table), Value(p.config.index),

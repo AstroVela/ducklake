@@ -53,6 +53,7 @@ struct OptimizerGate {
 
 static void RunOptimizerCommands(Connection &caller, const string &stage) {
 	auto gate = std::make_shared<OptimizerGate>(stage);
+	const string reject_prefix = "expect-error:";
 	try {
 		string request;
 		while (std::getline(std::cin, request)) {
@@ -62,6 +63,14 @@ static void RunOptimizerCommands(Connection &caller, const string &stage) {
 				gate->Reply("[\"" + state + "\"]");
 			} else if (request == "continue-optimizer") {
 				gate->Release();
+				gate->Reply("null");
+			} else if (StringUtil::StartsWith(request, reject_prefix)) {
+				const auto separator = request.find('\t', reject_prefix.size());
+				Require(separator != string::npos, "Expected a SQL error and statement");
+				const auto expected = request.substr(reject_prefix.size(), separator - reject_prefix.size());
+				auto result = caller.Query(request.substr(separator + 1));
+				Require(result->HasError() && StringUtil::Contains(result->GetError(), expected),
+				        "Unexpected optimizer SQL result: " + result->ToString());
 				gate->Reply("null");
 			} else {
 				gate->Reply(RunStatement(caller, request));

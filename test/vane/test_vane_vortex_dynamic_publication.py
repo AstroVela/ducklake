@@ -317,6 +317,13 @@ class Fixture:
             f"8,2,{4 * 1024 * 1024},{index_rows},{LIMIT},dynamic=>true)"
         )
 
+    def alias_attachment(self):
+        metadata = quote("ducklake:" + str(self.root / "metadata.ducklake"))
+        return (
+            f"ATTACH {metadata} AS second_lake(DATA_PATH {quote(self.root / 'data')},"
+            "METADATA_CATALOG '__ducklake_metadata_lake',METADATA_SCHEMA 'MAIN')"
+        )
+
     def set_budget(self, max_unindexed_rows):
         self.sql(
             f"SELECT * FROM ducklake_set_vortex_write_budget({self.target},'knn',"
@@ -481,11 +488,7 @@ class Fixture:
         target = self.flush()
         sources = set((self.root / "data").rglob("*.vortex"))
         require(len(sources) == 2, "Cleanup regression requires two separate physical sources")
-        metadata = quote("ducklake:" + str(self.root / "metadata.ducklake"))
-        attach = (
-            f"ATTACH {metadata} AS second_lake(DATA_PATH {quote(self.root / 'data')},"
-            "METADATA_CATALOG '__ducklake_metadata_lake')"
-        )
+        attach = self.alias_attachment()
 
         def cleanup(catalog):
             if source_gc:
@@ -535,6 +538,40 @@ class Fixture:
             "compacted_cursor": current["applied_cursor"],
             "removed_sources": len(sources),
         }
+
+    def verify_background_alias_control(self):
+        first = self.seed_background()
+        self.mutate(
+            "before-alias-cancel",
+            "[{'id':1000,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL}]",
+        )
+        target = self.flush()
+        alias = "'second_lake','main','items','knn'"
+        alias_status = "SELECT * FROM ducklake_vortex_optimizer_status('second_lake')"
+        resume = f"SELECT * FROM ducklake_resume_vortex_optimizer({alias})"
+        with OptimizerSession(self, "dynamic_sealed") as worker:
+            worker.request("resume-optimizer")
+            worker.pause()
+            worker.request(self.alias_attachment())
+            [original] = worker.sql(worker.STATUS)
+            [mirrored] = worker.sql(alias_status)
+            require(original["running"] and mirrored["running"] and original["run_id"] == mirrored["run_id"],
+                    "SQL aliases did not report the same active run")
+            worker.request("expect-error:Optimizer task is still running\t" + resume)
+            worker.sql(f"SELECT * FROM ducklake_cancel_vortex_optimizer({alias})")
+            [cancelling] = worker.sql(alias_status)
+            require(cancelling["state"] == "cancelling" and not cancelling["enabled"],
+                    "Alias cancellation did not mark the original run as cancelling")
+            worker.request("continue-optimizer")
+            worker.wait("cancelled")
+            require(worker.sql(f"SELECT * FROM ducklake_vortex_dynamic_status({self.target})") == [first],
+                    "A run cancelled through an alias still published")
+            worker.sql(resume)
+            worker.wait("published", 2)
+        resumed = self.status()
+        require(resumed["covered_snapshot"] == target and resumed["native_adds"] == 1,
+                "The idle policy could not resume on the second alias")
+        self.report["background_alias_control"] = {"cancelled_before_commit": True, "resumed_snapshot": target}
 
     def verify_background_budget(self, flush_due=False):
         # With T due, F is deliberately below its indexing threshold but must still drain.
@@ -1527,6 +1564,7 @@ def main():
             ("background-static-coexistence", Fixture.verify_background_static_coexistence),
             ("background-native-cleanup", Fixture.verify_background_native_cleanup),
             ("background-alias-source-gc", lambda fixture: fixture.verify_background_native_cleanup(source_gc=True)),
+            ("background-alias-control", Fixture.verify_background_alias_control),
             ("background-budget-inline", Fixture.verify_background_budget),
             ("background-budget-flush-due", lambda fixture: fixture.verify_background_budget(flush_due=True)),
             ("background-split-additions", Fixture.verify_background_mutation_split),

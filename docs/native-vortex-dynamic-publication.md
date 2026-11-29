@@ -184,4 +184,4 @@ worker 按封存清单中的文件 ID 判断 inline 删除是否涉及 B，并�
 
 将使用 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=OFF` 构建的同一个 `ducklake_vortex_dynamic_driver` 传给上述验证脚本的 `--static-driver`，可验证静态 provider 能查看和取消持久化的动态策略。恢复动态策略和核算动态写入预算需要动态 provider。
 
-后台任务和候选共享持久 run ID，状态表以 `task_kind='advance'` 记录推进。取消沿用原优化器的禁用及中断流程。数据库重开后显式执行 `ducklake_resume_vortex_optimizer`。发布事务写入现有优化器的发布回执，resume 核对 run ID、revision 和 generation。即使已发布的候选被较新 head 取代并回收，resume 仍可识别成功发布。删除最后一个存活行后，checkpoint 保留训练好的 head、VID 和删除标记，后续新增继续调用原生 Add。同步 posting 和现有变更、源、artifact、GC 预算继续适用。后台 LIRE 和稳态成本单独验收。
+后台任务和候选共享持久 run ID，状态表以 `task_kind='advance'` 记录推进。同一元数据 schema 的 SQL 别名共享策略状态、取消和恢复，实际任务固定在启动时的 DuckLake attachment。数据库重开后显式执行 `ducklake_resume_vortex_optimizer`。发布事务写入现有优化器的发布回执，resume 核对 run ID、revision 和 generation。即使已发布的候选被较新 head 取代并回收，resume 仍可识别成功发布。删除最后一个存活行后，checkpoint 保留训练好的 head、VID 和删除标记，后续新增继续调用原生 Add。同步 posting 和现有变更、源、artifact、GC 预算继续适用。后台 LIRE 和稳态成本单独验收。

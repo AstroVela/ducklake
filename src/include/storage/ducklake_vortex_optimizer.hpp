@@ -14,7 +14,8 @@ class ExtensionLoader;
 class DuckLakeTransaction;
 struct DuckLakeVortexTableRetirement;
 
-using DuckLakeVortexPolicyKey = std::tuple<idx_t, idx_t, string, string>;
+// Metadata attachment and schema, table UUID, and index name identify the durable policy.
+using DuckLakeVortexPolicyKey = std::tuple<idx_t, string, string, string>;
 
 struct DuckLakeVortexWriteBudget {
 	idx_t inline_rows, inline_bytes, unindexed_rows, unindexed_bytes;
