@@ -215,6 +215,7 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
             "before_open" => Some("setup_us"),
             "sources_staged" => Some("metadata_prepare_us"),
             "source_pinned" => Some("source_open_us"),
+            "after_open" if dynamic.is_some() => Some("source_open_us"),
             "after_open" => Some("index_open_us"),
             "before_ann" | "before_rerank" => Some("filter_us"),
             "segment_searched" | "after_ann" if dynamic.is_none() => Some("ann_us"),

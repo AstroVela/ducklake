@@ -374,6 +374,15 @@ class Fixture:
         covered_snapshot = self.flush()
         origin = [0] * 8
         query = f"{self.target},'knn',{origin}::FLOAT[],6"
+        [static] = self.sql(f"SELECT * FROM ducklake_vortex_search_diagnostics({query})")
+        static_routes = json.loads(static["diagnostics"])["routes"]
+        require(
+            [row["id"] for row in static["hits"]] == list(range(6))
+            and static_routes["ann_calls"] == 0
+            and static_routes["scan_eligible_rows"] == 100,
+            "Static index with no segments did not scan the visible file rows",
+        )
+        self.report["mixed_static_zero_b"] = static_routes
         self.run(
             f"SELECT * FROM ducklake_vortex_search({query},dynamic=>true)",
             reject="requires a published generation at or before the query snapshot",

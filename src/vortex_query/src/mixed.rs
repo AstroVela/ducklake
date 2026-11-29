@@ -30,7 +30,6 @@ use vortex_index::IndexSource;
 use vortex_index::RowAddress;
 use vortex_index::RowFilter;
 use vortex_index::SearchMode;
-use vortex_index::Snapshot;
 use vortex_index::VectorSearchOptions;
 use vortex_index::file::file_version;
 use vortex_index_spfresh::SPFRESH_ID;
@@ -192,7 +191,7 @@ pub struct MixedView {
     pub inline_bytes: usize,
     inline: BTreeMap<RowRef, BusinessRow>,
     visible: BTreeSet<RowAddress>,
-    indexed: Snapshot,
+    indexed_files: Vec<u64>,
     scan_files: Vec<u64>,
     pub catalog_revision: Option<u64>,
 }
@@ -394,6 +393,7 @@ impl MixedView {
         });
         check("source_pinned")?;
         let catalog_revision = catalog.as_ref().map(|index| index.revision);
+        let dynamic = input.is_none();
         let descriptors = match input {
             Some(ViewInput::Mixed { reference } | ViewInput::Admitted { reference }) => {
                 if !reference.is_absolute() {
@@ -435,15 +435,16 @@ impl MixedView {
                 }
             }
         }
-        let scan_files = source
-            .snapshot()
-            .files
-            .iter()
-            .filter(|file| !covered.contains(&file.id))
-            .map(|file| file.id)
-            .collect();
-        let mut indexed = source.snapshot().clone();
-        indexed.files.retain(|file| covered.contains(&file.id));
+        let (indexed_files, scan_files) = if dynamic {
+            (Vec::new(), Vec::new())
+        } else {
+            source
+                .snapshot()
+                .files
+                .iter()
+                .map(|file| file.id)
+                .partition(|file_id| covered.contains(file_id))
+        };
         let mut opened = Vec::with_capacity(descriptors.len());
         let mut remaining = budget.artifact_bytes;
         for (descriptor, root) in descriptors {
@@ -488,7 +489,7 @@ impl MixedView {
             inline_bytes,
             inline,
             visible,
-            indexed,
+            indexed_files,
             scan_files,
             catalog_revision,
         })
@@ -782,10 +783,7 @@ impl MixedView {
                 scan_files.into_iter().collect(),
             )
         } else {
-            (
-                self.indexed.files.iter().map(|file| file.id).collect(),
-                self.scan_files.clone(),
-            )
+            (self.indexed_files.clone(), self.scan_files.clone())
         };
         let mut routes = Routes {
             indexed_files,
