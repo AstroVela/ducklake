@@ -355,6 +355,12 @@ class Fixture:
             f"{quote(uuid or self.uuid)},{revision}::UBIGINT,{snapshot}::UBIGINT{mode})"
         )
 
+    def reseed(self, revision, snapshot):
+        return (
+            f"SELECT * FROM ducklake_reseed_vortex_dynamic({self.target},{quote(self.indexes)},"
+            f"{quote(self.uuid)},{revision}::UBIGINT,{snapshot}::UBIGINT)"
+        )
+
     def cleanup(self, recovered):
         value = self.sql("SELECT * FROM ducklake_recover_vortex_builds('lake',16)")[0]
         require(list(value.values()) == [recovered], f"Expected {recovered} orphan build(s): {value}")
@@ -2158,6 +2164,199 @@ class Fixture:
             "hits": {"B": routes["ann_candidates"], "F": routes["scan_eligible_rows"], "T": routes["inline_eligible_rows"]},
         }
 
+    def verify_cumulative_vid_reseed(self):
+        self.initialize()
+        # Whole-file replacement retires each old Vortex file through the ordinary delete path.
+        # The current ReadView stays small while native tombstones accumulate across generations.
+        self.run("CALL ducklake_set_option('lake','data_inlining_row_limit','0',table_name=>'items')")
+        self.mutate(
+            "vid-seed",
+            "[{'id':i,'embedding':[(i-128)*8,0,0,0,0,0,0,0]::FLOAT[],"
+            "'category':CASE WHEN i=128 THEN 'check' ELSE 'seed' END,'payload':NULL} FOR i IN range(256)]",
+        )
+        start = self.flush()
+        self.sql(self.reseed(0, start), reject="Reseeding requires an existing dynamic Vortex index")
+        [head] = self.sql(self.advance(0, start))
+        oracle = load_lire_oracle()
+        vid_limit = 100000
+
+        def generation_path(generation):
+            return self.indexes / generation["generation"]
+
+        def inventory(generation):
+            path = generation_path(generation)
+            manifest = json.loads((path / "manifest.json").read_bytes())
+            deleted, versions = oracle.labels(path / "artifacts/versions.bin")
+            require(
+                len(versions) == manifest["next_vid"] and deleted + len(manifest["rows"]) == len(versions),
+                "SPFresh VID labels and the sealed live row mapping disagree",
+            )
+            return manifest, deleted
+
+        def row(key, coordinate, category="check"):
+            return (
+                f"[{{'id':{key},'embedding':[{coordinate},0,0,0,0,0,0,0]::FLOAT[],"
+                f"'category':'{category}','payload':NULL}}]"
+            )
+
+        # Keep a small live set while allocating real VIDs through the public SQL path.
+        total = 256
+        batch = 0
+        while total < vid_limit - 1:
+            count = min(500, vid_limit - 1 - total)
+            rows = (
+                "[{'id':i,'embedding':[(i%256-128)*8+0.25,0,0,0,0,0,0,0]::FLOAT[],"
+                f"'category':'update','payload':'pass-{batch}'}} FOR i IN range(1000,{1000 + count})]"
+            )
+            [snapshot] = self.run(
+                self.mutation(f"vid-churn-{batch}", rows),
+                select("SELECT id FROM ducklake_current_snapshot('lake')"),
+            )
+            [head] = self.sql(self.advance(head["revision"], snapshot["id"], serial_lire=True))
+            require(
+                (head["native_builds"], head["native_adds"], head["native_deletes"])
+                == (0, count, count if batch else 0),
+                "VID churn did not use native increment and delete",
+            )
+            batch += 1
+            total += count
+            if batch % 8 == 0:
+                self.collect_generations()
+
+        near, _ = inventory(head)
+        require(near["next_vid"] == vid_limit - 1, "Expected one unallocated SPFresh VID")
+        self.mutate("vid-last-slot", row(5000, 1024, "last-vid"))
+        [full] = self.sql(self.advance(head["revision"], self.flush(), serial_lire=True))
+        before, tombstones = inventory(full)
+        physical_rows = sum(file["row_count"] for file in before["files"])
+        require(
+            (full["native_builds"], full["native_adds"], full["native_deletes"]) == (0, 1, 0)
+            and before["next_vid"] == vid_limit
+            and len(before["rows"]) == len(near["rows"]) + 1
+            and physical_rows < vid_limit - 1
+            and [item["row"]["id"] for item in before["rows"] if item["vid"] == vid_limit - 1] == [5000],
+            "The last real SPFresh VID was not allocated independently of the physical row budget",
+        )
+        self.collect_generations()
+        old_path = generation_path(full)
+        old_seal = sha(old_path / "manifest.json")
+        require(set(self.indexes.iterdir()) == {old_path}, "Unable to isolate the full checkpoint for the GC proof")
+
+        self.mutate("vid-over-limit", row(5001, 0.5))
+        overflow = self.flush()
+        self.sql(self.advance(full["revision"], overflow), reject="Dynamic Vortex VID budget exceeded")
+        self.cleanup(0)
+        require(
+            self.status() == full and self.snapshot() == overflow and sha(old_path / "manifest.json") == old_seal,
+            "VID exhaustion changed the current checkpoint or the committed DuckLake data",
+        )
+        self.run("CALL ducklake_set_option('lake','data_inlining_row_limit','1000',table_name=>'items')")
+        self.mutate("vid-inline", row(5002, 0.25))
+        mixed_snapshot = self.snapshot()
+        hits, routes = self.mixed_query(full, mixed_snapshot, [0] * 8, 3, "check")
+        require(
+            [hit["id"] for hit in hits] == [128, 5002, 5001]
+            and (routes["ann_calls"], routes["ann_candidates"], routes["scan_eligible_rows"], routes["inline_eligible_rows"])
+            == (1, 1, 1, 1),
+            "A full native VID space hid a committed B, F or T row",
+        )
+        target = self.flush()
+        reseed = self.reseed(full["revision"], target)
+        self.crash(reseed, "dynamic_before_commit")
+        require(
+            self.status() == full and self.snapshot() == target and sha(old_path / "manifest.json") == old_seal,
+            "An interrupted reseed exposed the unpublished generation or its cursor",
+        )
+        self.cleanup(1)
+        require(set(self.indexes.iterdir()) == {old_path}, "Recovery left the interrupted reseed on disk")
+
+        pending = reseed + f"; SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})"
+        held, held_routes = self.mixed_query(full, target, [0] * 8, 3, "check", while_open=pending)
+        require(
+            held == hits and held_routes["ann_candidates"] == 1 and held_routes["scan_eligible_rows"] == 2
+            and not old_path.exists(),
+            "The already-open ReadView did not survive reseeding and canonical generation GC",
+        )
+        compact = self.status()
+        manifest, deleted = inventory(compact)
+        require(
+            compact["generation"] != full["generation"]
+            and (compact["revision"], compact["previous_cursor"], compact["applied_cursor"], compact["covered_snapshot"])
+            == (full["revision"] + 1, full["applied_cursor"], target, target)
+            and (compact["native_builds"], compact["native_adds"], compact["native_deletes"]) == (1, 0, 0)
+            and len(manifest["rows"]) == manifest["next_vid"] == len(before["rows"]) + 2 and deleted == 0
+            and sorted(item["vid"] for item in manifest["rows"]) == list(range(manifest["next_vid"]))
+            and not self.sql("SELECT * FROM ducklake_vortex_build_status('lake')"),
+            "Reseed did not publish one dense VID mapping and complete generation/cursor tuple",
+        )
+        reseeded, new_routes = self.mixed_query(compact, target, [0] * 8, 3, "check")
+        require(
+            reseeded == hits and new_routes["ann_candidates"] == 3 and new_routes["scan_eligible_rows"] == 0,
+            "The reseeded checkpoint did not cover all three flushed records",
+        )
+
+        self.mutate("vid-after-reseed", row(128, 0.125), [5001])
+        [after] = self.sql(self.advance(compact["revision"], self.flush()))
+        final, final_deleted = inventory(after)
+        head_vectors = "artifacts/HeadIndex/vectors.bin"
+        require(
+            (after["native_builds"], after["native_adds"], after["native_deletes"]) == (0, 1, 2)
+            and final["next_vid"] == manifest["next_vid"] + 1 and final_deleted == 2
+            and sha(generation_path(compact) / head_vectors) == sha(generation_path(after) / head_vectors),
+            "The next batch did not reuse the reseeded native heads with Add/Delete",
+        )
+        following, _ = self.mixed_query(after, after["covered_snapshot"], [0] * 8, 2, "check")
+        require([hit["id"] for hit in following] == [128, 5002], "The next Add/Delete batch lost a visible row")
+        self.report["cumulative_vid_reseed"] = {
+            "source_batches": batch,
+            "full": {
+                "vids": before["next_vid"], "live_rows": len(before["rows"]), "physical_rows": physical_rows,
+                "tombstones": tombstones, **full,
+            },
+            "overflow_snapshot": overflow,
+            "mixed_snapshot": mixed_snapshot,
+            "reseeded": {"vids": manifest["next_vid"], "tombstones": deleted, **compact},
+            "next": {"vids": final["next_vid"], "tombstones": final_deleted, **after},
+            "old_read_view_after_gc": True,
+        }
+
+    def verify_reseed_publication_and_budget(self):
+        self.initialize()
+        self.mutate(
+            "reseed-budget-seed",
+            "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL} FOR i IN range(100)]",
+        )
+        [head] = self.sql(self.advance(0, self.flush()))
+        self.mutate(
+            "reseed-before-ack",
+            "[{'id':100,'embedding':[0.125,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]",
+        )
+        target = self.flush()
+        self.crash(self.reseed(head["revision"], target), "dynamic_after_commit")
+        committed = self.status()
+        require(
+            committed["generation"] != head["generation"]
+            and (committed["revision"], committed["previous_cursor"], committed["applied_cursor"], committed["covered_snapshot"])
+            == (head["revision"] + 1, head["applied_cursor"], target, target)
+            and (committed["native_builds"], committed["native_adds"], committed["native_deletes"]) == (1, 0, 0)
+            and not self.sql("SELECT * FROM ducklake_vortex_build_status('lake')"),
+            "A committed reseed did not reopen as one generation/cursor tuple",
+        )
+        self.query(committed, 0, 2)
+        for first, last in ((101, 701), (701, 1102)):
+            self.mutate(
+                f"reseed-budget-{first}",
+                "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL} "
+                f"FOR i IN range({first},{last})]",
+            )
+            target = self.flush()
+        self.sql(self.reseed(committed["revision"], target), reject="Dynamic Vortex mutation budget exceeded")
+        self.cleanup(0)
+        require(self.status() == committed and self.snapshot() == target, "Reseeding bypassed the limit on the source delta")
+        self.report["reseed_publication_and_budget"] = {
+            "reopened_after_commit": committed, "rejected_adds": 1001, "rejected_snapshot": target,
+        }
+
     def verify_serial_lire_reassign(self, placement="adjacent"):
         self.initialize()
         centroid = placement == "centroid"
@@ -2403,6 +2602,8 @@ def main():
             ("serial-lire-merge-replicas", lambda fixture: fixture.verify_serial_lire_merge_replicas(args.posting_probe.resolve(strict=True))),
             ("serial-lire-merge-split", lambda fixture: fixture.verify_serial_lire_merge_split(args.posting_probe.resolve(strict=True))),
             ("serial-lire-budget-recovery", lambda fixture: fixture.verify_serial_lire_budget_recovery(args.posting_probe.resolve(strict=True))),
+            ("cumulative-vid-reseed", Fixture.verify_cumulative_vid_reseed),
+            ("reseed-publication-budget", Fixture.verify_reseed_publication_and_budget),
             ("serial-lire-adjacent", Fixture.verify_serial_lire_reassign),
             ("serial-lire-secondary", lambda fixture: fixture.verify_serial_lire_reassign("secondary")),
             ("serial-lire-distant", lambda fixture: fixture.verify_serial_lire_reassign("distant")),

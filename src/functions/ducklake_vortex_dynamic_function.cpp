@@ -5,12 +5,12 @@
 
 namespace duckdb {
 namespace {
-enum class Operation { INITIALIZE, ADVANCE, STATUS, SEARCH };
+enum class Operation { INITIALIZE, ADVANCE, RESEED, STATUS, SEARCH };
 
 struct BindData : public TableFunctionData {
 	vector<Value> args;
 	vector<float> query;
-	bool serial_lire = false;
+	DuckLakeVortexDynamicMode mode = DuckLakeVortexDynamicMode::ADVANCE;
 };
 
 struct ScanState : public GlobalTableFunctionState {
@@ -31,12 +31,17 @@ unique_ptr<FunctionData> Bind(ClientContext &, TableFunctionBindInput &input, ve
 		}
 	}
 	bind->args = input.inputs;
+	if (OP == Operation::RESEED) {
+		bind->mode = DuckLakeVortexDynamicMode::RESEED;
+	}
 	auto serial_lire = input.named_parameters.find("serial_lire");
 	if (serial_lire != input.named_parameters.end()) {
 		if (serial_lire->second.IsNull()) {
 			throw InvalidInputException("serial_lire cannot be NULL");
 		}
-		bind->serial_lire = serial_lire->second.GetValue<bool>();
+		if (serial_lire->second.GetValue<bool>()) {
+			bind->mode = DuckLakeVortexDynamicMode::SERIAL_LIRE;
+		}
 	}
 	switch (OP) {
 	case Operation::INITIALIZE:
@@ -92,8 +97,9 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 		rows.push_back({Value::BOOLEAN(true)});
 		break;
 	case Operation::ADVANCE:
+	case Operation::RESEED:
 		rows.push_back(DuckLakeVortexDynamic::Advance(context, text(0), text(1), text(2), text(3), text(4), number(5),
-		                                             number(6), nullptr, bind.serial_lire));
+		                                             number(6), nullptr, bind.mode));
 		break;
 	case Operation::STATUS:
 		rows.push_back(DuckLakeVortexDynamic::Status(context, text(0), text(1), text(2)));
@@ -121,6 +127,8 @@ void RegisterDuckLakeVortexDynamic(ExtensionLoader &loader) {
 	                      Execute<Operation::ADVANCE>, Bind<Operation::ADVANCE>, Init);
 	advance.named_parameters["serial_lire"] = LogicalType::BOOLEAN;
 	loader.RegisterFunction(advance);
+	loader.RegisterFunction(TableFunction("ducklake_reseed_vortex_dynamic", {text, text, text, text, text, number, number},
+	                                      Execute<Operation::RESEED>, Bind<Operation::RESEED>, Init));
 	loader.RegisterFunction(TableFunction("ducklake_vortex_dynamic_status", {text, text, text},
 	                                      Execute<Operation::STATUS>, Bind<Operation::STATUS>, Init));
 	loader.RegisterFunction(TableFunction("ducklake_vortex_dynamic_search",
