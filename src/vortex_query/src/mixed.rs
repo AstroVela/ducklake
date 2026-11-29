@@ -625,6 +625,9 @@ impl MixedView {
         } else {
             None
         };
+        if dynamic.is_some() {
+            check("after_category_filter")?;
+        }
         self.search_plan(MixedRequest { query, k, allow }, session, check, dynamic)
             .await
     }

@@ -69,10 +69,45 @@ index 91d623f..b62e93a 100644
              bool m_enablePostingListRearrange;
              bool m_enableDataCompression;
 diff --git a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h b/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
-index 52b9057..5e8bebf 100644
+index 52b9057..e3ec48a 100644
 --- a/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
 +++ b/AnnService/inc/Core/SPANN/ExtraDynamicSearcher.h
-@@ -1215,7 +1215,7 @@ namespace SPTAG::SPANN {
+@@ -22,6 +22,8 @@
+ #include <climits>
+ #include <future>
+ #include <numeric>
++#include <cstring>
++#include <type_traits>
+ #include <utility>
+ #include <random>
+ #include <tbb/concurrent_hash_map.h>
+@@ -1172,6 +1174,25 @@
+             p_stats->m_exSetUpLatency = ((double)std::chrono::duration_cast<std::chrono::microseconds>(exSetUpEnd - exStart).count()) / 1000;
+
+             COMMON::QueryResultSet<ValueType>& queryResults = *((COMMON::QueryResultSet<ValueType>*) & p_queryResults);
++            const auto* target = queryResults.GetQuantizedTarget();
++            const auto scorePosting = [&](const char* bytes) {
++#ifdef SPTAG_ROCKSDB_ONLY
++                if constexpr (std::is_same_v<ValueType, float>) {
++                    if (p_exWorkSpace->m_allowed != nullptr) {
++                        // Match the ordinary ReadView's Float64 sum and Float32 result.
++                        double score = 0.0;
++                        for (DimensionType dim = 0; dim < m_opt->m_dim; ++dim) {
++                            float value;
++                            std::memcpy(&value, bytes + dim * sizeof(value), sizeof(value));
++                            const double delta = static_cast<double>(target[dim]) - value;
++                            score += delta * delta;
++                        }
++                        return static_cast<float>(score);
++                    }
++                }
++#endif
++                return p_index->ComputeDistance(target, bytes);
++            };
+
+             int diskRead = 0;
+             int diskIO = 0;
+@@ -1215,12 +1236,11 @@
                          listElements--;
                          continue;
                      }
@@ -81,7 +116,13 @@ index 52b9057..5e8bebf 100644
                          listElements--;
                          continue;
                      }
-@@ -1500,7 +1500,6 @@ namespace SPTAG::SPANN {
+-                    auto distance2leaf = p_index->ComputeDistance(queryResults.GetQuantizedTarget(), vectorInfo + m_metaDataSize);
+-                    queryResults.AddPoint(vectorID, distance2leaf);
++                    queryResults.AddPoint(vectorID, scorePosting(vectorInfo + m_metaDataSize));
+                 }
+                 auto compEnd = std::chrono::high_resolution_clock::now();
+                 if (realNum <= m_mergeThreshold && !m_opt->m_inPlace) MergeAsync(p_index.get(), curPostingID);
+@@ -1500,7 +1520,6 @@
 
          void WriteDownAllPostingToDB(const std::vector<int>& p_postingListSizes, Selection& p_postingSelections, std::shared_ptr<VectorSet> p_fullVectors) {
      // #pragma omp parallel for num_threads(10)
@@ -89,7 +130,7 @@ index 52b9057..5e8bebf 100644
              std::atomic_size_t vectorsSent(0);
              auto func = [&]()
              {
-@@ -1534,9 +1533,17 @@ namespace SPTAG::SPANN {
+@@ -1534,9 +1553,17 @@
                      }
                  }
              };

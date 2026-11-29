@@ -291,8 +291,8 @@ class Fixture:
         self.report["queries"].append({"snapshot": snapshot, "center": center, "k": k, "during_gc": bool(while_open)})
         return hits
 
-    def mixed_query(self, head, snapshot, center, k, category=None, while_open=None):
-        query = [center] + [0] * 7
+    def mixed_query(self, head, snapshot, query, k, category=None, while_open=None):
+        query_float32 = [float32(value) for value in query]
         expected = self.sql(f"SELECT id,embedding,category,payload FROM lake.{self.table} AT (VERSION => {snapshot})")
         [capture] = self.sql(f"SELECT rows FROM ducklake_vortex_read_view({self.target},8,{LIMIT},100000)")
         addresses = {item["row"]["id"]: item["row_ref"] for item in json.loads(capture["rows"])}
@@ -302,7 +302,7 @@ class Fixture:
             address = addresses[row["id"]]
             if category is not None and row["category"] != category:
                 continue
-            distance = float32(sum((a - float32(b)) ** 2 for a, b in zip(row["embedding"], query)))
+            distance = float32(sum((a - b) ** 2 for a, b in zip(row["embedding"], query_float32)))
             if address["kind"] == "file":
                 tie = ("file", address["file_id"], address["row_offset"])
             else:
@@ -349,6 +349,15 @@ class Fixture:
         )
         return result["hits"], diagnostics["routes"]
 
+    def verify_finite_distance_boundary(self, head):
+        query = [1e19, 1.55010436e19, 0, 0, 0, 0, 0, 0]
+        [hit], routes = self.mixed_query(head, head["covered_snapshot"], query, 1)
+        require(
+            hit["id"] == 0 and hit["distance"] == float.fromhex("0x1.fffffep127") and routes["ann_candidates"] == 1,
+            "SPFresh lost a hit at the maximum finite Float32 distance",
+        )
+        self.report["finite_distance_boundary"] = {"id": hit["id"], "distance": hit["distance"]}
+
     def verify_mixed_read_view(self):
         self.initialize()
         seed = (
@@ -357,13 +366,16 @@ class Fixture:
         )
         self.mutate("mixed-seed", seed)
         covered_snapshot = self.flush()
-        query = f"{self.target},'knn',[0,0,0,0,0,0,0,0]::FLOAT[],6"
+        origin = [0] * 8
+        query = f"{self.target},'knn',{origin}::FLOAT[],6"
         self.run(
             f"SELECT * FROM ducklake_vortex_search({query},dynamic=>true)",
             reject="requires a published generation at or before the query snapshot",
         )
         first = self.sql(self.advance(0, covered_snapshot))[0]
-        extreme = f"{self.target},'knn',[2e19,0,0,0,0,0,0,0]::FLOAT[]"
+        self.verify_finite_distance_boundary(first)
+        extreme_query = [2e19] + [0] * 7
+        extreme = f"{self.target},'knn',{extreme_query}::FLOAT[]"
         overflow = f"{extreme},2,dynamic=>true"
         for entry in ("ducklake_vortex_search", "ducklake_vortex_search_diagnostics"):
             self.run(f"SELECT * FROM {entry}({overflow})", reject="Dynamic Vortex returned an incomplete finite top-k")
@@ -385,7 +397,7 @@ class Fixture:
         self.mutate("mixed-inline", tail)
         snapshot = self.snapshot()
         require(self.status() == first and snapshot > covered_snapshot, "Business commits advanced the R7 head")
-        hits, routes = self.mixed_query(first, snapshot, 0, 6, "A")
+        hits, routes = self.mixed_query(first, snapshot, origin, 6, "A")
         require([row["id"] for row in hits] == [2, 1, 1000, 4, 6, 8], "Expected mixed B/F/T hits")
         require(
             routes["ann_calls"] == 1 and routes["ann_candidates"] >= 3
@@ -397,10 +409,26 @@ class Fixture:
             and self.sql(f"SELECT * FROM ducklake_vortex_search({query},category=>'A')") == hits,
             "The ordinary dynamic or static query differs from the deterministic SQL oracle",
         )
-        self.mixed_query(first, snapshot, 0, 6)
-        hits, routes = self.mixed_query(first, snapshot, 0, 6, "a")
+        measurements = {}
+        for stage, phase in (
+            ("dynamic_visibility", "filter_us"),
+            ("dynamic_copy_artifact", "index_open_us"),
+            ("dynamic_before_ann", "ann_us"),
+        ):
+            [result] = self.run(
+                select(f"SELECT * FROM ducklake_vortex_search_diagnostics({query},dynamic=>true,category=>'A')"),
+                stage=f"delay-{stage}",
+            )
+            cost = json.loads(result["diagnostics"])["cost"]
+            require(result["hits"] == hits, f"{stage} delay changed the query result")
+            require(cost["phases_us"][phase] >= 10_000, f"{phase} omitted the dynamic stage")
+            require(cost["elapsed_us"] >= sum(cost["phases_us"].values()), "Elapsed time omitted dynamic work")
+            measurements[phase] = cost["phases_us"][phase]
+        self.report["dynamic_phase_timings"] = measurements
+        self.mixed_query(first, snapshot, origin, 6)
+        hits, routes = self.mixed_query(first, snapshot, origin, 6, "a")
         require([row["id"] for row in hits] == [1001] and routes["ann_calls"] == 0, "Empty B prefilter is incorrect")
-        hits, routes = self.mixed_query(first, snapshot, 0, 64, "B")
+        hits, routes = self.mixed_query(first, snapshot, origin, 64, "B")
         require(len(hits) == routes["ann_candidates"] == 49, "Sparse B prefilter lost eligible rows")
         generation = self.indexes / first["generation"]
         parked = self.indexes / "unavailable-checkpoint"
@@ -424,12 +452,12 @@ class Fixture:
             [1],
         )
         pending = f"{self.advance(1, publish)}; {late}; SELECT * FROM ducklake_collect_vortex_generations('lake',16,{LIMIT})"
-        frozen, _ = self.mixed_query(first, publish, 0, 6, "A", while_open=pending)
+        frozen, _ = self.mixed_query(first, publish, origin, 6, "A", while_open=pending)
         require([row["id"] for row in frozen] == [2, 1, 1000, 4, 6, 8], "GC changed the frozen mixed ReadView")
         require(not (self.indexes / first["generation"]).exists(), "Old dynamic generation was not collected")
         second = self.status()
         require(second["revision"] == 2 and second["covered_snapshot"] == publish, "Replacement head was not published")
-        latest, _ = self.mixed_query(second, self.snapshot(), 0, 6, "A")
+        latest, _ = self.mixed_query(second, self.snapshot(), origin, 6, "A")
         require([row["id"] for row in latest] == [1000, 4, 6, 8, 10, 12], "New ReadView missed the later commit")
         self.mutate(
             "mixed-visibility",
@@ -442,7 +470,7 @@ class Fixture:
             stage="cancel-visibility",
             reject="Interrupt",
         )
-        retried, routes = self.mixed_query(second, expanded, 0, 6, "A")
+        retried, routes = self.mixed_query(second, expanded, origin, 6, "A")
         require(
             retried == latest and routes["scan_eligible_rows"] == 257,
             "The cancelled visibility walk changed the next query or its F inventory",
@@ -458,7 +486,7 @@ class Fixture:
             "[{'id':3001,'embedding':[2e19,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':'extreme-t'},"
             "{'id':3002,'embedding':[0,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL}]",
         )
-        hits, routes = self.mixed_query(second, self.snapshot(), 2e19, 2)
+        hits, routes = self.mixed_query(second, self.snapshot(), extreme_query, 2)
         require([row["id"] for row in hits] == [3001, 3000], "F/T did not complete the finite top-k")
         require(
             routes["ann_calls"] == 1 and routes["ann_candidates"] == 0 and routes["merge_candidates"] == 2,

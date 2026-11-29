@@ -18,6 +18,10 @@ struct DuckLakeVortexDynamicQueryInput {
 	uint64_t covered_count;
 	const DuckLakeVortexQueryAddress *candidates;
 	uint64_t candidate_count;
+	uint64_t filter_us;
+	uint64_t index_open_us;
+	uint64_t ann_us;
+	uint64_t elapsed_us;
 	uint8_t searched;
 };
 struct DuckLakeVortexQueryInput {

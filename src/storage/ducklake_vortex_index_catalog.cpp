@@ -3651,6 +3651,11 @@ DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(
 	if (!view.dynamic_head || !view.generation_guard || request.query.size() != DIMENSION) {
 		throw InvalidInputException("Dynamic Vortex query requires a bound FLOAT[8] ReadView");
 	}
+	using Clock = std::chrono::steady_clock;
+	const auto micros = [](Clock::duration duration) {
+		return idx_t(std::chrono::duration_cast<std::chrono::microseconds>(duration).count());
+	};
+	const auto started = Clock::now();
 	auto dynamic_check = DynamicCheck(context);
 	std::function<void(const string &)> check = [&](const string &stage) {
 		if (observe) {
@@ -3699,10 +3704,15 @@ DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(
 		has_eligible_rows = true;
 	}
 	auto managed = ResolveLocalPath(view.managed_data_path);
+	const auto before_open = Clock::now();
+	result.filter_us = micros(before_open - started);
 	WithDynamicIndex(context, head, seal, managed, view.generation_guard, check, [&](NativeIndex &index) {
+		const auto opened = Clock::now();
+		result.index_open_us = micros(opened - before_open);
 		if (!has_eligible_rows) {
 			return;
 		}
+		check("dynamic_before_ann");
 		auto hits = index.Search(std::vector<float>(request.query.begin(), request.query.end()), uint32_t(request.k),
 		                         allowed);
 		result.searched = true;
@@ -3714,7 +3724,9 @@ DuckLakeVortexDynamicCandidates DuckLakeVortexDynamic::SearchReadView(
 			result.hits.push_back({address.first, address.second});
 			by_vid[hit.vid] = seal.rows.end();
 		}
+		result.ann_us = micros(Clock::now() - opened);
 	});
+	result.elapsed_us = micros(Clock::now() - started);
 	return result;
 }
 

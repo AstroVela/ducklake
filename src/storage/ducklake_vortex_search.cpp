@@ -120,7 +120,8 @@ DuckLakeVortexSearchResult DuckLakeVortexSearch::Execute(ClientContext &context,
 	if (view.dynamic_head) {
 		candidates = DuckLakeVortexDynamic::SearchReadView(context, view, request, observe);
 		dynamic_input = {candidates.covered.data(), candidates.covered.size(), candidates.hits.data(),
-		                 candidates.hits.size(), uint8_t(candidates.searched)};
+		                 candidates.hits.size(), candidates.filter_us, candidates.index_open_us, candidates.ann_us,
+		                 candidates.elapsed_us, uint8_t(candidates.searched)};
 		dynamic = &dynamic_input;
 	}
 #endif

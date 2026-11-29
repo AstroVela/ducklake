@@ -4,8 +4,10 @@
 #include "storage/ducklake_vortex_dynamic.hpp"
 #include "vortex_extension.hpp"
 
+#include <chrono>
 #include <iostream>
 #include <system_error>
+#include <thread>
 
 using namespace duckdb;
 using namespace duckdb::vortex_test;
@@ -46,6 +48,9 @@ int main(int32_t argc, char *argv[]) {
 					reached = true;
 					throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),
 					                        posting_writer_error);
+				} else if (!reached && stage == "delay-" + point) {
+					reached = true;
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
 				} else if (!reached && point == stage) {
 					reached = true;
 					std::cout << "R7 PAUSE " << point << std::endl;

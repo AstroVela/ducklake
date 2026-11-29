@@ -135,6 +135,7 @@ std::unique_ptr<NativeIndex> NativeIndex::Open(const std::string &root, bool rea
 	Check(index.LoadConfig(config), "LoadConfig");
 	const auto &options = *index.GetOptions();
 	Check(options.m_useKV && !options.m_useSPDK && options.m_inPlace && !options.m_update && !options.m_preReassign &&
+	          options.m_valueType == SPTAG::VectorValueType::Float && options.m_distCalcMethod == SPTAG::DistCalcMethod::L2 &&
 	          !options.m_excludehead && options.m_dim == DIMENSION && options.m_headVectorCount == HEADS &&
 	          options.m_datasetCapacity == MAX_VIDS && options.m_datasetRowsInBlock == BLOCK_ROWS &&
 	          options.m_postingPageLimit == PAGES && options.m_searchPostingPageLimit == PAGES &&

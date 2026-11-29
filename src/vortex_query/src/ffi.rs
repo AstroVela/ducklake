@@ -43,6 +43,10 @@ pub struct DynamicInput {
     covered_count: u64,
     candidates: *const QueryAddress,
     candidate_count: u64,
+    filter_us: u64,
+    index_open_us: u64,
+    ann_us: u64,
+    elapsed_us: u64,
     searched: u8,
 }
 
@@ -165,7 +169,8 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
     {
         vortex_bail!("Invalid native Vortex SQL query input");
     }
-    let dynamic = if let Some(plan) = unsafe { input.dynamic.as_ref() } {
+    let dynamic_input = unsafe { input.dynamic.as_ref() };
+    let dynamic = if let Some(plan) = dynamic_input {
         if input.dimension != 8
             || plan.searched > 1
             || (plan.searched == 0 && plan.candidate_count != 0)
@@ -211,8 +216,8 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
             "sources_staged" => Some("metadata_prepare_us"),
             "source_pinned" => Some("source_open_us"),
             "after_open" => Some("index_open_us"),
-            "before_ann" => Some("filter_us"),
-            "segment_searched" | "after_ann" => Some("ann_us"),
+            "before_ann" | "after_category_filter" => Some("filter_us"),
+            "segment_searched" | "after_ann" if dynamic.is_none() => Some("ann_us"),
             "segment_reranked" => Some("rerank_us"),
             "before_scan" => Some("rerank_us"),
             "inline_top_k" => Some("file_scan_us"),
@@ -277,11 +282,19 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
                     dynamic.as_ref(),
                 )
                 .await?;
+            let mut elapsed_us = started.elapsed().as_micros() as u64;
+            let mut phase_times = phases.borrow_mut();
+            if let Some(plan) = dynamic_input {
+                *phase_times.entry("filter_us").or_default() += plan.filter_us;
+                *phase_times.entry("index_open_us").or_default() += plan.index_open_us;
+                *phase_times.entry("ann_us").or_default() += plan.ann_us;
+                elapsed_us += plan.elapsed_us;
+            }
             let mut diagnostics = serde_json::json!({"routes":result.routes,
             "index_revision":view.catalog_revision,"generation":view.generation(),"generations":view.generations(),
-            "snapshot_id":view.source.capture.snapshot_id, "scratch_root":root, "cost":{"phases_us":phases.borrow().clone(),
+            "snapshot_id":view.source.capture.snapshot_id, "scratch_root":root, "cost":{"phases_us":&*phase_times,
             "projection_rows":view.source.projection_counts(),"source_bytes":view.source.pinned_bytes(),
-            "artifact_bytes":view.artifact_bytes(),"binary_handoff_bytes":handoff_bytes,"source_buffer_count":source_count,"source_staging_bytes":0,"elapsed_us":started.elapsed().as_micros() as u64}});
+            "artifact_bytes":view.artifact_bytes(),"binary_handoff_bytes":handoff_bytes,"source_buffer_count":source_count,"source_staging_bytes":0,"elapsed_us":elapsed_us}});
             if dynamic.is_some() {
                 diagnostics["row_refs"] = serde_json::json!(
                     result
