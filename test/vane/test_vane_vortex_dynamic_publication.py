@@ -470,6 +470,43 @@ class Fixture:
         )
         self.report["background_static_coexistence"] = {"indexed_sources": len(inventory), "static_search_id": 0}
 
+    def verify_background_native_cleanup(self):
+        first = self.seed_background()
+        self.mutate(
+            "native-cleanup-f",
+            "[{'id':1000,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':'A','payload':NULL}]",
+        )
+        target = self.flush()
+        sources = set((self.root / "data").rglob("*.vortex"))
+        require(len(sources) == 2, "Cleanup regression requires two separate physical sources")
+        cleanup = "SELECT path FROM ducklake_cleanup_old_files('lake',cleanup_all=>true)"
+        with OptimizerSession(self, "optimizer_before_dynamic_advance") as worker:
+            worker.request("resume-optimizer")
+            worker.pause()
+            [merge] = worker.sql("SELECT * FROM ducklake_merge_adjacent_files('lake','items')")
+            require(merge["files_processed"] == 2 and merge["files_created"] == 1, "Compaction did not retire sources")
+            [expired] = worker.sql(
+                f"SELECT count(*) AS n FROM ducklake_expire_snapshots('lake',versions=>[{target}]::UBIGINT[])"
+            )
+            require(expired["n"] == 1, "Native expiry did not remove the worker's selected historical snapshot")
+            require(worker.sql(cleanup) == [] and all(path.is_file() for path in sources),
+                    "Native cleanup removed a source of the admitted planning transaction")
+            worker.request("continue-optimizer")
+            worker.wait("published", 3)
+        current = self.status()
+        require(current["previous_cursor"] == target, "The worker did not publish the pinned snapshot before compaction")
+        require(current["covered_snapshot"] > target, "The worker did not advance to the compacted source")
+        removed = {Path(row["path"]) for row in self.sql(cleanup)}
+        require(sources <= removed and not any(path.exists() for path in sources),
+                "Native cleanup could not reclaim the old sources after capture")
+        require(self.query(current, 0.25, 1)[0]["id"] == 1000, "The compacted generation lost the flushed row")
+        self.report["background_native_cleanup"] = {
+            "original_cursor": first["applied_cursor"],
+            "pinned_cursor": target,
+            "compacted_cursor": current["applied_cursor"],
+            "removed_sources": len(sources),
+        }
+
     def verify_background_budget(self, flush_due=False):
         # With T due, F is deliberately below its indexing threshold but must still drain.
         index_rows = 3 if flush_due else 2
@@ -1459,6 +1496,7 @@ def main():
             ("mixed-read-view", Fixture.verify_mixed_read_view),
             ("background-advance", Fixture.verify_background_advance),
             ("background-static-coexistence", Fixture.verify_background_static_coexistence),
+            ("background-native-cleanup", Fixture.verify_background_native_cleanup),
             ("background-budget-inline", Fixture.verify_background_budget),
             ("background-budget-flush-due", lambda fixture: fixture.verify_background_budget(flush_due=True)),
             ("background-split-additions", Fixture.verify_background_mutation_split),

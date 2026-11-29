@@ -92,6 +92,7 @@ void RequireProvider(const Policy &p) {
 
 struct Metadata {
 	Connection connection;
+	unique_ptr<DuckLakeVortexReadCaptureScope> capture;
 	DuckLakeTransaction &transaction;
 	static DuckLakeTransaction &Begin(Connection &connection, const string &catalog, bool require_index,
 	                                  optional_ptr<const DuckLakeVortexCatalogIdentity> identity) {
@@ -107,8 +108,10 @@ struct Metadata {
 		}
 	}
 	Metadata(DatabaseInstance &db, const string &catalog, bool require_index = true,
-	         optional_ptr<const DuckLakeVortexCatalogIdentity> identity = nullptr)
-	    : connection(db), transaction(Begin(connection, catalog, require_index, identity)) {
+	         optional_ptr<const DuckLakeVortexCatalogIdentity> identity = nullptr, bool capture_sources = false)
+	    : connection(db),
+	      capture(capture_sources ? make_uniq<DuckLakeVortexReadCaptureScope>(*connection.context) : nullptr),
+	      transaction(Begin(connection, catalog, require_index, identity)) {
 	}
 	unique_ptr<QueryResult> Query(const string &sql) {
 		return VortexCatalog::Query(transaction, sql);
@@ -916,7 +919,7 @@ unique_ptr<Metadata> Probe(DatabaseInstance &db, Policy &p, const std::function<
 	if (p.compaction_enabled || p.config.dynamic) {
 		admission = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(check);
 	}
-	auto meta = make_uniq<Metadata>(db, p.config.catalog, true, &identity);
+	auto meta = make_uniq<Metadata>(db, p.config.catalog, true, &identity, p.config.dynamic);
 	Probe(*meta, p, true);
 	p.advance_before_flush =
 	    p.config.dynamic && FlushThresholdReached(p) && (p.f_rows || p.f_bytes) &&

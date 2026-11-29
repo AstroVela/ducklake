@@ -30,6 +30,9 @@ public:
 	void Checkpoint(ClientContext &context, bool force = false) override;
 	bool HasOtherTransactions(const DuckLakeTransaction *exclude, bool exclude_vortex_captures,
 	                          const std::function<void()> &on_end = nullptr);
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	bool HasVortexReadCaptures();
+#endif
 
 private:
 	void RemoveTransaction(Transaction &transaction);

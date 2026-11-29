@@ -94,7 +94,8 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 		throw InvalidInputException("Invalid native Vortex read view budgets or dimension");
 	}
 	const auto scheduled = options.pinned_snapshot.IsValid();
-	if (scheduled != reader.context->transaction.HasActiveTransaction()) {
+	if (scheduled != reader.context->transaction.HasActiveTransaction() ||
+	    (scheduled && !DuckLakeVortexReadView::IsCapturing(*reader.context))) {
 		throw InvalidInputException(scheduled ? "Scheduled Vortex ReadView requires its pinned transaction"
 		                                     : "Read view acquisition requires an idle dedicated connection");
 	}
@@ -117,12 +118,13 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 	                              : DuckLakeVortexIndex::ResolveCatalog(*reader.context, options.catalog, false,
 	                                                                    "Native Vortex read view");
 	unique_ptr<DuckLakeVortexCollectionLock::Key> guard;
+	unique_ptr<DuckLakeVortexReadCaptureScope> capture;
 	if (!scheduled) {
 		checkpoint("before_source_admission");
 		// BEGIN can start DuckLake transactions eagerly on every attached catalog.
 		guard = DuckLakeVortexReadView::AdmissionLock().GetSharedLock(interrupt);
+		capture = make_uniq<DuckLakeVortexReadCaptureScope>(*reader.context);
 	}
-	DuckLakeVortexReadCaptureScope capture(*reader.context);
 	try {
 		if (!scheduled) {
 			reader.BeginTransaction();

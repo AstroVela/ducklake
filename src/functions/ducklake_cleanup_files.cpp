@@ -9,6 +9,7 @@
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 #ifdef DUCKLAKE_ENABLE_VORTEX
+#include "storage/ducklake_transaction_manager.hpp"
 #include "storage/ducklake_vortex_read_view.hpp"
 #include "storage/ducklake_vortex_source_retention.hpp"
 #endif
@@ -178,6 +179,13 @@ void DuckLakeCleanupExecute(ClientContext &context, TableFunctionInput &data_p, 
 		}
 		if (!data.dry_run) {
 			admission_guard = DuckLakeVortexReadView::AdmissionLock().GetExclusiveLock(interrupt);
+			// Scheduled captures register under admission and keep a read transaction
+			// through capture. They may need publication while their sources are pinned.
+			if (lake && TransactionManager::Get(*lake).Cast<DuckLakeTransactionManager>().HasVortexReadCaptures()) {
+				state.files.clear();
+				state.executed = true;
+				return;
+			}
 		}
 		if (protect_sources) {
 			auto &transaction = DuckLakeVortexIndex::Begin(*fresh, data.native_catalog, data.native_identity.get());
