@@ -190,6 +190,14 @@ def main():
     try:
         os.sched_setaffinity(0, cpus)
         verify(root, report)
+        split = root / "serial-lire"
+        split.mkdir(mode=0o700)
+        DYNAMIC.Fixture([sys.executable, "-I", __file__, "--sql-root"], split, report).verify_serial_lire(faults=False)
+        for placement in ("adjacent", "secondary", "distant", "centroid", "existing-secondary"):
+            neighbor = root / ("serial-lire-" + placement)
+            neighbor.mkdir(mode=0o700)
+            fixture = DYNAMIC.Fixture([sys.executable, "-I", __file__, "--sql-root"], neighbor, report)
+            fixture.verify_serial_lire_reassign(placement)
         report["status"] = "passed"
     except Exception as error:
         report.update(status="failed", error=str(error))
