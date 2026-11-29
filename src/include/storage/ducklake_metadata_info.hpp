@@ -429,6 +429,7 @@ struct DuckLakeFileListExtendedEntry {
 	optional_idx row_id_start;
 	optional_idx snapshot_id;
 	optional_idx delete_file_begin_snapshot;
+	optional_idx delete_file_partial_max;
 	idx_t row_count;
 	idx_t delete_count = 0;
 	MappingIndex mapping_id;

@@ -180,7 +180,7 @@ SELECT * FROM ducklake_vortex_optimizer_status('lake');
 
 确定性验收在采集前暂停 worker，追加 T 后触发源 GC，并在另一用例的原生增删阶段验证 GC 可继续。静态与动态索引共存时，受预算保护的 merge 被拒绝，两种索引及查询可用。F 满额的用例覆盖 T 低于和达到 flush 阈值两种情况，并核对 F/T 的精确查询和释放额度后的 flush。另验证未配置写入配额、只剩一个 generation 槽位时，一次推进即可纳入已有 F 和本次 flush 的行。
 
-仅删除未覆盖 F 的行时，worker 按封存清单中的文件 ID 判断该删除是否涉及 B。回归用例让新 flush 文件的 `begin_snapshot` 回溯到原覆盖水位，核对该删除保留原 generation，混合查询仍按新快照过滤。该用例也核对直接查询要求完整落盘的 checkpoint。
+worker 按封存清单中的文件 ID 判断 inline 删除是否涉及 B，并检查外部删除文件包含的最新删除版本。回归用例让新 F 文件的 `begin_snapshot` 回溯到原覆盖水位，核对仅删除 F 时保留原 generation，混合查询仍按新快照过滤。另将已经应用和待应用的 B 删除合入同一个文件，核对下一次原生推进应用最新删除。直接查询要求完整落盘的 checkpoint。
 
 可将使用 `DUCKLAKE_ENABLE_VORTEX_DYNAMIC=OFF` 构建的 `ducklake_vortex_catalog_driver` 传给上述验证脚本的 `--static-driver`。静态 provider 可以查看和取消持久化的动态策略。恢复动态策略和核算动态写入预算需要动态 provider。
 

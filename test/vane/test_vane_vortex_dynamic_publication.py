@@ -570,6 +570,36 @@ class Fixture:
         require(self.status() == partial, "An uncovered F delete advanced the dynamic head")
         self.report["background_uncovered_deletion"] = {"partial_watermark": cutoff, "revision": partial["revision"]}
 
+    def verify_background_flushed_deletions(self):
+        self.seed_background()
+        self.mutate("first-covered-delete", "[]", [0])
+        with OptimizerSession(self) as worker:
+            worker.request("resume-optimizer")
+            worker.wait("published", 2)
+        first = self.status()
+        require(first["native_deletes"] == 1, "The first covered deletion was not applied")
+        self.mutate("second-covered-delete", "[]", [1])
+        deleted_at = self.snapshot()
+        flushed_at = self.flush()
+        [mask] = self.sql(
+            f"SELECT begin_snapshot,partial_max,delete_count FROM {META}.ducklake_delete_file WHERE end_snapshot IS NULL"
+        )
+        require(
+            mask == {"begin_snapshot": first["covered_snapshot"], "partial_max": deleted_at, "delete_count": 2},
+            "Expected the flush to combine the old and new delete versions",
+        )
+        with OptimizerSession(self) as worker:
+            worker.request("resume-optimizer")
+            worker.wait("published", 3)
+        second = self.status()
+        require(
+            second["covered_snapshot"] == flushed_at and second["previous_cursor"] == first["covered_snapshot"]
+            and (second["native_builds"], second["native_adds"], second["native_deletes"]) == (0, 0, 1),
+            "The newer deletion in a backdated external mask was not applied",
+        )
+        self.query(second, 0, 3)
+        self.report["background_flushed_deletions"] = mask
+
     def verify_static_provider_policy(self, driver):
         first = self.seed_background()
         self.set_budget(2)
@@ -1404,6 +1434,7 @@ def main():
             ("background-budget-inline", Fixture.verify_background_budget),
             ("background-budget-flush-due", lambda fixture: fixture.verify_background_budget(flush_due=True)),
             ("background-uncovered-deletion", Fixture.verify_background_uncovered_deletion),
+            ("background-flushed-deletions", Fixture.verify_background_flushed_deletions),
             ("background-cancel", Fixture.verify_background_cancel),
             ("background-before-commit", lambda fixture: fixture.verify_background_crash("dynamic_before_commit", False)),
             ("background-after-commit", lambda fixture: fixture.verify_background_crash("dynamic_after_commit", True)),

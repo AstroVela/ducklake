@@ -850,8 +850,11 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 		} else {
 			found.insert(file.file_id.index);
 			if (p.config.dynamic) {
-				p.dynamic_deletions |= file.delete_file_begin_snapshot.IsValid() &&
-				                       file.delete_file_begin_snapshot.GetIndex() > p.covered_snapshot;
+				// A flushed mask begins at its oldest delete and can contain newer versions.
+				const auto &begin = file.delete_file_begin_snapshot;
+				const auto &partial_max = file.delete_file_partial_max;
+				p.dynamic_deletions |= (begin.IsValid() && begin.GetIndex() > p.covered_snapshot) ||
+				                       (partial_max.IsValid() && partial_max.GetIndex() > p.covered_snapshot);
 			} else {
 				for (const auto &old : index->files) {
 					if (old.id == file.file_id.index && (old.uri != file.file.path || old.row_count != file.row_count)) {
