@@ -41,10 +41,11 @@ def seed(executable, root, capture, log):
 
 
 class Candidate:
-    def __init__(self, executable, source, target, capture, log):
+    def __init__(self, executable, source, target, capture, log, *, pass_fds=(), observe=lambda _: None):
         self.worker = None
         self.target, self.capture = target, capture
         self.executable, self.log = executable, log
+        self.pass_fds = pass_fds
         F.validate_capture(capture)
         with (source.parent / "lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
@@ -55,6 +56,7 @@ class Candidate:
         F.require(new["snapshot_id"] > old["snapshot_id"], "STALE_SNAPSHOT")
         (target / "seal.json").unlink()
         F.sync(target)
+        observe("copied")
         self.mapping = previous["mapping"]
         current = {F.address(r): r for r in capture["rows"]}
         before = {F.address(r): r for r in previous["capture"]["rows"]}
@@ -63,13 +65,14 @@ class Candidate:
         added = sorted([r for key, r in current.items() if key not in before], key=F.address)
         F.require(len(self.mapping) + len(added) <= F.ROWS and len(removed) + len(added) <= 1000, "MUTATION_BUDGET")
         F.require(len(F.encoded({"added": added, "deleted": removed})) <= 4 * F.MIB, "MUTATION_BUDGET")
-        self.worker = F.Worker(executable, "update-lire", target / "native", log)
+        self.worker = F.Worker(executable, "update-lire", target / "native", log, pass_fds=pass_fds)
         try:
             for vid in removed:
                 F.require(self.worker.call("delete", vid) == {"deleted": True}, "DELETE_IDENTITY")
             if added:
                 append(self.worker, added, len(self.mapping))
             self.mapping = self.mapping + added
+            observe("mutated")
         except BaseException:
             self.stop()
             raise
@@ -90,7 +93,10 @@ class Candidate:
         F.require(self.worker.call("checkpoint") == {"saved": True}, "CHECKPOINT_FAILED")
         self.worker.close()
         self.worker = None
-        return F.seal(self.executable, self.target, self.capture, self.mapping, self.log, lire=True), state
+        body = F.seal(
+            self.executable, self.target, self.capture, self.mapping, self.log, lire=True, pass_fds=self.pass_fds
+        )
+        return body, state
 
     def stop(self):
         if self.worker is not None:
