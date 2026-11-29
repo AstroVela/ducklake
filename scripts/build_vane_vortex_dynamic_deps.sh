@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (($# != 2)); then
+    printf '%s\n' 'Usage: scripts/build_vane_vortex_dynamic_deps.sh BUILD_DIR VANE_PIC_CODEC_PREFIX' >&2
+    exit 2
+fi
+mkdir -p "$1"
+build_root=$(cd "$1" && pwd)
+codecs=$(cd "$2" && pwd)
+parallel=${CMAKE_BUILD_PARALLEL_LEVEL:-2}
+prefix="$build_root/prefix"
+export CCACHE_DIR=${CCACHE_DIR:-"$build_root/ccache"}
+export CCACHE_TEMPDIR=${CCACHE_TEMPDIR:-"$build_root/ccache-tmp"}
+for library in snappy lz4 z bz2 zstd; do
+    test -f "$codecs/lib/lib$library.a"
+done
+mkdir -p "$build_root/inputs" "$build_root/sources" "$CCACHE_DIR" "$CCACHE_TEMPDIR"
+
+prepare_source() {
+    local name=$1 repository=$2 revision=$3 expected=$4
+    local archive="$build_root/inputs/$name.tar.gz"
+    local source="$build_root/sources/$name"
+    if [[ ! -f "$archive" ]]; then
+        curl --fail --location --silent --show-error \
+            "https://codeload.github.com/$repository/tar.gz/$revision" --output "$archive.partial"
+        mv "$archive.partial" "$archive"
+    fi
+    printf '%s  %s\n' "$expected" "$archive" | sha256sum --check
+    if [[ ! -d "$source" ]]; then
+        local extraction
+        extraction=$(mktemp -d "$build_root/sources/$name.XXXXXX")
+        tar -xzf "$archive" --strip-components=1 -C "$extraction"
+        mv "$extraction" "$source"
+    fi
+}
+prepare_source onetbb uxlfoundation/oneTBB 8b829acc65569019edb896c5150d427f288e8aba \
+    51d423abf3fb78c69c12c2a2e57187452cb977ff2f6308647bc125da24836816
+prepare_source rocksdb facebook/rocksdb 49ce8a1064dd1ad89117899839bf136365e49e79 \
+    381c67bc3d0d2332a0b5201dcc7d3b9be5575f1537ac1a4fa324cdef046f2ecb
+
+cmake -G Ninja -S "$build_root/sources/onetbb" -B "$build_root/onetbb-build" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DBUILD_SHARED_LIBS=OFF -DTBB_TEST=OFF -DTBB_STRICT=OFF -DTBBMALLOC_BUILD=OFF
+cmake --build "$build_root/onetbb-build" --parallel "$parallel"
+cmake --install "$build_root/onetbb-build"
+
+cmake -G Ninja -S "$build_root/sources/rocksdb" -B "$build_root/rocksdb-build" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_PREFIX_PATH="$codecs" -DPORTABLE=ON -DROCKSDB_BUILD_SHARED=OFF -DUSE_RTTI=ON \
+    -DFAIL_ON_WARNINGS=OFF -DWITH_GFLAGS=OFF -DWITH_TESTS=OFF \
+    -DWITH_BENCHMARK_TOOLS=OFF -DWITH_CORE_TOOLS=OFF -DWITH_TOOLS=OFF \
+    -DWITH_SNAPPY=ON -DWITH_LZ4=ON -DWITH_ZLIB=ON -DWITH_BZ2=ON -DWITH_ZSTD=ON \
+    -DSnappy_DIR="$codecs/share/snappy" -Dlz4_LIBRARIES="$codecs/lib/liblz4.a" \
+    -DZLIB_USE_STATIC_LIBS=ON -DZLIB_LIBRARY_RELEASE="$codecs/lib/libz.a" \
+    -DBZIP2_LIBRARY_RELEASE="$codecs/lib/libbz2.a" -Dzstd_LIBRARIES="$codecs/lib/libzstd.a"
+cmake --build "$build_root/rocksdb-build" --target rocksdb --parallel "$parallel"
+cmake --install "$build_root/rocksdb-build"

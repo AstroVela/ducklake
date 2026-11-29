@@ -68,3 +68,38 @@ R7 动态 SDK 用正无穷初始化空候选的距离上界。BKT 路由把溢�
 - 用 100 条首分量为 0–99 的向量初建，再通过原生 Add 发布首分量为 `1e19` 的向量。用 `1e19` 查询该行的平方 L2 为 0。用 `2e19` 查询时，64 个 head 的距离均溢出，`k=1` 仍返回该行及约 `1e38` 的平方 L2。请求 `k=2` 时，第二个命中的距离超出有限 Float32 范围，SQL 拒绝。
 - 在临时 Git 工作树内准备 SDK，核对静态 SDK、同步更新和距离补丁都进入生成源码。
 - 用上一版驱动复现单表只保留一个活跃 generation、积累 16 份已完成登记后拒绝发布快照 36。在同一目录用新驱动重试该快照，发布第 17 代，并由 generation GC 回收旧代。
+
+## 安装态验收
+
+安装态使用 Linux x86-64 的测试签名 wheel 和 `VANE_RUNNER=local`。沿用匹配的 Vane runtime、Vortex wheel 和 [原生 provider 签名打包流程](vane-native-vortex-proof.md#fixed-inputs-and-packaging)。DuckLake wheel 包含 R7 provider 及其 RocksDB／oneTBB 静态依赖。RocksDB 8.9.1 和 oneTBB 2021.11.0 从固定源码构建 PIC 静态库，RocksDB 使用既有 Vane vcpkg 的静态 codec。这个 oneTBB 静态配置仅用于本地测试签名验收。[依赖构建脚本](../scripts/build_vane_vortex_dynamic_deps.sh)
+
+沿用上述已配置的 Vane native profile 和已验证 SDK，在同一组固定输入上准备安装包。
+
+```bash
+codecs="$VCPKG_INSTALLED_DIR/$VCPKG_TARGET_TRIPLET"
+dynamic_deps="$PWD/build/r7-dynamic-deps"
+taskset -c 6-11 bash extension/scripts/build_vane_vortex_dynamic_deps.sh "$dynamic_deps" "$codecs"
+prefix="$dynamic_deps/prefix"
+rocksdb_codecs="$codecs/lib/libsnappy.a;$codecs/lib/liblz4.a;$codecs/lib/libz.a;$codecs/lib/libbz2.a"
+taskset -c 6-11 cmake -S vane -B build/runtime \
+  -DDUCKLAKE_ENABLE_VORTEX_DYNAMIC=ON \
+  -DTBB_DIR="$prefix/lib/cmake/TBB" \
+  -DR7_ROCKSDB_INCLUDE_DIR="$prefix/include" \
+  -DR7_ROCKSDB_LIBRARY="$prefix/lib/librocksdb.a" \
+  -DR7_ROCKSDB_LINK_LIBRARIES="$rocksdb_codecs"
+taskset -c 6-11 cmake --build build/runtime --target vane_loadable_extensions --parallel 2
+```
+
+用这次构建的 `build/runtime/vane_extensions/ducklake.duckdb_extension` 执行[既有测试签名和 wheel 打包步骤](../.github/workflows/VaneNativeVortex.yml)。给 DuckLake wheel 增加 `sources/rocksdb/LICENSE.Apache`、`sources/rocksdb/LICENSE.leveldb` 和 `sources/onetbb/LICENSE.txt`，路径相对于 `dynamic_deps`。Vane wheel 构建器校验 ELF 依赖闭包，签名保持 `vane-ci-test-key`。
+
+将匹配的 runtime、Vortex wheel 和本次 DuckLake wheel 安装到独立环境。将 `proof_root` 设为满足现有 Vane provider 缓存权限检查的私有目录，使用该环境的 Python 运行确定性 SQL 证明。本轮验证将私有目录隔离挂载到 `/trial`，并关闭网络。
+
+```bash
+env -u LD_LIBRARY_PATH VANE_RUNNER=local taskset -c 6-11 \
+  python -I extension/test/vane/test_vane_vortex_dynamic_installed.py \
+  --cpus 6,7,8,9,10,11 --output-dir "$proof_root/proof"
+```
+
+每次 SQL 调用在新进程中用 `vane.connect()` 和 `vane.load_installed_extension()` 加载签名 provider。对照覆盖初建、业务提交后旧水位仍可查、第二批两个原生新增与两个原生删除，以及重开后的 generation、游标、覆盖水位和物理 RowRef。两代 head 向量文件哈希一致。
+
+在 CPU 6–11 上，用 Vane `0.4.0.dev3`、DuckLake `0.4.0.2.dev3` 和 Vortex `0.4.0.1.dev3` 的 wheel 完成 3 次查询对照。engine source ID 为 `9ef9d08eca`。首代覆盖快照 4，第二代重开后读到 `previous_cursor=4` 和 `applied_cursor=covered_snapshot=6`。重开 ANN 返回业务键 `1000`、`0`、`2`。

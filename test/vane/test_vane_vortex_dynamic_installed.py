@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Qualify the local R7 SQL path through installed signed Vane providers."""
+
+import argparse
+import importlib.metadata
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def load_fixture(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    assert spec is not None and spec.loader is not None
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    return fixture
+
+
+DYNAMIC = load_fixture("test_vane_vortex_dynamic_publication")
+INSTALLED = load_fixture("test_vane_native_vortex")
+require = DYNAMIC.require
+
+
+def drive_sql(root):
+    with INSTALLED.connect(root, root / "extensions") as connection:
+        connection.execute("LOAD json")
+        [settings] = INSTALLED.query(
+            connection,
+            "SELECT current_setting('allow_unsigned_extensions') AS unsigned, " "current_setting('threads') AS threads",
+        )
+        require(settings == {"unsigned": False, "threads": 2}, "Installed runtime signature or thread setting changed")
+        for request in sys.stdin:
+            rows = connection.execute(request).fetchall()
+            if request.startswith("SELECT to_json("):
+                require(len(rows) == 1 and len(rows[0]) == 1, "Expected a single JSON SQL result")
+                print("R7 " + rows[0][0], flush=True)
+            else:
+                print("R7 null", flush=True)
+
+
+def verify(root, report):
+    # Each driver invocation imports Vane and loads its installed providers in a fresh process.
+    fixture = DYNAMIC.Fixture([sys.executable, "-I", __file__, "--sql-root"], root, report)
+    fixture.initialize()
+    seed = (
+        "[{'id':i,'embedding':[i,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':'seed-'||i} " "FOR i IN range(100)]"
+    )
+    fixture.mutate("seed", seed)
+    first_snapshot = fixture.flush()
+    first = fixture.sql(fixture.advance(0, first_snapshot))[0]
+    require(
+        first == fixture.status()
+        and first["revision"] == first["native_builds"] == 1
+        and first["applied_cursor"] == first["covered_snapshot"] == first_snapshot,
+        "Initial installed publication or reopen differs",
+    )
+    fixture.query(first, 0, 3)
+    head_file = "artifacts/HeadIndex/vectors.bin"
+    head_hash = DYNAMIC.sha(root / "dynamic" / first["generation"] / head_file)
+
+    changes = (
+        "[{'id':0,'embedding':[-0.5,0,0,0,0,0,0,0]::FLOAT[],'category':'update','payload':NULL},"
+        "{'id':1000,'embedding':[-0.25,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':'append'}]"
+    )
+    fixture.mutate("second", changes, [1])
+    second_snapshot = fixture.flush()
+    require(fixture.status() == first, "Business commit changed R7 coverage before publication")
+    fixture.query(first, 0, 3)
+
+    second = fixture.sql(fixture.advance(1, second_snapshot))[0]
+    reopened = fixture.status()
+    require(
+        reopened == second
+        and reopened["generation"] != first["generation"]
+        and reopened["revision"] == 2
+        and reopened["previous_cursor"] == first_snapshot
+        and reopened["applied_cursor"] == reopened["covered_snapshot"] == second_snapshot
+        and (reopened["native_builds"], reopened["native_adds"], reopened["native_deletes"]) == (0, 2, 2),
+        "Installed Add/Delete, generation or coverage changed on reopen",
+    )
+    require(
+        DYNAMIC.sha(root / "dynamic" / reopened["generation"] / head_file) == head_hash,
+        "Installed increment rebuilt the head vectors",
+    )
+    hits = fixture.query(reopened, 0, 3)
+    reopened_ids = [hit["id"] for hit in hits]
+    require(reopened_ids == [1000, 0, 2], "Installed reopen returned the wrong business rows")
+    [engine] = fixture.sql("SELECT library_version, source_id FROM pragma_version()")
+    report.update(
+        engine=engine,
+        first_head=first,
+        reopened_head=reopened,
+        head_vectors_sha256=head_hash,
+        reopened_ids=reopened_ids,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    paths = parser.add_mutually_exclusive_group(required=True)
+    paths.add_argument("--output-dir", type=Path)
+    paths.add_argument("--sql-root", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--cpus")
+    args = parser.parse_args()
+    require(os.environ.get("VANE_RUNNER") == "local", "Set VANE_RUNNER=local explicitly")
+    require(not os.environ.get("LD_LIBRARY_PATH"), "Installed qualification requires a clean library search path")
+    if args.sql_root:
+        drive_sql(args.sql_root)
+        return
+
+    affinity = os.sched_getaffinity(0)
+    require(args.cpus, "--cpus is required")
+    cpus = {int(cpu) for cpu in args.cpus.split(",")}
+    require(cpus and cpus <= affinity, "Requested CPU set is unavailable")
+    root = args.output_dir.resolve()
+    root.mkdir(mode=0o700)
+    report = {
+        "status": "running",
+        "affinity": sorted(cpus),
+        "threads": {key: os.environ.get(key) for key in DYNAMIC.THREAD_ENV},
+        "distributions": {
+            name: importlib.metadata.version(name)
+            for name in ("vane-ai", "vane-extension-ducklake", "vane-extension-vortex")
+        },
+        "queries": [],
+    }
+    try:
+        os.sched_setaffinity(0, cpus)
+        verify(root, report)
+        report["status"] = "passed"
+    except Exception as error:
+        report.update(status="failed", error=str(error))
+        raise
+    finally:
+        os.sched_setaffinity(0, affinity)
+        (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()
