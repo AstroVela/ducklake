@@ -18,12 +18,30 @@ public:
 	explicit SerialLire(const std::function<void(const std::string &)> &check_p) : check(check_p) {
 	}
 
-	void Enqueue(std::unique_ptr<Helper::ThreadPool::Job> job, uint32_t steps) {
+	void Enqueue(std::unique_ptr<Helper::ThreadPool::Job> job, uint32_t steps, bool first = false) {
 		if (steps == 0 || steps > ROUND_STEPS || steps > remaining_steps) {
 			throw std::runtime_error("SPFresh serial LIRE work budget exceeded");
 		}
 		remaining_steps -= steps;
-		queue.push_back({std::move(job), steps});
+		if (first) {
+			queue.push_front({std::move(job), steps});
+		} else {
+			queue.push_back({std::move(job), steps});
+		}
+	}
+
+	void Enqueue(std::function<void()> action, uint32_t steps) {
+		struct Job : Helper::ThreadPool::Job {
+			explicit Job(std::function<void()> action_p) : action(std::move(action_p)) {
+			}
+
+			void exec(IAbortOperation *) override {
+				action();
+			}
+
+			std::function<void()> action;
+		};
+		Enqueue(std::make_unique<Job>(std::move(action)), steps);
 	}
 
 	void Charge(uint64_t bytes) {

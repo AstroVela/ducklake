@@ -67,6 +67,20 @@ def load_lire_oracle():
     return oracle
 
 
+def lire_inventory(oracle, probe, artifacts):
+    _, versions = oracle.labels(artifacts / "versions.bin")
+    _, retired = oracle.labels(artifacts / "HeadIndex/deletes.bin")
+    manifest = json.loads((artifacts.parent / "manifest.json").read_bytes())
+    ids = {row["vid"]: row["row"]["id"] for row in manifest["rows"]}
+    postings = {}
+    for head, payload in oracle.read_postings(probe, artifacts):
+        postings[head] = {
+            ids[vid] for vid, tag, *_ in struct.iter_unpack("<iB8f", bytes.fromhex(payload))
+            if vid in ids and versions[vid] == tag
+        }
+    return postings, {head for head, tag in enumerate(retired) if tag != 1}, versions, ids
+
+
 def verify_sdk_export(sdk, root):
     repo = Path(__file__).resolve().parents[2]
     dynamic = repo / "src/vortex_dynamic"
@@ -98,7 +112,13 @@ def verify_sdk_export(sdk, root):
         ("src/Core/BKT/BKTIndex.cpp", ("InitSearchTrees<T>(m_pSamples, routingDistance,",)),
         (
             "inc/Core/SPANN/ExtraDynamicSearcher.h",
-            ("std::async(std::launch::async, func)", "m_afterFirstPostingWriter", "WithSerialLire(", "MergeSparsePosting("),
+            (
+                "std::async(std::launch::async, func)",
+                "m_afterFirstPostingWriter",
+                "WithSerialLire(",
+                "InspectSerialPlacements(",
+                "MergeSparsePosting(",
+            ),
         ),
     ):
         source = (prepared / "AnnService" / path).read_text()
@@ -1767,18 +1787,7 @@ class Fixture:
             return self.indexes / generation["generation"] / "artifacts"
 
         def inventory(generation):
-            root = artifacts(generation)
-            _, versions = oracle.labels(root / "versions.bin")
-            _, retired_labels = oracle.labels(root / "HeadIndex/deletes.bin")
-            manifest = json.loads((root.parent / "manifest.json").read_bytes())
-            by_vid = {row["vid"]: row["row"]["id"] for row in manifest["rows"]}
-            postings = {}
-            for partition, payload in oracle.read_postings(probe, root):
-                postings[partition] = {
-                    by_vid[vid] for vid, tag, *_ in struct.iter_unpack("<iB8f", bytes.fromhex(payload))
-                    if vid in by_vid and versions[vid] == tag
-                }
-            return postings, {i for i, tag in enumerate(retired_labels) if tag != 1}, versions, by_vid
+            return lire_inventory(oracle, probe, artifacts(generation))
 
         coords, _, _ = lire_layout(artifacts(head))
         ordered = sorted(range(len(coords)), key=coords.__getitem__)
@@ -1873,6 +1882,137 @@ class Fixture:
             "current_replicas": sorted((secondary, keeper)),
             "bridge_vid": bridge_vid,
             "unchanged_vid": unchanged,
+        }
+
+    def verify_serial_lire_merge_split(self, probe):
+        oracle = load_lire_oracle()
+        limit = 12 * 4096 // struct.calcsize("<iB8f")
+        self.initialize()
+        self.mutate(
+            "merge-split-seed",
+            "[{'id':i,'embedding':[CASE WHEN i=1 THEN 1 WHEN i<122 THEN 2+(i-2)/4 "
+            "WHEN i<126 THEN -33.01-(i-124)/10 WHEN i=126 THEN 35 ELSE 100+(i-126)*10 END,"
+            "CASE WHEN i=1 THEN -0.5 WHEN i=121 THEN -1 WHEN i<=126 THEN 0 ELSE 50 END,0,0,0,0,0,0]"
+            "::FLOAT[],'category':'seed','payload':NULL} FOR i IN range(256)]",
+        )
+        [head] = self.sql(self.advance(0, self.flush()))
+
+        def artifacts(generation):
+            return self.indexes / generation["generation"] / "artifacts"
+
+        def advance(previous, *, serial=False):
+            [published] = self.sql(self.advance(previous["revision"], self.flush(), serial_lire=serial))
+            return published
+
+        def postings(generation):
+            return lire_inventory(oracle, probe, artifacts(generation))
+
+        def owners(current, key):
+            return {head for head, rows in current.items() if key in rows}
+
+        def manifest(generation):
+            return json.loads((artifacts(generation).parent / "manifest.json").read_bytes())
+
+        primary, keeper, donor, promoted, full, warm = 0, 30, 31, 32, 33, 52
+        vectors = (artifacts(head) / "HeadIndex/vectors.bin").read_bytes()
+        centers = list(struct.iter_unpack("<8f", vectors[8:]))
+        require(
+            centers[primary][:2] == (1, -0.5) and centers[donor][:2] == (31.75, -1)
+            and centers[full][:2] == (35, 0) and centers[promoted][0] < -33,
+            "Merge/split fixture lost its native routing boundary",
+        )
+
+        def cluster(partition, first, count, gap):
+            x, y, *_ = centers[partition]
+            return (
+                f"[{{'id':i,'embedding':[{x},{y},CASE WHEN i%2=0 THEN {gap} ELSE {-gap} END,0,0,0,0,0]"
+                f"::FLOAT[],'category':'dense','payload':NULL}} FOR i IN range({first},{first + count})]"
+            )
+
+        # The first split puts one head just outside the fixed 64-head query.
+        self.mutate("merge-split-warm-fill", cluster(warm, 2000, 800, 7))
+        head = advance(head)
+        remaining = limit - len(postings(head)[0][warm]) + 1
+        require(0 < remaining < 1000, "Unexpected occupancy of warm posting")
+        self.mutate("merge-split-warm", cluster(warm, 2800, remaining, 7))
+        head = advance(head, serial=True)
+
+        bridge, marker, trigger, control = 9000, 9001, 9002, 9003
+
+        def row(key, x, y, category):
+            return (
+                f"{{'id':{key},'embedding':[{x},{y},0,0,0,0,0,0]::FLOAT[],"
+                f"'category':'{category}','payload':NULL}}"
+            )
+
+        self.mutate(
+            "merge-split-bridge",
+            "[" + ",".join((row(bridge, 0, 0, "bridge"), row(marker, *centers[donor][:2], "marker"),
+                            row(trigger, 30.75, -0.5, "trigger"))) + "] || "
+            f"[{{'id':i,'embedding':[{centers[keeper][0]},{centers[keeper][1]},0,0,0,0,0,0]"
+            "::FLOAT[],'category':'keeper','payload':NULL} FOR i IN range(9100,9125)]",
+        )
+        head = advance(head)
+        self.mutate("merge-split-full-fill", cluster(full, 4000, 800, 2))
+        head = advance(head)
+        remaining = limit - len(postings(head)[0][full])
+        require(0 < remaining < 1000, "Unexpected occupancy of posting to split")
+        self.mutate("merge-split-full", cluster(full, 4800, remaining, 2))
+        head = advance(head, serial=True)
+        before, active, versions, ids = postings(head)
+        bridge_vid = next(vid for vid, key in ids.items() if key == bridge)
+        require(
+            len(active) == 65 and lire_layout(artifacts(head))[1][full] == len(before[full]) == limit
+            and owners(before, bridge) == {primary} and owners(before, marker) == {donor}
+            and donor in owners(before, trigger) and full not in owners(before, trigger)
+            and 0 < len(before[donor] - {marker}) <= 10,
+            "Merge did not start with a surviving bridge outside both changed postings",
+        )
+        query = [0, 100000, 0, 0, 0, 0, 0, 0]
+        hits, route = self.mixed_query(head, head["covered_snapshot"], query, 1, "bridge")
+        require([hit["id"] for hit in hits] == [bridge] and route["ann_calls"] == 1, "Bridge was absent before merge")
+
+        self.mutate("merge-split-delete", "[]", [marker])
+        merged = advance(head, serial=True)
+        current, new_active, new_versions, _ = postings(merged)
+        children = new_active - active
+        require(
+            len(new_active) == 65 and active - new_active == {donor, full} and len(children) == 2
+            and children.intersection(owners(current, trigger))
+            and (merged["native_builds"], merged["native_adds"], merged["native_deletes"]) == (0, 0, 1),
+            "Pure deletion did not merge the donor and split the selected full posting",
+        )
+        old, new = manifest(head), manifest(merged)
+        require(
+            new["next_vid"] == old["next_vid"]
+            and new["rows"] == [item for item in old["rows"] if item["row"]["id"] != marker]
+            and (merged["revision"], merged["previous_cursor"], merged["applied_cursor"])
+            == (head["revision"] + 1, head["applied_cursor"], merged["covered_snapshot"]),
+            "Split during merge changed a surviving RowRef or published a partial cursor",
+        )
+        hits, route = self.mixed_query(merged, merged["covered_snapshot"], query, 1, "bridge")
+        require(
+            [hit["id"] for hit in hits] == [bridge] and route["ann_calls"] == 1
+            and owners(current, bridge) == {primary, promoted} and new_versions[bridge_vid] != versions[bridge_vid],
+            "The bridge missed its newly eligible existing head after the nested split",
+        )
+
+        self.mutate("merge-split-control", "[" + row(control, 0, 0, "control") + "]")
+        same = advance(merged)
+        observed, _, _, _ = postings(same)
+        hits, route = self.mixed_query(same, same["covered_snapshot"], query, 1, "control")
+        require(
+            [hit["id"] for hit in hits] == [control] and route["ann_calls"] == 1
+            and owners(observed, control) == owners(observed, bridge) == {primary, promoted},
+            "An identical append disagrees with the survivor's repaired placement",
+        )
+        self.report["serial_lire_merge_split"] = {
+            "retired_heads": sorted(active - new_active),
+            "new_heads": sorted(children),
+            "full_posting_records": limit,
+            "bridge_vid": bridge_vid,
+            "bridge_owners": [sorted(owners(before, bridge)), sorted(owners(current, bridge))],
+            "watermarks": [head["covered_snapshot"], merged["covered_snapshot"]],
         }
 
     def verify_serial_lire_reassign(self, placement="adjacent"):
@@ -2117,6 +2257,7 @@ def main():
             ("serial-lire", Fixture.verify_serial_lire),
             ("serial-lire-merge", lambda fixture: fixture.verify_serial_lire_merge(args.posting_probe.resolve(strict=True))),
             ("serial-lire-merge-replicas", lambda fixture: fixture.verify_serial_lire_merge_replicas(args.posting_probe.resolve(strict=True))),
+            ("serial-lire-merge-split", lambda fixture: fixture.verify_serial_lire_merge_split(args.posting_probe.resolve(strict=True))),
             ("serial-lire-adjacent", Fixture.verify_serial_lire_reassign),
             ("serial-lire-secondary", lambda fixture: fixture.verify_serial_lire_reassign("secondary")),
             ("serial-lire-distant", lambda fixture: fixture.verify_serial_lire_reassign("distant")),
