@@ -16,6 +16,10 @@
 using namespace duckdb;
 using namespace duckdb::vortex_test;
 
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+void VerifySerialLireBudget();
+#endif
+
 static string RunStatement(Connection &caller, const string &request) {
 	auto result = SQL(caller, request);
 	return result->RowCount() == 1 && result->ColumnCount() == 1 && result->types[0] == LogicalType::JSON()
@@ -87,6 +91,12 @@ int main(int32_t argc, char *argv[]) {
 	try {
 		Require(argc == 2 || argc == 3, "Usage: ducklake_vortex_dynamic_driver ROOT [stage|during-open]");
 		const string root(argv[1]);
+#ifdef DUCKLAKE_ENABLE_VORTEX_DYNAMIC
+		if (argc == 2 && root == "--serial-lire-budget") {
+			VerifySerialLireBudget();
+			return 0;
+		}
+#endif
 		const string stage = argc == 3 ? argv[2] : "";
 		const bool fail_posting_writer = stage == "posting-writer-start-failure";
 		const string posting_writer_error = "Injected posting writer start failure";

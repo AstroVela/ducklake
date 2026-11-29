@@ -88,6 +88,14 @@ endif()
 
 if(DUCKLAKE_ENABLE_VORTEX)
   add_executable(ducklake_vortex_dynamic_driver EXCLUDE_FROM_ALL test/vane/native_vortex_dynamic_driver.cpp)
+  if(DUCKLAKE_ENABLE_VORTEX_DYNAMIC)
+    target_sources(ducklake_vortex_dynamic_driver PRIVATE test/vane/native_vortex_serial_lire_budget.cpp)
+    target_compile_features(ducklake_vortex_dynamic_driver PRIVATE cxx_std_17)
+    set_source_files_properties(
+      test/vane/native_vortex_serial_lire_budget.cpp
+      PROPERTIES COMPILE_DEFINITIONS "SPTAG=DuckLakeDynamicSPTAG"
+                 INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:ducklake_vortex_dynamic,INCLUDE_DIRECTORIES>")
+  endif()
   get_target_property(R7_VORTEX_SOURCE vortex_extension SOURCE_DIR)
   target_include_directories(ducklake_vortex_dynamic_driver PRIVATE "${R7_VORTEX_SOURCE}/src/include")
   target_link_libraries(ducklake_vortex_dynamic_driver ducklake_extension vortex_extension duckdb_static
