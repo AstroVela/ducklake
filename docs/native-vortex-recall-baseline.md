@@ -1,0 +1,33 @@
+# R5 固定数据集的召回验收
+
+本验收用签名安装态的常规 SQL 和静态 SPFresh 查询 4,096 条 128 维 Float32 向量。固定种子生成 32 个两两邻近的簇，稀有类别约占 3.5%。查询点覆盖簇内、簇边界、四种可见来源及即将替换或删除的行。
+
+## 查询与对照
+
+1. 按既有写入入口各发布 2,000 行 B1 和 B2。再提交并 flush 64 行 F，保留 32 行 T。构建 B2 时核对 B1 的 generation 和封存文件哈希。
+2. 在 B1、B2、F、T 各替换一行、删除一行。两段 B 保持原 generation。查询必须读取当时可见的新版本。
+3. 每个阶段对 21 个查询点分别跑普通和稀有类别查询。常规 SQL 的 typed hits 与诊断入口逐条相等，诊断中的快照、revision 和 generation 必须与该阶段一致。
+4. 用查询实际捕获的快照执行历史 SQL。复用物理行 oracle 核对 Vortex 文件、RowRef 和 typed 值，再全量计算平方 L2，以 Float32 舍入后的距离得出精确 top-k。错误过滤、不可见或重复的命中、旧版本及距离错误均直接失败。
+5. 普通和稀有查询分别应用既有 `recall@10 >= 0.8` 门槛。固定并列探针含一个严格更近的点和 12 个在截断处同距的点。并列只按剩余名额计分。两组查询都必须返回来自 B1、B2、F、T 的命中。
+
+## 验收结果
+
+| 阶段 | 可见行数 | 普通最低 recall@10 | 稀有类别最低 recall@10 |
+| --- | ---: | ---: | ---: |
+| B1＋B2＋F＋T | 4,096 | 1.0 | 1.0 |
+| 替换和删除后 | 4,092 | 1.0 | 1.0 |
+
+共 84 组常规与诊断 SQL 对照。报告保存每条查询的实际快照、来源、距离、召回以及截断处的并列数，同时记录 provider、输入摘要、源和索引产物字节数。这组结果限定于上述固定数据集。
+
+## 重跑
+
+在匹配的 Vane、DuckLake、Vortex 测试签名 wheel 安装环境中运行。沿用现有 DuckDB 两线程、SPFresh 设置、事务保护和预算。运行前准备一个未使用的输出目录路径。[签名安装流程](native-vortex-dynamic-publication.md#安装态验收)
+
+```bash
+taskset -c 6-11 python -I test/vane/test_vane_vortex_functional_oracle.py
+env -u LD_LIBRARY_PATH VANE_RUNNER=local taskset -c 6-11 \
+  python -I test/vane/test_vane_vortex_recall_baseline.py \
+  --cpus 6,7,8,9,10,11 --output-dir /tmp/vortex-recall-baseline
+```
+
+[固定数据与 SQL 用例](../test/vane/test_vane_vortex_recall_baseline.py) · [物理行 oracle](../test/vane/vortex_spfresh_update_oracle.py)

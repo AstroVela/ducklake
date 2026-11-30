@@ -11,6 +11,7 @@ SPEC = importlib.util.spec_from_file_location(
 )
 M = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(M)
+RECALL = M.load("recall_baseline", "test_vane_vortex_recall_baseline.py")
 
 
 def model():
@@ -101,6 +102,38 @@ class OracleTests(unittest.TestCase):
         for result, k in ((list(reversed(hits(values))), 5), (hits(values)[:1] * 2, 5), (hits(values), 4)):
             with self.assertRaises(AssertionError):
                 M.check_hits(copy.deepcopy(result), values, [0.0], None, k, False, addresses(values))
+
+
+class RecallBaselineOracleTests(unittest.TestCase):
+    def setUp(self):
+        self.visible = {
+            row_id: {
+                "row": dict(model()[row_id], embedding=embedding, category="A" if row_id < 4 else "B"),
+                "row_ref": {"kind": "file", "file_id": 1, "row_offset": row_id},
+            }
+            for row_id, embedding in enumerate(([0, 0], [10000, 1], [10000, 0], [10000, 0.5], [1, 0]))
+        }
+        self.hits = [
+            dict(entry["row"], distance=distance)
+            for entry, distance in zip(self.visible.values(), (0, 100000000, 100000000, 100000000, 1))
+        ]
+
+    def test_float32_cutoff_ties_cannot_replace_a_strictly_nearer_row(self):
+        result = RECALL.check_hits(self.hits[:2], self.visible, [0, 0], "A", 2)
+        self.assertEqual(result, {"recall": 1.0, "eligible_rows": 4, "cutoff_ties": 3})
+        result = RECALL.check_hits(self.hits[1:3], self.visible, [0, 0], "A", 2)
+        self.assertEqual(result["recall"], 0.5)
+
+    def test_invalid_hits_fail_even_when_their_ids_would_score_well(self):
+        for result in (
+            [dict(self.hits[0], id=99)],
+            [dict(self.hits[0], payload="retired")],
+            [dict(self.hits[0], distance=0.25)],
+            self.hits[:1] * 2,
+            self.hits[-1:],
+        ):
+            with self.subTest(result=result), self.assertRaises(AssertionError):
+                RECALL.check_hits(result, self.visible, [0, 0], "A", 2)
 
 
 if __name__ == "__main__":
