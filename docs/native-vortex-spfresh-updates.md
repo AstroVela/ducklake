@@ -12,7 +12,7 @@
 | 业务写入 | 既有受管 mutation API，同一 DuckLake 原生事务提交数据和回执；提交后先由正常 B/F/T 查询覆盖 |
 | 动态输入 | 显式 flush 后的实际 native ReadView；绑定 UUID、schema、字段 ID、snapshot、文件版本及物理 RowRef |
 | SPFresh | 固定 `5893eb61ee3b18610b6b00f1939be7dae1af8904`，实际 RocksDB 8.9.1；UseKV=true／UseSPDK=false |
-| Vortex 构建输入 | 与当前 workflow 的源码固定点一致，使用 `42beeb3a72769869a3d3d16887a011ee7f922362` 的 `static-only.patch`，包含 BKTree 首轮聚类中心初始化修正 |
+| Vortex 构建输入 | 该轮验证使用 `42beeb3a72769869a3d3d16887a011ee7f922362` 的 `static-only.patch`，包含 BKTree 首轮聚类中心初始化修正 |
 | 查询／构建 | 64 个 head、64 search heads、每个 posting 最多 12 页、4 replicas、MaxCheck=4096。head 选取、head 构建和 SSD 构建／搜索各配置 1 个线程，固定 SDK 在 seed 写入 posting 时创建 20 个写线程。DuckDB threads=2 |
 | 资源 | CPU 6–11；13 项线程环境全部继承且保持；原生输入 100,000 物理行、source/vector/artifact 各 64 MiB、manifest 1 MiB；mutation 1,000 操作／4 MiB；GC 每次最多 16 逻辑对象／64 MiB |
 | 新存储依赖 | 只链接独立测试探针；RocksDB 后台任务／subcompaction 各 1，block cache 64 MiB；不改生产 provider 或现有线程环境 |
