@@ -138,6 +138,7 @@ def verify_serial_lire_queue_budget(driver, root):
 class OptimizerSession:
     STATUS = "SELECT * FROM ducklake_vortex_optimizer_status('lake')"
     RESUME = "SELECT * FROM ducklake_resume_vortex_optimizer('lake','main','items','knn')"
+    RECEIPTS = f"SELECT run_id,generation,revision FROM {META}.ducklake_vortex_optimizer_rewrite_receipts_v1"
 
     def __init__(self, fixture, stage=""):
         self.fixture = fixture
@@ -204,7 +205,7 @@ class OptimizerSession:
         deadline = time.monotonic() + 60
         while True:
             [row] = self.sql(self.STATUS)
-            require(row["state"] != "failed", f"Dynamic optimizer failed: {row}")
+            require(row["state"] != "failed" or state == "failed", f"Dynamic optimizer failed: {row}")
             if row["state"] == state and not row["running"] and (
                 revision is None or row["published_revision"] == revision
             ):
@@ -896,6 +897,57 @@ class Fixture:
             require(gc["collected_builds"] == 1, "The superseded candidate was not reclaimed")
         self.report["background_superseded"] = {"winning_revision": winner["revision"], "candidate_collected": True}
 
+    def verify_background_reseed_supersedes(self):
+        first = self.seed_background()
+        self.mutate(
+            "before-competing-reseed",
+            "[{'id':1000,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':'check','payload':NULL}]",
+        )
+        target = self.flush()
+        with OptimizerSession(self, "dynamic_sealed") as worker:
+            require(worker.request("resume-optimizer") == ["idle"], "Dynamic optimizer policy did not reopen")
+            worker.pause()
+            [task] = worker.sql(worker.STATUS)
+            [build] = worker.sql("SELECT * FROM ducklake_vortex_build_status('lake')")
+            candidate = self.indexes / task["candidate_generation"]
+            require(
+                task["running"] and task["state"] == "publishing" and task["task_kind"] == "advance"
+                and build["state"] == "sealed" and build["build_id"] == task["run_id"]
+                and build["generation"] == candidate.name and build["expected_revision"] == first["revision"]
+                and candidate.is_dir(),
+                "The worker did not reach publication with one sealed candidate",
+            )
+
+            [winner] = worker.sql(self.reseed(first["revision"], target))
+            require(
+                winner["generation"] != candidate.name and winner["revision"] == first["revision"] + 1
+                and winner["previous_cursor"] == first["applied_cursor"]
+                and winner["applied_cursor"] == winner["covered_snapshot"] == target
+                and (winner["native_builds"], winner["native_adds"], winner["native_deletes"]) == (1, 0, 0),
+                "Explicit reseed did not publish a new seeded generation",
+            )
+            worker.request("continue-optimizer")
+            stale = worker.wait("interrupted")
+            require(
+                stale["enabled"] and stale["run_id"] == task["run_id"] and stale["run_count"] == 1
+                and not worker.sql(worker.RECEIPTS),
+                "The superseded optimizer recorded a publication",
+            )
+        self.cleanup(0)
+        gc = self.report["build_gc"][-1]
+        require(
+            gc["collected_builds"] == 1 and gc["remaining_builds"] == 0 and not candidate.exists()
+            and self.status() == winner and not self.sql(OptimizerSession.RECEIPTS),
+            "Reopened build GC did not retain only the winning publication",
+        )
+        hits, routes = self.mixed_query(winner, target, [0] * 8, 1, "check")
+        require(
+            [hit["id"] for hit in hits] == [1000] and routes["ann_candidates"] == 1
+            and routes["scan_eligible_rows"] == 0,
+            "The reseeded ANN lost the flushed row after stale candidate GC",
+        )
+        self.report["background_reseed_supersedes"] = {"winner": winner, "interrupted": stale, "build_gc": gc}
+
     def verify_background_crash(self, stage, committed):
         first = self.seed_background()
         self.mutate("pre-crash", "[{'id':1000,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':NULL,'payload':NULL}]")
@@ -939,6 +991,90 @@ class Fixture:
             {"stage": stage, "exit": -9, "covered_snapshot": target, "runs": task["run_count"],
              "head_revision_after_resume": final["revision"]}
         )
+
+    def verify_background_reseed_crash(self, committed):
+        first = self.seed_background()
+        self.mutate(
+            "before-worker-crash",
+            "[{'id':1000,'embedding':[0.25,0,0,0,0,0,0,0]::FLOAT[],'category':'reseed-crash','payload':NULL}]",
+        )
+        target = self.flush()
+        stage = "dynamic_after_commit" if committed else "dynamic_before_commit"
+        with OptimizerSession(self, stage) as worker:
+            require(worker.request("resume-optimizer") == ["idle"], "Dynamic optimizer policy did not reopen")
+            worker.pause()
+            worker.crash()
+
+        [pending] = self.sql(OptimizerSession.STATUS)
+        candidate = self.indexes / pending["candidate_generation"]
+        worker_revision = first["revision"] + 1
+        require(
+            pending["state"] == "publishing" and not pending["running"] and pending["task_kind"] == "advance"
+            and pending["run_count"] == 1 and pending["expected_revision"] == first["revision"] and candidate.is_dir(),
+            "Reopen did not retain the outstanding worker publication identity",
+        )
+        receipt = {"run_id": pending["run_id"], "generation": candidate.name, "revision": worker_revision}
+        receipts = [receipt] if committed else []
+        require(self.sql(OptimizerSession.RECEIPTS) == receipts, "The worker receipt disagreed with the commit")
+        reopened = self.status()
+        if committed:
+            require(
+                reopened["generation"] == candidate.name and reopened["revision"] == worker_revision
+                and reopened["covered_snapshot"] == target and reopened["native_adds"] == 1,
+                "The committed worker generation did not survive reopen",
+            )
+            self.mutate(
+                "after-worker-crash",
+                "[{'id':1001,'embedding':[0.125,0,0,0,0,0,0,0]::FLOAT[],'category':'reseed-crash','payload':NULL}]",
+            )
+            target = self.flush()
+        else:
+            require(reopened == first, "The interrupted worker changed the committed head")
+
+        [winner] = self.sql(self.reseed(reopened["revision"], target))
+        require(
+            winner["generation"] != candidate.name and winner["revision"] == worker_revision + int(committed)
+            and winner["previous_cursor"] == reopened["applied_cursor"]
+            and winner["applied_cursor"] == winner["covered_snapshot"] == target
+            and (winner["native_builds"], winner["native_adds"], winner["native_deletes"]) == (1, 0, 0),
+            "The reseed did not publish the expected generation and coverage after the crash",
+        )
+        self.cleanup(0 if committed else 1)
+        build_gc = self.report["build_gc"][-1]
+        generation_gc = self.collect_generations()
+        require(
+            build_gc["collected_builds"] == (0 if committed else 1) and not candidate.exists()
+            and generation_gc["collected_generations"] == 1 + int(committed)
+            and set(self.indexes.iterdir()) == {self.indexes / winner["generation"]}
+            and self.status() == winner and self.sql(OptimizerSession.RECEIPTS) == receipts,
+            "Reseed and GC did not retain the winning generation and the correct worker receipt",
+        )
+
+        outcome = "published" if committed else "interrupted"
+        with OptimizerSession(self) as worker:
+            [response] = worker.sql(worker.RESUME)
+            require(list(response.values()) == [outcome], "Resume misidentified the old worker publication")
+            task = worker.wait(outcome, worker_revision if committed else 0)
+            require(
+                task["enabled"] and task["run_id"] == pending["run_id"] and task["run_count"] == 1,
+                "Resume replayed a task already covered by the reseed",
+            )
+        require(
+            self.status() == winner and self.sql(OptimizerSession.RECEIPTS) == receipts,
+            "Resume changed the winning generation or the prior receipt",
+        )
+        expected_ids = [1001, 1000] if committed else [1000]
+        hits, routes = self.mixed_query(winner, target, [0] * 8, len(expected_ids), "reseed-crash")
+        require(
+            [hit["id"] for hit in hits] == expected_ids and routes["ann_candidates"] == len(expected_ids)
+            and routes["scan_eligible_rows"] == 0,
+            "The reseeded ANN lost a flushed row after recovery",
+        )
+        self.report.setdefault("background_reseed_crashes", []).append({
+            "stage": stage, "exit": -9, "worker_revision": worker_revision, "winner": winner,
+            "resume": outcome, "run_count": task["run_count"], "receipts": receipts,
+            "build_gc": build_gc, "generation_gc": generation_gc,
+        })
 
     def query(self, head, center, k, while_open=None):
         snapshot = head["covered_snapshot"]
@@ -2242,13 +2378,33 @@ class Fixture:
         old_seal = sha(old_path / "manifest.json")
         require(set(self.indexes.iterdir()) == {old_path}, "Unable to isolate the full checkpoint for the GC proof")
 
+        self.sql(self.enable_background())
         self.mutate("vid-over-limit", row(5001, 0.5))
         overflow = self.flush()
         self.sql(self.advance(full["revision"], overflow), reject="Dynamic Vortex VID budget exceeded")
         self.cleanup(0)
+        with OptimizerSession(self, "optimizer_before_dynamic_advance") as worker:
+            require(worker.request("resume-optimizer") == ["idle"], "Dynamic optimizer policy did not reopen")
+            worker.pause()
+            worker.request("continue-optimizer")
+            failed = worker.wait("failed")
+        [abandoned] = self.sql("SELECT * FROM ducklake_vortex_build_status('lake')")
+        abandoned_path = Path(abandoned["workspace"])
         require(
-            self.status() == full and self.snapshot() == overflow and sha(old_path / "manifest.json") == old_seal,
-            "VID exhaustion changed the current checkpoint or the committed DuckLake data",
+            not failed["enabled"] and failed["run_count"] == 1 and failed["task_kind"] == "advance"
+            and failed["expected_revision"] == full["revision"] and "Dynamic Vortex VID budget exceeded" in failed["error"]
+            and abandoned["build_id"] == failed["run_id"] and abandoned["generation"] == failed["candidate_generation"]
+            and abandoned["state"] == "abandoned" and abandoned_path.is_dir()
+            and not self.sql(OptimizerSession.RECEIPTS),
+            "Optimizer VID exhaustion did not persist a failed run and abandoned build without a receipt",
+        )
+        self.cleanup(0)
+        failed_gc = self.report["build_gc"][-1]
+        require(
+            failed_gc["collected_builds"] == 1 and failed_gc["remaining_builds"] == 0
+            and set(self.indexes.iterdir()) == {old_path}
+            and self.status() == full and self.snapshot() == overflow and sha(old_path / "manifest.json") == old_seal,
+            "VID exhaustion recovery did not preserve the current checkpoint and committed DuckLake data",
         )
         self.run("CALL ducklake_set_option('lake','data_inlining_row_limit','1000',table_name=>'items')")
         self.mutate("vid-inline", row(5002, 0.25))
@@ -2296,7 +2452,31 @@ class Fixture:
         )
 
         self.mutate("vid-after-reseed", row(128, 0.125), [5001])
-        [after] = self.sql(self.advance(compact["revision"], self.flush()))
+        resume_snapshot = self.flush()
+        [still_failed] = self.sql(OptimizerSession.STATUS)
+        require(
+            still_failed["state"] == "failed" and not still_failed["enabled"]
+            and still_failed["run_id"] == failed["run_id"] and still_failed["run_count"] == failed["run_count"]
+            and still_failed["error"] == failed["error"] and not self.sql(OptimizerSession.RECEIPTS),
+            "Explicit reseed changed the failed worker policy or wrote a worker receipt",
+        )
+        with OptimizerSession(self) as worker:
+            [resumed] = worker.sql(worker.RESUME)
+            require(list(resumed.values()) == ["idle"], "SQL resume did not enable the failed optimizer")
+            published = worker.wait("published", compact["revision"] + 1)
+        after = self.status()
+        require(
+            published["enabled"] and published["run_count"] == 2 and published["task_kind"] == "advance"
+            and published["run_id"] != failed["run_id"] and not published["error"]
+            and published["expected_revision"] == compact["revision"]
+            and published["candidate_generation"] == after["generation"]
+            and after["previous_cursor"] == compact["applied_cursor"]
+            and after["applied_cursor"] == after["covered_snapshot"] == resume_snapshot
+            and self.sql(OptimizerSession.RECEIPTS) == [
+                {"run_id": published["run_id"], "generation": after["generation"], "revision": after["revision"]}
+            ],
+            "The resumed optimizer did not publish from the reseeded checkpoint with its own receipt",
+        )
         final, final_deleted = inventory(after)
         head_vectors = "artifacts/HeadIndex/vectors.bin"
         require(
@@ -2318,6 +2498,7 @@ class Fixture:
             "reseeded": {"vids": manifest["next_vid"], "tombstones": deleted, **compact},
             "next": {"vids": final["next_vid"], "tombstones": final_deleted, **after},
             "old_read_view_after_gc": True,
+            "optimizer": {"failed": failed, "failed_build_gc": failed_gc, "published": published},
         }
 
     def verify_reseed_publication_and_budget(self):
@@ -2622,8 +2803,11 @@ def main():
             ("background-uncovered-deletion", Fixture.verify_background_uncovered_deletion),
             ("background-flushed-deletions", Fixture.verify_background_flushed_deletions),
             ("background-cancel", Fixture.verify_background_cancel),
+            ("background-reseed-supersedes", Fixture.verify_background_reseed_supersedes),
             ("background-before-commit", lambda fixture: fixture.verify_background_crash("dynamic_before_commit", False)),
             ("background-after-commit", lambda fixture: fixture.verify_background_crash("dynamic_after_commit", True)),
+            ("reseed-after-worker-before-commit", lambda fixture: fixture.verify_background_reseed_crash(False)),
+            ("reseed-after-worker-after-commit", lambda fixture: fixture.verify_background_reseed_crash(True)),
         ):
             fixture = root / name
             fixture.mkdir(mode=0o700)
