@@ -366,7 +366,7 @@ R7 后台策略复用现有优化器，显式启用后调度已落盘的 F 和�
 
 串行队列已核对每轮与每候选的预算边界。多次分裂和重扫耗尽候选预算时，SQL 重开后沿用已发布覆盖水位，回收失败候选，并在同一 ReadView 合并 B、F、T 的可见结果。[预算耗尽与恢复](native-vortex-dynamic-publication.md#串行-lire-预算耗尽与恢复)
 
-累计 VID 达到 100,000 后，已提交的 F、T 继续可查询。显式换代从已 flush 的 ReadView 构建连续 VID，并在同一事务发布 generation 和覆盖水位。用例核对提交前后崩溃、GC 后的旧 ReadView、显式恢复普通优化器后的原生增删，以及换代胜出时已封存候选的回收。[累计 VID 与换代](native-vortex-dynamic-publication.md#累计-vid-耗尽与显式换代)
+累计 VID 达到 100,000 后，已提交的 F、T 继续可查询。显式换代从已 flush 的 ReadView 构建连续 VID，并在同一事务发布 generation 和覆盖水位。用例核对提交前后崩溃、GC 后的旧 ReadView 和封存候选回收，并验证普通优化器按实际发布回执恢复和继续执行原生增删。[累计 VID 与换代](native-vortex-dynamic-publication.md#累计-vid-耗尽与显式换代)
 
 ### R6 实际文件与远程接线
 
