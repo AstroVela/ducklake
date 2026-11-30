@@ -74,7 +74,7 @@ def missing_neighbors(hits, visible, point, category, indexed):
     }
 
 
-def compare_phase(connection, name, model, points, head, report, scratch, expected_sources):
+def compare_phase(connection, name, model, points, head, report, scratch, expected_sources, *, dimension, groups):
     segments = head["reference"]["segments"]
     generations = [s["reference"]["generation"]["generation"] for s in segments]
     indexed = {
@@ -91,7 +91,7 @@ def compare_phase(connection, name, model, points, head, report, scratch, expect
     }
     report["phases"].append(phase)
     visible = None
-    for group, category in GROUPS:
+    for group, category in groups:
         group_samples = []
         for query_id, point in enumerate(points):
             [diagnostic] = MATRIX.search(connection, point, R5.TOP_K, category, diagnostics=True)
@@ -105,7 +105,7 @@ def compare_phase(connection, name, model, points, head, report, scratch, expect
                 f"{context} captured the wrong ReadView or B generations",
             )
             if visible is None:
-                visible, file_ids = R5.snapshot_rows(connection, snapshot, model)
+                visible, file_ids = R5.snapshot_rows(connection, snapshot, model, dimension)
                 require(indexed.keys() <= file_ids, "Indexed files are outside the captured ReadView")
                 scan_files = file_ids - indexed.keys()
                 sources = dict(Counter(R5.hit_source(value, indexed) for value in visible.values()))
@@ -222,6 +222,7 @@ def exercise(data_dir, root, scratch, report, layout):
         before = compare_phase(
             connection, "before-tail-publication", model, points, head, report, scratch,
             {"B1": SEGMENT_ROWS, "B2": SEGMENT_ROWS, "F": tail},
+            dimension=R5.DIMENSION, groups=GROUPS,
         )
 
         print("Building B3", flush=True)
@@ -238,6 +239,7 @@ def exercise(data_dir, root, scratch, report, layout):
         after = compare_phase(
             connection, "after-tail-publication", model, points, published, report, scratch,
             {"B1": SEGMENT_ROWS, "B2": SEGMENT_ROWS, "B3": tail},
+            dimension=R5.DIMENSION, groups=GROUPS,
         )
         require(
             after["snapshot_id"] == before["snapshot_id"] and after["source_bytes"] == before["source_bytes"],

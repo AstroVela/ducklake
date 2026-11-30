@@ -107,10 +107,10 @@ def check_hits(hits, visible, point, category, k=TOP_K):
     return {"recall": recall, "eligible_rows": len(scores), "cutoff_ties": len(tied)}
 
 
-def snapshot_rows(connection, snapshot, model):
+def snapshot_rows(connection, snapshot, model, dimension):
     [capture] = query(
         connection,
-        f"SELECT * FROM ducklake_vortex_read_view('lake','main','items',{DIMENSION},{BUDGET},100000)",
+        f"SELECT * FROM ducklake_vortex_read_view('lake','main','items',{dimension},{BUDGET},100000)",
     )
     require(capture["snapshot_id"] == snapshot, "Oracle capture does not match the query ReadView")
     files = json.loads(capture["admission"])["capture"]["file_capture"]
@@ -151,7 +151,7 @@ def qualify_phase(connection, name, model, points, head, report, scratch, *, exp
                 "Query did not bind the intended B generations",
             )
             if visible is None:
-                visible, file_ids = snapshot_rows(connection, snapshot, model)
+                visible, file_ids = snapshot_rows(connection, snapshot, model, DIMENSION)
                 require(indexed.keys() <= file_ids, "Indexed file is outside the fixture's snapshot")
                 scan_files = file_ids - indexed.keys()
                 sources = dict(Counter(hit_source(entry, indexed) for entry in visible.values()))
