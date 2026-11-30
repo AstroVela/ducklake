@@ -35,7 +35,7 @@ DuckLake 开发基线为 `3fb3a80`，与测试签名扩展 `9a3cc55` 的构建�
 
 ## 重跑
 
-在测试签名 Vane 环境中运行。使用 Vortex 合入提交 `ac13c629` 和该版本的已校验静态 SDK。先下载两段可独立复核的公开输入。[签名构建流程](vane-native-vortex-proof.md)
+在合入 #114 的 DuckLake 提交 `40b0f1bc` 上使用测试签名 Vane 环境。对照使用 Vortex 合入提交 `ac13c629` 和该版本的已校验静态 SDK。先下载两段可独立复核的公开输入。[签名构建流程](https://github.com/AstroVela/ducklake/blob/40b0f1bc50439064e402928a56ec07d802255341/docs/vane-native-vortex-proof.md)
 
 ```bash
 mkdir -m 700 /tmp/r5-sift-cap-input
