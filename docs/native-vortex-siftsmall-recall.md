@@ -18,6 +18,24 @@
 
 原始顺序两次在首段 4,900 行的 SPFresh 覆盖校验处拒绝发布，错误为 `SPFresh native files do not cover all mapped IDs`。索引 revision 保持为 1，诊断仍通过 F 扫描全部 4,900 条已提交行。独立检查按 16 个对象及 64 MiB 的既有预算回收了一个 abandoned 候选。原始顺序的召回验收停在构建阶段。
 
+### 原生产物诊断
+
+从签名 provider `fcfa9d24` 的实际快照 13 读取被拒绝的 F 文件，按 `file_row_number` 重建原生输入，逐行核对向量的 Float32 字节。独立程序链接同一份 `libducklake_vortex_query.a`，调用 `vortex_spfresh_build` 重放 4,900 行、128 维、824 个 head、4 个目标副本及每个 posting 12 页的静态构建。
+
+第二次重放使用同一 SDK，只在诊断 bridge 中开启 info 日志和 `OutputEmptyReplicaID`。两次的 `head_ids.bin`、`vectors.bin` 和 `postings.bin` 逐字节相同。独立解码逐条核对 head ID 和 posting 记录与物理行向量，裁剪后的非 head 副本直方图与 SDK 日志一致。
+
+| 非 head 行的副本数 | 裁剪前行数 | 裁剪后行数 |
+| ---: | ---: | ---: |
+| 0 | 0 | 3 |
+| 1 | 22 | 20 |
+| 2 | 95 | 97 |
+| 3 | 287 | 291 |
+| 4 | 3,672 | 3,665 |
+
+裁剪前 4,076 个非 head ID 都有副本。最终产物中只有第 398 个 posting（从 0 开始）达到 95 条上限，其 head 对应业务键 2388。按两次计数推得该 posting 从 109 条裁至 95 条。业务键 2457、3404 和 3405 失去最后一个副本，且均不在 head ID 中，因此覆盖校验拒绝封存。该数据的哈希顺序 B1 用同样的参数重放，解码覆盖了全部 4,900 行。其三个文件与已发布的哈希顺序 B1 逐字节相同。
+
+原序和哈希顺序的 Float32 输入 SHA-256 分别为 `bb373111d7d15dd42da97a565533222db05c6ae1b2e77c0fc1fcd3c457704d4c` 和 `141f57140d09e8924cf08dfe9e2c61ce3b1774617179806e4e9420b9307cb5bf`。重放与解码都在 CPU 6–11 完成。SDK 固定为 `5893eb61`，Vortex 固定为 `42beeb3a`。
+
 ## 哈希顺序的召回结果
 
 | 尾批路由 | 业务快照 | 索引 revision | 普通最低／平均 recall@10 | 稀有最低／平均 recall@10 |
