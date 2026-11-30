@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 
 SPEC = importlib.util.spec_from_file_location(
     "siftsmall_recall", Path(__file__).with_name("test_vane_vortex_siftsmall_recall.py")
@@ -74,7 +75,16 @@ def observe_flushed_tail(connection, point):
     }, result["hits"]
 
 
-def exercise(path, root, scratch, report):
+def save_checkpoint(connection, root, phase):
+    connection.execute("CHECKPOINT __ducklake_metadata_lake")
+    wal = root / "metadata.ducklake.wal"
+    require(not wal.exists() or wal.stat().st_size == 0, "Catalog checkpoint has pending WAL")
+    directory = root / "checkpoints"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    shutil.copy2(root / "metadata.ducklake", directory / f"{phase}.ducklake")
+
+
+def exercise(path, root, scratch, report, *, save_checkpoints=False):
     rows, points, report["query_ids"] = read_dataset(path)
     model = {row["id"]: row for row in rows}
     report["categories"] = dict(Counter(row["category"] for row in rows))
@@ -143,6 +153,8 @@ def exercise(path, root, scratch, report):
             {"B1": SEGMENT_ROWS, "B2": SEGMENT_ROWS, "F": TAIL_ROWS},
             dimension=DIMENSION, groups=GROUPS,
         )
+        if save_checkpoints:
+            save_checkpoint(connection, root, before["phase"])
         MATRIX.append_segment(connection, root, "third", DIMENSION)
         published = BASE.head(connection)
         new_segments = published["reference"]["segments"]
@@ -161,6 +173,8 @@ def exercise(path, root, scratch, report):
             {"B1": SEGMENT_ROWS, "B2": SEGMENT_ROWS, "B3": TAIL_ROWS},
             dimension=DIMENSION, groups=GROUPS,
         )
+        if save_checkpoints:
+            save_checkpoint(connection, root, after["phase"])
         require(
             after["snapshot_id"] == before["snapshot_id"] and after["source_bytes"] == before["source_bytes"],
             "Publishing B3 changed the business ReadView",
@@ -180,6 +194,7 @@ def main():
     parser.add_argument("--dataset", required=True, type=Path)
     parser.add_argument("--cpus", required=True, type=PIN.parse_cpus)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--save-checkpoints", action="store_true", help="Save both catalog revisions for signed SQL replay")
     args = parser.parse_args()
     require(os.environ.get("VANE_RUNNER") == "local", "Set VANE_RUNNER=local explicitly")
     require(not os.environ.get("LD_LIBRARY_PATH"), "Use a clean library search path")
@@ -196,7 +211,7 @@ def main():
     }
     try:
         with PIN.pinned_affinity(args.cpus):
-            exercise(args.dataset, root, scratch, report)
+            exercise(args.dataset, root, scratch, report, save_checkpoints=args.save_checkpoints)
         require(PIN.thread_environment() == threads, "Thread environment changed")
         below = sum(group["below_gate"] for phase in report["phases"] for group in phase["groups"].values())
         report.update(status="below_recall_gate" if below else "passed", below_gate=below)
