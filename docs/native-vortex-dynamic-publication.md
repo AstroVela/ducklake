@@ -223,4 +223,6 @@ SQL 用例让一个 posting 由 1,327 条零向量及一条离群向量填满。
 
 使用 `ducklake_reseed_vortex_dynamic(catalog, schema, table, index_root, table_uuid, expected_revision, expected_snapshot)` 显式换代。已有 generation、表 UUID、索引根和 revision 必须匹配，目标为覆盖水位之后的已提交、已 flush 快照。换代调用现有 SPFresh 初建路径，要求至少 65 条可见向量，并用该 ReadView 的可见 RowRef 分配新的连续 VID。源增删差集仍适用 1,000 操作和 4 MiB 预算。构建、只读重开、原子发布和回收沿用现有预算及事务保护。
 
-确定性 SQL 用例通过整文件替换把累计 VID 推至 99,999，再成功分配最后一个 VID。测试将当前物理行数保持在独立的 ReadView 上限内，验证再分配一次触发 VID 拒绝，并对照旧 B、已提交 F 和内联 T。换代在提交前被终止时，重开沿用原 generation 和覆盖水位并回收候选。成功发布后，已打开的旧 ReadView 在原 generation 回收后仍能完成。同一用例随后验证保留新 head 的原生 Add/Delete。专项另覆盖换代提交后响应丢失和超出原有源增删预算的拒绝。
+确定性 SQL 用例通过整文件替换把累计 VID 推至 99,999，再成功分配最后一个 VID。测试将当前物理行数保持在独立的 ReadView 上限内，验证再分配一次触发 VID 拒绝，并对照旧 B、已提交 F 和内联 T。换代在提交前被终止时，重开沿用原 generation 和覆盖水位并回收候选。成功发布后，已打开的旧 ReadView 在原 generation 回收后仍能完成。专项另覆盖换代提交后响应丢失和超出原有源增删预算的拒绝。
+
+普通优化器遇到 VID 耗尽时，持久化失败任务并停用该策略。显式换代后，用 `ducklake_resume_vortex_optimizer` 恢复推进。SQL 用例验证新任务从换代后的 revision 规划下一批原生 Add/Delete，复用新 head，并随 generation、增量游标和覆盖水位提交该任务的回执。另一个用例让显式换代先于已封存的普通候选发布。原任务以 `interrupted` 结束，重开后 build GC 回收该候选，查询继续使用换代发布的 generation。
