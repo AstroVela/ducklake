@@ -18,7 +18,7 @@
 
 DuckLake 查询 crate、验证 probe、原生 SDK、lockfile 和工作流的 Vortex 源码均固定到合入提交 `dc0b9c5a28967930af231ae1dd69805bbca9792a`。SPFresh 仍使用 `5893eb61ee3b18610b6b00f1939be7dae1af8904`，静态补丁 SHA-256 为 `1f4d5d97ad8f76591d113261014e912817684c2c33e910b03595da0f079a99af`。[Vortex #38](https://github.com/AstroVela/vortex/pull/38)
 
-使用 DuckLake `46562134` 重建并安装测试签名 wheel。全部测试固定 CPU 6–11，DuckDB 使用两个线程，扩展签名检查开启。静态构建采用 12 个 posting 页和 4 个目标副本，沿用现有事务保护和预算。相关 SPFresh 原生测试 3/3 通过，召回 oracle 单测 10/10 通过。
+安装测试签名 wheel，DuckLake 构建于 `46562134`，Vortex 文件 provider 采用工作流固定的 duckdb-vortex `4f922e73`。DuckLake 的签名描述符绑定该 provider 的版本和产物哈希。全部测试固定 CPU 6–11，DuckDB 使用两个线程，扩展签名检查开启。静态构建采用 12 个 posting 页和 4 个目标副本，沿用现有事务保护和预算。相关 SPFresh 原生测试 3/3 通过，召回 oracle 单测 10/10 通过。
 
 | 行序 | 尾批路由 | 业务快照 | 索引 revision | 普通最低／平均 recall@10 | 稀有最低／平均 recall@10 |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -31,7 +31,7 @@ DuckLake 查询 crate、验证 probe、原生 SDK、lockfile 和工作流的 Vor
 
 独立解码确认原始行序 B1 覆盖全部 4,900 行，旧构建丢失的 2457、3404 和 3405 均有 posting。两种行序的 B1 原生文件均与本轮原生重放逐字节一致。800 组查询的命中顺序和距离复现了 Vortex 复审候选 `c4245e4e` 的结果。
 
-测试签名 wheel SHA-256 为 `6dcc7550d4f759ef836e56c7da7b936069e88dc4857e6b15802ea074d99a9a8e`，执行脚本 SHA-256 为 `3a865a77f26fcf9effc2eaa041ac6e48dbbdc48b9b30247cd92a89864643edf6`。
+测试签名 wheel 的 SHA-256 分别为 DuckLake `73823d911500ed771baa6dc372c06ef616a7e5ee68fb52cbf7b8c956f556c8c7` 和 Vortex `7dbacb3068089f3385d48f16770eadec5052e7903ae15a6f3c3a3a153e964121`。执行脚本 SHA-256 为 `3a865a77f26fcf9effc2eaa041ac6e48dbbdc48b9b30247cd92a89864643edf6`。
 
 ## 旧 pin `42beeb3a` 的验收记录
 
