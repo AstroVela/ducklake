@@ -167,19 +167,29 @@ def exercise(proof, native, scratch, checks):
 
     split_write = proof.root / "split-write.sql"
     split_write.write_text(
-        "UPDATE lake.items SET payload='committed-after-visibility' WHERE id=6000;"
+        "UPDATE lake.items SET category='C',payload='committed-after-visibility' WHERE id=6000;"
         "CALL ducklake_flush_inlined_data('lake');"
     )
     overlapping = native.call("split-search", split_write)
-    require(overlapping["rows"] == delta["rows"], "split visibility/T capture mixed metadata transactions")
+    old_snapshot = core["diagnostics"]["native_capture"]["snapshot_id"]
+    require(
+        overlapping["rows"] == delta["rows"]
+        and overlapping["diagnostics"]["native_capture"]["snapshot_id"] == old_snapshot,
+        "split visibility/T capture mixed metadata transactions",
+    )
     native.call("raw", "delta")
     oracle = native.rows("delta")
     delta = query(native, "EXECUTE reusable_search")
     recalls.append(qualify(delta, oracle, vector))
-    require(delta["rows"][0]["payload"] == "committed-after-visibility", "fresh SQL view missed the concurrent flush")
+    require(
+        delta["rows"][0]["id"] == 6000 and delta["rows"][0]["category"] == "C"
+        and delta["rows"][0]["payload"] == "committed-after-visibility"
+        and native.call("core-search")["diagnostics"]["native_capture"]["snapshot_id"] > old_snapshot,
+        "fresh SQL view missed the category replacement and concurrent flush",
+    )
     no_leases(scratch)
     checks.append(
-        "a writer commits and flushes after visibility capture; the held query keeps old T business rows and a fresh query sees the new F version"
+        "a writer commits a category replacement and flushes after visibility capture; the held query keeps old T business rows and a fresh query sees the new F version"
     )
 
     maintenance = proof.root / "maintenance.sql"
