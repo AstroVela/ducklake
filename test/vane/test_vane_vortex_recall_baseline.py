@@ -336,6 +336,60 @@ def exercise(root, report, scratch):
             "physical_rows": sum(file["row_count"] for file in third_files),
             "files": sorted(file["id"] for file in third_files),
         }
+
+        selected = published_segments[1:]
+        selected_generations = [s["reference"]["generation"]["generation"] for s in selected]
+        selected_files = {
+            file["id"]: file for segment in selected for file in segment["reference"]["snapshot"]["files"]
+        }
+        retired_dirs = [Path(s["root"]) / name for s, name in zip(selected, selected_generations)]
+        MATRIX.WRITE.query_parameters(
+            connection,
+            "SELECT * FROM ducklake_merge_vortex_index_segments('lake','main','items','knn',?,?::VARCHAR[],?)",
+            [str(root / "indexes" / "merged.json"), selected_generations, published["revision"]],
+        )
+        merged = BASE.head(connection)
+        merged_segments = merged["reference"]["segments"]
+        require(
+            merged["revision"] == published["revision"] + 1 and len(merged_segments) == 2
+            and merged_segments[0] == first,
+            "Selective merge did not publish one replacement and retain B1",
+        )
+        replacement = merged_segments[1]["reference"]
+        merged_generation = replacement["generation"]["generation"]
+        require(
+            merged_generation not in selected_generations
+            and {file["id"]: file for file in replacement["snapshot"]["files"]} == selected_files,
+            "Merged generation did not cover the same selected source files",
+        )
+        require(all(path.is_dir() for path in retired_dirs), "Selected generations are missing before GC")
+        [gc] = query(connection, f"SELECT * FROM ducklake_collect_vortex_generations('lake',16,{BUDGET})")
+        require(
+            gc["collected_generations"] == 2 and all(not path.exists() for path in retired_dirs)
+            and BASE.signature(first) == frozen,
+            "GC did not reclaim exactly the selected retired generations and retain the sealed B1",
+        )
+        after_merge = qualify_phase(
+            connection, "after-selective-merge", model, points, merged, report, scratch,
+            expected_sources={"B1": retained_b["B1"], "B2": retained_b["B2"] + tail_rows},
+        )
+        require(
+            after_merge["snapshot_id"] == after["snapshot_id"]
+            and after_merge["source_bytes"] == after["source_bytes"]
+            and after_merge["changed_row_sources"] == {str(row_id): "B2" for row_id in REPLACED},
+            "Selective merge changed the business ReadView or lost a replacement version",
+        )
+        report["selective_merge"] = {
+            "snapshot_id": after_merge["snapshot_id"],
+            "previous_revision": after["index_revision"],
+            "published_revision": after_merge["index_revision"],
+            "selected_generations": selected_generations,
+            "merged_generation": merged_generation,
+            "retained_generation": first["reference"]["generation"]["generation"],
+            "physical_rows": sum(file["row_count"] for file in selected_files.values()),
+            "visible_rows": after_merge["rows_by_source"]["B2"],
+            "collected_generations": gc["collected_generations"],
+        }
     finally:
         connection.close()
 
