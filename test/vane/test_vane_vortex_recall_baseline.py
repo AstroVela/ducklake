@@ -127,7 +127,7 @@ def hit_source(entry, indexed):
     return "T" if ref["kind"] == "inline" else indexed.get(ref["file_id"], "F")
 
 
-def qualify_phase(connection, name, model, points, head, report, scratch):
+def qualify_phase(connection, name, model, points, head, report, scratch, *, expected_sources):
     segments = head["reference"]["segments"]
     generation_ids = [s["reference"]["generation"]["generation"] for s in segments]
     indexed = {
@@ -135,7 +135,7 @@ def qualify_phase(connection, name, model, points, head, report, scratch):
         for number, segment in enumerate(segments, 1)
         for file in segment["reference"]["snapshot"]["files"]
     }
-    phase = {"phase": name, "rows": len(model), "queries": []}
+    phase = {"phase": name, "rows": len(model), "index_revision": head["revision"], "queries": []}
     report["phases"].append(phase)
     visible = None
     for group, category in (("unfiltered", None), ("rare", RARE_CATEGORY)):
@@ -148,17 +148,21 @@ def qualify_phase(connection, name, model, points, head, report, scratch):
             require(details["snapshot_id"] == snapshot and captured["visible_rows"] == len(model), "Query capture changed")
             require(
                 details["index_revision"] == head["revision"] and details["generations"] == generation_ids,
-                "Query did not bind the intended B1 and B2",
+                "Query did not bind the intended B generations",
             )
             if visible is None:
                 visible, file_ids = snapshot_rows(connection, snapshot, model)
-                require(set(indexed) < file_ids, "Fixture has no distinct F file")
+                require(indexed.keys() <= file_ids, "Indexed file is outside the fixture's snapshot")
+                scan_files = file_ids - indexed.keys()
+                sources = dict(Counter(hit_source(entry, indexed) for entry in visible.values()))
+                require(sources == expected_sources, f"{name} has unexpected visible rows by source: {sources}")
                 phase.update(
                     snapshot_id=snapshot,
                     generations=generation_ids,
                     source_bytes=captured["source_bytes"],
                     artifact_bytes=details["cost"]["artifact_bytes"],
-                    rows_by_source=dict(Counter(hit_source(entry, indexed) for entry in visible.values())),
+                    rows_by_source=sources,
+                    scan_files=sorted(scan_files),
                     changed_row_sources={
                         str(row_id): hit_source(visible[row_id], indexed)
                         for row_id in REPLACED + DELETED
@@ -168,9 +172,11 @@ def qualify_phase(connection, name, model, points, head, report, scratch):
             require(phase["snapshot_id"] == snapshot, "A phase used multiple query snapshots")
             routes = details["routes"]
             require(
-                routes["ann_calls"] == 2 and set(routes["indexed_files"]) == indexed.keys()
-                and set(routes["scan_files"]) == file_ids - indexed.keys()
-                and routes["scan_eligible_rows"] > 0 and routes["inline_eligible_rows"] > 0,
+                routes["ann_calls"] == len(segments) and set(routes["indexed_files"]) == indexed.keys()
+                and set(routes["scan_files"]) == scan_files
+                and routes["inline_rows"] == expected_sources.get("T", 0)
+                and bool(routes["scan_eligible_rows"]) == ("F" in expected_sources)
+                and bool(routes["inline_eligible_rows"]) == ("T" in expected_sources),
                 "Query did not use the expected B/F/T routes",
             )
             hits = diagnostic["hits"]
@@ -194,7 +200,7 @@ def qualify_phase(connection, name, model, points, head, report, scratch):
             if probe == "cutoff-ties":
                 require(result["cutoff_ties"] == len(TIED_IDS), "Fixture did not exercise a tie across the top-k cutoff")
             MATRIX.SCRATCH.assert_released(scratch)
-        require(covered_sources == {"B1", "B2", "F", "T"}, f"{name} {group} did not return hits from every route")
+        require(covered_sources == expected_sources.keys(), f"{name} {group} did not return hits from every route")
     print(f"{name} snapshot {phase['snapshot_id']} qualified", flush=True)
     return phase
 
@@ -255,12 +261,11 @@ def exercise(root, report, scratch):
         flush()
         stage("T", ROW_COUNT - INLINE_ROWS, ROW_COUNT)
         model = {row["id"]: row for row in rows}
-        mixed = qualify_phase(connection, "mixed", model, points, head, report, scratch)
-        source_names = ("B1", "B2", "F", "T")
-        require(
-            mixed["rows_by_source"] == dict(zip(source_names, (SEGMENT_ROWS, SEGMENT_ROWS, FLUSHED_ROWS, INLINE_ROWS))),
-            "Initial mixed ReadView has the wrong row counts",
+        mixed = qualify_phase(
+            connection, "mixed", model, points, head, report, scratch,
+            expected_sources={"B1": SEGMENT_ROWS, "B2": SEGMENT_ROWS, "F": FLUSHED_ROWS, "T": INLINE_ROWS},
         )
+        source_names = ("B1", "B2", "F", "T")
         require(
             mixed["changed_row_sources"]
             == {str(row_id): source for keys in (REPLACED, DELETED) for row_id, source in zip(keys, source_names)},
@@ -274,7 +279,11 @@ def exercise(root, report, scratch):
         for row_id in DELETED:
             del model[row_id]
         model.update((row["id"], row) for row in replacements)
-        changed = qualify_phase(connection, "after-replace-delete", model, points, head, report, scratch)
+        retained_b = {"B1": SEGMENT_ROWS - 2, "B2": SEGMENT_ROWS - 2}
+        changed = qualify_phase(
+            connection, "after-replace-delete", model, points, head, report, scratch,
+            expected_sources={**retained_b, "F": FLUSHED_ROWS - 2, "T": INLINE_ROWS + 2},
+        )
         require(
             changed["snapshot_id"] > mixed["snapshot_id"]
             and changed["changed_row_sources"] == {str(row_id): "T" for row_id in REPLACED},
@@ -284,6 +293,49 @@ def exercise(root, report, scratch):
             BASE.head(connection) == head and [BASE.signature(s) for s in segments] == signatures,
             "Committed replacements or deletes rebuilt an indexed segment",
         )
+
+        flush()
+        tail_rows = FLUSHED_ROWS + INLINE_ROWS
+        before = qualify_phase(
+            connection, "before-third-publication", model, points, head, report, scratch,
+            expected_sources={**retained_b, "F": tail_rows},
+        )
+        require(before["snapshot_id"] > changed["snapshot_id"], "Flushing T did not advance the source snapshot")
+
+        MATRIX.append_segment(connection, root, "third", DIMENSION)
+        published = BASE.head(connection)
+        published_segments = published["reference"]["segments"]
+        require(
+            published["revision"] == head["revision"] + 1
+            and len(published_segments) == 3 and published_segments[:2] == segments
+            and [BASE.signature(s) for s in segments] == signatures,
+            "Publishing B3 changed B1 or B2",
+        )
+        third_files = published_segments[2]["reference"]["snapshot"]["files"]
+        require(
+            {file["id"] for file in third_files} == set(before["scan_files"]),
+            "B3 did not publish the exact flushed files",
+        )
+        after = qualify_phase(
+            connection, "after-third-publication", model, points, published, report, scratch,
+            expected_sources={**retained_b, "B3": tail_rows},
+        )
+        require(
+            after["snapshot_id"] == before["snapshot_id"] and after["source_bytes"] == before["source_bytes"],
+            "Publishing B3 changed the business ReadView",
+        )
+        require(
+            after["changed_row_sources"] == {str(row_id): "B3" for row_id in REPLACED},
+            "The newly indexed tail lost a replacement version",
+        )
+        report["third_publication"] = {
+            "snapshot_id": after["snapshot_id"],
+            "previous_revision": before["index_revision"],
+            "published_revision": after["index_revision"],
+            "visible_rows": tail_rows,
+            "physical_rows": sum(file["row_count"] for file in third_files),
+            "files": sorted(file["id"] for file in third_files),
+        }
     finally:
         connection.close()
 

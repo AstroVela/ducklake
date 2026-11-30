@@ -316,7 +316,7 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 | R2 多 B 与自动维护 | **已实现并验证**：独立新增 B、三段预算、选择性合并、自动 flush/build | 保持追加不重建未选中 B、同视图全局 top-k 和现有预算 |
 | R3 物理回收与读者保护 | **已实现并验证**：重写、稀疏 B→F、退休、意图 GC、旧视图、事务完成唤醒 | 已通过受控取消／崩溃边界；持续吞吐问题转入 R4 |
 | R4 长期维护稳态 | **暂缓，未完成**。历史 A/B 候选已撤回，固定 CPU 的 A/A 未达到精度门槛。历史引用诊断测得大输入的路径处理循环平均 30.637 ms | 历史文件名预筛选已撤回，当前路径身份有异名符号链接回归。持续清理与开放停滞仍待验收。当前基线的 30 分钟稳态验证暂缓 |
-| R5 容量与产品契约 | **部分完成**。已有浮点、请求 epoch、回执、reference／WAL、容量 admission、私有查询目录和 UUID 退休的确定性验收。退休历史用例覆盖 inline 表、表级配置、源文件、generation 及原生块复用。签名安装态已用 4,096 条 128 维向量核对多 B／F／T 的召回及替换和删除后的可见性。[固定数据集召回](native-vortex-recall-baseline.md) | 代表性大数据上的质量、延迟与吞吐，以及长期磁盘和 RSS 容量仍待验证 |
+| R5 容量与产品契约 | **部分完成**。已有浮点、请求 epoch、回执、reference／WAL、容量 admission、私有查询目录和 UUID 退休的确定性验收。退休历史用例覆盖 inline 表、表级配置、源文件、generation 及原生块复用。签名安装态已用 4,096 条 128 维向量核对多 B／F／T 的召回、替换和删除后的可见性，以及同一快照从 F 精确扫描切换到 B3 ANN 的结果。[固定数据集召回](native-vortex-recall-baseline.md) | 代表性大数据上的质量、延迟与吞吐，以及长期磁盘和 RSS 容量仍待验证 |
 | R6 云端与分布式 | **组件层验证，后续接线暂缓**。协议模型、PostgreSQL／MinIO broker 和 typed 元数据已有独立证据。BoundCatalog 将表 UUID、字段和快照统一绑定到发布与 ReadView，覆盖原子退休、独立 pin 和精确版本回收。Reader session 绑定视图、确立所有权，并支持失效后的受预算显式回收。[绑定组件](native-vortex-bound-readviews.md) · [Reader session](native-vortex-reader-sessions.md) | 验收真实 Vortex／SPFresh 编码、最小查询和原生入口，再验证真实 AWS／TLS／IAM、HA、固定视图 fan-out 和分布式 top-k |
 | R7 SPFresh 原生在线更新 | **本地发布、测试签名安装态、常规混合查询、后台自动推进与显式串行 split／merge**。原生增删和串行重平衡通过同一发布事务推进 generation、游标和覆盖水位。已有种子索引的后台策略固定读事务，将已落盘的 F 推进到 B。[串行重平衡](native-vortex-dynamic-publication.md#显式串行-lire-分裂) | 验收后台 LIRE 并发，再评估质量与 I/O 收益 |
 
