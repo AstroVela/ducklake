@@ -12,25 +12,25 @@ index 4364610..e4dcc53 100644
  const std::uint16_t PageSize = 4096;
  const int PageSizeEx = 12;
 diff --git a/AnnService/src/Core/BKT/BKTIndex.cpp b/AnnService/src/Core/BKT/BKTIndex.cpp
-index cb5bd1b..c4b90b2 100644
+index a1463dd..a5c6c5a 100644
 --- a/AnnService/src/Core/BKT/BKTIndex.cpp
 +++ b/AnnService/src/Core/BKT/BKTIndex.cpp
-@@ -247,8 +247,12 @@ namespace SPTAG
-         void Index<T>::Search(COMMON::QueryResultSet<T>& p_query, COMMON::WorkSpace& p_space, std::function<bool(const ByteArray&)> filterFunc) const
-         {
+@@ -248,8 +248,12 @@ namespace SPTAG
              std::shared_lock<std::shared_timed_mutex> lock(*(m_pTrees.m_lock));
+             const int maxCheck = p_space.m_iMaxCheck;
+             const int initial = bounded ? (std::min)(m_iNumberOfInitialDynamicPivots, maxCheck) : m_iNumberOfInitialDynamicPivots;
 -            m_pTrees.InitSearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space);
--            m_pTrees.SearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space, m_iNumberOfInitialDynamicPivots);
+-            m_pTrees.SearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space, initial);
 +            // Keep overflowing head distances eligible for routing. Posting scores use ComputeDistance.
 +            const auto routingDistance = [this](const T* lhs, const T* rhs, DimensionType dim) {
 +                return std::min(m_fComputeDistance(lhs, rhs, dim), (std::numeric_limits<float>::max)());
 +            };
 +            m_pTrees.InitSearchTrees<T>(m_pSamples, routingDistance, p_query, p_space);
-+            m_pTrees.SearchTrees<T>(m_pSamples, routingDistance, p_query, p_space, m_iNumberOfInitialDynamicPivots);
++            m_pTrees.SearchTrees<T>(m_pSamples, routingDistance, p_query, p_space, initial);
              const DimensionType checkPos = m_pGraph.m_iNeighborhoodSize - 1;
-
+ 
              while (!p_space.m_NGQueue.empty()) {
-@@ -311,7 +315,7 @@ namespace SPTAG
+@@ -314,7 +318,7 @@ namespace SPTAG
                          break;
                      //IF_NDEBUG(if (nn_index >= m_pSamples.R()) continue; )
                      if (p_space.CheckAndSet(nn_index)) continue;
@@ -39,12 +39,14 @@ index cb5bd1b..c4b90b2 100644
                      p_space.m_iNumberOfCheckedLeaves++;
                      if (p_space.m_Results.insert(distance2leaf))
                      {
-@@ -320,7 +324,7 @@ namespace SPTAG
-                 }
-                 if (p_space.m_NGQueue.Top().distance > p_space.m_SPTQueue.Top().distance)
+@@ -325,8 +329,8 @@ namespace SPTAG
+                     p_space.m_NGQueue.Top().distance > p_space.m_SPTQueue.Top().distance)
                  {
--                    m_pTrees.SearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space, m_iNumberOfOtherDynamicPivots + p_space.m_iNumberOfCheckedLeaves);
-+                    m_pTrees.SearchTrees<T>(m_pSamples, routingDistance, p_query, p_space, m_iNumberOfOtherDynamicPivots + p_space.m_iNumberOfCheckedLeaves);
+                     const int next = m_iNumberOfOtherDynamicPivots + p_space.m_iNumberOfCheckedLeaves;
+-                    m_pTrees.SearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space,
+-                                        bounded ? (std::min)(next, maxCheck) : next);
++                    m_pTrees.SearchTrees<T>(m_pSamples, routingDistance, p_query, p_space,
++                                           bounded ? (std::min)(next, maxCheck) : next);
                  }
              }
              p_query.SortResult();
@@ -171,14 +173,14 @@ index 4b46189..22e24bc 100644
                      (m_allowed[id / 8] & (uint8_t(1) << (id % 8))) != 0);
  #else
 diff --git a/AnnService/inc/Core/SPANN/Index.h b/AnnService/inc/Core/SPANN/Index.h
-index e26d235..42cf2b4 100644
+index 578007a..c4ad5ed 100644
 --- a/AnnService/inc/Core/SPANN/Index.h
 +++ b/AnnService/inc/Core/SPANN/Index.h
-@@ -127,7 +127,7 @@ namespace SPTAG
-             ErrorCode BuildIndex(const void* p_data, SizeType p_vectorNum, DimensionType p_dimension, bool p_normalized = false, bool p_shareOwnership = false);
-             ErrorCode BuildIndex(bool p_normalized = false);
+@@ -129,6 +129,8 @@ namespace SPTAG
              ErrorCode SearchIndex(QueryResult &p_query, bool p_searchDeleted = false) const;
--#ifdef SPTAG_STATIC_ONLY
+ #ifdef SPTAG_STATIC_ONLY
+             size_t LoadPostingMembers(uint32_t rows, uint64_t postingBytes);
++#endif
 +#if defined(SPTAG_STATIC_ONLY) || defined(SPTAG_ROCKSDB_ONLY)
              ErrorCode SearchIndexFiltered(QueryResult &p_query, const uint8_t* allowed, uint32_t rows) const;
  #endif
