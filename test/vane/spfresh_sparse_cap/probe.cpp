@@ -1,24 +1,9 @@
-#include "bridge.h"
-#include "inc/Core/BKT/Index.h"
-#include "inc/Core/SPANN/Index.h"
+#include "bkt_trace.hpp"
 
 #include <algorithm>
 #include <cstdio>
-#include <stdexcept>
 
-namespace {
-constexpr uint32_t max_check = 4096;
-constexpr uint32_t probes = 64;
-constexpr uint32_t pages = 12;
-
-using Bkt = SPTAG::BKT::Index<float>;
-
-struct ResetHeadWorkspace {
-    ~ResetHeadWorkspace() {
-        Bkt::m_workspace.reset();
-    }
-};
-} // namespace
+using namespace spfresh_test;
 
 extern "C" int vortex_spfresh_sparse_cap_search(void *handle, const float *point, uint32_t dimension,
                                                uint32_t k, const uint8_t *row_mask, uint32_t row_mask_bytes,
@@ -38,31 +23,8 @@ extern "C" int vortex_spfresh_sparse_cap_search(void *handle, const float *point
         return 0;
     }
 
-    // The C ABI detaches its TLS workspace. Replay just the BKT predicate on
-    // this private handle to record which head ordinals reached eligibility.
     try {
-        auto index = vortex_spfresh_benchmark_index(handle).GetMemoryIndex();
-        auto *bkt = dynamic_cast<Bkt *>(index.get());
-        if (!eligible || !bkt || Bkt::m_workspace || heads != static_cast<uint32_t>(bkt->GetNumSamples())) {
-            throw std::runtime_error("Wrong BKT replay shape");
-        }
-        const ResetHeadWorkspace reset;
-        SPTAG::COMMON::QueryResultSet<float> ranked(point, probes);
-        const auto predicate = [&](SPTAG::SizeType node) {
-            if (node < 0 || static_cast<uint32_t>(node) >= heads) {
-                throw std::runtime_error("BKT replay saw an invalid head ordinal");
-            }
-            const auto flag = uint8_t(1u << (node % 8));
-            evaluated[node / 8] |= flag;
-            return (eligible[node / 8] & flag) != 0;
-        };
-        if (bkt->SearchWithHeadFilter(ranked, std::cref(predicate)) != SPTAG::ErrorCode::Success ||
-            Bkt::m_workspace->m_iNumberOfCheckedLeaves != stats.checked_leaves) {
-            throw std::runtime_error("BKT trace did not reproduce the native checked-leaf count");
-        }
-        for (uint32_t rank = 0; rank < probes; ++rank) {
-            shortlist[rank] = ranked.GetResult(rank)->VID;
-        }
+        trace_filtered_heads(handle, point, eligible, heads, stats.checked_leaves, evaluated, shortlist);
         return 0;
     } catch (const std::exception &exception) {
         std::snprintf(error, 1024, "%s", exception.what());
