@@ -1,0 +1,99 @@
+diff --git a/AnnService/inc/Core/BKT/Index.h b/AnnService/inc/Core/BKT/Index.h
+index 6e1d7f8..6c49671 100644
+--- a/AnnService/inc/Core/BKT/Index.h
++++ b/AnnService/inc/Core/BKT/Index.h
+@@ -156,0 +157 @@ namespace SPTAG
++            ErrorCode SearchWithHeadMask(QueryResult &p_query, const uint8_t* eligible) const;
+@@ -174 +175 @@ namespace SPTAG
+-            void SearchIndex(COMMON::QueryResultSet<T> &p_query, COMMON::WorkSpace &p_space, bool p_searchDeleted, bool p_searchDuplicated, std::function<bool(const ByteArray&)> filterFunc = nullptr) const;
++            void SearchIndex(COMMON::QueryResultSet<T> &p_query, COMMON::WorkSpace &p_space, bool p_searchDeleted, bool p_searchDuplicated, std::function<bool(SizeType)> filterFunc = nullptr) const;
+@@ -176,2 +177,2 @@ namespace SPTAG
+-            template <bool(*notDeleted)(const COMMON::Labelset&, SizeType), bool(*isDup)(COMMON::QueryResultSet<T>&, SizeType, float), bool(*checkFilter)(const std::shared_ptr<MetadataSet>&, SizeType, std::function<bool(const ByteArray&)>)>
+-            void Search(COMMON::QueryResultSet<T>& p_query, COMMON::WorkSpace& p_space, std::function<bool(const ByteArray&)> filterFunc) const;
++            template <bool(*notDeleted)(const COMMON::Labelset&, SizeType), bool(*isDup)(COMMON::QueryResultSet<T>&, SizeType, float), bool(*checkFilter)(const std::shared_ptr<MetadataSet>&, SizeType, std::function<bool(SizeType)>)>
++            void Search(COMMON::QueryResultSet<T>& p_query, COMMON::WorkSpace& p_space, std::function<bool(SizeType)> filterFunc) const;
+diff --git a/AnnService/inc/Core/SPANN/Index.h b/AnnService/inc/Core/SPANN/Index.h
+index 0ad3455..c67251e 100644
+--- a/AnnService/inc/Core/SPANN/Index.h
++++ b/AnnService/inc/Core/SPANN/Index.h
+@@ -40,0 +41,10 @@ namespace SPTAG
++#ifdef SPTAG_STATIC_ONLY
++        struct RoutingReplay {
++            const uint8_t* eligible;
++            uint32_t headCount;
++            uint32_t checkedLeaves;
++            uint32_t postingReads;
++        };
++        extern thread_local RoutingReplay* g_routingReplay;
++#endif
++
+diff --git a/AnnService/src/Core/BKT/BKTIndex.cpp b/AnnService/src/Core/BKT/BKTIndex.cpp
+index cb5bd1b..db41fe5 100644
+--- a/AnnService/src/Core/BKT/BKTIndex.cpp
++++ b/AnnService/src/Core/BKT/BKTIndex.cpp
+@@ -246,2 +246,2 @@ namespace SPTAG
+-            bool(*checkFilter)(const std::shared_ptr<MetadataSet>&, SizeType, std::function<bool(const ByteArray&)>)>
+-        void Index<T>::Search(COMMON::QueryResultSet<T>& p_query, COMMON::WorkSpace& p_space, std::function<bool(const ByteArray&)> filterFunc) const
++            bool(*checkFilter)(const std::shared_ptr<MetadataSet>&, SizeType, std::function<bool(SizeType)>)>
++        void Index<T>::Search(COMMON::QueryResultSet<T>& p_query, COMMON::WorkSpace& p_space, std::function<bool(SizeType)> filterFunc) const
+@@ -355 +355 @@ namespace SPTAG
+-            bool CheckFilter(const std::shared_ptr<MetadataSet>& metadata, SizeType node, std::function<bool(const ByteArray&)> filterFunc)
++            bool CheckFilter(const std::shared_ptr<MetadataSet>&, SizeType node, std::function<bool(SizeType)> filterFunc)
+@@ -357 +357 @@ namespace SPTAG
+-                return filterFunc(metadata->GetMetadata(node));
++                return filterFunc(node);
+@@ -364 +364 @@ namespace SPTAG
+-        void Index<T>::SearchIndex(COMMON::QueryResultSet<T> &p_query, COMMON::WorkSpace &p_space, bool p_searchDeleted, bool p_searchDuplicated, std::function<bool(const ByteArray&)> filterFunc) const
++        void Index<T>::SearchIndex(COMMON::QueryResultSet<T> &p_query, COMMON::WorkSpace &p_space, bool p_searchDeleted, bool p_searchDuplicated, std::function<bool(SizeType)> filterFunc) const
+@@ -432,0 +433,14 @@ namespace SPTAG
++        template<typename T>
++        ErrorCode Index<T>::SearchWithHeadMask(QueryResult& query, const uint8_t* eligible) const
++        {
++            if (!m_bReady) return ErrorCode::EmptyIndex;
++            if (m_workspace.get() == nullptr) {
++                m_workspace.reset(new COMMON::WorkSpace());
++                m_workspace->Initialize(max(m_iMaxCheck, m_pGraph.m_iMaxCheckForRefineGraph), m_iHashTableExp);
++            }
++            m_workspace->Reset(m_iMaxCheck, query.GetResultNum());
++            SearchIndex(*static_cast<COMMON::QueryResultSet<T>*>(&query), *m_workspace, false, true,
++                        [eligible](SizeType node) { return (eligible[node / 8] & (1u << (node % 8))) != 0; });
++            return ErrorCode::Success;
++        }
++
+diff --git a/AnnService/src/Core/SPANN/SPANNIndex.cpp b/AnnService/src/Core/SPANN/SPANNIndex.cpp
+index cb22593..9678c5c 100644
+--- a/AnnService/src/Core/SPANN/SPANNIndex.cpp
++++ b/AnnService/src/Core/SPANN/SPANNIndex.cpp
+@@ -4,0 +5,3 @@
++#ifdef SPTAG_STATIC_ONLY
++#include "inc/Core/BKT/Index.h"
++#endif
+@@ -23,0 +27,3 @@ namespace SPTAG
++#ifdef SPTAG_STATIC_ONLY
++        thread_local RoutingReplay* g_routingReplay = nullptr;
++#endif
+@@ -352 +358,21 @@ namespace SPTAG
+-            m_index->SearchIndex(*p_queryResults);
++#ifdef SPTAG_STATIC_ONLY
++            auto* replay = g_routingReplay;
++            auto* bkt = replay ? dynamic_cast<BKT::Index<T>*>(m_index.get()) : nullptr;
++            if (replay && (!bkt || replay->headCount != static_cast<uint32_t>(bkt->GetNumSamples()))) {
++                return ErrorCode::Fail;
++            }
++            if (replay && replay->eligible) {
++                auto status = bkt->SearchWithHeadMask(*p_queryResults, replay->eligible);
++                if (status != ErrorCode::Success) return status;
++            } else
++#endif
++            {
++                m_index->SearchIndex(*p_queryResults);
++            }
++
++#ifdef SPTAG_STATIC_ONLY
++            if (replay) {
++                replay->checkedLeaves = bkt->m_workspace->m_iNumberOfCheckedLeaves;
++                replay->postingReads = 0;
++            }
++#endif
+@@ -397,0 +424 @@ namespace SPTAG
++                if (replay) replay->postingReads = m_workspace->m_postingIDs.size();
