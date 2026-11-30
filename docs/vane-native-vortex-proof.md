@@ -27,7 +27,7 @@ these pinned inputs.
 | --- | --- |
 | Vane | `14b4fc6a45f9c0a593202f1eb32f1062d365703e` |
 | duckdb-vortex | `4f922e73c0201bd98d73007261d097d00aa8b2c3` |
-| Vortex | `42beeb3a72769869a3d3d16887a011ee7f922362` |
+| Vortex (DuckLake query and SPFresh SDK) | `dc0b9c5a28967930af231ae1dd69805bbca9792a` |
 | SPFresh | `5893eb61ee3b18610b6b00f1939be7dae1af8904` with the existing static-only patch |
 | LLVM OpenMP | `18.1.8`, source archives verified by SHA-256 |
 | DuckLake vcpkg | `84bab45d415d22042bd0b9081aea57f362da3f35` |
