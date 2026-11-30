@@ -420,10 +420,10 @@ index ee338eb..e087d56 100644
      }
  }
 diff --git a/AnnService/src/Core/SPANN/SPANNIndex.cpp b/AnnService/src/Core/SPANN/SPANNIndex.cpp
-index cb22593..ff0b3ba 100644
+index 9823000..07c22fe 100644
 --- a/AnnService/src/Core/SPANN/SPANNIndex.cpp
 +++ b/AnnService/src/Core/SPANN/SPANNIndex.cpp
-@@ -106,7 +106,7 @@ namespace SPTAG
+@@ -109,7 +109,7 @@ namespace SPTAG
              {
  #ifndef SPTAG_STATIC_ONLY
                  if (m_options.m_useKV) {
@@ -432,7 +432,7 @@ index cb22593..ff0b3ba 100644
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_KVPath.c_str(), m_options.m_dim, INT_MAX, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold));
                      }
                      else {
-@@ -150,7 +150,7 @@ namespace SPTAG
+@@ -153,7 +153,7 @@ namespace SPTAG
              {
  #ifndef SPTAG_STATIC_ONLY
                  if (m_options.m_useKV) {
@@ -441,7 +441,7 @@ index cb22593..ff0b3ba 100644
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_KVPath.c_str(), m_options.m_dim, INT_MAX, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold));
                      }
                      else {
-@@ -247,8 +247,10 @@ namespace SPTAG
+@@ -250,8 +250,10 @@ namespace SPTAG
                  };
              for (int j = 0; j < m_options.m_iSSDNumberOfThreads; j++) { threads.emplace_back(func); }
              for (auto& thread : threads) { thread.join(); }
@@ -452,33 +452,33 @@ index cb22593..ff0b3ba 100644
 +                const auto status = m_versionMap.Load(m_options.m_deleteIDFile, m_index->m_iDataBlockSize, m_index->m_iDataCapacity);
 +                if (status != ErrorCode::Success) return status;
              }
- 
+
              if ((m_options.m_useSPDK || m_options.m_useKV) && m_options.m_preReassign) {
-@@ -320,8 +322,7 @@ namespace SPTAG
+@@ -323,8 +325,7 @@ namespace SPTAG
              if ((ret = m_index->SaveIndexData(p_indexStreams)) != ErrorCode::Success) return ret;
- 
+
              if (m_options.m_excludehead) IOBINARY(p_indexStreams[m_index->GetIndexFiles()->size()], WriteBinary, sizeof(std::uint64_t) * m_index->GetNumSamples(), (char*)(m_vectorTranslateMap.get()));
 -            m_versionMap.Save(m_options.m_deleteIDFile);
 -            return ErrorCode::Success;
 +            return m_versionMap.Save(m_options.m_deleteIDFile);
          }
- 
+
  #pragma region K-NN search
-@@ -369,11 +370,9 @@ namespace SPTAG
-                 m_workspace->m_postingIDs.clear();
- 
-                 float limitDist = p_queryResults->GetResult(0)->Dist * m_options.m_maxDistRatio;
--#ifdef SPTAG_STATIC_ONLY
--                // A head's distance does not bound rows in other postings.
--                // Explicit head, page and check budgets bound static searches.
-+// A head distance does not bound posting rows. Preserve the existing
-+                // explicit head/page/check budgets for the dynamic probe too.
-                 limitDist = std::numeric_limits<float>::infinity();
--#endif
-                 for (int i = 0; i < p_queryResults->GetResultNum(); ++i)
+@@ -435,12 +436,8 @@ namespace SPTAG
+                 } else
+ #endif
                  {
-                     auto res = p_queryResults->GetResult(i);
-@@ -898,7 +897,7 @@ namespace SPTAG
+-#ifdef SPTAG_STATIC_ONLY
+-                    // A head's distance does not bound rows in other postings.
++                    // A head distance does not bound rows in other postings.
+                     const float limitDist = std::numeric_limits<float>::infinity();
+-#else
+-                    const float limitDist = p_queryResults->GetResult(0)->Dist * m_options.m_maxDistRatio;
+-#endif
+                     for (int i = 0; i < p_queryResults->GetResultNum(); ++i)
+                     {
+                         auto res = p_queryResults->GetResult(i);
+@@ -966,7 +963,7 @@ namespace SPTAG
  #ifndef SPTAG_STATIC_ONLY
                  if (m_options.m_useKV)
                  {

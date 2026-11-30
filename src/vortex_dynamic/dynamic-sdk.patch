@@ -173,23 +173,23 @@ index 4b46189..22e24bc 100644
                      (m_allowed[id / 8] & (uint8_t(1) << (id % 8))) != 0);
  #else
 diff --git a/AnnService/inc/Core/SPANN/Index.h b/AnnService/inc/Core/SPANN/Index.h
-index 578007a..c4ad5ed 100644
+index 48627ca..061b382 100644
 --- a/AnnService/inc/Core/SPANN/Index.h
 +++ b/AnnService/inc/Core/SPANN/Index.h
 @@ -129,6 +129,8 @@ namespace SPTAG
              ErrorCode SearchIndex(QueryResult &p_query, bool p_searchDeleted = false) const;
  #ifdef SPTAG_STATIC_ONLY
-             size_t LoadPostingMembers(uint32_t rows, uint64_t postingBytes);
+             std::pair<size_t, size_t> LoadPostingMembers(uint32_t rows, uint64_t postingBytes);
 +#endif
 +#if defined(SPTAG_STATIC_ONLY) || defined(SPTAG_ROCKSDB_ONLY)
-             ErrorCode SearchIndexFiltered(QueryResult &p_query, const uint8_t* allowed, uint32_t rows) const;
+             ErrorCode SearchIndexFiltered(QueryResult &p_query, const uint8_t* allowed, uint32_t rows,
+                                           SearchStats* stats = nullptr) const;
  #endif
-             ErrorCode SearchDiskIndex(QueryResult& p_query, SearchStats* p_stats = nullptr) const;
 diff --git a/AnnService/src/Core/SPANN/SPANNIndex.cpp b/AnnService/src/Core/SPANN/SPANNIndex.cpp
-index ff0b3ba..12b05e5 100644
+index 07c22fe..bb3803d 100644
 --- a/AnnService/src/Core/SPANN/SPANNIndex.cpp
 +++ b/AnnService/src/Core/SPANN/SPANNIndex.cpp
-@@ -329,7 +329,7 @@ namespace SPTAG
+@@ -345,7 +345,7 @@ namespace SPTAG
 
          template<typename T>
          ErrorCode Index<T>::SearchIndex(QueryResult &p_query, bool p_searchDeleted) const
@@ -198,7 +198,16 @@ index ff0b3ba..12b05e5 100644
          {
              return SearchIndexFiltered(p_query, nullptr, 0);
          }
-@@ -357,7 +357,7 @@ namespace SPTAG
+@@ -400,7 +400,7 @@ namespace SPTAG
+                 stats->m_directHeadDistances = 0;
+                 stats->m_exCheck = 0;
+             }
+-#else
++#elif !defined(SPTAG_ROCKSDB_ONLY)
+             constexpr auto stats = nullptr;
+ #endif
+             if (m_extraSearcher != nullptr) {
+@@ -408,7 +408,7 @@ namespace SPTAG
                      m_workspace.reset(new ExtraWorkSpace());
                      m_workspace->Initialize(m_options.m_maxCheck, m_options.m_hashExp, m_options.m_searchInternalResultNum, min(m_options.m_postingPageLimit, m_options.m_searchPostingPageLimit + 1) << PageSizeEx, m_options.m_enableDataCompression);
                  }
@@ -207,15 +216,15 @@ index ff0b3ba..12b05e5 100644
                  // Borrow only for this call, including exception paths and retained workspaces.
                  struct FilterScope {
                      ExtraWorkSpace& workspace;
-@@ -393,7 +393,7 @@ namespace SPTAG
-                     m_workspace->m_postingIDs.emplace_back(postingID);
-                 }
+@@ -458,7 +458,7 @@ namespace SPTAG
+                         m_workspace->m_postingIDs.emplace_back(postingID);
+                     }
 
 -#ifdef SPTAG_STATIC_ONLY
 +#if defined(SPTAG_STATIC_ONLY) || defined(SPTAG_ROCKSDB_ONLY)
-                 if (allowed != nullptr) {
-                     // Centroids still route to postings even when the corresponding row is excluded.
-                     for (int i = 0; i < p_queryResults->GetResultNum(); ++i) {
+                     if (allowed != nullptr) {
+                         // Centroids still route to postings even when the corresponding row is excluded.
+                         for (int i = 0; i < p_queryResults->GetResultNum(); ++i) {
 diff --git a/AnnService/src/Core/VectorIndex.cpp b/AnnService/src/Core/VectorIndex.cpp
 --- a/AnnService/src/Core/VectorIndex.cpp
 +++ b/AnnService/src/Core/VectorIndex.cpp
