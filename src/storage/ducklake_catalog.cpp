@@ -192,7 +192,7 @@ DuckLakeCatalog::DuckLakeCatalog(AttachedDatabase &db_p, DuckLakeOptions options
 	auto entry = options.metadata_parameters.find("type");
 	if (entry != options.metadata_parameters.end()) {
 		// metadata type is explicitly provided - fetch it
-		metadata_type = entry->second.ToString();
+		metadata_type = StringUtil::Lower(entry->second.ToString());
 	} else {
 		// extract from the connection string
 		string path = options.metadata_path;
