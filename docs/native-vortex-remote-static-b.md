@@ -46,8 +46,35 @@ The test compares ranked SQL values with an independent distance calculation. It
 
 The two-core fixture used 10,240 rows. Its cold search fetched 413,696 of 1,380,352 posting bytes in a total of 56 origin range requests across source and index. Repeating the query after the updated snapshot was warm issued zero origin requests.
 
+## SQL worker restart
+
+The [restart fixture](../test/vane/test_vane_vortex_postgres_cache_restart_sql.py) uses an ordinary PostgreSQL DuckLake attachment and one sealed B. Each trial starts a SQL process with an empty Vortex cache directory and closes it after the first query. The fixture syncs and evicts only the closed cache's `blocks` file and checks that it has zero resident pages with Linux `mincore`. A new SQL process opens the same directory and queries the same snapshot. The next query in that process measures the RAM-hot path. Every phase checks the ranked result against the same SQL oracle.
+
+Run the fixture with the native artifacts and a cache output directory on the NVMe volume being measured.
+
+```bash
+OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \
+  python -I test/vane/test_vane_vortex_postgres_cache_restart_sql.py \
+  --driver /absolute/path/to/ducklake_vortex_static_b_driver \
+  --pack /absolute/path/to/ducklake-vortex-static-b-pack \
+  --postgres-extension /absolute/path/to/postgres_scanner.duckdb_extension \
+  --pg-bin /absolute/path/to/postgresql/bin --minio /absolute/path/to/minio \
+  --output-dir /absolute/nvme/path/to/report \
+  --object-data-dir /absolute/path/to/objects --trials 5
+```
+
+Five serial trials used two CPUs, a 10,240-row 16-dimensional source, versioned MinIO and an ext4 filesystem on NVMe. Each cold query issued 11 source reads for 2,345,376 bytes and 45 index reads for 872,448 bytes. Both warm phases sent zero S3 requests in every trial.
+
+| Query phase | S3 range requests per query | S3 bytes per query | Median SQL latency |
+| --- | ---: | ---: | ---: |
+| Cold cache | 56 | 3,217,824 | 1,193.911 ms |
+| First query after restart with NVMe cache | 0 | 0 | 603.639 ms |
+| Repeat in the same process | 0 | 0 | 514.251 ms |
+
+The report records each query's latency and S3 counts and bytes by object role. Timings include cache startup and SQL, PostgreSQL and broker work during the query. Process launch and the preceding `ATTACH` are outside the measured interval. These measurements describe this fixed local fixture.
+
 ## Roadmap
 
 Native PostgreSQL compaction, replacement publication and file cleanup have a cross-process SQL fixture. [Base replacement and cleanup](native-vortex-postgres-attach.md#base-replacement-and-cleanup)
 
-Next, qualify disk-cache hits across worker restarts and measure cold, RAM and NVMe latency and origin bytes independently.
+The next remote checks are real AWS object version and permission behavior, and cold, NVMe and RAM latency and throughput under representative workloads.
