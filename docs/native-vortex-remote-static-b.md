@@ -1,6 +1,6 @@
 # Native remote static B search
 
-The explicit DuckLake SQL function queries one published SPFresh generation and one Vortex source under an R6 PostgreSQL ReadView. R6 is the authoritative catalog for this function. Ordinary PostgreSQL-backed DuckLake attachments still require a catalog identity bridge. This milestone implements the static B stage of the [native tiered reads design](https://github.com/AstroVela/ducklake/pull/117).
+The explicit R6 SQL function queries one published SPFresh generation and one Vortex source under a PostgreSQL ReadView. Ordinary PostgreSQL-backed DuckLake attachments can also use `ducklake_vortex_search` with the [native attachment binding](native-vortex-postgres-attach.md). Both routes implement the static B stage of the [native tiered reads design](https://github.com/AstroVela/ducklake/pull/117).
 
 ## Read path
 
@@ -16,7 +16,7 @@ The packed index uses `DLSPB001`, a little-endian manifest length, the native ma
 The native build requires Linux x86-64 and a qualified SPFresh SDK.
 
 - Use a trusted publisher. Call `BoundCatalog.snapshot` for the build snapshot and export the returned business rows to one Vortex file in the exact order of the binding's `row_ids`. Name the Vortex columns `__ducklake_vortex_v1_field_<id>` with IDs from that binding. The SQL result uses `id`, `embedding`, `category`, and `payload`.
-- Build `ducklake-vortex-static-b-pack` from `src/vortex_query` with the qualified SPFresh SDK. Run it with the binding JSON, source Vortex path, and new output bundle path. The JSON contains `table_uuid`, `schema_hash`, `source_snapshot`, `source_rows`, `row_digest`, `field_ids` in schema order, and `dimension`. The tool verifies source dimensions and row count and ties the index to the binding and the source file SHA-256.
+- Build `ducklake-vortex-static-b-pack` from `src/vortex_query` with the qualified SPFresh SDK. Run it with the binding JSON, source Vortex path, and new output bundle path. Use `pack_binding` for the table UUID, schema hash, source snapshot, row count, row digest, dimension, and the four field IDs for `id`, `embedding`, `category`, and `payload`. The tool verifies source dimensions and row count and ties the index to the binding and the source file SHA-256.
 - Use `BoundCatalog.register_source`, `source_ticket`, and `seal_source` for the exported file. Use `prepare`, `payload_ticket`, `seal`, and `publish` for the bundle and the R6 publication manifest. The [native SQL integration test](../test/vane/test_vane_vortex_remote_static_b_sql.py) contains the complete sequence.
 - Start `scripts/vortex_static_b_broker.py` under the DuckDB UID. Set `DUCKLAKE_VORTEX_PG_DSN` and configure S3 credentials for the broker. Pass `--socket`, `--pg-schema`, `--s3-endpoint`, `--bucket`, and `--prefix`. The socket must be in a directory owned by that UID with mode `0700`.
 - Set `DUCKLAKE_VORTEX_BROKER_SOCKET` and `DUCKLAKE_VORTEX_CACHE_DIRECTORY` for the DuckDB process before its first query. Both paths are absolute. Give each DuckDB process an exclusively owned cache directory. External access and autocommit must be enabled. The broker authorizes the OS user, so SQL clients permitted to call the function share that broker's catalog access.
@@ -48,6 +48,5 @@ The two-core fixture used 10,240 rows. Its cold search fetched 413,696 of 1,380,
 
 ## Roadmap
 
-1. Bind the regular PostgreSQL-backed DuckLake attachment to an R6 table and snapshot using authoritative table and field identities. Use that binding for the native SQL planner entry point.
-2. Add F and T from the same ReadView for rows outside the static generation. Merge their bounded candidates with B before ranked take. Validate publication, concurrent deletes, and historical visibility at the mixed snapshot boundary.
-3. Qualify disk-cache hits across worker restarts and measure cold, RAM, and NVMe latency and origin bytes independently.
+1. Add F and T from the same ReadView for rows outside the static generation. Merge their bounded candidates with B before ranked take. Validate publication, concurrent deletes, and historical visibility at the mixed snapshot boundary.
+2. Qualify disk-cache hits across worker restarts and measure cold, RAM, and NVMe latency and origin bytes independently.

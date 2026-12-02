@@ -6,6 +6,9 @@
 #include "common/ducklake_vortex_gc_io.hpp"
 #include "common/ducklake_vortex_json.hpp"
 #include "storage/ducklake_catalog.hpp"
+#include "storage/ducklake_schema_entry.hpp"
+#include "storage/ducklake_table_entry.hpp"
+#include "storage/ducklake_transaction.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 
@@ -14,6 +17,56 @@
 #include <exception>
 
 namespace duckdb {
+
+bool DuckLakeVortexSearch::UsesPostgresMetadata(Catalog &catalog) {
+	return catalog.GetCatalogType() == "ducklake" && catalog.Cast<DuckLakeCatalog>().HasPostgresMetadata();
+}
+
+string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
+                                               const string &table_name) {
+	if (!UsesPostgresMetadata(catalog) || !context.transaction.IsAutoCommit()) {
+		throw InvalidInputException("Vortex attached static B requires PostgreSQL DuckLake metadata and autocommit");
+	}
+	auto &lake = catalog.Cast<DuckLakeCatalog>();
+	auto &transaction = DuckLakeTransaction::Get(context, lake);
+	auto snapshot = transaction.GetSnapshot();
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table_name, QueryErrorContext());
+	auto entry = lake.GetEntry(context, schema_name, lookup, OnEntryNotFound::THROW_EXCEPTION);
+	auto &table = entry->Cast<DuckLakeTableEntry>();
+	auto &schema = table.schema.Cast<DuckLakeSchemaEntry>();
+	if (table.IsTransactionLocal() || table.GetNetInlinedRowCount(transaction) != 0) {
+		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached table requires committed file-backed rows");
+	}
+	auto source = transaction.GetMetadataManager().GetVortexStaticSource(table, snapshot);
+	vortex_detail::ViewJSON json;
+	auto root = json.Object();
+	auto table_info = json.Object();
+	auto file_info = json.Object();
+	auto fields = json.Array();
+	auto deleted = json.Array();
+	json.Add(root, "table", table_info);
+	json.Add(root, "file", file_info);
+	json.Add(root, "deleted_offsets", deleted);
+	json.Number(root, "snapshot_id", snapshot.snapshot_id);
+	json.Text(table_info, "metadata_schema", lake.MetadataSchemaName());
+	json.Text(table_info, "schema_uuid", schema.GetSchemaUUID());
+	json.Text(table_info, "table_uuid", table.GetTableUUID());
+	json.Number(table_info, "table_id", table.GetTableId().index);
+	json.Add(table_info, "field_ids", fields);
+	for (auto name : {"id", "embedding", "category", "payload"}) {
+		auto field = DuckLakeVortexReadView::ResolveField(table, name).GetFieldIndex().index;
+		duckdb_yyjson::yyjson_mut_arr_append(fields, duckdb_yyjson::yyjson_mut_uint(json.doc.get(), field));
+	}
+	json.Number(file_info, "id", source.id.index);
+	json.Text(file_info, "uri", source.file.path);
+	json.Number(file_info, "rows", source.row_count);
+	json.Number(file_info, "size", source.file.file_size_bytes);
+	json.Number(file_info, "begin_snapshot", source.begin_snapshot);
+	for (auto offset : source.deleted_offsets) {
+		duckdb_yyjson::yyjson_mut_arr_append(deleted, duckdb_yyjson::yyjson_mut_uint(json.doc.get(), offset));
+	}
+	return json.Finish(root);
+}
 
 vector<Value> DuckLakeVortexSearch::CollectScratch(ClientContext &context, const string &catalog_name,
                                                    const string &root, idx_t max_objects, idx_t max_bytes,

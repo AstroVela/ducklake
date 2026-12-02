@@ -2197,6 +2197,80 @@ WHERE data.table_id=%d AND {SNAPSHOT_ID} >= data.begin_snapshot AND ({SNAPSHOT_I
 	return files;
 }
 
+#ifdef DUCKLAKE_ENABLE_VORTEX
+DuckLakeVortexStaticSource DuckLakeMetadataManager::GetVortexStaticSource(DuckLakeTableEntry &table,
+                                                                        DuckLakeSnapshot snapshot) {
+	const auto table_id = table.GetTableId();
+	auto query = StringUtil::Format(R"(
+SELECT data_file_id, record_count, begin_snapshot, partial_max, mapping_id, %s
+FROM {METADATA_CATALOG}.ducklake_data_file data
+WHERE table_id=%d AND begin_snapshot<={SNAPSHOT_ID} AND (end_snapshot IS NULL OR end_snapshot>{SNAPSHOT_ID})
+LIMIT 2
+	)",
+	                                GetFileSelectList("data"), table_id.index);
+	auto result = transaction.Query(snapshot, query);
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to read DuckLake static Vortex inventory: ");
+	}
+	vector<DuckLakeVortexStaticSource> files;
+	for (auto &row : *result) {
+		if ((!row.IsNull(3) && row.GetValue<idx_t>(3) > snapshot.snapshot_id) || !row.IsNull(4)) {
+			throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached Vortex file needs a row filter or field mapping");
+		}
+		idx_t column = 5;
+		files.push_back({DataFileIndex(row.GetValue<idx_t>(0)), ReadDataFile(table, row, column, IsEncrypted()),
+		                 row.GetValue<idx_t>(2), row.GetValue<idx_t>(1), {}});
+	}
+	if (files.size() != 1) {
+		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached static B requires one Vortex source file");
+	}
+	auto source = std::move(files.front());
+	if (source.file.data_format != DataFileFormat::VORTEX || !source.file.encryption_key.empty()) {
+		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached static B requires an unencrypted Vortex file");
+	}
+	if (source.row_count < 65 || source.row_count > 100000 || source.file.file_size_bytes == 0 ||
+	    source.file.file_size_bytes > 64 * 1024 * 1024) {
+		throw InvalidInputException("Attached Vortex source exceeds its row or byte budget");
+	}
+	query = StringUtil::Format(R"(
+SELECT 1 FROM {METADATA_CATALOG}.ducklake_delete_file
+WHERE table_id=%d AND data_file_id=%d AND begin_snapshot<={SNAPSHOT_ID}
+  AND (end_snapshot IS NULL OR end_snapshot>{SNAPSHOT_ID})
+LIMIT 1
+	)",
+	                           table_id.index, source.id.index);
+	auto external = transaction.Query(snapshot, query);
+	if (external->HasError()) {
+		external->GetErrorObject().Throw("Failed to read DuckLake static Vortex deletion inventory: ");
+	}
+	auto delete_file = external->Fetch();
+	if (delete_file && delete_file->size() != 0) {
+		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached Vortex source has an external deletion file");
+	}
+	auto inlined_table = GetInlinedDeletionTableName(table_id, snapshot);
+	if (!inlined_table.empty()) {
+		query = StringUtil::Format(R"(
+SELECT DISTINCT row_id FROM {METADATA_CATALOG}.%s
+WHERE file_id=%d AND begin_snapshot<={SNAPSHOT_ID}
+LIMIT %d
+		)",
+		                           inlined_table, source.id.index, source.row_count + 1);
+		auto inlined = transaction.Query(snapshot, query);
+		if (inlined->HasError()) {
+			inlined->GetErrorObject().Throw("Failed to read DuckLake static Vortex inlined deletes: ");
+		}
+		for (auto &row : *inlined) {
+			auto offset = row.GetValue<idx_t>(0);
+			if (offset >= source.row_count) {
+				throw InvalidInputException("Attached Vortex source has an invalid deletion offset");
+			}
+			source.deleted_offsets.insert(offset);
+		}
+	}
+	return source;
+}
+#endif
+
 vector<DuckLakeCompactionFileEntry>
 DuckLakeMetadataManager::GetFilesForCompaction(DuckLakeTableEntry &table, CompactionType type,
                                                double deletion_threshold, DuckLakeSnapshot snapshot,
@@ -3919,9 +3993,10 @@ string DuckLakeMetadataManager::WriteNewDataFilesSqlBatch(const vector<DuckLakeF
 		string footer_size = DuckLakeUtil::OptionalIdxOrNull(file.footer_size);
 		string mapping = DuckLakeUtil::MappingIdOrNull(file.mapping_id);
 		data_file_insert_query += StringUtil::Format(
-		    "(%d, %d, %s, NULL, NULL, %s, %s, 'parquet', %d, %d, %s, %s, %s, %s, %s, %s)", data_file_index, table_id,
-		    begin_snapshot, SQLString(path.path), path.path_is_relative ? "true" : "false", file.row_count,
-		    file.file_size_bytes, footer_size, row_id, partition_id, encryption_key, mapping, partial_max);
+		    "(%d, %d, %s, NULL, NULL, %s, %s, %s, %d, %d, %s, %s, %s, %s, %s, %s)", data_file_index, table_id,
+		    begin_snapshot, SQLString(path.path), path.path_is_relative ? "true" : "false",
+		    SQLString(DataFileFormatToString(file.format)), file.row_count, file.file_size_bytes, footer_size, row_id,
+		    partition_id, encryption_key, mapping, partial_max);
 		for (auto &raw_stats : file.column_stats) {
 			auto column_stats = DuckLakeColumnStatsInfo::FromColumnStats(raw_stats.first, raw_stats.second);
 			if (!column_stats_insert_query.empty()) {

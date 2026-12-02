@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 
-from vortex_bound_catalog import BoundCatalog
+from vortex_bound_catalog import BoundCatalog, pack_binding
 from vortex_postgres_metadata import TypedMetadata
 from vortex_remote_backend import RANGE_BLOCK_BYTES, Backend, S3Objects, dispatch
 from vortex_remote_services import Services
@@ -79,14 +79,17 @@ class AuditedObjects(S3Objects):
 
 
 @contextmanager
-def sql_client(executable, socket, cache):
+def sql_client(executable, socket, cache, postgres_extension=None):
     env = dict(
         os.environ,
         DUCKLAKE_VORTEX_BROKER_SOCKET=str(socket),
         DUCKLAKE_VORTEX_CACHE_DIRECTORY=str(cache),
     )
+    command = [str(executable)]
+    if postgres_extension is not None:
+        command.append(str(postgres_extension))
     with subprocess.Popen(
-        [str(executable)],
+        command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -156,19 +159,7 @@ def publish(bound, context, snapshot, sql, pack, root):
         + " (FORMAT VORTEX)"
     )
     binding = root / "binding.json"
-    binding.write_text(
-        json.dumps(
-            {
-                "table_uuid": table_uuid,
-                "schema_hash": schema_hash,
-                "source_snapshot": snapshot,
-                "source_rows": len(rows),
-                "row_digest": identity["row_digest"],
-                "field_ids": identity["field_ids"],
-                "dimension": identity["dimension"],
-            }
-        )
-    )
+    binding.write_text(json.dumps(pack_binding(identity)))
     bundle = root / "index.bundle"
     subprocess.run(
         [str(pack), str(binding), str(source), str(bundle)], check=True, timeout=90

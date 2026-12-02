@@ -34,8 +34,8 @@ use vortex_index::{
     VectorSearchOptions,
 };
 
-pub(crate) use broker::Broker;
 use broker::{BLOCK, MAX_OBJECT, MAX_RANGE};
+pub(crate) use broker::{Broker, MAX_OPEN_REQUEST};
 
 use crate::build_generation;
 use crate::mixed::MixedHit;
@@ -53,8 +53,46 @@ struct StaticBinding {
     source_snapshot: u64,
     source_rows: u64,
     row_digest: String,
-    field_ids: Vec<u32>,
+    field_ids: [u32; 4],
     dimension: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AttachedCapture {
+    table: AttachedTable,
+    snapshot_id: u64,
+    file: AttachedFile,
+    deleted_offsets: Vec<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AttachedTable {
+    metadata_schema: String,
+    schema_uuid: String,
+    table_uuid: String,
+    table_id: u64,
+    field_ids: [u32; 4],
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AttachedFile {
+    id: u64,
+    uri: String,
+    rows: u64,
+    size: u64,
+    begin_snapshot: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Explicit {
+        table_uuid: &'a str,
+        schema_hash: &'a str,
+    },
+    Attached(&'a AttachedCapture),
 }
 
 fn canonical_uuid(value: &str) -> VortexResult<()> {
@@ -92,7 +130,6 @@ impl StaticBinding {
             (65..=MAX_SOURCE_ROWS).contains(&self.source_rows)
                 && (1..=4096).contains(&self.dimension)
                 && self.source_rows * u64::from(self.dimension) * 4 <= MAX_OBJECT
-                && self.field_ids.len() == 8
                 && self
                     .field_ids
                     .iter()
@@ -186,17 +223,14 @@ pub(crate) struct Search {
 
 pub(crate) fn search(
     name: &str,
-    table_uuid: &str,
-    schema_hash: &str,
+    target: Target<'_>,
     query: &[f32],
     k: usize,
     category: Option<&str>,
     check: &dyn Fn(&str) -> VortexResult<()>,
 ) -> VortexResult<Search> {
-    canonical_uuid(table_uuid)?;
-    validate_digest(schema_hash)?;
     vortex_ensure!(
-        (1..=80).contains(&name.len())
+        (1..=128).contains(&name.len())
             && (1..=64).contains(&k)
             && (1..=4096).contains(&query.len())
             && query.iter().all(|v| v.is_finite()),
@@ -207,7 +241,7 @@ pub(crate) fn search(
         .get_or_init(|| Node::open().map_err(|error| error.to_string()))
         .as_ref()
         .map_err(|error| vortex_err!("{error}"))?;
-    let (broker, descriptor) = Broker::open(&node.socket, name, table_uuid, schema_hash)?;
+    let (broker, descriptor) = Broker::open(&node.socket, name, target)?;
     vortex_ensure!(
         query.len() == descriptor.binding.dimension as usize,
         "Static B query dimension mismatch"
@@ -304,8 +338,7 @@ pub(crate) fn search(
     })?;
     check("remote_delivery")?;
     broker.authorize()?;
-    Ok(Search {
-        diagnostics: serde_json::json!({
+    let mut diagnostics = serde_json::json!({
             "source_snapshot": descriptor.binding.source_snapshot,
             "snapshot_id": descriptor.query_snapshot,
             "index_revision": descriptor.index_revision,
@@ -313,7 +346,13 @@ pub(crate) fn search(
             "visible_rows": descriptor.visible_offsets.len(),
             "eligible_rows": eligible_count,
             "ranked_take_rows": hits.len(),
-        }),
+    });
+    if let Target::Attached(capture) = target {
+        diagnostics["ducklake_table_id"] = capture.table.table_id.into();
+        diagnostics["ducklake_data_file_id"] = capture.file.id.into();
+    }
+    Ok(Search {
+        diagnostics,
         hits,
         broker,
     })

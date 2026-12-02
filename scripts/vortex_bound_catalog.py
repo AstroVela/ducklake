@@ -21,6 +21,18 @@ from vortex_postgres_metadata import MAX_EPOCH, canonical_uuid, encoded_row, int
 from vortex_reader_sessions import ReaderSession
 
 
+def pack_binding(source):
+    return {
+        "table_uuid": source["table_uuid"],
+        "schema_hash": source["schema_hash"],
+        "source_snapshot": source["snapshot_id"],
+        "source_rows": len(source["row_ids"]),
+        "row_digest": source["row_digest"],
+        "field_ids": source["field_ids"][:4],
+        "dimension": source["dimension"],
+    }
+
+
 @dataclass(frozen=True)
 class PinnedObject:
     key: str
@@ -193,24 +205,28 @@ class BoundCatalog:
         )
 
     def register_source(self, name, table_uuid, schema_hash, snapshot, source_id, data, token):
-        self.label(source_id)
-        require(0 < len(data) <= LIMITS["source"], "SOURCE_BUDGET")
-        unit = f"source:{table_uuid}:{source_id}"
         with self.metadata._write_transaction(token) as (c, _):
             table = self.target(c, name, table_uuid, schema_hash)
             identity, _ = self.snapshot(c, table, snapshot)
-            require(len(identity["row_ids"]) * identity["dimension"] * 4 <= LIMITS["vector"], "ROW_VECTOR_BUDGET")
-            key = self.backend.objects.prefix + f"{table_uuid}/owner-{token}/source-{source_id}"
-            c.execute(
-                "INSERT INTO units VALUES(%s,'source',%s,'allocated',%s,%s)",
-                (unit, len(data), str(snapshot), table["table_uuid"]),
-            )
-            c.execute(
-                "INSERT INTO objects(key,unit,role,size,sha) VALUES(%s,%s,'source',%s,%s)",
-                (key, unit, len(data), sha(data)),
-            )
-            self.insert_binding(c, unit, identity)
-            c.execute("INSERT INTO refs VALUES('build',%s,%s)", (unit, unit))
+            return self._allocate_source(c, identity, source_id, data, token)
+
+    def _allocate_source(self, c, identity, source_id, data, token):
+        self.label(source_id)
+        require(0 < len(data) <= LIMITS["source"], "SOURCE_BUDGET")
+        require(len(identity["row_ids"]) * identity["dimension"] * 4 <= LIMITS["vector"], "ROW_VECTOR_BUDGET")
+        table_uuid = identity["table_uuid"]
+        unit = f"source:{table_uuid}:{source_id}"
+        key = self.backend.objects.prefix + f"{table_uuid}/owner-{token}/source-{source_id}"
+        c.execute(
+            "INSERT INTO units VALUES(%s,'source',%s,'allocated',%s,%s)",
+            (unit, len(data), str(identity["snapshot_id"]), canonical_uuid(table_uuid)),
+        )
+        c.execute(
+            "INSERT INTO objects(key,unit,role,size,sha) VALUES(%s,%s,'source',%s,%s)",
+            (key, unit, len(data), sha(data)),
+        )
+        self.insert_binding(c, unit, identity)
+        c.execute("INSERT INTO refs VALUES('build',%s,%s)", (unit, unit))
         return unit
 
     def source_ticket(self, name, table_uuid, schema_hash, unit, data, token):
@@ -520,12 +536,6 @@ class BoundCatalog:
                     and source_identity["snapshot_id"] <= snapshot,
                     "STATIC_B_SCHEMA_CHANGED",
                 )
-            for unit in units:
-                bound = resolve(c, unit, table_uuid)
-                require(bound["state"] == "ready", "OBJECT_RETIRING")
-                if static_b:
-                    require(bound["identity"] == source_identity, "SOURCE_BINDING_CHANGED")
-                c.execute("INSERT INTO refs VALUES('reader',%s,%s)", (reader_id, unit))
             identity = {
                 "query": query,
                 "source": source_identity,
@@ -533,19 +543,30 @@ class BoundCatalog:
                 "revision": head["revision"],
                 "visible_source_rows": visible,
             }
-            c.execute(
-                "INSERT INTO readers VALUES(%s,%s,%s,%s,%s,false)",
-                (reader_id, kind, head["request"], head["revision"], Jsonb(units)),
-            )
-            c.execute(
-                "INSERT INTO bound_readers VALUES(%s,%s,%s,%s)",
-                (reader_id, table["table_uuid"], query["snapshot_id"], Jsonb(identity)),
-            )
-            c.execute(
-                "INSERT INTO reader_session_views(reader,session_uuid,session_fence) VALUES(%s,%s,%s)",
-                (reader_id, canonical_uuid(session.id), session.fence),
-            )
+            self._pin_view(c, session, reader_id, kind, table_uuid, units, identity)
         return identity
+
+    def _pin_view(self, c, session, reader_id, kind, table_uuid, units, identity):
+        static_b = kind in ("static_b", "attached_b")
+        resolve = self.stored_unit if static_b else self.unit
+        for unit in units:
+            bound = resolve(c, unit, table_uuid)
+            require(bound["state"] == "ready", "OBJECT_RETIRING")
+            if static_b:
+                require(bound["identity"] == identity["source"], "SOURCE_BINDING_CHANGED")
+            c.execute("INSERT INTO refs VALUES('reader',%s,%s)", (reader_id, unit))
+        c.execute(
+            "INSERT INTO readers VALUES(%s,%s,%s,%s,%s,false)",
+            (reader_id, kind, identity["root"], identity["revision"], Jsonb(units)),
+        )
+        c.execute(
+            "INSERT INTO bound_readers VALUES(%s,%s,%s,%s)",
+            (reader_id, canonical_uuid(table_uuid), identity["query"]["snapshot_id"], Jsonb(identity)),
+        )
+        c.execute(
+            "INSERT INTO reader_session_views(reader,session_uuid,session_fence) VALUES(%s,%s,%s)",
+            (reader_id, canonical_uuid(session.id), session.fence),
+        )
 
     def _materialization_view(self, c, session, reader_id, *, include_identity=True):
         self.backend._control(c)
@@ -579,8 +600,8 @@ class BoundCatalog:
         with session.serialized_operation(self.backend, self.metadata) as c:
             with self.backend._transaction(c, rollback=True):
                 captured = self._materialization_view(c, session, reader_id)
-                require(captured["kind"] in ("vector", "static_b"), "RANGE_VIEW_REQUIRES_VECTOR")
-                static_b = captured["kind"] == "static_b"
+                static_b = captured["kind"] in ("static_b", "attached_b")
+                require(static_b or captured["kind"] == "vector", "RANGE_VIEW_REQUIRES_VECTOR")
                 catalog_uuid = str(self.backend._control(c, lock=False)["catalog"])
                 objects = {}
                 for unit in captured["units"]:
@@ -624,7 +645,7 @@ class BoundCatalog:
             # This snapshot is read-only. Roll back its row lock before any S3 request.
             with self.backend._transaction(c, rollback=True):
                 view = self._materialization_view(c, session, reader_id)
-                require(view["kind"] != "static_b", "STATIC_B_REQUIRES_RANGES")
+                require(view["kind"] not in ("static_b", "attached_b"), "STATIC_B_REQUIRES_RANGES")
                 table = c.execute("SELECT * FROM typed_tables WHERE table_uuid=%s", (view["table_uuid"],)).fetchone()
                 query, rows = self.snapshot(c, table, view["snapshot_id"])
                 require(query == view["identity"]["query"], "READVIEW_BINDING_CHANGED")

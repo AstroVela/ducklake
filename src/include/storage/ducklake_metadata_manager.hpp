@@ -213,6 +213,9 @@ public:
 	virtual vector<DuckLakeFileListExtendedEntry>
 	GetExtendedFilesForTable(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
 	                         const FilterPushdownInfo *filter_info = nullptr);
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	DuckLakeVortexStaticSource GetVortexStaticSource(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot);
+#endif
 	virtual vector<DuckLakeCompactionFileEntry>
 	GetFilesForCompaction(DuckLakeTableEntry &table, CompactionType type, double deletion_threshold,
 	                      DuckLakeSnapshot snapshot, DuckLakeFileSizeOptions options, bool include_undeleted = false);

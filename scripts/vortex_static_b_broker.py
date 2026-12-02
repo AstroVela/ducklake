@@ -13,22 +13,23 @@ from dataclasses import asdict
 from pathlib import Path
 from threading import BoundedSemaphore
 
-from vortex_bound_catalog import BoundCatalog
+from vortex_attached_catalog import AttachedCatalog
+from vortex_bound_catalog import BoundCatalog, pack_binding
 from vortex_postgres_metadata import MetadataError
 from vortex_remote_backend import RANGE_BLOCK_BYTES, ContractError, canonical, require
 
 LOG = logging.getLogger(__name__)
-MAX_REQUEST = 4096
+MAX_OPEN_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
 
 
-def receive(stream):
+def receive(stream, limit=4096):
     header = stream.read(4)
     if not header:
         raise EOFError
     require(len(header) == 4, "BROKER_FRAME_TRUNCATED")
     length = int.from_bytes(header, "big")
-    require(0 < length <= MAX_REQUEST, "BROKER_REQUEST_BUDGET")
+    require(0 < length <= limit, "BROKER_REQUEST_BUDGET")
     payload = stream.read(length)
     require(len(payload) == length, "BROKER_FRAME_TRUNCATED")
     try:
@@ -58,15 +59,7 @@ def static_descriptor(view):
     return canonical(
         {
             "catalog_uuid": view.catalog_uuid,
-            "binding": {
-                "table_uuid": source["table_uuid"],
-                "schema_hash": source["schema_hash"],
-                "source_snapshot": source["snapshot_id"],
-                "source_rows": len(source["row_ids"]),
-                "row_digest": source["row_digest"],
-                "field_ids": source["field_ids"],
-                "dimension": source["dimension"],
-            },
+            "binding": pack_binding(source),
             "query_snapshot": view.snapshot_id,
             "index_revision": captured["revision"],
             "visible_offsets": [
@@ -79,26 +72,39 @@ def static_descriptor(view):
     ).encode(), objects
 
 
-def lookup(bound, stream):
-    start = receive(stream)
-    require(
-        set(start) == {"op", "name", "table_uuid", "schema_hash"}
-        and start["op"] == "open"
-        and all(type(start[k]) is str for k in ("name", "table_uuid", "schema_hash")),
-        "BAD_BROKER_OPEN",
-    )
+def lookup(bound, attached, stream):
+    start = receive(stream, MAX_OPEN_REQUEST)
+    if start.get("op") == "open_attached":
+        require(set(start) == {"op", "name", "capture"}, "BAD_BROKER_OPEN")
+        bound = attached
+
+        def capture(session, reader):
+            bound.capture_attachment(session, start["name"], start["capture"], reader)
+    else:
+        require(
+            set(start) == {"op", "name", "table_uuid", "schema_hash"}
+            and start["op"] == "open"
+            and all(
+                type(start[k]) is str for k in ("name", "table_uuid", "schema_hash")
+            ),
+            "BAD_BROKER_OPEN",
+        )
+
+        def capture(session, reader):
+            bound.capture(
+                session,
+                start["name"],
+                start["table_uuid"],
+                start["schema_hash"],
+                reader,
+                kind="static_b",
+            )
+
     session = bound.open_session(str(uuid.uuid4()), str(uuid.uuid4()))
     reader = str(uuid.uuid4())
     captured = False
     try:
-        bound.capture(
-            session,
-            start["name"],
-            start["table_uuid"],
-            start["schema_hash"],
-            reader,
-            kind="static_b",
-        )
+        capture(session, reader)
         captured = True
         with bound.open_ranges(session, reader) as view:
             descriptor, objects = static_descriptor(view)
@@ -141,7 +147,7 @@ class RemoteSearchHandler(socketserver.BaseRequestHandler):
         self.request.settimeout(30)
         with self.request.makefile("rwb") as stream:
             try:
-                lookup(self.server.bound, stream)
+                lookup(self.server.bound, self.server.attached, stream)
             except (EOFError, ConnectionError, TimeoutError):
                 pass
             except (ContractError, MetadataError) as error:
@@ -165,6 +171,7 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
             "BROKER_SOCKET_REQUIRES_PRIVATE_DIRECTORY",
         )
         self.bound = bound
+        self.attached = AttachedCatalog(bound.backend, bound.metadata)
         self.slots = BoundedSemaphore(workers)
         self.entry = None
         super().__init__(str(self.path), RemoteSearchHandler)
