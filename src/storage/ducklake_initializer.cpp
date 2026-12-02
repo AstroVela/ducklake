@@ -10,6 +10,10 @@
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 #include "storage/ducklake_schema_entry.hpp"
+#ifdef DUCKLAKE_ENABLE_VORTEX
+#include "common/vane_postgres_interrupt.hpp"
+#include "duckdb/main/config.hpp"
+#endif
 
 namespace duckdb {
 
@@ -58,6 +62,13 @@ string DuckLakeInitializer::GetAttachOptions() {
 }
 
 void DuckLakeInitializer::Initialize() {
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	if (catalog.HasPostgresMetadata() &&
+	    !DBConfig::GetConfig(context).HasExtensionOption(VanePostgresInterruptOwner::Capability())) {
+		throw InvalidConfigurationException(
+		    "Load the Vane PostgreSQL scanner built with native metadata interruption before attaching DuckLake");
+	}
+#endif
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
 	auto &metadata_manager = transaction.GetMetadataManager();
 	// attach the metadata database

@@ -32,6 +32,7 @@
 #include "duckdb/main/client_config.hpp"
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
+#include "common/vane_postgres_interrupt.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "storage/ducklake_vortex_optimizer.hpp"
 #include "storage/ducklake_vortex_write.hpp"
@@ -882,6 +883,20 @@ Connection &DuckLakeTransaction::GetConnection() {
 		// This connection owns the metadata transaction. Start it on the first metadata access.
 		client_config.user_settings.SetUserSetting(ImmediateTransactionModeSetting::SettingIndex,
 		                                           Value::BOOLEAN(false));
+		if (ducklake_catalog.HasPostgresMetadata()) {
+			auto &metadata = *connection->context;
+			metadata.registered_state->Insert(VanePostgresInterruptOwner::Key(),
+			                                 make_shared_ptr<VanePostgresInterruptOwner>(context));
+			// Bind and scan metadata on the same PostgreSQL connection and snapshot.
+			auto &config = DBConfig::GetConfig(metadata);
+			for (auto name : {"pg_use_ctid_scan", "pg_staleness_query_enabled"}) {
+				ExtensionOption setting;
+				if (!config.TryGetExtensionOption(name, setting)) {
+					throw InvalidConfigurationException("PostgreSQL scanner does not expose %s", name);
+				}
+				client_config.user_settings.SetUserSetting(setting.setting_index.GetIndex(), Value::BOOLEAN(false));
+			}
+		}
 #endif
 		connection->BeginTransaction();
 	}

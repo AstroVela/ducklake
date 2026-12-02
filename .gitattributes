@@ -2,3 +2,4 @@
 test/vane/spfresh_update/native-update.patch -whitespace
 test/vane/spfresh_update/native-lire.patch -whitespace
 test/vane/spfresh_update/native-merge-control.patch -whitespace
+scripts/patches/vane_postgres_*.patch -whitespace

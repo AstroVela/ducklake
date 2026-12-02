@@ -37,8 +37,10 @@ int main(int argc, char **argv) {
 		}
 	}
 	std::atomic<bool> finished {false};
+	duckdb::unique_ptr<duckdb::Connection> holder;
 	std::thread watcher;
 	if (test_interrupt) {
+		holder = duckdb::make_uniq<duckdb::Connection>(database);
 		watcher = std::thread([&] {
 			while (!finished.load()) {
 				timespec timeout {0, 20000000};
@@ -50,7 +52,8 @@ int main(int argc, char **argv) {
 	}
 	std::string sql;
 	while (std::getline(std::cin, sql)) {
-		auto result = connection.Query(sql);
+		const auto use_holder = holder && sql.compare(0, 7, "HOLDER ") == 0;
+		auto result = use_holder ? holder->Query(sql.substr(7)) : connection.Query(sql);
 		if (result->HasError()) {
 			auto error = result->GetError();
 			std::replace(error.begin(), error.end(), '\n', ' ');
