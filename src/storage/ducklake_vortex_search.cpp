@@ -121,8 +121,8 @@ SELECT pg_catalog.pg_backend_pid(), pg_catalog.current_setting('transaction_isol
            WHERE n.nspname=%s AND pg_catalog.left(c.relname::text,9)='ducklake_'
                  AND c.relrowsecurity AND pg_catalog.row_security_active(c.oid)
        ),
-       (EXTRACT(EPOCH FROM activity.backend_start) * 1000000)::bigint,
-       (EXTRACT(EPOCH FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint
+       (EXTRACT(EPOCH FROM activity.backend_start) * 1000000)::bigint AS backend_start_us,
+       (EXTRACT(EPOCH FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint AS server_start_us
 FROM pg_catalog.pg_stat_activity activity WHERE activity.pid=pg_catalog.pg_backend_pid()
 		)", schema)).ToSQLString();
 		auto probe = metadata.Query(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, settings));
