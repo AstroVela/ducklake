@@ -199,18 +199,28 @@ def publish(bound, context, snapshot, sql, pack, root):
     reordered = root / "reordered.vortex"
     export(reordered, "DESC")
     invalid_bundle = root / "reordered.bundle"
-    rejected = subprocess.run(
-        [str(pack.resolve()), str(binding), str(reordered), str(invalid_bundle)],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    assert (
-        rejected.returncode != 0
-        and "differ from the captured R6 projection or order" in rejected.stderr
-    ), rejected.stderr
-    assert not invalid_bundle.exists()
+
+    def reject(binding_path, source_path, reason):
+        rejected = subprocess.run(
+            [
+                str(pack.resolve()),
+                str(binding_path),
+                str(source_path),
+                str(invalid_bundle),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert rejected.returncode != 0 and reason in rejected.stderr, rejected.stderr
+        assert not invalid_bundle.exists()
+
+    reject(binding, reordered, "differ from the captured R6 projection or order")
+    pipe = root / "pack-input.fifo"
+    os.mkfifo(pipe, 0o600)
+    reject(pipe, source, "pack input must be a regular file")
+    reject(binding, pipe, "pack input must be a regular file")
 
     bundle = root / "index.bundle"
     subprocess.run(
@@ -603,6 +613,23 @@ def check_broker_restart(path, backend, context, services):
                     process.kill()
 
 
+def check_foreign_socket(server):
+    path = server.path.with_name("foreign.sock")
+    with unix_socket.socket(unix_socket.AF_UNIX, unix_socket.SOCK_STREAM) as foreign:
+        foreign.bind(str(path))
+        inode = path.lstat().st_ino
+        try:
+            with RemoteSearchServer(path, server.bound):
+                raise AssertionError("An unowned socket was replaced")
+        except ContractError as error:
+            assert str(error) == "BROKER_SOCKET_PATH_OCCUPIED"
+        assert path.lstat().st_ino == inode
+        foreign.listen()
+        with unix_socket.socket(unix_socket.AF_UNIX, unix_socket.SOCK_STREAM) as peer:
+            peer.connect(str(path))
+        path.unlink()
+
+
 def check_cache_recovery(args, server, store, query, index_key, posting_start):
     backend = server.bound.backend
     retry = args.output_dir / "cache-retry"
@@ -791,6 +818,7 @@ def exercise(args, services):
             check_cancelled_origin_limit(args, server, store, context, query)
             check_reader_lifetime(server, store, context, active_get=False)
             check_reader_lifetime(server, store, context, active_get=True)
+            check_foreign_socket(server)
             check_broker_restart(
                 args.output_dir / "restart.sock", backend, context, services
             )

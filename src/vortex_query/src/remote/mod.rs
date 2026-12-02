@@ -6,7 +6,7 @@ mod bundle;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::future::Future;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -622,15 +622,10 @@ async fn verify_projection(source: &PhysicalSource, expected: &str) -> VortexRes
 
 /// Build a raw SPFresh bundle from a verified Vortex export of the R6 source binding.
 pub fn pack_static_b(binding: &Path, source: &Path, output: &Path) -> VortexResult<()> {
-    vortex_ensure!(
-        fs::metadata(binding)?.len() <= 4096
-            && (1..=MAX_OBJECT).contains(&fs::metadata(source)?.len()),
-        "Static B pack inputs exceed their byte budgets"
-    );
-    let binding: StaticBinding = serde_json::from_slice(&fs::read(binding)?)
+    let binding: StaticBinding = serde_json::from_slice(&read_pack_input(binding, 4096)?)
         .map_err(|error| vortex_err!("Invalid Static B source binding: {error}"))?;
     binding.validate()?;
-    let source = ByteBuffer::from(fs::read(source)?);
+    let source = ByteBuffer::from(read_pack_input(source, MAX_OBJECT)?);
     let hash = file_version(source.as_slice());
     let sha = hash
         .strip_prefix("sha256:")
@@ -700,4 +695,23 @@ pub fn pack_static_b(binding: &Path, source: &Path, output: &Path) -> VortexResu
         File::open(path)?.sync_all()?;
         Ok(())
     })
+}
+
+fn read_pack_input(path: &Path, limit: u64) -> VortexResult<Vec<u8>> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    vortex_ensure!(
+        metadata.is_file() && (1..=limit).contains(&metadata.len()),
+        "Static B pack input must be a regular file within its byte budget"
+    );
+    let mut bytes = vec![0; metadata.len() as usize];
+    file.read_exact(&mut bytes)?;
+    vortex_ensure!(
+        file.read(&mut [0])? == 0,
+        "Static B pack input grew while reading"
+    );
+    Ok(bytes)
 }
