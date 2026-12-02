@@ -3,10 +3,24 @@
 #include "vortex_extension.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <iostream>
+#include <pthread.h>
+#include <signal.h>
 #include <string>
+#include <thread>
 
 int main(int argc, char **argv) {
+	const auto test_interrupt = std::getenv("DUCKLAKE_VORTEX_TEST_INTERRUPT") != nullptr;
+	sigset_t interrupts;
+	if (test_interrupt) {
+		sigemptyset(&interrupts);
+		sigaddset(&interrupts, SIGUSR1);
+		if (pthread_sigmask(SIG_BLOCK, &interrupts, nullptr) != 0) {
+			return 1;
+		}
+	}
 	duckdb::DBConfig config;
 	config.SetOptionByName("threads", duckdb::Value::BIGINT(1));
 	// An explicit path allows the locally built PostgreSQL scanner in this test driver.
@@ -22,6 +36,18 @@ int main(int argc, char **argv) {
 			return 1;
 		}
 	}
+	std::atomic<bool> finished {false};
+	std::thread watcher;
+	if (test_interrupt) {
+		watcher = std::thread([&] {
+			while (!finished.load()) {
+				timespec timeout {0, 20000000};
+				if (sigtimedwait(&interrupts, nullptr, &timeout) == SIGUSR1) {
+					connection.Interrupt();
+				}
+			}
+		});
+	}
 	std::string sql;
 	while (std::getline(std::cin, sql)) {
 		auto result = connection.Query(sql);
@@ -34,5 +60,9 @@ int main(int argc, char **argv) {
 		} else {
 			std::cout << "OK" << std::endl;
 		}
+	}
+	if (watcher.joinable()) {
+		finished.store(true);
+		watcher.join();
 	}
 }

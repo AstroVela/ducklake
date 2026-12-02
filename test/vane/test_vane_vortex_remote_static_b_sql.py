@@ -5,14 +5,16 @@ import argparse
 import json
 import os
 import select
+import signal
 import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -79,12 +81,16 @@ class AuditedObjects(S3Objects):
 
 
 @contextmanager
-def sql_client(executable, socket, cache, postgres_extension=None):
+def sql_client(
+    executable, socket, cache, postgres_extension=None, *, interrupt_pid=None
+):
     env = dict(
         os.environ,
         DUCKLAKE_VORTEX_BROKER_SOCKET=str(socket),
         DUCKLAKE_VORTEX_CACHE_DIRECTORY=str(cache),
     )
+    if interrupt_pid is not None:
+        env["DUCKLAKE_VORTEX_TEST_INTERRUPT"] = "1"
     command = [str(executable)]
     if postgres_extension is not None:
         command.append(str(postgres_extension))
@@ -95,6 +101,8 @@ def sql_client(executable, socket, cache, postgres_extension=None):
         text=True,
         env=env,
     ) as child:
+        if interrupt_pid is not None:
+            interrupt_pid.append(child.pid)
 
         def query(sql, error=None):
             child.stdin.write(sql + "\n")
@@ -200,12 +208,53 @@ def require_no_pins(backend):
         with backend.connect() as c:
             live = c.execute(
                 "SELECT EXISTS(SELECT 1 FROM refs WHERE kind='reader') OR "
-                "EXISTS(SELECT 1 FROM reader_sessions WHERE state='active') AS live"
+                "EXISTS(SELECT 1 FROM reader_sessions) OR "
+                "EXISTS(SELECT 1 FROM readers) OR EXISTS(SELECT 1 FROM bound_readers) AS live"
             ).fetchone()["live"]
         if not live:
             return
         time.sleep(0.01)
     raise AssertionError("SQL left a reader session or pin behind")
+
+
+def cancel_during_range(args, backend, socket, store, query):
+    entered, release = Event(), Event()
+    before = len(store.ranges)
+
+    def pause(*_):
+        entered.set()
+        assert release.wait(10), (
+            "Timed out waiting for the blocked range to be released"
+        )
+
+    store.on_range = pause
+    pid = []
+    try:
+        with (
+            sql_client(
+                args.driver, socket, args.output_dir / "cache-cancel", interrupt_pid=pid
+            ) as sql,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            pending = pool.submit(sql, query, "Interrupted")
+            try:
+                assert entered.wait(5), "SQL did not reach the blocked range"
+                os.kill(pid[0], signal.SIGUSR1)
+                pending.result(timeout=3)
+                # The broker keeps both pins while its already dispatched read settles.
+                with backend.connect() as c:
+                    assert (
+                        c.execute(
+                            "SELECT count(*) AS n FROM refs WHERE kind='reader'"
+                        ).fetchone()["n"]
+                        == 2
+                    )
+            finally:
+                release.set()
+    finally:
+        store.on_range = None
+    require_no_pins(backend)
+    assert len(store.ranges) == before + 1
 
 
 def exercise(args, services):
@@ -260,6 +309,13 @@ def exercise(args, services):
                 )
                 assert store.corrupt_key is None
                 require_no_pins(backend)
+            cancel_during_range(
+                args,
+                backend,
+                socket,
+                store,
+                f"SELECT id FROM ducklake_vortex_remote_search({search_args(context, rows[1170]['embedding'])})",
+            )
             store.ranges.clear()
             with sql_client(args.driver, socket, args.output_dir / "cache") as sql:
                 return search_checks(
