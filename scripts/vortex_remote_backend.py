@@ -26,6 +26,7 @@ from psycopg.types.json import Jsonb
 MIB = 1024 * 1024
 MAX_RANGE_BYTES = MIB
 RANGE_BLOCK_BYTES = 4096
+STORAGE_LAYOUT = 2
 LIMITS = {
     "source": 64 * MIB,
     "artifact": 64 * MIB,
@@ -238,7 +239,7 @@ class Budget:
 
 DDL = f"""
 CREATE TABLE control (
- singleton boolean PRIMARY KEY CHECK(singleton), layout integer NOT NULL CHECK(layout=1),
+ singleton boolean PRIMARY KEY CHECK(singleton), layout integer NOT NULL CHECK(layout={STORAGE_LAYOUT}),
  catalog uuid NOT NULL, table_uuid uuid NOT NULL, epoch bigint NOT NULL CHECK(epoch>0),
  owner bigint NOT NULL CHECK(owner>0), revision bigint NOT NULL, head text,
  bucket text NOT NULL, prefix text NOT NULL, endpoint text NOT NULL);
@@ -288,8 +289,9 @@ class Backend:
                 c.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema)))
                 c.execute(DDL)
                 c.execute(
-                    "INSERT INTO control VALUES(true,1,%s,%s,%s,1,0,NULL,%s,%s,%s)",
+                    "INSERT INTO control VALUES(true,%s,%s,%s,%s,1,0,NULL,%s,%s,%s)",
                     (
+                        STORAGE_LAYOUT,
                         catalog,
                         table_uuid,
                         epoch,
@@ -323,7 +325,7 @@ class Backend:
     def _control(self, c, token=None, *, lock=True):
         query = "SELECT * FROM control WHERE singleton"
         state = c.execute(query + " FOR UPDATE" if lock else query).fetchone()
-        require(state and state["layout"] == 1, "UNSUPPORTED_LAYOUT")
+        require(state and state["layout"] == STORAGE_LAYOUT, "UNSUPPORTED_LAYOUT")
         require(
             state["bucket"] == self.objects.bucket
             and state["prefix"] == self.objects.prefix

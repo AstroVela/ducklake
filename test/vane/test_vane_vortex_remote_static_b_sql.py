@@ -25,7 +25,13 @@ sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 import vortex_static_b_broker as broker
 from vortex_bound_catalog import BoundCatalog
 from vortex_postgres_metadata import TypedMetadata
-from vortex_remote_backend import RANGE_BLOCK_BYTES, Backend, S3Objects, dispatch
+from vortex_remote_backend import (
+    RANGE_BLOCK_BYTES,
+    Backend,
+    ContractError,
+    S3Objects,
+    dispatch,
+)
 from vortex_remote_services import Services, wait_ready
 from vortex_static_b_broker import RemoteSearchServer
 
@@ -493,6 +499,14 @@ def check_cache_recovery(args, server, store, query, index_key, posting_start):
     with sql_client(args.driver, server.path, retry) as sql:
         sql(query, "cache directory must be private")
         retry.unlink()
+        unowned = retry / "query-work"
+        unowned.mkdir(mode=0o700, parents=True)
+        retry.chmod(0o700)
+        keep = unowned / "keep"
+        keep.write_text("unrelated")
+        sql(query, "staging directory is unowned")
+        assert keep.read_text() == "unrelated"
+        keep.unlink()
         sql(query)
     require_no_pins(backend)
 
@@ -533,13 +547,32 @@ def check_cache_recovery(args, server, store, query, index_key, posting_start):
     keep.write_text("keep")
     with sql_client(args.driver, server.path, cache) as sql:
         sql(query)
-        assert list(workspace.iterdir()) == []
+        assert list(workspace.glob("query-*")) == []
         assert keep.read_text() == "keep"
     require_no_pins(backend)
 
 
+def check_storage_layout(services, store):
+    old = Backend(services.dsn, "r6_static_b_old_layout", store)
+    old.initialize(str(uuid.uuid4()), str(uuid.uuid4()))
+    with old.connect() as c:
+        c.execute("ALTER TABLE control DROP CONSTRAINT control_layout_check")
+        c.execute("UPDATE control SET layout=1 WHERE singleton")
+        c.execute("ALTER TABLE objects DROP COLUMN range_hashes")
+    try:
+        old.register_source("obsolete-layout", b"source", "1", 1)
+    except ContractError as error:
+        assert str(error) == "UNSUPPORTED_LAYOUT"
+    else:
+        raise AssertionError("Old storage schema accepted a new source")
+    with old.connect() as c:
+        assert not c.execute("SELECT 1 FROM units LIMIT 1").fetchone()
+        assert not c.execute("SELECT 1 FROM objects LIMIT 1").fetchone()
+
+
 def exercise(args, services):
     store = AuditedObjects(services.root_client, services.bucket, "static-b/")
+    check_storage_layout(services, store)
     backend = Backend(services.dsn, "r6_static_b", store)
     backend.initialize(str(uuid.uuid4()), str(uuid.uuid4()))
     metadata = TypedMetadata(backend)

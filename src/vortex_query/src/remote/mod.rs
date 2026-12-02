@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::future::Future;
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,6 +48,7 @@ use crate::source::{BusinessFields, Capture, PhysicalSource, decode_business, ph
 
 const SOURCE_FILE_ID: u64 = 1;
 const MAX_SOURCE_ROWS: u64 = 100_000;
+const WORKSPACE_MARKER: &str = ".ducklake-vortex-workspace-v1";
 const SEARCH_OPTIONS: &[u8] = b"{\"max_check\":4096,\"internal_results\":64,\"search_pages\":12}";
 
 #[derive(Deserialize, Serialize)]
@@ -191,12 +192,42 @@ impl Node {
     }
 
     fn reset_workspace(path: &Path) -> VortexResult<()> {
-        match fs::remove_dir_all(path) {
+        match fs::DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        fs::DirBuilder::new().mode(0o700).create(path)?;
+        let metadata = fs::symlink_metadata(path)?;
+        vortex_ensure!(
+            metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+            "Static B staging directory must be private"
+        );
+        let marker = path.join(WORKSPACE_MARKER);
+        match fs::symlink_metadata(&marker) {
+            Ok(metadata) => vortex_ensure!(metadata.is_file(), "Invalid Static B staging marker"),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                vortex_ensure!(
+                    fs::read_dir(path)?.next().is_none(),
+                    "Static B staging directory is unowned"
+                );
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(marker)?
+                    .sync_all()?;
+                File::open(path)?.sync_all()?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_name().as_encoded_bytes().starts_with(b"query-")
+                && entry.file_type()?.is_dir()
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
         Ok(())
     }
 }
