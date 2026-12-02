@@ -3113,6 +3113,7 @@ string DuckLakeMetadataManager::WriteNewInlinedFileDeletes(DuckLakeSnapshot &com
 
 void DuckLakeMetadataManager::ClearInlinedTableCaches() {
 	insert_inlined_table_name_cache.clear();
+	lock_guard<mutex> guard(delete_inlined_table_cache_lock);
 	delete_inlined_table_cache.clear();
 }
 
@@ -3201,9 +3202,16 @@ string DuckLakeMetadataManager::GetInlinedDeletionTableName(TableIndex table_id,
 	string table_name = InlinedFileDeletionTableName(table_id);
 
 	// Check per-transaction cache first (covers tables created in this transaction)
-	if (delete_inlined_table_cache.find(table_id.index) != delete_inlined_table_cache.end()) {
-		return table_name;
+	{
+		lock_guard<mutex> guard(delete_inlined_table_cache_lock);
+		if (delete_inlined_table_cache.count(table_id.index)) {
+			return table_name;
+		}
 	}
+	auto remember = [&] {
+		lock_guard<mutex> guard(delete_inlined_table_cache_lock);
+		delete_inlined_table_cache.insert(table_id.index);
+	};
 
 	auto &catalog = transaction.GetCatalog();
 	if (catalog.MetadataType().empty() || catalog.MetadataType() == "duckdb") {
@@ -3211,7 +3219,7 @@ string DuckLakeMetadataManager::GetInlinedDeletionTableName(TableIndex table_id,
 		auto entry = transaction.GetConnection().TableInfo(catalog.MetadataDatabaseName(), catalog.MetadataSchemaName(),
 		                                                   table_name);
 		if (entry) {
-			delete_inlined_table_cache.insert(table_id.index);
+			remember();
 			return table_name;
 		}
 		if (!create_if_not_exists) {
@@ -3236,7 +3244,7 @@ string DuckLakeMetadataManager::GetInlinedDeletionTableName(TableIndex table_id,
 			create_result->GetErrorObject().Throw("Failed to create inlined deletion table: ");
 		}
 		// Only cache per-transaction — the CREATE is transactional and may be rolled back
-		delete_inlined_table_cache.insert(table_id.index);
+		remember();
 		ClearCache();
 		return table_name;
 	}
@@ -3266,7 +3274,7 @@ WHERE n.nspname=%s AND c.relname=%s)
 		exists = !transaction.Query(snapshot, query)->HasError();
 	}
 	if (exists) {
-		delete_inlined_table_cache.insert(table_id.index);
+		remember();
 		catalog.CacheInlinedDeletionTableResult(table_id, snapshot, true);
 		return table_name;
 	}
