@@ -74,6 +74,7 @@ public:
 		options.access_mode = AccessMode::READ_ONLY;
 		options.visibility = AttachVisibility::HIDDEN;
 		options.db_type = type;
+		options.options["secret_storage_table"] = Value("");
 		auto &client = *connection.context;
 		client.RunFunctionInTransaction([&] { DatabaseManager::Get(client).AttachDatabase(client, info, options); });
 		name = std::move(info.name);

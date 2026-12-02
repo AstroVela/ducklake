@@ -77,6 +77,17 @@ void DuckLakeInitializer::Initialize() {
 		// if the schema is not explicitly set by the user - set it to the default schema in the catalog
 		options.metadata_schema = transaction.GetDefaultSchemaName();
 	}
+	if (catalog.HasPostgresMetadata()) {
+		// Scanner lookup may match case-insensitively, while native PostgreSQL probes use exact names.
+		auto &metadata_context = *transaction.GetConnection().context;
+		metadata_context.RunFunctionInTransaction([&] {
+			auto &postgres = Catalog::GetCatalog(metadata_context, catalog.MetadataDatabaseName());
+			auto schema = postgres.GetSchema(metadata_context, options.metadata_schema, OnEntryNotFound::RETURN_NULL);
+			if (schema) {
+				options.metadata_schema = schema->name;
+			}
+		});
+	}
 	// after the metadata database is attached initialize the ducklake
 	// check if we are loading an existing DuckLake or creating a new one
 	// directly query a known ducklake metadata table to avoid scanning all attached catalogs via duckdb_tables()

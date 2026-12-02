@@ -46,6 +46,7 @@ def attach(
     *,
     read_only=False,
     isolation=None,
+    metadata_type=None,
 ):
     options = f"DATA_PATH {literal(directory)}, METADATA_SCHEMA {literal(schema)}, DATA_INLINING_ROW_LIMIT 0"
     if snapshot is not None:
@@ -54,7 +55,11 @@ def attach(
         options += ", READ_ONLY"
     if isolation:
         options += f", META_ISOLATION_LEVEL {literal(isolation)}"
-    sql(f"ATTACH {literal('ducklake:postgres:' + dsn)} AS {catalog} ({options})")
+    if metadata_type:
+        options += f", META_TYPE {literal(metadata_type)}"
+    else:
+        dsn = "postgres:" + dsn
+    sql(f"ATTACH {literal('ducklake:' + dsn)} AS {catalog} ({options})")
 
 
 def create_table(sql, catalog, data, count):
@@ -141,6 +146,11 @@ def native_oracle(sql, catalog):
 
 def check_cancelled_metadata(reader, reader_pid, backend, store):
     before = len(store.ranges)
+    with backend.connect() as postgres:
+        postgres.execute(
+            "CREATE TABLE public.duckdb_secrets("
+            "secret_name VARCHAR PRIMARY KEY, secret_type VARCHAR NOT NULL, serialized_secret BYTEA NOT NULL)"
+        )
     reader(
         "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_lake', "
         "acquire_mode='wait', max_connections=1, wait_timeout_millis=250)"
@@ -181,11 +191,17 @@ def check_cancelled_metadata(reader, reader_pid, backend, store):
             f"SELECT * FROM postgres_query('__ducklake_vortex_cancel_{attempt}','SELECT 1')",
             "Failed to find attached database",
         )
+        reader(
+            f"DROP SECRET IF EXISTS capture_probe FROM postgres___ducklake_vortex_cancel_{attempt}",
+            "Unknown storage type found for drop secret",
+        )
         assert (
             reader("SELECT current_setting('immediate_transaction_mode')") == immediate
         )
     reader("RESET SESSION immediate_transaction_mode")
     assert reader("SELECT current_setting('pg_staleness_query_enabled')") == "true"
+    with backend.connect() as postgres:
+        postgres.execute("DROP TABLE public.duckdb_secrets")
     reader(
         "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_lake', "
         "acquire_mode='force')"
@@ -323,6 +339,23 @@ def search_checks(
     assert diagnostic["visible_rows"] == capture["file"]["rows"] - 1
     cold = len(store.ranges)
     assert cold > 0 and json.loads(reader(native_search())) == result
+    assert len(store.ranges) == cold
+    attach(
+        reader,
+        services.dsn,
+        "historical_caps",
+        source_dir,
+        "NATIVE_META",
+        after["snapshot_id"],
+        read_only=True,
+        metadata_type="POSTGRES",
+    )
+    alternate = describe(reader, "historical_caps")
+    assert alternate["table"]["metadata_schema"] == "native_meta"
+    assert alternate["deleted_offsets"] == after["deleted_offsets"]
+    assert (
+        json.loads(reader(native_search("historical_caps")))["hits"] == expected_after
+    )
     assert len(store.ranges) == cold
     with server.bound.backend.connect() as c:
         c.execute("CREATE ROLE no_delete_access LOGIN")
