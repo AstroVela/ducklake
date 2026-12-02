@@ -8,7 +8,7 @@ fi
 vortex_source=${VORTEX_SOURCE_DIR:?Set the pinned Vortex source directory}
 zstd_library=${ZSTD_STATIC_LIBRARY:?Set the PIC static zstd archive}
 zstd_include=${ZSTD_INCLUDE_DIR:?Set the qualified zstd include directory}
-vortex_revision=5b1a3a8b9a2d6dd63f9d6dd28aa17cb9f88a893a
+vortex_revision=0d85a10338a4358bed48e47d200f0f56cfc5f47c
 [[ $(git -C "$vortex_source" rev-parse HEAD) == "$vortex_revision" ]]
 git -C "$vortex_source" diff --quiet HEAD
 [[ "$zstd_library" == /*.a && -f "$zstd_library" && -f "$zstd_include/zstd.h" ]]
