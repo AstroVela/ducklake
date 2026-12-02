@@ -19,6 +19,10 @@ public:
 		return "pg_vane_metadata_interrupt";
 	}
 
+	static constexpr const char *CommitNotDispatchedKey() {
+		return "vane_postgres_commit_not_dispatched";
+	}
+
 	bool IsInterrupted() const {
 		const auto caller = owner.lock();
 		return caller && caller->IsInterrupted();
