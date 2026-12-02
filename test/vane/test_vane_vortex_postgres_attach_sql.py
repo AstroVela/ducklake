@@ -16,6 +16,8 @@ from threading import Event, Thread
 from unittest.mock import patch
 from uuid import uuid4
 
+from psycopg import sql as pg_sql
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
@@ -499,6 +501,62 @@ def check_postgres_tls(reader, services):
     reader("DETACH tls_reader")
 
 
+def check_postgres_namespace(reader, writer, backend, services, data, root):
+    name = "lake{SNAPSHOT_ID}\\n'quoted"
+    source = root / "literal-data"
+    attach(writer, services.dsn, "literal_schema", source, name)
+    create_table(writer, "literal_schema", data, 128)
+    writer(
+        "CALL ducklake_set_option('literal_schema','data_inlining_row_limit',16,table_name=>'items')"
+    )
+    assert describe(writer, "literal_schema")["deleted_offsets"] == []
+    writer("DELETE FROM literal_schema.items WHERE id=5")
+    expected = describe(writer, "literal_schema")
+    assert expected["table"]["metadata_schema"] == name
+    assert expected["deleted_offsets"] == [5]
+
+    schema = pg_sql.Identifier(name)
+    with backend.connect() as postgres:
+        postgres.execute("CREATE ROLE r6_namespace LOGIN")
+        postgres.execute("ALTER ROLE r6_namespace SET standard_conforming_strings=off")
+        postgres.execute(
+            pg_sql.SQL("GRANT USAGE ON SCHEMA {} TO r6_namespace").format(schema)
+        )
+        postgres.execute(
+            pg_sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA {} TO r6_namespace").format(
+                schema
+            )
+        )
+    dsn = services.dsn.replace("user=r6", "user=r6_namespace")
+    attach(reader, dsn, "quoted_reader", source, name, read_only=True)
+    assert (
+        reader(
+            "FROM postgres_query('__ducklake_metadata_quoted_reader', "
+            "'SELECT current_setting(''standard_conforming_strings'')')"
+        )
+        == "off"
+    )
+    assert describe(reader, "quoted_reader") == expected
+
+    with backend.connect() as postgres:
+        table = pg_sql.Identifier(name, "ducklake_rls_probe")
+        postgres.execute(pg_sql.SQL("CREATE TABLE {} (id bigint)").format(table))
+        postgres.execute(pg_sql.SQL("GRANT SELECT ON {} TO r6_namespace").format(table))
+        postgres.execute(
+            pg_sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(table)
+        )
+        postgres.execute(
+            pg_sql.SQL(
+                "CREATE POLICY hidden_probe ON {} FOR SELECT TO r6_namespace USING (false)"
+            ).format(table)
+        )
+    reader(
+        "SELECT attachment FROM ducklake_vortex_remote_source('quoted_reader','main','items')",
+        "require unfiltered DuckLake metadata",
+    )
+    reader("DETACH quoted_reader")
+
+
 def check_stopped_parallel_copy(reader, backend, services):
     with backend.connect() as postgres:
         postgres.execute("CREATE ROLE r6_parallel LOGIN")
@@ -946,20 +1004,7 @@ def exercise(args, services):
                     )
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
-                attach(
-                    writer,
-                    services.dsn,
-                    "literal_schema",
-                    root / "literal-data",
-                    "lake{SNAPSHOT_ID}",
-                )
-                create_table(writer, "literal_schema", data, 128)
-                writer(
-                    "CALL ducklake_set_option('literal_schema','data_inlining_row_limit',16,table_name=>'items')"
-                )
-                assert describe(writer, "literal_schema")["deleted_offsets"] == []
-                writer("DELETE FROM literal_schema.items WHERE id=5")
-                assert describe(writer, "literal_schema")["deleted_offsets"] == [5]
+                check_postgres_namespace(reader, writer, backend, services, data, root)
                 return report
         finally:
             server.shutdown()
