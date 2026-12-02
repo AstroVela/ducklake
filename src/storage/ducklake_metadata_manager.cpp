@@ -561,6 +561,22 @@ optional_idx DuckLakeMetadataManager::GetExactDataFileRowCount(TableIndex table_
 	return optional_idx();
 }
 
+vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadInlinedTableRegistry(TableIndex table_id,
+                                                                                 DuckLakeSnapshot snapshot) {
+	auto result = transaction.Query(
+	    snapshot, StringUtil::Format("SELECT table_name, schema_version FROM {METADATA_CATALOG}.ducklake_inlined_data_tables "
+	                                 "WHERE table_id = %llu ORDER BY schema_version, table_name",
+	                                 table_id.index));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to read DuckLake inline table registry: ");
+	}
+	vector<DuckLakeInlinedTableInfo> tables;
+	for (auto &row : *result) {
+		tables.push_back({row.GetValue<string>(0), row.GetValue<idx_t>(1)});
+	}
+	return tables;
+}
+
 string DuckLakeMetadataManager::GetNetInlinedRowCountSql(const string &inlined_table_name) {
 	return StringUtil::Format(R"(
 SELECT COUNT(*)
@@ -572,6 +588,9 @@ WHERE {SNAPSHOT_ID} >= begin_snapshot
 
 idx_t DuckLakeMetadataManager::GetNetInlinedRowCount(const string &inlined_table_name, DuckLakeSnapshot snapshot) {
 	auto result = transaction.Query(snapshot, GetNetInlinedRowCountSql(inlined_table_name));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to read DuckLake inline table visibility: ");
+	}
 	for (auto &row : *result) {
 		return row.GetValue<idx_t>(0);
 	}
@@ -3231,9 +3250,9 @@ JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
 WHERE n.nspname=%s AND c.relname=%s)
 		)",
 		                                SQLString(catalog.MetadataSchemaName()), SQLString(table_name));
-		auto query = StringUtil::Format("SELECT * FROM postgres_query({METADATA_CATALOG_NAME_LITERAL}, %s)",
-		                                SQLString(probe));
-		auto result = transaction.Query(snapshot, query);
+		auto query = StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
+		                                SQLString(catalog.MetadataDatabaseName()), SQLString(probe));
+		auto result = transaction.ExecuteRaw(query);
 		if (result->HasError()) {
 			result->GetErrorObject().Throw("Failed to check DuckLake PostgreSQL inlined deletion inventory: ");
 		}
