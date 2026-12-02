@@ -258,6 +258,10 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
             stat.S_ISSOCK(entry.st_mode) and entry.st_uid == os.geteuid(),
             "BROKER_SOCKET_PATH_OCCUPIED",
         )
+        require(
+            os.pread(self._path_lock, 128, 0) == self.socket_record(entry),
+            "BROKER_SOCKET_PATH_OCCUPIED",
+        )
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
             probe.settimeout(0.2)
             try:
@@ -280,6 +284,24 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
         entry = self.path.lstat()
         self.entry = entry.st_dev, entry.st_ino
         self.path.chmod(0o600)
+        record = self.socket_record(self.path.lstat())
+        require(
+            os.pwrite(self._path_lock, record, 0) == len(record),
+            "BROKER_SOCKET_RECORD_WRITE",
+        )
+        os.ftruncate(self._path_lock, len(record))
+        os.fsync(self._path_lock)
+        directory = os.open(
+            self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        )
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    @staticmethod
+    def socket_record(entry):
+        return f"{entry.st_dev}:{entry.st_ino}:{entry.st_ctime_ns}\n".encode()
 
     def verify_request(self, request, _):
         return peer_credentials(request)[1] == os.geteuid()
@@ -331,6 +353,8 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
                         entry.st_mode
                     ):
                         self.path.unlink()
+                        os.ftruncate(self._path_lock, 0)
+                        os.fsync(self._path_lock)
                 except FileNotFoundError:
                     pass
         finally:
