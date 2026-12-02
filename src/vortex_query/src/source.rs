@@ -56,7 +56,7 @@ pub struct Capture {
     pub table_uuid: String,
     pub snapshot_id: u64,
     pub schema_version: u64,
-    pub field_id: u32,
+    pub field_id: u64,
     pub dimension: u32,
     pub files: Vec<SourceFile>,
     pub visible: Vec<RowAddress>,
@@ -67,9 +67,9 @@ pub struct Capture {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BusinessFields {
-    pub id: u32,
-    pub category: u32,
-    pub payload: u32,
+    pub id: u64,
+    pub category: u64,
+    pub payload: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -81,7 +81,7 @@ pub struct BusinessRow {
     pub payload: Option<String>,
 }
 
-pub(crate) fn physical_name(field: u32) -> String {
+pub(crate) fn physical_name(field: u64) -> String {
     format!("__ducklake_vortex_v1_field_{field}")
 }
 

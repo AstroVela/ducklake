@@ -133,11 +133,12 @@ jobs:
             --out-dir "$PWD/build/wheels" "$PWD/vane" \
             2>&1 | tee build/logs/runtime-wheel.log
           cmake --build build/runtime --target vane_loadable_extensions ducklake_vortex_write_driver ducklake_vortex_source_driver \
+            ducklake_vortex_static_b_driver \
             ducklake_vortex_source_gc_benchmark ducklake_vortex_expiry_lookup_driver \
             ducklake_vortex_expiry_lookup_resource --parallel 2 \
             2>&1 | tee build/logs/providers-build.log
           cargo +1.91.0 build --manifest-path extension/Cargo.toml --locked --profile ci \
-            --target x86_64-unknown-linux-gnu --package ducklake-vortex-index-probe \
+            --target x86_64-unknown-linux-gnu --package ducklake-vortex-index-probe --package ducklake-vortex-query \
             --target-dir "$PWD/build/runtime/cargo/build" \
             2>&1 | tee build/logs/capacity-probe-build.log
           cargo +1.91.0 test --manifest-path extension/Cargo.toml --locked --profile ci \
@@ -145,6 +146,31 @@ jobs:
             --target-dir "$PWD/build/runtime/cargo/build" -- scratch::tests \
             2>&1 | tee build/logs/scratch-unit-tests.log
           uv pip install --system build/wheels/vane_ai-*.whl
+      - uses: ikalnytskyi/action-setup-postgres@10ab8a56cc77b4823c2bfa57b1d4dd5605ef0481 # v7
+        with:
+          postgres-version: '15'
+          port: '5432'
+      - name: Verify native remote static B SQL
+        env:
+          RAYON_NUM_THREADS: '2'
+          OMP_NUM_THREADS: '1'
+          OMP_THREAD_LIMIT: '1'
+          GOMAXPROCS: '2'
+        run: |
+          python -m venv "$RUNNER_TEMP/r6-sql-venv"
+          "$RUNNER_TEMP/r6-sql-venv/bin/python" -m pip install -r extension/test/vane/requirements-remote-backend.txt
+          curl --fail --location --silent --show-error --connect-timeout 10 --max-time 180 \
+            https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z \
+            --output "$RUNNER_TEMP/r6-minio"
+          printf '%s  %s\n' 7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f "$RUNNER_TEMP/r6-minio" | sha256sum --check --strict
+          chmod 700 "$RUNNER_TEMP/r6-minio"
+          cpus="$(python -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')"
+          taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_remote_static_b_sql.py \
+            --driver "$PWD/build/runtime/ducklake_vortex_static_b_driver" \
+            --pack "$PWD/build/runtime/cargo/build/x86_64-unknown-linux-gnu/ci/ducklake-vortex-static-b-pack" \
+            --pg-bin "$(pg_config --bindir)" --minio "$RUNNER_TEMP/r6-minio" \
+            --output-dir "$RUNNER_TEMP/r6-static-b-proof" --object-data-dir "$RUNNER_TEMP/r6-static-b-objects" \
+            2>&1 | tee build/logs/r6-static-b.log
       - name: Run the Vane base release checks
         run: bash vane/scripts/run_release_tests.sh 2>&1 | tee build/logs/vane-release-tests.log
       - name: Package and install the exact provider closure
@@ -408,6 +434,8 @@ jobs:
             build/source-gc-metadata-smoke-proof
             build/source-reference-diagnostic-build/build.json
             build/source-gc-reference-smoke-proof
+            ${{ runner.temp }}/r6-static-b-proof/report.json
+            ${{ runner.temp }}/r6-static-b-proof/services/*.log
             build/expiry-interval-proof
             build/expiry-lookup-proof
             build/expiry-lookup-resource-proof

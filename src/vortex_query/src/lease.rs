@@ -42,6 +42,10 @@ impl IndexLease {
         artifact_budget: u64,
     ) -> VortexResult<Self> {
         let pending = LocalIndexStore::prepare_open(root, generation, snapshot, LIMITS)?;
+        if pending.metadata().backend == "spfresh.static" && pending.metadata().backend_version == 1
+        {
+            vortex_bail!("SPFresh v1 requires a full rebuild with ducklake_build_vortex_index");
+        }
         let artifact_bytes =
             pending
                 .metadata()

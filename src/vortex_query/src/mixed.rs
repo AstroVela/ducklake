@@ -295,8 +295,7 @@ impl MixedView {
 
     pub async fn from_binary(
         bytes: &[u8],
-        name: &str,
-        dynamic: bool,
+        index_name: Option<&str>,
         buffers: BTreeMap<u64, ByteBuffer>,
         leases: &Path,
         budget: ViewBudget,
@@ -304,13 +303,13 @@ impl MixedView {
         check: &dyn Fn(&str) -> VortexResult<()>,
     ) -> VortexResult<Self> {
         check("before_open")?;
-        let (captured, catalog) = admission::prepare_binary(bytes, name, dynamic)?;
+        let (captured, catalog) = admission::prepare_binary(bytes, index_name)?;
         Self::from_prepared(
             PreparedView {
                 captured,
                 transport: SourceTransport::Buffers(buffers),
                 catalog,
-                input: (!dynamic).then(|| ViewInput::Catalogued {
+                input: index_name.map(|name| ViewInput::Catalogued {
                     index_name: name.to_owned(),
                 }),
                 digest: file_version(bytes),

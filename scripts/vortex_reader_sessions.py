@@ -14,6 +14,17 @@ def _operation_key(lifetime_key):
     return struct.unpack("!ii", lifetime_key.to_bytes(8, "big", signed=True))
 
 
+def _lifetime_lock_held(c, key, pid, started):
+    bits = key & (2**64 - 1)
+    return c.execute(
+        """SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE
+        l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock' AND l.objsubid=1
+        AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+        AND l.pid=%s AND a.backend_start=%s AND l.classid=%s AND l.objid=%s""",
+        (pid, started, bits >> 32, bits & (2**32 - 1)),
+    ).fetchone() is not None
+
+
 class ReaderSession:
     def __init__(self, backend, metadata, session_uuid, owner_uuid, connection, row):
         self.backend, self.metadata = backend, metadata
@@ -59,15 +70,8 @@ class ReaderSession:
 
     def require_lock(self, c):
         require(not self.connection.closed and self.connection.info.backend_pid == self.pid, "READER_DISCONNECTED")
-        bits = self.key & (2**64 - 1)
         require(
-            c.execute(
-                """SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE
-                l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock' AND l.objsubid=1
-                AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
-                AND l.pid=%s AND a.backend_start=%s AND l.classid=%s AND l.objid=%s""",
-                (self.pid, self.started, bits >> 32, bits & (2**32 - 1)),
-            ).fetchone(),
+            _lifetime_lock_held(c, self.key, self.pid, self.started),
             "READER_DISCONNECTED",
         )
 
@@ -150,7 +154,13 @@ class ReaderReclaimer:
         with closing(self.backend.connect()) as c, self.backend._transaction(c):
             self.backend._control(c, token, lock=False)
             self.metadata.catalog(c)
-            key = self.target(c, session_uuid, original)["lock_key"]
+            row = self.target(c, session_uuid, original)
+            key = row["lock_key"]
+            if row["state"] == "active" and row["fence"] == original:
+                require(
+                    not _lifetime_lock_held(c, key, row["backend_pid"], row["backend_start"]),
+                    "READER_ACTIVE",
+                )
             # Wait for this reader without holding the catalog-wide control row.
             c.execute("SELECT pg_advisory_xact_lock(%s::integer,%s::integer)", _operation_key(key))
             self.backend._control(c, token)
