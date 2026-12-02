@@ -20,7 +20,7 @@ Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data p
 
 The native Vortex build uses the Vane PostgreSQL scanner built against libpq 18. Load that scanner before attaching PostgreSQL metadata. DuckLake links its internal metadata connection to the caller's interrupt state before binding or starting a snapshot. The scanner cancels the original PostgreSQL command through libpq, releases the interrupted session and its pool slot, and reports interruption to SQL. The cancel request uses the original session's native protocol key and does not log in as another PostgreSQL user. [PostgreSQL libpq cancellation](https://www.postgresql.org/docs/18/libpq-cancel.html)
 
-An interrupted caller can stop waiting during DNS resolution or authentication. An outstanding libpq connection attempt retains one of eight connection-opening slots until libpq finishes and the scanner disposes of the abandoned session. Libpq keeps its normal multi-host connection and timeout behavior.
+An interrupted caller can stop waiting during DNS resolution or authentication. An outstanding libpq connection attempt retains one of eight connection-opening slots until libpq finishes and the scanner disposes of the abandoned session. Interruptible opens use a five-second per-address handshake timeout when the DSN and libpq defaults specify no positive time limit. The native libpq multi-host behavior applies.
 
 ## Publication
 
@@ -34,7 +34,7 @@ Retry source registration with the same source ID, capture, and bytes to recover
 
 ## Verification
 
-Build the native `ducklake_vortex_static_b_driver` and the packer from the Vane runtime. In the pinned PostgreSQL scanner checkout, initialize the `database-connector` submodule and run [`prepare_vane_postgres_scanner.sh`](../scripts/prepare_vane_postgres_scanner.sh) with the scanner directory. Build `postgres_scanner_loadable_extension` against the same DuckDB engine and libpq 18 development package. The native workflow specifies the source revisions and CMake configuration. [Vane native Vortex workflow](../.github/workflows/VaneNativeVortex.yml)
+Build the native `ducklake_vortex_static_b_driver` and the packer from the Vane runtime. In the pinned PostgreSQL scanner checkout, initialize the `database-connector` submodule and run `prepare_vane_postgres_scanner.sh` with the scanner directory. Build `postgres_scanner_loadable_extension` against the same DuckDB engine and libpq 18 development package. The workflow records the source revisions and build configuration. It retains the exact test-signed scanner used for qualification. A deployed scanner needs a signature trusted by its target engine. [Preparation script](../scripts/prepare_vane_postgres_scanner.sh) · [Vane native Vortex workflow](../.github/workflows/VaneNativeVortex.yml)
 
 ```bash
 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \

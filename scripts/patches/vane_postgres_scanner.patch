@@ -11,10 +11,17 @@ index 26f89fb..60301a8 100644
  
  } // namespace duckdb
 diff --git a/src/include/postgres_connection.hpp b/src/include/postgres_connection.hpp
-index 8d5cc7b..4c98998 100644
+index 8d5cc7b..694efc9 100644
 --- a/src/include/postgres_connection.hpp
 +++ b/src/include/postgres_connection.hpp
-@@ -28,6 +28,7 @@ struct OwnedPostgresConnection {
+@@ -23,11 +23,14 @@ class PostgresStatement;
+ class PostgresResult;
+ struct IndexInfo;
+ 
++enum class PostgresWaitMode { INTERRUPTIBLE, ACKNOWLEDGE };
++
+ struct OwnedPostgresConnection {
+ 	explicit OwnedPostgresConnection(PGconn *conn = nullptr);
  	OwnedPostgresConnection(const OwnedPostgresConnection &) = delete;
  	OwnedPostgresConnection &operator=(const OwnedPostgresConnection &) = delete;
  	~OwnedPostgresConnection();
@@ -22,7 +29,7 @@ index 8d5cc7b..4c98998 100644
  
  	PGconn *connection;
  	mutex connection_lock;
-@@ -45,7 +46,8 @@ public:
+@@ -45,14 +48,17 @@ public:
  	PostgresConnection &operator=(PostgresConnection &&) noexcept;
  
  public:
@@ -32,7 +39,18 @@ index 8d5cc7b..4c98998 100644
  	void Execute(optional_ptr<ClientContext> context, const string &query,
  	             const PostgresParameters &params = PostgresParameters());
  	unique_ptr<PostgresResult> TryQuery(optional_ptr<ClientContext> context, const string &query,
-@@ -63,18 +65,22 @@ public:
+ 	                                    optional_ptr<string> error_message = nullptr,
+-	                                    const PostgresParameters &params = PostgresParameters());
++	                                    const PostgresParameters &params = PostgresParameters(),
++	                                    PostgresWaitMode wait_mode = PostgresWaitMode::INTERRUPTIBLE);
+ 	unique_ptr<PostgresResult> Query(optional_ptr<ClientContext> context, const string &query,
+-	                                 const PostgresParameters &params = PostgresParameters());
++	                                 const PostgresParameters &params = PostgresParameters(),
++	                                 PostgresWaitMode wait_mode = PostgresWaitMode::INTERRUPTIBLE);
+ 
+ 	//! Submits a set of queries to be executed in the connection.
+ 	vector<unique_ptr<PostgresResult>> ExecuteQueries(ClientContext &context, const string &queries);
+@@ -63,18 +69,23 @@ public:
  
  	void BeginCopyTo(ClientContext &context, PostgresCopyState &state, PostgresCopyFormat format,
  	                 const string &schema_name, const string &table_name, const vector<string> &column_names);
@@ -50,6 +68,7 @@ index 8d5cc7b..4c98998 100644
 +	void FinishCopyFrom(ClientContext &context);
 +	unique_ptr<PostgresResult> DescribeQuery(ClientContext &context, const string &query);
 +	void DrainPending(optional_ptr<ClientContext> context);
++	bool AbortPending();
  
  	bool IsOpen();
  	void Close();
@@ -60,7 +79,7 @@ index 8d5cc7b..4c98998 100644
  
  	shared_ptr<OwnedPostgresConnection> GetConnection() {
  		return connection;
-@@ -85,7 +91,7 @@ public:
+@@ -85,7 +96,7 @@ public:
  
  	PGconn *GetConn() {
  		if (!connection || !connection->connection) {
@@ -69,15 +88,19 @@ index 8d5cc7b..4c98998 100644
  		}
  		return connection->connection;
  	}
-@@ -94,6 +100,8 @@ public:
+@@ -94,8 +105,11 @@ public:
  	static bool DebugPrintQueries();
  
  private:
 +	void CopyData(ClientContext &context, const char *buffer, idx_t size);
 +	void FinishCopyIn(ClientContext &context);
  	PGresult *PQExecute(optional_ptr<ClientContext> context, const string &query,
- 	                    const PostgresParameters &params = PostgresParameters());
+-	                    const PostgresParameters &params = PostgresParameters());
++	                    const PostgresParameters &params = PostgresParameters(),
++	                    PostgresWaitMode wait_mode = PostgresWaitMode::INTERRUPTIBLE);
  
+ 	shared_ptr<OwnedPostgresConnection> connection;
+ 	string dsn;
 diff --git a/src/include/postgres_oauth.hpp b/src/include/postgres_oauth.hpp
 index 2e36fee..fec4fd5 100644
 --- a/src/include/postgres_oauth.hpp
@@ -244,20 +267,19 @@ index 79ee469..664a55c 100644
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index b5a1068..d9e1698 100644
+index b5a1068..ec2f23e 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
-@@ -6,6 +6,9 @@
+@@ -6,6 +6,8 @@
  #include "duckdb/common/types/uuid.hpp"
  #include "duckdb/common/shared_ptr.hpp"
  #include "duckdb/common/helper.hpp"
-+#include "duckdb/common/numeric_utils.hpp"
 +#include "vane_postgres_interrupt.hpp"
 +#include "vane_postgres_socket.hpp"
  
  namespace duckdb {
  
-@@ -15,6 +18,10 @@ OwnedPostgresConnection::OwnedPostgresConnection(PGconn *conn) : connection(conn
+@@ -15,6 +17,10 @@ OwnedPostgresConnection::OwnedPostgresConnection(PGconn *conn) : connection(conn
  }
  
  OwnedPostgresConnection::~OwnedPostgresConnection() {
@@ -268,7 +290,7 @@ index b5a1068..d9e1698 100644
  	if (!connection) {
  		return;
  	}
-@@ -41,9 +48,10 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
+@@ -41,9 +47,10 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
  	return *this;
  }
  
@@ -281,7 +303,7 @@ index b5a1068..d9e1698 100644
  	result.dsn = dsn;
  	return result;
  }
-@@ -61,6 +69,172 @@ static bool ResultHasError(PGresult *result) {
+@@ -61,8 +68,197 @@ static bool ResultHasError(PGresult *result) {
  	}
  }
  
@@ -290,6 +312,15 @@ index b5a1068..d9e1698 100644
 +bool IsCopyResult(const PostgresResult &result) {
 +	const auto status = PQresultStatus(result.res);
 +	return status == PGRES_COPY_IN || status == PGRES_COPY_OUT || status == PGRES_COPY_BOTH;
++}
++
++void CancelAndClose(OwnedPostgresConnection &connection) {
++	try {
++		CancelPostgresCommand(connection.connection);
++	} catch (const IOException &) {
++		// Closing the original session also aborts its unfinished transaction.
++	}
++	connection.Close();
 +}
 +
 +class PostgresCall {
@@ -360,11 +391,13 @@ index b5a1068..d9e1698 100644
 +	template <class Write>
 +	void WriteCopy(Write write) {
 +		Check();
-+		int result;
-+		while ((result = write(conn)) == 0) {
++		auto result = write(conn);
++		if (result == 0) {
 +			Flush();
++			Check();
++			result = write(conn);
 +		}
-+		if (result < 0) {
++		if (result != 1) {
 +			Fail();
 +		}
 +		Flush();
@@ -376,8 +409,12 @@ index b5a1068..d9e1698 100644
 +		}
 +		pending = true;
 +		// A local LIMIT can stop reading before the COPY OUT stream is exhausted.
++		unique_ptr<PostgresResult> error;
 +		while (auto result = NextResult()) {
 +			if (!IsCopyResult(*result)) {
++				if (!error && ResultHasError(result->res)) {
++					error = std::move(result);
++				}
 +				continue;
 +			}
 +			if (PQresultStatus(result->res) != PGRES_COPY_OUT) {
@@ -392,6 +429,9 @@ index b5a1068..d9e1698 100644
 +			if (size != -1) {
 +				Fail();
 +			}
++		}
++		if (error) {
++			throw IOException("Unfinished PostgreSQL command failed: %s", PQresultErrorMessage(error->res));
 +		}
 +	}
 +
@@ -411,12 +451,7 @@ index b5a1068..d9e1698 100644
 +			return;
 +		}
 +		if (pending) {
-+			try {
-+				CancelPostgresCommand(conn);
-+			} catch (const IOException &) {
-+				// Closing the original session also retires its unfinished transaction.
-+			}
-+			connection.Close();
++			CancelAndClose(connection);
 +		}
 +		throw InterruptException();
 +	}
@@ -451,10 +486,23 @@ index b5a1068..d9e1698 100644
 +	}
 +}
 +
++bool PostgresConnection::AbortPending() {
++	GetConn();
++	lock_guard<mutex> guard(connection->connection_lock);
++	if (PQtransactionStatus(GetConn()) != PQTRANS_ACTIVE) {
++		return false;
++	}
++	CancelAndClose(*connection);
++	return true;
++}
++
  PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, const string &query,
-                                         const PostgresParameters &params) {
+-                                        const PostgresParameters &params) {
++                                        const PostgresParameters &params, PostgresWaitMode wait_mode) {
  	if (PostgresConnection::DebugPrintQueries()) {
-@@ -70,17 +244,17 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+ 		Printer::Print(query + "\n");
+ 	}
+@@ -70,17 +266,18 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  	                         .time_since_epoch()
  	                         .count();
  
@@ -462,7 +510,8 @@ index b5a1068..d9e1698 100644
 -	PGresult *res = nullptr;
 -
 +	GetConn();
-+	PostgresCall call(*connection, context);
++	auto interrupt_owner = wait_mode == PostgresWaitMode::INTERRUPTIBLE ? context : nullptr;
++	PostgresCall call(*connection, interrupt_owner);
  	if (params.Empty()) {
 -		res = PQexec(GetConn(), query.c_str());
 +		call.Send([&](PGconn *conn) { return PQsendQuery(conn, query.c_str()); });
@@ -480,15 +529,32 @@ index b5a1068..d9e1698 100644
  
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -94,6 +268,7 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -93,9 +290,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+ 
  unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientContext> context, const string &query,
                                                          optional_ptr<string> error_message,
-                                                         const PostgresParameters &params) {
+-                                                        const PostgresParameters &params) {
++                                                        const PostgresParameters &params, PostgresWaitMode wait_mode) {
 +	GetConn();
  	lock_guard<mutex> guard(connection->connection_lock);
- 	auto result = PQExecute(context, query.c_str(), params);
+-	auto result = PQExecute(context, query.c_str(), params);
++	auto result = PQExecute(context, query, params, wait_mode);
  
-@@ -130,25 +305,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+ 	if (ResultHasError(result)) {
+ 		if (error_message) {
+@@ -109,9 +307,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
+ }
+ 
+ unique_ptr<PostgresResult> PostgresConnection::Query(optional_ptr<ClientContext> context, const string &query,
+-                                                     const PostgresParameters &params) {
++                                                     const PostgresParameters &params, PostgresWaitMode wait_mode) {
+ 	string error_msg;
+-	auto result = TryQuery(context, query, &error_msg, params);
++	auto result = TryQuery(context, query, &error_msg, params, wait_mode);
+ 	if (!result) {
+ 		throw std::runtime_error(error_msg);
+ 	}
+@@ -130,25 +328,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                         .time_since_epoch()
  	                         .count();
@@ -505,23 +571,23 @@ index b5a1068..d9e1698 100644
 -		auto res = PQgetResult(GetConn());
 -		if (!res) {
 -			break;
--		}
--		auto result = make_uniq<PostgresResult>(res);
--		if (ResultHasError(res)) {
--			throw std::runtime_error("Failed to execute query \"" + queries +
--			                         "\": " + string(PQresultErrorMessage(res)));
 +	unique_ptr<PostgresResult> error;
 +	while (auto result = call.NextResult()) {
 +		if (IsCopyResult(*result)) {
 +			throw InvalidInputException("COPY cannot run in a PostgreSQL batch");
  		}
--		if (PQresultStatus(res) != PGRES_TUPLES_OK) {
--			continue;
+-		auto result = make_uniq<PostgresResult>(res);
+-		if (ResultHasError(res)) {
+-			throw std::runtime_error("Failed to execute query \"" + queries +
+-			                         "\": " + string(PQresultErrorMessage(res)));
 +		if (PQresultStatus(result->res) == PGRES_TUPLES_OK) {
 +			results.push_back(std::move(result));
 +		} else if (!error && ResultHasError(result->res)) {
 +			error = std::move(result);
  		}
+-		if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+-			continue;
+-		}
 -		results.push_back(std::move(result));
 +	}
 +	if (error) {
@@ -530,7 +596,7 @@ index b5a1068..d9e1698 100644
  	}
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -157,6 +332,74 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -157,6 +355,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	return results;
  }
  
@@ -576,7 +642,12 @@ index b5a1068..d9e1698 100644
 +	GetConn();
 +	lock_guard<mutex> guard(connection->connection_lock);
 +	PostgresCall call(*connection, context, true);
-+	call.WriteCopy([&](PGconn *conn) { return PQputCopyData(conn, buffer, NumericCast<int>(size)); });
++	while (size > 0) {
++		const auto block = MinValue<idx_t>(size, 1024 * 1024);
++		call.WriteCopy([&](PGconn *conn) { return PQputCopyData(conn, buffer, static_cast<int>(block)); });
++		buffer += block;
++		size -= block;
++	}
 +}
 +
 +void PostgresConnection::FinishCopyIn(ClientContext &context) {
@@ -605,7 +676,7 @@ index b5a1068..d9e1698 100644
  PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  	auto result = TryQuery(context, "SELECT version(), (SELECT COUNT(*) FROM pg_settings WHERE name LIKE 'rds%')");
  	if (!result) {
-@@ -176,17 +419,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
+@@ -176,17 +447,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  }
  
  bool PostgresConnection::IsOpen() {
@@ -625,15 +696,19 @@ index b5a1068..d9e1698 100644
  	if (!IsOpen()) {
  		return false;
  	}
-@@ -197,32 +437,16 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
+@@ -197,32 +465,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
  	if (health_check_query.empty()) {
  		return true;
  	}
 -	PGresult *res = PQexec(conn, health_check_query.c_str());
 -	PostgresResult res_holder(res);
 -	return PQresultStatus(res) == PGRES_TUPLES_OK;
-+	auto result = TryQuery(context, health_check_query);
-+	return result && PQresultStatus(result->res) == PGRES_TUPLES_OK;
++	try {
++		auto result = TryQuery(context, health_check_query);
++		return result && PQresultStatus(result->res) == PGRES_TUPLES_OK;
++	} catch (const IOException &) {
++		return false;
++	}
  }
  
 -void PostgresConnection::Reset(const std::string &health_check_query) {
@@ -914,10 +989,10 @@ index 3f41a8f..fceba93 100644
  		return PostgresReadResult::FINISHED;
  	}
 diff --git a/src/postgres_utils.cpp b/src/postgres_utils.cpp
-index 9edeff3..3ac60f3 100644
+index 9edeff3..978879c 100644
 --- a/src/postgres_utils.cpp
 +++ b/src/postgres_utils.cpp
-@@ -2,24 +2,123 @@
+@@ -2,24 +2,170 @@
  #include "storage/postgres_schema_entry.hpp"
  #include "storage/postgres_transaction.hpp"
  #include "postgres_type_oids.hpp"
@@ -926,6 +1001,9 @@ index 9edeff3..3ac60f3 100644
 +#include "postgres_oauth.hpp"
 +
 +#include <condition_variable>
++#include <cctype>
++#include <cstdlib>
++#include <limits>
 +#include <thread>
  
  namespace duckdb {
@@ -974,6 +1052,50 @@ index 9edeff3..3ac60f3 100644
 +	std::shared_ptr<PostgresConnectBudget> budget;
 +};
 +
++PGconn *ConnectWithDeadline(const string &dsn) {
++	char *error = nullptr;
++	auto parameters =
++	    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)>(PQconninfoParse(dsn.c_str(), &error), PQconninfoFree);
++	std::unique_ptr<char, decltype(&PQfreemem)> parse_error(error, PQfreemem);
++	if (!parameters) {
++		throw IOException("Invalid PostgreSQL connection parameters: %s", error ? error : "out of memory");
++	}
++
++	auto defaults =
++	    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)>(PQconndefaults(), PQconninfoFree);
++	const char *timeout = nullptr;
++	for (auto info : {parameters.get(), defaults.get()}) {
++		for (auto option = info; option && option->keyword; ++option) {
++			if (option->val && *option->val && strcmp(option->keyword, "connect_timeout") == 0) {
++				timeout = option->val;
++				break;
++			}
++		}
++		if (timeout) {
++			break;
++		}
++	}
++	if (timeout) {
++		char *end;
++		errno = 0;
++		const auto value = strtol(timeout, &end, 10);
++		const bool has_digits = timeout != end;
++		while (isspace(static_cast<unsigned char>(*end))) {
++			++end;
++		}
++		// Let libpq retain the configured positive timeout or report an invalid one.
++		if (errno || !has_digits || *end || value > 0 || value < std::numeric_limits<int>::min()) {
++			return PQconnectdb(dsn.c_str());
++		}
++	}
++
++	// Abandoned startup work must have a finite handshake deadline even if the
++	// original DSN omitted it or asked for an unlimited connection wait.
++	const char *keys[] = {"dbname", "connect_timeout", nullptr};
++	const char *values[] = {dsn.c_str(), "5", nullptr};
++	return PQconnectdbParams(keys, values, 1);
++}
++
 +struct PostgresConnectAttempt {
 +	PostgresConnectAttempt(const VanePostgresInterrupt &interrupt, const string &dsn_p)
 +	    : slot(interrupt), dsn(dsn_p), oauth_token(GetThreadLocalOAuthToken()), result(nullptr, PQfinish) {
@@ -982,7 +1104,7 @@ index 9edeff3..3ac60f3 100644
 +	void Connect() {
 +		try {
 +			auto token = SetThreadLocalOAuthToken(std::move(oauth_token));
-+			result.reset(PQconnectdb(dsn.c_str()));
++			result.reset(ConnectWithDeadline(dsn));
 +		} catch (...) {
 +			error = std::current_exception();
 +		}
@@ -1207,7 +1329,7 @@ index 03188d6..adcde0a 100644
  		for (auto &def : op.bound_defaults) {
  			insert_op.bound_defaults.push_back(def->Copy());
 diff --git a/src/storage/postgres_transaction.cpp b/src/storage/postgres_transaction.cpp
-index 98c39fb..fd1bf99 100644
+index 98c39fb..9bfcd95 100644
 --- a/src/storage/postgres_transaction.cpp
 +++ b/src/storage/postgres_transaction.cpp
 @@ -6,6 +6,7 @@
@@ -1234,40 +1356,45 @@ index 98c39fb..fd1bf99 100644
  
  optional_ptr<ClientContext> PostgresTransaction::GetContext() {
  	return context.lock();
-@@ -28,8 +32,9 @@ void PostgresTransaction::Start() {
+@@ -28,8 +32,13 @@ void PostgresTransaction::Start() {
  }
  void PostgresTransaction::Commit() {
  	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
 +		GetConnectionRaw().DrainPending(GetContext());
  		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
 -		GetConnectionRaw().Execute(GetContext(), "COMMIT");
-+		GetConnectionRaw().Execute(nullptr, "COMMIT");
++		auto result = GetConnectionRaw().Query(GetContext(), "COMMIT", PostgresParameters(),
++		                                       PostgresWaitMode::ACKNOWLEDGE);
++		if (strcmp(PQcmdStatus(result->res), "COMMIT") != 0) {
++			throw TransactionException("PostgreSQL rolled back the transaction");
++		}
  	}
  	vector<pair<reference<PostgresCatalogSet>, string>> to_promote;
  	{
-@@ -41,9 +46,12 @@ void PostgresTransaction::Commit() {
+@@ -41,9 +50,13 @@ void PostgresTransaction::Commit() {
  	}
  }
  void PostgresTransaction::Rollback() {
 -	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
-+	if (!GetConnectionRaw().IsOpen() || VanePostgresInterrupt(GetContext()).IsInterrupted()) {
++	auto &conn = GetConnectionRaw();
++	if (!conn.IsOpen() || conn.AbortPending() || VanePostgresInterrupt(GetContext()).IsInterrupted()) {
 +		connection.Invalidate();
  		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
 -		GetConnectionRaw().Execute(GetContext(), "ROLLBACK");
 +	} else if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
 +		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
-+		GetConnectionRaw().Execute(nullptr, "ROLLBACK");
++		conn.Execute(GetContext(), "ROLLBACK");
  	}
  	lock_guard<mutex> l(pending_signatures_lock);
  	pending_signatures.clear();
-@@ -121,7 +129,9 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
+@@ -121,7 +134,9 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
  	if (access_mode == AccessMode::READ_ONLY) {
  		throw std::runtime_error("Execution without a Transaction is not possible in Read Only Mode");
  	}
 -	return con.Query(GetContext(), query);
 +	VanePostgresInterrupt(GetContext()).Check();
 +	// Keep waiting for the result of explicit autocommit SQL once dispatched.
-+	return con.Query(nullptr, query);
++	return con.Query(GetContext(), query, PostgresParameters(), PostgresWaitMode::ACKNOWLEDGE);
  }
  
  vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientContext &context, const string &queries) {

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import patch
@@ -185,6 +186,14 @@ def check_cancelled_metadata(reader, reader_pid, backend, store, services, sourc
         pool_options
         + ", acquire_mode='wait', max_connections=1, wait_timeout_millis=30000)"
     )
+    with backend.connect() as postgres:
+        stale = postgres.execute(
+            "SELECT pid FROM pg_stat_activity WHERE usename='r6_single_slot' AND state='idle'"
+        ).fetchone()["pid"]
+        assert postgres.execute(
+            "SELECT pg_terminate_backend(%s, 2000) AS stopped", (stale,)
+        ).fetchone()["stopped"]
+    assert describe(reader, "limited") == expected
     source = native_search("limited")
     prepare = (
         "SELECT * FROM postgres_query('__ducklake_metadata_limited', "
@@ -279,20 +288,30 @@ def check_cancelled_metadata(reader, reader_pid, backend, store, services, sourc
         interrupt(pending)
         assert describe(reader, "limited") == expected
 
-        with socket.socket() as listener:
+        with socket.socket() as listener, ExitStack() as stalled_connections:
             listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
+            listener.listen(8)
             listener.settimeout(5)
             host, port = listener.getsockname()
-            pending = pool.submit(
-                reader,
-                f"ATTACH 'ducklake:postgres:hostaddr={host} port={port} dbname=stall sslmode=disable' "
-                f"AS pending_postgres (DATA_PATH {literal(source_dir)})",
-                "Interrupted",
-            )
-            connection, _ = listener.accept()
-            with connection:
+            for attempt in range(8):
+                pending = pool.submit(
+                    reader,
+                    f"ATTACH 'ducklake:postgres:hostaddr={host} port={port} dbname=stall sslmode=disable' "
+                    f"AS pending_postgres_{attempt} (DATA_PATH {literal(source_dir)})",
+                    "Interrupted",
+                )
+                connection, _ = listener.accept()
+                stalled_connections.enter_context(connection)
                 interrupt(pending)
+            pool.submit(
+                attach,
+                reader,
+                services.dsn,
+                "fresh_after_cancel",
+                source_dir,
+                "native_meta",
+                read_only=True,
+            ).result(timeout=10)
         assert describe(reader, "limited") == expected
 
         with socket.socket() as listener:
@@ -332,10 +351,14 @@ def check_postgres_copy(reader, reader_pid, backend, services):
         postgres.execute(
             "CREATE TABLE native_meta.r6_copy_write(id bigint PRIMARY KEY)"
         )
+        postgres.execute("CREATE TABLE native_meta.r6_copy_invalid(value text)")
         postgres.execute("CREATE ROLE r6_copy_slot LOGIN CONNECTION LIMIT 1")
         postgres.execute("GRANT USAGE ON SCHEMA native_meta TO r6_copy_slot")
         postgres.execute(
             "GRANT SELECT, INSERT ON native_meta.r6_copy_write TO r6_copy_slot"
+        )
+        postgres.execute(
+            "GRANT SELECT, INSERT ON native_meta.r6_copy_invalid TO r6_copy_slot"
         )
     reader("SET SESSION pg_staleness_query_enabled=false")
     dsn = literal(services.dsn.replace("user=r6", "user=r6_copy_slot"))
@@ -371,7 +394,27 @@ def check_postgres_copy(reader, reader_pid, backend, services):
         "CALL postgres_execute('copy_writer', 'INSERT INTO native_meta.r6_copy_write VALUES (43)', "
         "use_transaction=false)"
     )
+
+    reader("BEGIN")
+    reader("INSERT INTO copy_writer.native_meta.r6_copy_write VALUES (44)")
+    assert (
+        reader(
+            "SELECT i FROM postgres_query('copy_writer', "
+            "'SELECT CASE WHEN g=90000 THEN 1/(g-90000) ELSE g END AS i FROM generate_series(1,100000) g') "
+            "WHERE i % 2=0 LIMIT 1"
+        )
+        == "2"
+    )
+    reader("COMMIT", "division by zero")
+
+    reader("BEGIN")
+    reader(
+        "INSERT INTO copy_writer.native_meta.r6_copy_invalid VALUES (chr(0))",
+        "NULL-byte",
+    )
+    reader("ROLLBACK")
     assert reader("SELECT count(*) FROM copy_writer.native_meta.r6_copy_write") == "3"
+    assert reader("SELECT count(*) FROM copy_writer.native_meta.r6_copy_invalid") == "0"
     with backend.connect() as postgres:
         assert postgres.execute(
             "SELECT id FROM native_meta.r6_copy_write ORDER BY id"
