@@ -2,7 +2,6 @@
 
 import hashlib
 import os
-from pathlib import Path
 import secrets
 import shutil
 import socket
@@ -11,9 +10,8 @@ import time
 import urllib.request
 
 import boto3
-from botocore.config import Config
 import psycopg
-
+from botocore.config import Config
 
 MINIO_SHA = "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f"
 
@@ -58,8 +56,9 @@ def client(endpoint, access, secret):
 
 
 class Services:
-    def __init__(self, root, pg_bin, minio, object_root):
+    def __init__(self, root, pg_bin, minio, object_root, *, postgres_tls=False):
         self.root, self.pg_bin, self.minio, self.object_root = root, pg_bin, minio, object_root
+        self.postgres_tls = postgres_tls
         self.processes, self.logs = [], []
         for executable, expected in ((minio, MINIO_SHA),):
             if hashlib.sha256(executable.read_bytes()).hexdigest() != expected:
@@ -79,10 +78,30 @@ class Services:
         return p
 
     def start_pg(self):
-        self.pg = self.spawn(
-            [self.pg_bin / "postgres", "-D", self.root / "pg", "-p", self.pg_port, "-h", "127.0.0.1", "-k", self.root],
-            "postgres.log",
-        )
+        command = [
+            self.pg_bin / "postgres", "-D", self.root / "pg", "-p", self.pg_port,
+            "-h", "127.0.0.1", "-k", self.root,
+        ]
+        if self.postgres_tls:
+            cert, key = self.root / "postgres-test.crt", self.root / "postgres-test.key"
+            if not cert.exists():
+                with (self.root / "postgres-tls.log").open("wb") as log:
+                    subprocess.run(
+                        [
+                            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                            "-days", "1", "-subj", "/CN=localhost",
+                            "-out", str(cert), "-keyout", str(key),
+                        ],
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        check=True,
+                        timeout=15,
+                    )
+                key.chmod(0o600)
+            command.extend(
+                ["-c", "ssl=on", "-c", f"ssl_cert_file={cert}", "-c", f"ssl_key_file={key}"]
+            )
+        self.pg = self.spawn(command, "postgres.log")
 
         def ready():
             with psycopg.connect(self.dsn) as c:
