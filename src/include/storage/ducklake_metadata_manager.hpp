@@ -521,6 +521,9 @@ protected:
 	map<SchemaIndex, string> schema_paths;
 	map<TableIndex, string> table_paths;
 	bool pending_cache_clear = false;
+
+private:
+	mutex delete_inlined_table_cache_lock;
 };
 
 } // namespace duckdb
