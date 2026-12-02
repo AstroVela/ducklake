@@ -86,9 +86,11 @@ pub struct RemoteInput {
     category: *const u8,
     category_len: u64,
     filter_category: u8,
-    control: extern "C" fn(*mut c_void, *const u8, u64) -> u8,
+    control: RemoteControl,
     context: *mut c_void,
 }
+
+type RemoteControl = extern "C" fn(*mut c_void, *const u8, u64) -> u8;
 
 #[repr(C)]
 pub struct Row {
@@ -294,8 +296,7 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
             let source_count = buffers.len();
             let view = MixedView::from_binary(
                 bytes,
-                name,
-                dynamic.is_some(),
+                dynamic.is_none().then_some(name),
                 buffers,
                 scratch.path(),
                 ViewBudget {
@@ -378,12 +379,7 @@ unsafe fn execute_remote(input: &RemoteInput) -> VortexResult<Output> {
     let category = (input.filter_category == 1)
         .then(|| read_text(input.category, input.category_len, 64 * 1024))
         .transpose()?;
-    let check = |stage: &str| {
-        if (input.control)(input.context, stage.as_ptr(), stage.len() as u64) != 0 {
-            vortex_bail!("Static B SQL query interrupted");
-        }
-        Ok(())
-    };
+    let check = |stage: &str| check_remote(input.control, input.context, stage);
     let result = remote::search(
         read_text(input.name, input.name_len, 80)?,
         read_text(input.table_uuid, input.table_uuid_len, 36)?,
@@ -414,19 +410,32 @@ pub unsafe extern "C" fn ducklake_vortex_remote_query(input: &RemoteInput) -> *m
     }))
 }
 
-fn finish_remote(output: &mut Output, close: bool) -> u8 {
+fn check_remote(control: RemoteControl, context: *mut c_void, stage: &str) -> VortexResult<()> {
+    if control(context, stage.as_ptr(), stage.len() as u64) != 0 {
+        vortex_bail!("Static B SQL query interrupted");
+    }
+    Ok(())
+}
+
+fn finish_remote(
+    output: &mut Output,
+    close: bool,
+    control: RemoteControl,
+    context: *mut c_void,
+) -> u8 {
     let result = catch_unwind(AssertUnwindSafe(|| -> VortexResult<()> {
+        let check = |stage: &str| check_remote(control, context, stage);
         if close {
             if let Some(broker) = output.broker.take() {
-                broker.close()?;
+                remote::finish(&broker, true, &check)?;
             }
             Ok(())
         } else {
-            output
+            let broker = output
                 .broker
                 .as_ref()
-                .ok_or_else(|| vortex_err!("Static B ReadView is closed"))?
-                .authorize()
+                .ok_or_else(|| vortex_err!("Static B ReadView is closed"))?;
+            remote::finish(broker, false, &check)
         }
     }));
     let error = match result {
@@ -439,17 +448,25 @@ fn finish_remote(output: &mut Output, close: bool) -> u8 {
 }
 
 /// # Safety
-/// The caller owns the result exclusively and keeps it alive during authorization.
+/// The caller owns the result exclusively and keeps it and the callback context alive.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ducklake_vortex_remote_authorize(output: &mut Output) -> u8 {
-    finish_remote(output, false)
+pub unsafe extern "C" fn ducklake_vortex_remote_authorize(
+    output: &mut Output,
+    control: RemoteControl,
+    context: *mut c_void,
+) -> u8 {
+    finish_remote(output, false, control, context)
 }
 
 /// # Safety
-/// The caller owns the result exclusively and keeps it alive during closure.
+/// The caller owns the result exclusively and keeps it and the callback context alive.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ducklake_vortex_remote_close(output: &mut Output) -> u8 {
-    finish_remote(output, true)
+pub unsafe extern "C" fn ducklake_vortex_remote_close(
+    output: &mut Output,
+    control: RemoteControl,
+    context: *mut c_void,
+) -> u8 {
+    finish_remote(output, true, control, context)
 }
 
 #[repr(C)]

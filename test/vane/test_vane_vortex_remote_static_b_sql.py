@@ -6,12 +6,13 @@ import json
 import os
 import select
 import signal
+import socket as unix_socket
 import subprocess
 import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, Thread
@@ -21,10 +22,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 
+import vortex_static_b_broker as broker
 from vortex_bound_catalog import BoundCatalog
 from vortex_postgres_metadata import TypedMetadata
 from vortex_remote_backend import RANGE_BLOCK_BYTES, Backend, S3Objects, dispatch
-from vortex_remote_services import Services
+from vortex_remote_services import Services, wait_ready
 from vortex_static_b_broker import RemoteSearchServer
 
 CATEGORY = "blue'猫"
@@ -80,13 +82,17 @@ class AuditedObjects(S3Objects):
         return data
 
 
-@contextmanager
-def sql_client(executable, socket, cache, *, interrupt_pid=None):
-    env = dict(
+def sql_environment(socket, cache):
+    return dict(
         os.environ,
         DUCKLAKE_VORTEX_BROKER_SOCKET=str(socket),
         DUCKLAKE_VORTEX_CACHE_DIRECTORY=str(cache),
     )
+
+
+@contextmanager
+def sql_client(executable, socket, cache, *, interrupt_pid=None):
+    env = sql_environment(socket, cache)
     if interrupt_pid is not None:
         env["DUCKLAKE_VORTEX_TEST_INTERRUPT"] = "1"
     with subprocess.Popen(
@@ -177,7 +183,10 @@ def publish(bound, context, snapshot, sql, pack, root):
     )
     bundle = root / "index.bundle"
     subprocess.run(
-        [str(pack), str(binding), str(source), str(bundle)], check=True, timeout=90
+        [str(pack.resolve()), str(binding), str(source), bundle.name],
+        cwd=root,
+        check=True,
+        timeout=90,
     )
     source_bytes, index_bytes = source.read_bytes(), bundle.read_bytes()
     unit = bound.register_source(*context, snapshot, "b-source", source_bytes, 1)
@@ -224,6 +233,16 @@ def require_no_pins(backend):
     raise AssertionError("SQL left a reader session or pin behind")
 
 
+def require_reader_pins(backend, expected):
+    with backend.connect() as c:
+        assert (
+            c.execute("SELECT count(*) AS n FROM refs WHERE kind='reader'").fetchone()[
+                "n"
+            ]
+            == expected
+        )
+
+
 def cancel_during_range(args, backend, socket, store, query):
     entered, release = Event(), Event()
     before = len(store.ranges)
@@ -249,19 +268,262 @@ def cancel_during_range(args, backend, socket, store, query):
                 os.kill(pid[0], signal.SIGUSR1)
                 pending.result(timeout=3)
                 # The broker keeps both pins while its already dispatched read settles.
-                with backend.connect() as c:
-                    assert (
-                        c.execute(
-                            "SELECT count(*) AS n FROM refs WHERE kind='reader'"
-                        ).fetchone()["n"]
-                        == 2
-                    )
+                require_reader_pins(backend, 2)
             finally:
                 release.set()
     finally:
         store.on_range = None
     require_no_pins(backend)
     assert len(store.ranges) == before + 1
+
+
+def cancel_during_delivery(args, backend, path, query):
+    receive = broker.receive
+    pid = []
+    with (
+        sql_client(
+            args.driver, path, args.output_dir / "cache-delivery", interrupt_pid=pid
+        ) as sql,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        sql(query)
+        operations = []
+
+        def record(stream):
+            payload = receive(stream)
+            operations.append(payload["op"])
+            return payload
+
+        with patch.object(broker, "receive", record):
+            sql(query)
+        # The last authorization is for the SQL chunk, followed by the EOF close.
+        assert operations[-2:] == ["authorize", "close"]
+
+        def cancel_at(expected):
+            entered, release = Event(), Event()
+            seen = []
+
+            def pause(stream):
+                payload = receive(stream)
+                seen.append(payload["op"])
+                if len(seen) == len(expected):
+                    assert seen == expected
+                    entered.set()
+                    assert release.wait(10)
+                return payload
+
+            with patch.object(broker, "receive", pause):
+                pending = pool.submit(sql, query, "Interrupted")
+                try:
+                    assert entered.wait(5), f"SQL missed {expected[-1]}"
+                    os.kill(pid[0], signal.SIGUSR1)
+                    pending.result(timeout=3)
+                    require_reader_pins(backend, 2)
+                finally:
+                    release.set()
+                require_no_pins(backend)
+
+        cancel_at(operations[:-1])
+        cancel_at(operations)
+
+
+def send_request(stream, payload):
+    data = json.dumps(payload).encode()
+    stream.write(len(data).to_bytes(4, "big") + data)
+    stream.flush()
+
+
+def response(stream):
+    header = stream.read(5)
+    assert len(header) == 5
+    size = int.from_bytes(header[:4], "big") - 1
+    assert 0 <= size < broker.MAX_RESPONSE
+    data = stream.read(size)
+    assert len(data) == size and header[4] == 0, data
+    return data
+
+
+@contextmanager
+def broker_peer(path, context):
+    with unix_socket.socket(unix_socket.AF_UNIX, unix_socket.SOCK_STREAM) as peer:
+        peer.settimeout(10)
+        peer.connect(str(path))
+        with peer.makefile("rwb") as stream:
+            name, table_uuid, schema_hash = context
+            send_request(
+                stream,
+                {
+                    "op": "open",
+                    "name": name,
+                    "table_uuid": table_uuid,
+                    "schema_hash": schema_hash,
+                },
+            )
+            assert response(stream)
+            yield peer, stream
+
+
+def check_idle_view(server, context):
+    with (
+        patch.object(server, "frame_timeout", 0.15),
+        broker_peer(server.path, context) as (_, stream),
+    ):
+        time.sleep(0.4)
+        send_request(stream, {"op": "authorize"})
+        assert not response(stream)
+        send_request(stream, {"op": "close"})
+        assert not response(stream)
+    require_no_pins(server.bound.backend)
+
+
+def check_cancelled_origin_limit(server, store, context):
+    first, second, third, fourth = (
+        {"op": "read", "role": "source", "offset": offset, "length": RANGE_BLOCK_BYTES}
+        for offset in range(0, 4 * RANGE_BLOCK_BYTES, RANGE_BLOCK_BYTES)
+    )
+    parked = {offset: Event() for offset in (first["offset"], second["offset"])}
+    received = {item["offset"]: Event() for item in (third, fourth)}
+    third_started, release = Event(), Event()
+    receive = broker.receive
+    before = len(store.ranges)
+
+    def record(stream):
+        payload = receive(stream)
+        if payload.get("offset") in received:
+            received[payload["offset"]].set()
+        return payload
+
+    def pause(_, offset):
+        if offset in parked:
+            parked[offset].set()
+            assert release.wait(10)
+        elif offset == third["offset"]:
+            third_started.set()
+
+    store.on_range = pause
+    try:
+        with ExitStack() as peers, patch.object(broker, "receive", record):
+            for request in (first, second):
+                peer, stream = peers.enter_context(broker_peer(server.path, context))
+                send_request(stream, request)
+                assert parked[request["offset"]].wait(5)
+                peer.shutdown(unix_socket.SHUT_RDWR)
+            _, stream = peers.enter_context(broker_peer(server.path, context))
+            send_request(stream, third)
+            assert received[third["offset"]].wait(5)
+            queued, queued_stream = peers.enter_context(
+                broker_peer(server.path, context)
+            )
+            send_request(queued_stream, fourth)
+            assert received[fourth["offset"]].wait(5)
+            queued.shutdown(unix_socket.SHUT_RDWR)
+            assert not third_started.wait(0.3), (
+                "Cancellation released an active origin slot"
+            )
+            require_reader_pins(server.bound.backend, 8)
+            release.set()
+            assert len(response(stream)) == RANGE_BLOCK_BYTES
+            send_request(stream, {"op": "close"})
+            assert not response(stream)
+    finally:
+        release.set()
+        store.on_range = None
+    require_no_pins(server.bound.backend)
+    assert sorted(entry[2] for entry in store.ranges[before:]) == [
+        item["offset"] for item in (first, second, third)
+    ]
+
+
+def check_broker_restart(path, backend, context, services):
+    env = dict(
+        os.environ,
+        DUCKLAKE_VORTEX_PG_DSN=services.dsn,
+        AWS_ACCESS_KEY_ID="r6-admin",
+        AWS_SECRET_ACCESS_KEY=services.secret,
+        AWS_DEFAULT_REGION="us-east-1",
+    )
+    for variable in ("AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"):
+        env.pop(variable, None)
+    command = [
+        sys.executable,
+        "-B",
+        broker.__file__,
+        "--socket",
+        str(path),
+        "--pg-schema",
+        "r6_static_b",
+        "--s3-endpoint",
+        services.endpoint,
+        "--bucket",
+        services.bucket,
+        "--prefix",
+        "static-b/",
+    ]
+    for _ in range(2):
+        with subprocess.Popen(command, env=env) as process:
+            try:
+                wait_ready(path.is_socket, process)
+                with broker_peer(path, context):
+                    require_reader_pins(backend, 2)
+                    process.terminate()
+                    assert process.wait(timeout=10) == 0
+                assert not path.exists()
+                require_no_pins(backend)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
+def check_cache_recovery(args, server, store, query, index_key, posting_start):
+    backend = server.bound.backend
+    retry = args.output_dir / "cache-retry"
+    retry.touch()
+    with sql_client(args.driver, server.path, retry) as sql:
+        sql(query, "cache directory must be private")
+        retry.unlink()
+        sql(query)
+    require_no_pins(backend)
+
+    cache = args.output_dir / "cache-crash"
+    workspace = cache / "query-work"
+    parked, release = Event(), Event()
+
+    def pause(key, offset):
+        if key == index_key and offset >= posting_start:
+            parked.set()
+            assert release.wait(10)
+
+    store.on_range = pause
+    try:
+        with subprocess.Popen(
+            [str(args.driver)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            text=True,
+            env=sql_environment(server.path, cache),
+        ) as child:
+            try:
+                child.stdin.write(query + "\n")
+                child.stdin.flush()
+                assert parked.wait(10), "SQL did not reach a posting read after staging"
+                assert list(workspace.glob("query-*/*/manifest.json"))
+                child.kill()
+                assert child.wait(timeout=5) == -signal.SIGKILL
+            finally:
+                release.set()
+                if child.poll() is None:
+                    child.kill()
+    finally:
+        store.on_range = None
+    require_no_pins(backend)
+    assert list(workspace.iterdir()), "The hard stop must leave a stale workspace"
+    keep = cache / "other-file"
+    keep.write_text("keep")
+    with sql_client(args.driver, server.path, cache) as sql:
+        sql(query)
+        assert list(workspace.iterdir()) == []
+        assert keep.read_text() == "keep"
+    require_no_pins(backend)
 
 
 def exercise(args, services):
@@ -271,7 +533,9 @@ def exercise(args, services):
     metadata = TypedMetadata(backend)
     metadata.initialize(1)
     name, table_uuid = "vectors", str(uuid.uuid4())
-    table = metadata.create(name, table_uuid, 16, 1, (2, 5, 8, 12, 18, 31, 42, 55))
+    table = metadata.create(
+        name, table_uuid, 16, 1, (2, 2**32 + 5, 8, 2**32 + 12, 18, 31, 42, 2**63 - 1)
+    )
     context = (name, table_uuid, table["schema_hash"])
     rows = [row(i) for i in range(10_240)]
     for begin in (512, 0, *range(1024, len(rows), 512)):
@@ -316,12 +580,16 @@ def exercise(args, services):
                 )
                 assert store.corrupt_key is None
                 require_no_pins(backend)
-            cancel_during_range(
-                args,
-                backend,
-                socket,
-                store,
-                f"SELECT id FROM ducklake_vortex_remote_search({search_args(context, rows[1170]['embedding'])})",
+            query = f"SELECT id FROM ducklake_vortex_remote_search({search_args(context, rows[1170]['embedding'])})"
+            cancel_during_range(args, backend, socket, store, query)
+            cancel_during_delivery(args, backend, socket, query)
+            check_idle_view(server, context)
+            check_cancelled_origin_limit(server, store, context)
+            check_broker_restart(
+                args.output_dir / "restart.sock", backend, context, services
+            )
+            check_cache_recovery(
+                args, server, store, query, objects["index"]["key"], posting_start
             )
             store.ranges.clear()
             with sql_client(args.driver, socket, args.output_dir / "cache") as sql:

@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import os
+import signal
 import socket
 import socketserver
 import stat
@@ -11,7 +12,9 @@ import struct
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from threading import BoundedSemaphore
+from select import POLLERR, POLLHUP, POLLRDHUP, poll
+from threading import BoundedSemaphore, Lock
+from weakref import WeakValueDictionary
 
 from vortex_bound_catalog import BoundCatalog
 from vortex_postgres_metadata import MetadataError
@@ -20,6 +23,7 @@ from vortex_remote_backend import RANGE_BLOCK_BYTES, ContractError, canonical, r
 LOG = logging.getLogger(__name__)
 MAX_REQUEST = 4096
 MAX_RESPONSE = 4 * 1024 * 1024
+ORIGIN_READS_PER_PROCESS = 2
 
 
 def receive(stream):
@@ -79,7 +83,15 @@ def static_descriptor(view):
     ).encode(), objects
 
 
-def lookup(bound, stream):
+def peer_credentials(peer):
+    return struct.unpack(
+        "iII",
+        peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")),
+    )
+
+
+def lookup(server, peer, stream):
+    bound = server.bound
     start = receive(stream)
     require(
         set(start) == {"op", "name", "table_uuid", "schema_hash"}
@@ -101,7 +113,17 @@ def lookup(bound, stream):
         with bound.open_ranges(session, reader) as view:
             descriptor, objects = static_descriptor(view)
             send(stream, descriptor)
+            origin_slots = server.origin_slots(peer_credentials(peer)[0])
+            disconnected = poll()
+            disconnected.register(peer, POLLERR | POLLHUP | POLLRDHUP)
             while True:
+                # An open query may pause between frames while it delivers results.
+                peer.settimeout(None)
+                try:
+                    if not stream.peek(1):
+                        raise EOFError
+                finally:
+                    peer.settimeout(server.frame_timeout)
                 request = receive(stream)
                 if request == {"op": "close"}:
                     break
@@ -116,14 +138,16 @@ def lookup(bound, stream):
                     and request["role"] in ("source", "index"),
                     "BAD_BROKER_READ",
                 )
-                send(
-                    stream,
-                    view.read(
+                # The SQL caller can give up before an origin request settles.
+                with origin_slots:
+                    if disconnected.poll(0):
+                        raise EOFError
+                    data = view.read(
                         objects[request["role"]].key,
                         request["offset"],
                         request["length"],
-                    ),
-                )
+                    )
+                send(stream, data)
     finally:
         try:
             bound.close_broker_query(session, reader)
@@ -134,11 +158,11 @@ def lookup(bound, stream):
 
 class RemoteSearchHandler(socketserver.BaseRequestHandler):
     def handle(self):
-        self.request.settimeout(30)
+        self.request.settimeout(self.server.frame_timeout)
         try:
             with self.request.makefile("rwb") as stream:
                 try:
-                    lookup(self.server.bound, stream)
+                    lookup(self.server, self.request, stream)
                 except (EOFError, ConnectionError, TimeoutError):
                     return
                 except (ContractError, MetadataError) as error:
@@ -153,6 +177,7 @@ class RemoteSearchHandler(socketserver.BaseRequestHandler):
 
 class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     request_queue_size = 8
+    frame_timeout = 30
 
     def __init__(self, path, bound, workers=4):
         self.path = Path(path)
@@ -166,6 +191,9 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
         )
         self.bound = bound
         self.slots = BoundedSemaphore(workers)
+        self._origin_slots = WeakValueDictionary()
+        self._peers = set()
+        self._peer_lock = Lock()
         self.entry = None
         super().__init__(str(self.path), RemoteSearchHandler)
 
@@ -176,28 +204,46 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
         self.path.chmod(0o600)
 
     def verify_request(self, request, _):
-        creds = request.getsockopt(
-            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")
-        )
-        return struct.unpack("iII", creds)[1] == os.geteuid()
+        return peer_credentials(request)[1] == os.geteuid()
+
+    def origin_slots(self, pid):
+        with self._peer_lock:
+            slots = self._origin_slots.get(pid)
+            if slots is None:
+                slots = BoundedSemaphore(ORIGIN_READS_PER_PROCESS)
+                self._origin_slots[pid] = slots
+            return slots
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
+        with self._peer_lock:
+            self._peers.add(request)
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self.slots.release()
+            self.retire_request(request)
             raise
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self.slots.release()
+            self.retire_request(request)
+
+    def retire_request(self, request):
+        with self._peer_lock:
+            self._peers.remove(request)
+        self.slots.release()
 
     def server_close(self):
+        with self._peer_lock:
+            for peer in self._peers:
+                try:
+                    peer.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
         super().server_close()
         # The parent directory is exclusive to this UID.
         try:
@@ -236,10 +282,18 @@ def main():
         args.pg_schema,
         S3Objects(client, args.bucket, args.prefix),
     )
+
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+
     with RemoteSearchServer(
         args.socket, BoundCatalog(backend, TypedMetadata(backend))
     ) as server:
-        server.serve_forever()
+        signal.signal(signal.SIGTERM, stop)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":

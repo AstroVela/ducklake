@@ -197,6 +197,10 @@ static void CheckRemoteSearchResult(ClientContext &context, const DuckLakeVortex
 	}
 }
 
+static uint8_t CheckRemoteSearchInterrupt(void *owner, const uint8_t *, uint64_t) {
+	return static_cast<ClientContext *>(owner)->IsInterrupted();
+}
+
 static void ExecuteRemoteSearch(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &state = input.global_state->Cast<VortexRemoteSearchState>();
 	if (!state.initialized) {
@@ -206,15 +210,23 @@ static void ExecuteRemoteSearch(ClientContext &context, TableFunctionInput &inpu
 		}
 		auto &bind = input.bind_data->Cast<VortexRemoteSearchBind>();
 		auto &request = bind.request;
-		auto bytes = [](const string &value) { return reinterpret_cast<const uint8_t *>(value.data()); };
-		DuckLakeVortexRemoteQueryInput remote {
-		    bytes(bind.name), bind.name.size(), bytes(bind.table_uuid), bind.table_uuid.size(),
-		    bytes(bind.schema_hash), bind.schema_hash.size(), request.query.data(), request.query.size(), request.k,
-		    bytes(request.category), request.category.size(), uint8_t(request.filter_category),
-		    [](void *owner, const uint8_t *, uint64_t) -> uint8_t {
-			    return static_cast<ClientContext *>(owner)->IsInterrupted();
-		    },
-		    &context};
+		auto bytes = [](const string &value) {
+			return reinterpret_cast<const uint8_t *>(value.data());
+		};
+		DuckLakeVortexRemoteQueryInput remote {bytes(bind.name),
+		                                       bind.name.size(),
+		                                       bytes(bind.table_uuid),
+		                                       bind.table_uuid.size(),
+		                                       bytes(bind.schema_hash),
+		                                       bind.schema_hash.size(),
+		                                       request.query.data(),
+		                                       request.query.size(),
+		                                       request.k,
+		                                       bytes(request.category),
+		                                       request.category.size(),
+		                                       uint8_t(request.filter_category),
+		                                       CheckRemoteSearchInterrupt,
+		                                       &context};
 		state.result.reset(ducklake_vortex_remote_query(&remote));
 		CheckRemoteSearchResult(context, state.result.get());
 		auto rows = DuckLakeVortexSearch::DecodeRows(*state.result, request);
@@ -228,7 +240,7 @@ static void ExecuteRemoteSearch(ClientContext &context, TableFunctionInput &inpu
 	}
 	if (state.offset == state.rows.size()) {
 		if (state.result) {
-			ducklake_vortex_remote_close(state.result.get());
+			ducklake_vortex_remote_close(state.result.get(), CheckRemoteSearchInterrupt, &context);
 			CheckRemoteSearchResult(context, state.result.get());
 			state.result.reset();
 		}
@@ -240,7 +252,7 @@ static void ExecuteRemoteSearch(ClientContext &context, TableFunctionInput &inpu
 			output.SetValue(col, row, state.rows[state.offset + row][col]);
 		}
 	}
-	ducklake_vortex_remote_authorize(state.result.get());
+	ducklake_vortex_remote_authorize(state.result.get(), CheckRemoteSearchInterrupt, &context);
 	CheckRemoteSearchResult(context, state.result.get());
 	output.SetCardinality(count);
 	state.offset += count;

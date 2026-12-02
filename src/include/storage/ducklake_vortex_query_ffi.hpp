@@ -56,6 +56,7 @@ struct DuckLakeVortexQueryRow {
 	uint8_t payload_null;
 };
 struct DuckLakeVortexQueryOutput;
+using DuckLakeVortexRemoteControl = uint8_t (*)(void *, const uint8_t *, uint64_t);
 struct DuckLakeVortexRemoteQueryInput {
 	const uint8_t *name;
 	uint64_t name_len;
@@ -69,12 +70,14 @@ struct DuckLakeVortexRemoteQueryInput {
 	const uint8_t *category;
 	uint64_t category_len;
 	uint8_t filter_category;
-	uint8_t (*control)(void *, const uint8_t *, uint64_t);
+	DuckLakeVortexRemoteControl control;
 	void *context;
 };
 DuckLakeVortexQueryOutput *ducklake_vortex_remote_query(const DuckLakeVortexRemoteQueryInput *input);
-uint8_t ducklake_vortex_remote_authorize(DuckLakeVortexQueryOutput *output);
-uint8_t ducklake_vortex_remote_close(DuckLakeVortexQueryOutput *output);
+uint8_t ducklake_vortex_remote_authorize(DuckLakeVortexQueryOutput *output, DuckLakeVortexRemoteControl control,
+                                         void *context);
+uint8_t ducklake_vortex_remote_close(DuckLakeVortexQueryOutput *output, DuckLakeVortexRemoteControl control,
+                                     void *context);
 struct DuckLakeVortexScratchInput {
 	const uint8_t *data_path;
 	uint64_t data_path_len;
