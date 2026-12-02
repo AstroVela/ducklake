@@ -3,6 +3,8 @@
 `ducklake_vortex_search` and its diagnostics variant accept an ordinary PostgreSQL-backed DuckLake attachment. DuckLake resolves the catalog alias, schema, table, field IDs and snapshot in the caller's transaction. The R6 broker binds the published SPFresh base to that snapshot and keeps the index and source pins through SQL chunk delivery. The caller supplies SQL names, the query vector, and the result limit.
 
 ```sql
+LOAD '/absolute/path/to/postgres_scanner.duckdb_extension';
+
 ATTACH 'ducklake:postgres:dbname=metadata' AS lake
   (DATA_PATH '/absolute/local/data/', METADATA_SCHEMA 'lake_catalog',
    DATA_INLINING_ROW_LIMIT 16);
@@ -24,6 +26,10 @@ The native route requires external access, autocommit, and a PostgreSQL metadata
 
 Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data path. The SQL-batched metadata writer records the actual file format. DuckLake bounds the snapshot file inventory before opening the F files and queries inlined file-delete offsets only for that inventory. The attachment role needs SELECT on its inlined deletion table when present. Metadata access errors abort the search before the broker opens a view.
 
+The native Vortex build uses the Vane PostgreSQL scanner built against libpq 18. Load that scanner before attaching PostgreSQL metadata. DuckLake links its internal metadata connection to the caller's interrupt state before binding or starting a snapshot. The scanner cancels the original PostgreSQL command through libpq, releases the interrupted session and its pool slot, and reports interruption to SQL. The cancel request uses the original session's native protocol key and does not log in as another PostgreSQL user. [PostgreSQL libpq cancellation](https://www.postgresql.org/docs/18/libpq-cancel.html)
+
+An interrupted caller can stop waiting during DNS resolution or authentication. An outstanding libpq connection attempt retains one of eight connection-opening slots until libpq finishes and the scanner disposes of the abandoned session. Libpq keeps its normal multi-host connection and timeout behavior.
+
 ## Publication
 
 1. From a trusted DuckLake client, call `SELECT attachment FROM ducklake_vortex_remote_source('lake','main','items')`. This reads snapshot metadata and returns the committed source file descriptor, schema and table UUIDs, metadata schema, physical field IDs, and delete offsets.
@@ -36,7 +42,7 @@ Retry source registration with the same source ID, capture, and bytes to recover
 
 ## Verification
 
-Build the native `ducklake_vortex_static_b_driver` and the packer, and use a PostgreSQL scanner built for the same DuckDB engine. The test uses disposable PostgreSQL and versioned MinIO processes.
+Build the native `ducklake_vortex_static_b_driver` and the packer from the Vane runtime. In the pinned PostgreSQL scanner checkout, initialize the `database-connector` submodule and run [`prepare_vane_postgres_scanner.sh`](../scripts/prepare_vane_postgres_scanner.sh) with the scanner directory. Build `postgres_scanner_loadable_extension` against the same DuckDB engine and libpq 18 development package. The native workflow specifies the source revisions and CMake configuration. [Vane native Vortex workflow](../.github/workflows/VaneNativeVortex.yml)
 
 ```bash
 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \
@@ -48,4 +54,6 @@ OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \
   --output-dir /absolute/path/to/report --object-data-dir /absolute/path/to/objects
 ```
 
-The fixture compares mixed results with an independent SQL scan, including ties across F and T. It commits a T update and an F delete while a query holds its original snapshot and temporarily removes an open F path. The historical attachment and the next current query verify the two snapshots. Oversized unranked T payloads exercise ranked projection. The fixture also checks catalogue identity, the F budget, and zero extra S3 requests on a warm repeat.
+The fixture uses disposable PostgreSQL and versioned MinIO processes. It compares mixed results with an independent SQL scan, including ties across F and T. It commits a T update and an F delete while a query holds its original snapshot and temporarily removes an open F path. The historical attachment and the next current query verify the two snapshots. Oversized unranked T payloads exercise ranked projection. The fixture also checks catalog identity, the F budget, and zero extra S3 requests on a warm repeat.
+
+The fixture interrupts queries under PostgreSQL roles limited to one session. It covers locks during binding and inventory capture, pool admission, health checks, connection startup, and COPY reads and writes. Successful writes followed by a partial COPY read still commit.
