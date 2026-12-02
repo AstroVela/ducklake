@@ -222,6 +222,7 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
         self._peers = set()
         self._peer_lock = Lock()
         self._path_lock = None
+        self._staged_socket = None
         self.entry = None
         super().__init__(str(self.path), RemoteSearchHandler)
 
@@ -249,19 +250,24 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
             raise
         self._path_lock = lock
 
-    def remove_stale_socket(self):
-        try:
-            entry = self.path.lstat()
-        except FileNotFoundError:
-            return
+    @staticmethod
+    def socket_identity(entry):
         require(
             stat.S_ISSOCK(entry.st_mode) and entry.st_uid == os.geteuid(),
             "BROKER_SOCKET_PATH_OCCUPIED",
         )
-        require(
-            os.pread(self._path_lock, 128, 0) == self.socket_record(entry),
-            "BROKER_SOCKET_PATH_OCCUPIED",
-        )
+        return entry.st_dev, entry.st_ino
+
+    def remove_stale_socket(self, staged):
+        try:
+            entry = self.socket_identity(self.path.lstat())
+        except FileNotFoundError:
+            return
+        try:
+            current = self.socket_identity(staged.lstat())
+        except FileNotFoundError as error:
+            raise ContractError("BROKER_SOCKET_PATH_OCCUPIED") from error
+        require(current == entry, "BROKER_SOCKET_PATH_OCCUPIED")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
             probe.settimeout(0.2)
             try:
@@ -270,38 +276,71 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
                 pass
             else:
                 raise ContractError("BROKER_SOCKET_IN_USE")
-        current = self.path.lstat()
         require(
-            (current.st_dev, current.st_ino) == (entry.st_dev, entry.st_ino),
+            self.socket_identity(self.path.lstat()) == entry,
             "BROKER_SOCKET_PATH_CHANGED",
         )
         self.path.unlink()
 
+    def staging_socket(self):
+        directory = self.path.with_name(self.path.name + ".bind")
+        directory.mkdir(mode=0o700, exist_ok=True)
+        entry = directory.lstat()
+        require(
+            stat.S_ISDIR(entry.st_mode)
+            and entry.st_uid == os.geteuid()
+            and entry.st_mode & 0o077 == 0,
+            "BROKER_SOCKET_REQUIRES_PRIVATE_STAGING",
+        )
+        marker = directory / "owner"
+        try:
+            entry = marker.lstat()
+        except FileNotFoundError:
+            require(not any(directory.iterdir()), "BROKER_SOCKET_STAGING_OCCUPIED")
+            with marker.open("xb") as owner:
+                os.fsync(owner.fileno())
+        else:
+            require(
+                stat.S_ISREG(entry.st_mode)
+                and entry.st_uid == os.geteuid()
+                and entry.st_size == 0,
+                "BROKER_SOCKET_STAGING_OCCUPIED",
+            )
+        return directory / "socket"
+
+    def publish_socket(self, staged):
+        parent = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(parent)
+            os.link(staged, self.path, follow_symlinks=False)
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+
     def server_bind(self):
         self.lock_path()
-        self.remove_stale_socket()
-        super().server_bind()
-        entry = self.path.lstat()
-        self.entry = entry.st_dev, entry.st_ino
-        self.path.chmod(0o600)
-        record = self.socket_record(self.path.lstat())
-        require(
-            os.pwrite(self._path_lock, record, 0) == len(record),
-            "BROKER_SOCKET_RECORD_WRITE",
-        )
-        os.ftruncate(self._path_lock, len(record))
-        os.fsync(self._path_lock)
+        staged = self.staging_socket()
+        self.remove_stale_socket(staged)
+        try:
+            self.socket_identity(staged.lstat())
+        except FileNotFoundError:
+            pass
+        else:
+            staged.unlink()
         directory = os.open(
-            self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+            staged.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         )
         try:
+            # Bind through the directory descriptor to stay within Unix path limits.
+            self.socket.bind(f"/proc/self/fd/{directory}/{staged.name}")
+            self._staged_socket = staged
+            self.entry = self.socket_identity(staged.lstat())
+            staged.chmod(0o600)
             os.fsync(directory)
+            # Keep the private link so ownership can be reverified after a crash.
+            self.publish_socket(staged)
         finally:
             os.close(directory)
-
-    @staticmethod
-    def socket_record(entry):
-        return f"{entry.st_dev}:{entry.st_ino}:{entry.st_ctime_ns}\n".encode()
 
     def verify_request(self, request, _):
         return peer_credentials(request)[1] == os.geteuid()
@@ -347,16 +386,15 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
                         pass
             super().server_close()
             if self.entry is not None:
-                try:
-                    entry = self.path.lstat()
-                    if (entry.st_dev, entry.st_ino) == self.entry and stat.S_ISSOCK(
-                        entry.st_mode
-                    ):
-                        self.path.unlink()
-                        os.ftruncate(self._path_lock, 0)
-                        os.fsync(self._path_lock)
-                except FileNotFoundError:
-                    pass
+                for path in (self.path, self._staged_socket):
+                    try:
+                        entry = path.lstat()
+                        if (entry.st_dev, entry.st_ino) == self.entry and stat.S_ISSOCK(
+                            entry.st_mode
+                        ):
+                            path.unlink()
+                    except FileNotFoundError:
+                        pass
         finally:
             self.entry = None
             if self._path_lock is not None:
