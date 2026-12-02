@@ -30,7 +30,7 @@ use crate::source::{Capture, PhysicalSource};
 pub struct Reference {
     format_version: u32,
     table_uuid: String,
-    field_id: u32,
+    field_id: u64,
     dimension: u32,
     metric: String,
     pub snapshot: Snapshot,

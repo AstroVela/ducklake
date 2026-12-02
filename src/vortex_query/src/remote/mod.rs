@@ -6,14 +6,17 @@ mod bundle;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::future::Future;
+use std::io::ErrorKind;
 use std::num::NonZeroUsize;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
+use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vortex::VortexSessionDefault;
@@ -55,7 +58,7 @@ struct StaticBinding {
     source_snapshot: u64,
     source_rows: u64,
     row_digest: String,
-    field_ids: [u32; 4],
+    field_ids: [u64; 4],
     dimension: u32,
 }
 
@@ -75,7 +78,7 @@ struct AttachedTable {
     schema_uuid: String,
     table_uuid: String,
     table_id: u64,
-    field_ids: [u32; 4],
+    field_ids: [u64; 4],
 }
 
 #[derive(Deserialize, Serialize)]
@@ -132,6 +135,7 @@ impl StaticBinding {
             (65..=MAX_SOURCE_ROWS).contains(&self.source_rows)
                 && (1..=4096).contains(&self.dimension)
                 && self.source_rows * u64::from(self.dimension) * 4 <= MAX_OBJECT
+                && self.field_ids.iter().all(|id| *id <= i64::MAX as u64)
                 && self
                     .field_ids
                     .iter()
@@ -184,9 +188,9 @@ impl Node {
                 .ok_or_else(|| vortex_err!("Missing Static B configuration {name}"))
         };
         let socket = required("DUCKLAKE_VORTEX_BROKER_SOCKET")?;
-        let scratch = required("DUCKLAKE_VORTEX_CACHE_DIRECTORY")?;
+        let directory = required("DUCKLAKE_VORTEX_CACHE_DIRECTORY")?;
         vortex_ensure!(
-            socket.is_absolute() && scratch.is_absolute(),
+            socket.is_absolute() && directory.is_absolute(),
             "Static B node paths must be absolute"
         );
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -195,7 +199,7 @@ impl Node {
             .enable_all()
             .build()?;
         let cache = runtime.block_on(TieredReadCache::open(
-            &scratch,
+            &directory,
             TieredReadOptions {
                 memory_bytes: 16 * 1024 * 1024,
                 disk_bytes: 64 * 1024 * 1024,
@@ -206,6 +210,12 @@ impl Node {
                     .ok_or_else(|| vortex_err!("Invalid cache concurrency"))?,
             },
         ))?;
+        // The cache lock also protects this private staging directory across restarts.
+        let scratch = directory.join("query-work");
+        if let Err(error) = Self::reset_workspace(&scratch) {
+            runtime.block_on(cache.close())?;
+            return Err(error);
+        }
         Ok(Self {
             runtime,
             cache: Arc::new(cache),
@@ -213,9 +223,19 @@ impl Node {
             socket,
         })
     }
+
+    fn reset_workspace(path: &Path) -> VortexResult<()> {
+        match fs::remove_dir_all(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        Ok(())
+    }
 }
 
-static NODE: OnceLock<Result<Node, String>> = OnceLock::new();
+static NODE: OnceCell<Node> = OnceCell::new();
 
 pub(crate) struct Search {
     pub hits: Vec<MixedHit>,
@@ -245,6 +265,18 @@ async fn interruptible<T>(
     result
 }
 
+pub(crate) fn finish(
+    broker: &Arc<Broker>,
+    close: bool,
+    check: &dyn Fn(&str) -> VortexResult<()>,
+) -> VortexResult<()> {
+    let node = NODE
+        .get()
+        .ok_or_else(|| vortex_err!("Static B node is unavailable"))?;
+    node.runtime
+        .block_on(interruptible(broker, check, broker.finish(close)))
+}
+
 pub(crate) fn search(
     name: &str,
     target: Target<'_>,
@@ -261,10 +293,7 @@ pub(crate) fn search(
         "Invalid Static B search arguments"
     );
     check("remote_open")?;
-    let node = NODE
-        .get_or_init(|| Node::open().map_err(|error| error.to_string()))
-        .as_ref()
-        .map_err(|error| vortex_err!("{error}"))?;
+    let node = NODE.get_or_try_init(Node::open)?;
     let broker = Broker::connect(&node.socket)?;
     let pending = async {
         let descriptor = broker.open(name, target).await?;
@@ -297,7 +326,6 @@ pub(crate) fn search(
         let index = bundle::open(
             &descriptor,
             scope,
-            &domain,
             &broker,
             &node.cache,
             workspace.path(),
@@ -549,6 +577,11 @@ pub fn pack_static_b(binding: &Path, source: &Path, output: &Path) -> VortexResu
         let path = output
             .parent()
             .ok_or_else(|| vortex_err!("Static B pack needs an output directory"))?;
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
         let mut staged = tempfile::NamedTempFile::new_in(path)?;
         bundle::pack(
             temporary.path(),

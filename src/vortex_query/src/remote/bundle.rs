@@ -132,16 +132,16 @@ pub(super) async fn pack(
 pub(super) async fn open(
     descriptor: &Descriptor,
     scope: TieredReadScope,
-    domain: &str,
     broker: &Arc<Broker>,
     cache: &Arc<TieredReadCache>,
     scratch: &Path,
     snapshot: &Snapshot,
     field: &str,
 ) -> VortexResult<Arc<dyn Index>> {
+    let domain = descriptor.sharing_domain();
     let reader = descriptor
         .index
-        .cached_reader(broker, cache, scope.clone(), domain)?;
+        .cached_reader(broker, cache, scope.clone(), &domain)?;
     vortex_ensure!(
         descriptor.index.size >= HEADER_BYTES as u64,
         "Static B index object is too small"
@@ -198,7 +198,7 @@ pub(super) async fn open(
     let posting =
         descriptor
             .index
-            .reader(broker, domain, layout.posting_start, layout.posting.size)?;
+            .reader(broker, &domain, layout.posting_start, layout.posting.size)?;
     let (store, metadata) = LocalIndexStore::prepare_open(scratch, &generation, snapshot, LIMITS)?
         .with_external_artifact(layout.posting, posting)?;
     provider(scratch)?

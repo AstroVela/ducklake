@@ -1,9 +1,11 @@
 """Serve one R6 static B ReadView per authenticated local connection."""
 
 import argparse
+import fcntl
 import json
 import logging
 import os
+import signal
 import socket
 import socketserver
 import stat
@@ -11,7 +13,9 @@ import struct
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from threading import BoundedSemaphore
+from select import POLLERR, POLLHUP, POLLRDHUP, poll
+from threading import BoundedSemaphore, Lock
+from weakref import WeakValueDictionary
 
 from vortex_attached_catalog import AttachedCatalog
 from vortex_bound_catalog import BoundCatalog, pack_binding
@@ -21,6 +25,7 @@ from vortex_remote_backend import RANGE_BLOCK_BYTES, ContractError, canonical, r
 LOG = logging.getLogger(__name__)
 MAX_OPEN_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
+ORIGIN_READS_PER_PROCESS = 2
 
 
 def receive(stream, limit=4096):
@@ -72,11 +77,19 @@ def static_descriptor(view):
     ).encode(), objects
 
 
-def lookup(bound, attached, stream):
+def peer_credentials(peer):
+    return struct.unpack(
+        "iII",
+        peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")),
+    )
+
+
+def lookup(server, peer, stream):
+    bound = server.bound
     start = receive(stream, MAX_OPEN_REQUEST)
     if start.get("op") == "open_attached":
         require(set(start) == {"op", "name", "capture"}, "BAD_BROKER_OPEN")
-        bound = attached
+        bound = server.attached
 
         def capture(session, reader):
             bound.capture_attachment(session, start["name"], start["capture"], reader)
@@ -107,11 +120,21 @@ def lookup(bound, attached, stream):
         with bound.open_ranges(session, reader) as view:
             descriptor, objects = static_descriptor(view)
             send(stream, descriptor)
+            origin_slots = server.origin_slots(peer_credentials(peer)[0])
+            disconnected = poll()
+            disconnected.register(peer, POLLERR | POLLHUP | POLLRDHUP)
             while True:
+                # An open query may pause between frames while it delivers results.
+                peer.settimeout(None)
+                try:
+                    if not stream.peek(1):
+                        raise EOFError
+                finally:
+                    peer.settimeout(server.frame_timeout)
                 request = receive(stream)
                 if request == {"op": "close"}:
                     break
-                if request == {"op": "authorize"}:
+                if request in ({"op": "authorize"}, {"op": "deliver"}):
                     view.authorize()
                     send(stream)
                     continue
@@ -122,14 +145,16 @@ def lookup(bound, attached, stream):
                     and request["role"] in ("source", "index"),
                     "BAD_BROKER_READ",
                 )
-                send(
-                    stream,
-                    view.read(
+                # The SQL caller can give up before an origin request settles.
+                with origin_slots:
+                    if disconnected.poll(0):
+                        raise EOFError
+                    data = view.read(
                         objects[request["role"]].key,
                         request["offset"],
                         request["length"],
-                    ),
-                )
+                    )
+                send(stream, data)
     finally:
         try:
             bound.close_broker_query(session, reader)
@@ -140,11 +165,11 @@ def lookup(bound, attached, stream):
 
 class RemoteSearchHandler(socketserver.BaseRequestHandler):
     def handle(self):
-        self.request.settimeout(30)
+        self.request.settimeout(self.server.frame_timeout)
         try:
             with self.request.makefile("rwb") as stream:
                 try:
-                    lookup(self.server.bound, self.server.attached, stream)
+                    lookup(self.server, self.request, stream)
                 except (EOFError, ConnectionError, TimeoutError):
                     return
                 except (ContractError, MetadataError) as error:
@@ -159,6 +184,7 @@ class RemoteSearchHandler(socketserver.BaseRequestHandler):
 
 class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     request_queue_size = 8
+    frame_timeout = 30
 
     def __init__(self, path, bound, workers=4):
         self.path = Path(path)
@@ -173,48 +199,126 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
         self.bound = bound
         self.attached = AttachedCatalog(bound.backend, bound.metadata)
         self.slots = BoundedSemaphore(workers)
+        self._origin_slots = WeakValueDictionary()
+        self._peers = set()
+        self._peer_lock = Lock()
+        self._path_lock = None
         self.entry = None
         super().__init__(str(self.path), RemoteSearchHandler)
 
+    def lock_path(self):
+        lock = os.open(
+            str(self.path) + ".lock",
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+        try:
+            entry = os.fstat(lock)
+            require(
+                stat.S_ISREG(entry.st_mode)
+                and entry.st_uid == os.geteuid()
+                and entry.st_mode & 0o077 == 0
+                and entry.st_nlink == 1,
+                "BROKER_SOCKET_REQUIRES_PRIVATE_LOCK",
+            )
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ContractError("BROKER_SOCKET_IN_USE") from error
+        except BaseException:
+            os.close(lock)
+            raise
+        self._path_lock = lock
+
+    def remove_stale_socket(self):
+        try:
+            entry = self.path.lstat()
+        except FileNotFoundError:
+            return
+        require(
+            stat.S_ISSOCK(entry.st_mode) and entry.st_uid == os.geteuid(),
+            "BROKER_SOCKET_PATH_OCCUPIED",
+        )
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            try:
+                probe.connect(str(self.path))
+            except ConnectionRefusedError:
+                pass
+            else:
+                raise ContractError("BROKER_SOCKET_IN_USE")
+        current = self.path.lstat()
+        require(
+            (current.st_dev, current.st_ino) == (entry.st_dev, entry.st_ino),
+            "BROKER_SOCKET_PATH_CHANGED",
+        )
+        self.path.unlink()
+
     def server_bind(self):
+        self.lock_path()
+        self.remove_stale_socket()
         super().server_bind()
         entry = self.path.lstat()
         self.entry = entry.st_dev, entry.st_ino
         self.path.chmod(0o600)
 
     def verify_request(self, request, _):
-        creds = request.getsockopt(
-            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")
-        )
-        return struct.unpack("iII", creds)[1] == os.geteuid()
+        return peer_credentials(request)[1] == os.geteuid()
+
+    def origin_slots(self, pid):
+        with self._peer_lock:
+            slots = self._origin_slots.get(pid)
+            if slots is None:
+                slots = BoundedSemaphore(ORIGIN_READS_PER_PROCESS)
+                self._origin_slots[pid] = slots
+            return slots
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
+        with self._peer_lock:
+            self._peers.add(request)
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self.slots.release()
+            self.retire_request(request)
             raise
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self.slots.release()
+            self.retire_request(request)
+
+    def retire_request(self, request):
+        with self._peer_lock:
+            self._peers.remove(request)
+        self.slots.release()
 
     def server_close(self):
-        super().server_close()
-        # The parent directory is exclusive to this UID.
         try:
-            entry = self.path.lstat()
-            if (entry.st_dev, entry.st_ino) == self.entry and stat.S_ISSOCK(
-                entry.st_mode
-            ):
-                self.path.unlink()
-        except FileNotFoundError:
-            pass
+            with self._peer_lock:
+                for peer in self._peers:
+                    try:
+                        peer.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            super().server_close()
+            if self.entry is not None:
+                try:
+                    entry = self.path.lstat()
+                    if (entry.st_dev, entry.st_ino) == self.entry and stat.S_ISSOCK(
+                        entry.st_mode
+                    ):
+                        self.path.unlink()
+                except FileNotFoundError:
+                    pass
+        finally:
+            self.entry = None
+            if self._path_lock is not None:
+                os.close(self._path_lock)
+                self._path_lock = None
 
 
 def main():
@@ -243,10 +347,18 @@ def main():
         args.pg_schema,
         S3Objects(client, args.bucket, args.prefix),
     )
+
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+
     with RemoteSearchServer(
         args.socket, BoundCatalog(backend, TypedMetadata(backend))
     ) as server:
-        server.serve_forever()
+        signal.signal(signal.SIGTERM, stop)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":
