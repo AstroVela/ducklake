@@ -259,7 +259,8 @@ def read_layout_cases(h):
     with backend.transaction(1) as (c, _):
         c.execute("ALTER TABLE typed_catalog DROP CONSTRAINT typed_catalog_layout_check")
     for label, change, layout in (
-        ("unsupported", "UPDATE typed_catalog SET layout=2 WHERE singleton", 2),
+        ("obsolete", "UPDATE typed_catalog SET layout=1 WHERE singleton", 1),
+        ("unsupported", "UPDATE typed_catalog SET layout=3 WHERE singleton", 3),
         ("missing", "DELETE FROM typed_catalog WHERE singleton", None),
     ):
         with backend.transaction(1) as (c, _):
@@ -273,6 +274,7 @@ def read_layout_cases(h):
             ("read", metadata.read, (name, identity)),
             ("status", metadata.status, (name, identity)),
             ("read-at", metadata.read_at, (identity, snapshot)),
+            ("create", metadata.create, ("other-table", str(uuid.uuid4()), 2, 1)),
         ):
             check = operation + "-typed-layout-" + label
             try:
@@ -281,7 +283,7 @@ def read_layout_cases(h):
                 require(str(error) == "UNSUPPORTED_TYPED_LAYOUT", "Unexpected error for " + check)
             else:
                 raise AssertionError("Expected rejection: " + check)
-            require(O.observe(backend) == before, "Rejected read changed the typed registry")
+            require(O.observe(backend) == before, "Rejected operation changed the typed registry")
             h.report["checks"].append({"name": check, "rejected": "UNSUPPORTED_TYPED_LAYOUT"})
     h.check()
 

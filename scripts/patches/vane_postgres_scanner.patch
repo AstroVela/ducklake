@@ -1299,7 +1299,7 @@ index fdd4d96..c90e2e7 100644
  }
  
 diff --git a/src/storage/postgres_connection_pool.cpp b/src/storage/postgres_connection_pool.cpp
-index 03518ec..719f038 100644
+index 03518ec..9bf4f39 100644
 --- a/src/storage/postgres_connection_pool.cpp
 +++ b/src/storage/postgres_connection_pool.cpp
 @@ -3,11 +3,30 @@
@@ -1378,12 +1378,16 @@ index 03518ec..719f038 100644
  	return make_uniq<PostgresConnection>(std::move(conn));
  }
  
-@@ -50,13 +84,13 @@ bool PostgresConnectionPool::CheckConnectionHealthy(PostgresConnection &conn) {
+@@ -50,13 +84,17 @@ bool PostgresConnectionPool::CheckConnectionHealthy(PostgresConnection &conn) {
  	if (!conn.IsOpen()) {
  		return false;
  	}
 -	std::string query = GetHealthCheckQuery();
 -	return conn.PingServer(query);
++	// A returned lease has no caller to consume an unfinished command.
++	if (!postgres_pool_context.acquiring && conn.AbortPending()) {
++		return false;
++	}
 +	// Application-configured probes run when a connection is borrowed.
 +	return conn.PingServer(postgres_pool_context.acquiring ? GetHealthCheckQuery() : std::string(),
 +	                       postgres_pool_context.context);

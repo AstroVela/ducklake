@@ -29,7 +29,7 @@ def pack_binding(source):
         "source_rows": len(source["row_ids"]),
         "row_digest": source["row_digest"],
         "projection_digest": source.get("projection_digest"),
-        "field_ids": source["field_ids"][:4],
+        "field_ids": source["field_ids"],
         "dimension": source["dimension"],
     }
 
@@ -738,6 +738,7 @@ class BoundCatalog:
 
     def validate_gc(self, table_uuid, unit, token):
         with self.metadata._write_transaction(token) as (c, _):
+            self.metadata.catalog(c)
             self.unit(c, unit, table_uuid)
 
     def expire_native(self, table_uuid, source, token):
