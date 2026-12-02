@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -143,68 +144,142 @@ def native_oracle(sql, catalog):
     )
 
 
-def check_cancelled_metadata(reader, reader_pid, backend, store):
+def wait_for_postgres(observer, pending, event, text):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if pending.done():
+            pending.result()
+            raise AssertionError("The SQL statement finished before interruption")
+        if observer.execute(
+            "SELECT 1 FROM pg_stat_activity WHERE usename='r6_single_slot' "
+            "AND wait_event=%s AND query LIKE %s",
+            (event, f"%{text}%"),
+        ).fetchone():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"PostgreSQL did not reach {event} while running {text}")
+
+
+def check_cancelled_metadata(reader, reader_pid, backend, store, services, source_dir):
     before = len(store.ranges)
     with backend.connect() as postgres:
+        postgres.execute("CREATE TABLE native_meta.r6_health_check(id bigint)")
+        postgres.execute("CREATE ROLE r6_single_slot LOGIN CONNECTION LIMIT 1")
+        postgres.execute("GRANT USAGE ON SCHEMA native_meta TO r6_single_slot")
         postgres.execute(
-            "CREATE TABLE public.duckdb_secrets("
-            "secret_name VARCHAR PRIMARY KEY, secret_type VARCHAR NOT NULL, serialized_secret BYTEA NOT NULL)"
+            "GRANT SELECT ON ALL TABLES IN SCHEMA native_meta TO r6_single_slot"
         )
-    reader(
-        "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_lake', "
-        "acquire_mode='wait', max_connections=1, wait_timeout_millis=250)"
+    attach(
+        reader,
+        services.dsn.replace("user=r6", "user=r6_single_slot"),
+        "limited",
+        source_dir,
+        "native_meta",
+        read_only=True,
     )
-    for attempt, (table, immediate) in enumerate(
-        [("ducklake_data_file", "false"), ("ducklake_snapshot", "true")], start=1
+    expected = describe(reader, "limited")
+    pool_options = (
+        "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_limited'"
+    )
+    reader(
+        pool_options
+        + ", acquire_mode='wait', max_connections=1, wait_timeout_millis=30000)"
+    )
+    source = native_search("limited")
+    prepare = (
+        "SELECT * FROM postgres_query('__ducklake_metadata_limited', "
+        "'SELECT * FROM native_meta.ducklake_data_file')"
+    )
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        backend.connect() as locker,
+        backend.connect() as observer,
     ):
-        reader(f"SET SESSION immediate_transaction_mode={immediate}")
-        with (
-            ThreadPoolExecutor(max_workers=1) as pool,
-            backend.connect() as c,
-            c.transaction(),
-            backend.connect() as observer,
-        ):
-            c.execute(f"LOCK TABLE native_meta.{table} IN ACCESS EXCLUSIVE MODE")
-            pending = pool.submit(reader, native_search(), "Interrupted")
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                if pending.done():
-                    pending.result()
-                    raise AssertionError(
-                        "Attachment returned before it was interrupted"
-                    )
-                if observer.execute(
-                    "SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid<>pg_backend_pid() "
-                    "AND wait_event_type='Lock' AND query LIKE %s",
-                    (f"%{table}%",),
-                ).fetchone():
-                    break
-                time.sleep(0.01)
-            else:
-                raise AssertionError(f"Attachment did not wait on PostgreSQL {table}")
+
+        def interrupt(pending):
             os.kill(reader_pid, signal.SIGUSR1)
             pending.result(timeout=3)
             assert len(store.ranges) == before
-        require_no_pins(backend)
-        reader(
-            f"SELECT * FROM postgres_query('__ducklake_vortex_cancel_{attempt}','SELECT 1')",
-            "Failed to find attached database",
+
+        for table, statement, immediate, default_catalog in (
+            ("ducklake_data_file", source, False, False),
+            ("ducklake_snapshot", source, True, False),
+            ("ducklake_snapshot", source, False, True),
+            ("ducklake_data_file", prepare, False, False),
+            ("r6_health_check", source, False, False),
+        ):
+            reader(f"SET SESSION immediate_transaction_mode={str(immediate).lower()}")
+            if default_catalog:
+                reader("USE limited")
+            if table == "r6_health_check":
+                reader(
+                    pool_options
+                    + ", health_check_query='SELECT count(*) FROM native_meta.r6_health_check')"
+                )
+            with locker.transaction():
+                locker.execute(
+                    f"LOCK TABLE native_meta.{table} IN ACCESS EXCLUSIVE MODE"
+                )
+                pending = pool.submit(reader, statement, "Interrupted")
+                wait_for_postgres(observer, pending, "relation", table)
+                interrupt(pending)
+            if default_catalog:
+                reader("USE memory")
+            if table == "r6_health_check":
+                reader(pool_options + ", health_check_query='SELECT 1')")
+            assert describe(reader, "limited") == expected
+            require_no_pins(backend)
+            assert (
+                reader("SELECT current_setting('immediate_transaction_mode')")
+                == str(immediate).lower()
+            )
+        reader("RESET SESSION immediate_transaction_mode")
+        assert reader("SELECT current_setting('pg_staleness_query_enabled')") == "true"
+
+        reader("HOLDER BEGIN")
+        try:
+            reader(
+                "HOLDER SELECT * FROM postgres_query('__ducklake_metadata_limited','SELECT 1')"
+            )
+            pending = pool.submit(reader, source, "Interrupted")
+            try:
+                pending.result(timeout=0.1)
+            except TimeoutError:
+                interrupt(pending)
+            else:
+                raise AssertionError(
+                    "The second transaction did not wait for the only pool slot"
+                )
+        finally:
+            reader("HOLDER ROLLBACK")
+        assert describe(reader, "limited") == expected
+
+        pending = pool.submit(
+            reader,
+            "SELECT * FROM postgres_query('__ducklake_metadata_limited','SELECT 1 AS value FROM pg_sleep(60)')",
+            "Interrupted",
         )
-        reader(
-            f"DROP SECRET IF EXISTS capture_probe FROM postgres___ducklake_vortex_cancel_{attempt}",
-            "Unknown storage type found for drop secret",
-        )
-        assert (
-            reader("SELECT current_setting('immediate_transaction_mode')") == immediate
-        )
-    reader("RESET SESSION immediate_transaction_mode")
-    assert reader("SELECT current_setting('pg_staleness_query_enabled')") == "true"
-    with backend.connect() as postgres:
-        postgres.execute("DROP TABLE public.duckdb_secrets")
-    reader(
-        "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_lake', "
-        "acquire_mode='force')"
-    )
+        wait_for_postgres(observer, pending, "PgSleep", "pg_sleep")
+        interrupt(pending)
+        assert describe(reader, "limited") == expected
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(5)
+            host, port = listener.getsockname()
+            pending = pool.submit(
+                reader,
+                f"ATTACH 'ducklake:postgres:hostaddr={host} port={port} dbname=stall sslmode=disable' "
+                f"AS pending_postgres (DATA_PATH {literal(source_dir)})",
+                "Interrupted",
+            )
+            connection, _ = listener.accept()
+            with connection:
+                interrupt(pending)
+        assert describe(reader, "limited") == expected
+    require_no_pins(backend)
 
 
 def check_unpublish(reader, writer, server, context):
@@ -522,7 +597,9 @@ def exercise(args, services):
                 reader(native_search(), "UNBOUND_DUCKLAKE_INDEX")
                 assert not store.ranges
                 context = publish(server.attached, capture, args.pack, root)
-                check_cancelled_metadata(reader, reader_pid[0], backend, store)
+                check_cancelled_metadata(
+                    reader, reader_pid[0], backend, store, services, source_dir
+                )
                 report = search_checks(
                     reader,
                     writer,

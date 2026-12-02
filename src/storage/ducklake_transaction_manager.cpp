@@ -9,28 +9,29 @@
 
 namespace duckdb {
 
-#ifdef DUCKLAKE_ENABLE_VORTEX
 namespace {
-thread_local const ClientContext *deferred_attachment_context = nullptr;
+struct SnapshotStart {
+	explicit SnapshotStart(const DuckLakeTransactionManager &manager) : manager(manager), previous(active) {
+		active = this;
+	}
+	~SnapshotStart() {
+		active = previous;
+	}
+	static bool IsActive(const DuckLakeTransactionManager &manager) {
+		for (auto scope = active; scope; scope = scope->previous) {
+			if (&scope->manager == &manager) {
+				return true;
+			}
+		}
+		return false;
+	}
 
-struct DeferAttachmentSnapshot {
-	explicit DeferAttachmentSnapshot(ClientContext &context) : previous(deferred_attachment_context) {
-		deferred_attachment_context = &context;
-	}
-	~DeferAttachmentSnapshot() {
-		deferred_attachment_context = previous;
-	}
-	const ClientContext *previous;
+	const DuckLakeTransactionManager &manager;
+	SnapshotStart *previous;
+	static thread_local SnapshotStart *active;
 };
+thread_local SnapshotStart *SnapshotStart::active = nullptr;
 } // namespace
-
-DuckLakeTransaction &DuckLakeTransactionManager::GetForVortexAttachment(ClientContext &context,
-                                                                        DuckLakeCatalog &catalog) {
-	// The attachment query installs its PostgreSQL cancel guard before reading its snapshot.
-	DeferAttachmentSnapshot deferred(context);
-	return DuckLakeTransaction::Get(context, catalog);
-}
-#endif
 
 DuckLakeTransactionManager::DuckLakeTransactionManager(AttachedDatabase &db_p, DuckLakeCatalog &ducklake_catalog)
     : TransactionManager(db_p), ducklake_catalog(ducklake_catalog) {
@@ -53,15 +54,9 @@ Transaction &DuckLakeTransactionManager::StartTransaction(ClientContext &context
 	transaction->vortex_read_capture = DuckLakeVortexReadView::IsCapturing(context);
 #endif
 	transaction->Start();
-	bool load_snapshot = Settings::Get<ImmediateTransactionModeSetting>(context);
-#ifdef DUCKLAKE_ENABLE_VORTEX
-	load_snapshot = load_snapshot && deferred_attachment_context != &context;
-#endif
-	if (load_snapshot && get_snapshot) {
-		get_snapshot = false;
-		// no snapshot loaded yet for this transaction - load it
+	if (Settings::Get<ImmediateTransactionModeSetting>(context) && !SnapshotStart::IsActive(*this)) {
+		SnapshotStart starting(*this);
 		transaction->GetSnapshot();
-		get_snapshot = true;
 	}
 	auto &result = *transaction;
 	lock_guard<mutex> l(transaction_lock);
