@@ -370,6 +370,8 @@ R7 后台策略复用现有优化器，显式启用后调度已落盘的 F 和�
 
 ### R6 实际文件与远程接线
 
+静态 SPFresh 的分层读路径按本地批量读取、解耦原生评分、封存与缓存、远程 B 查询、SQL 接线和性能验收推进。每一阶段都有可独立验证的交付条件。[分层读取设计与实施路线](native-vortex-tiered-reads.md)
+
 R6 增加 reader session 的所有权、fencing 与受预算的持久 pin 回收。MinIO GET 释放全局 control 行锁，操作连接存活时回收等待该 session 的 operation lock。Fence 推进后禁止新的 GET 授权和副本验收，已授权的单次精确版本 GET 与已持久验收的副本可以晚于 fence。普通事务的源保护继续适用。真实 Vortex／SPFresh 文件、typed row／ReadView 的物理身份及最小查询暂缓验证，STOP 与协议元数据累积的容量边界仍待验证。[Reader session 契约](native-vortex-reader-sessions.md)
 
 ## 12. 文档与实现导航
