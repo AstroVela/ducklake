@@ -2198,50 +2198,62 @@ WHERE data.table_id=%d AND {SNAPSHOT_ID} >= data.begin_snapshot AND ({SNAPSHOT_I
 }
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
-DuckLakeVortexStaticSource DuckLakeMetadataManager::GetVortexStaticSource(DuckLakeTableEntry &table,
-                                                                        DuckLakeSnapshot snapshot) {
+vector<DuckLakeVortexSnapshotFile>
+DuckLakeMetadataManager::GetVortexSnapshotFiles(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot, idx_t max_files) {
+	constexpr idx_t MAX_ROWS = 100000 + 8192;
 	const auto table_id = table.GetTableId();
 	auto query = StringUtil::Format(R"(
 SELECT data_file_id, record_count, begin_snapshot, partial_max, mapping_id, %s
 FROM {METADATA_CATALOG}.ducklake_data_file data
 WHERE table_id=%d AND begin_snapshot<={SNAPSHOT_ID} AND (end_snapshot IS NULL OR end_snapshot>{SNAPSHOT_ID})
-LIMIT 2
+ORDER BY data_file_id LIMIT %d
 	)",
-	                                GetFileSelectList("data"), table_id.index);
+	                                GetFileSelectList("data"), table_id.index, max_files + 1);
 	auto result = transaction.Query(snapshot, query);
 	if (result->HasError()) {
-		result->GetErrorObject().Throw("Failed to read DuckLake static Vortex inventory: ");
+		result->GetErrorObject().Throw("Failed to read DuckLake Vortex snapshot inventory: ");
 	}
-	vector<DuckLakeVortexStaticSource> files;
+	vector<DuckLakeVortexSnapshotFile> files;
+	idx_t total_rows = 0, total_bytes = 0;
 	for (auto &row : *result) {
 		if ((!row.IsNull(3) && row.GetValue<idx_t>(3) > snapshot.snapshot_id) || !row.IsNull(4)) {
 			throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached Vortex file needs a row filter or field mapping");
 		}
 		idx_t column = 5;
-		files.push_back({DataFileIndex(row.GetValue<idx_t>(0)), ReadDataFile(table, row, column, IsEncrypted()),
-		                 row.GetValue<idx_t>(2), row.GetValue<idx_t>(1), {}});
+		auto data = ReadDataFile(table, row, column, IsEncrypted());
+		auto row_count = row.GetValue<idx_t>(1);
+		if (data.data_format != DataFileFormat::VORTEX || !data.encryption_key.empty()) {
+			throw InvalidInputException("Attached Vortex search requires unencrypted Vortex files");
+		}
+		if (row_count == 0 || row_count > 100000 || row_count > MAX_ROWS - total_rows || data.file_size_bytes == 0 ||
+		    data.file_size_bytes > 64 * 1024 * 1024 || data.file_size_bytes > 128 * 1024 * 1024 - total_bytes) {
+			throw InvalidInputException("DuckLake Vortex snapshot exceeds its file row or byte budget");
+		}
+		total_rows += row_count;
+		total_bytes += data.file_size_bytes;
+		files.push_back(
+		    {DataFileIndex(row.GetValue<idx_t>(0)), std::move(data), row.GetValue<idx_t>(2), row_count, {}});
 	}
-	if (files.size() != 1) {
-		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached static B requires one Vortex source file");
+	if (files.empty() || files.size() > max_files) {
+		throw InvalidInputException("DuckLake Vortex snapshot has no source or exceeds its file count budget");
 	}
-	auto source = std::move(files.front());
-	if (source.file.data_format != DataFileFormat::VORTEX || !source.file.encryption_key.empty()) {
-		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached static B requires an unencrypted Vortex file");
-	}
-	if (source.row_count < 65 || source.row_count > 100000 || source.file.file_size_bytes == 0 ||
-	    source.file.file_size_bytes > 64 * 1024 * 1024) {
-		throw InvalidInputException("Attached Vortex source exceeds its row or byte budget");
+	string file_ids;
+	for (const auto &file : files) {
+		if (!file_ids.empty()) {
+			file_ids += ",";
+		}
+		file_ids += to_string(file.id.index);
 	}
 	query = StringUtil::Format(R"(
 SELECT 1 FROM {METADATA_CATALOG}.ducklake_delete_file
-WHERE table_id=%d AND data_file_id=%d AND begin_snapshot<={SNAPSHOT_ID}
+WHERE table_id=%d AND data_file_id IN (%s) AND begin_snapshot<={SNAPSHOT_ID}
   AND (end_snapshot IS NULL OR end_snapshot>{SNAPSHOT_ID})
 LIMIT 1
 	)",
-	                           table_id.index, source.id.index);
+	                           table_id.index, file_ids);
 	auto external = transaction.Query(snapshot, query);
 	if (external->HasError()) {
-		external->GetErrorObject().Throw("Failed to read DuckLake static Vortex deletion inventory: ");
+		external->GetErrorObject().Throw("Failed to read DuckLake Vortex deletion inventory: ");
 	}
 	auto delete_file = external->Fetch();
 	if (delete_file && delete_file->size() != 0) {
@@ -2250,24 +2262,28 @@ LIMIT 1
 	auto inlined_table = GetInlinedDeletionTableName(table_id, snapshot);
 	if (!inlined_table.empty()) {
 		query = StringUtil::Format(R"(
-SELECT DISTINCT row_id FROM {METADATA_CATALOG}.%s
-WHERE file_id=%d AND begin_snapshot<={SNAPSHOT_ID}
+SELECT DISTINCT file_id,row_id FROM {METADATA_CATALOG}.%s
+WHERE file_id IN (%s) AND begin_snapshot<={SNAPSHOT_ID}
 LIMIT %d
 		)",
-		                           inlined_table, source.id.index, source.row_count + 1);
+		                           inlined_table, file_ids, total_rows + 1);
 		auto inlined = transaction.Query(snapshot, query);
 		if (inlined->HasError()) {
-			inlined->GetErrorObject().Throw("Failed to read DuckLake static Vortex inlined deletes: ");
+			inlined->GetErrorObject().Throw("Failed to read DuckLake Vortex inlined deletes: ");
 		}
 		for (auto &row : *inlined) {
-			auto offset = row.GetValue<idx_t>(0);
-			if (offset >= source.row_count) {
+			auto file_id = row.GetValue<idx_t>(0);
+			auto offset = row.GetValue<idx_t>(1);
+			auto source =
+			    std::lower_bound(files.begin(), files.end(), file_id,
+			                     [](const DuckLakeVortexSnapshotFile &file, idx_t id) { return file.id.index < id; });
+			if (source == files.end() || source->id.index != file_id || offset >= source->row_count) {
 				throw InvalidInputException("Attached Vortex source has an invalid deletion offset");
 			}
-			source.deleted_offsets.insert(offset);
+			source->deleted_offsets.insert(offset);
 		}
 	}
-	return source;
+	return files;
 }
 #endif
 
@@ -3270,6 +3286,32 @@ static string GetProjection(const vector<string> &columns_to_read) {
 	}
 	return result;
 }
+
+#ifdef DUCKLAKE_ENABLE_VORTEX
+unique_ptr<QueryResult> DuckLakeMetadataManager::ReadVortexInlineProjection(DuckLakeSnapshot snapshot,
+                                                                            const string &inlined_table,
+                                                                            const vector<string> &columns, idx_t limit,
+                                                                            const vector<idx_t> &row_ids) {
+	auto &catalog = transaction.GetCatalog();
+	auto table = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + "." +
+	             DuckLakeUtil::SQLIdentifierToString(inlined_table);
+	string selection;
+	if (!row_ids.empty()) {
+		selection = " AND row_id IN (" +
+		            StringUtil::Join(row_ids, row_ids.size(), ",", [](idx_t row) { return to_string(row); }) + ")";
+	}
+	auto query =
+	    StringUtil::Format(R"(
+SELECT %s FROM %s
+WHERE begin_snapshot<=%d AND (end_snapshot IS NULL OR end_snapshot>%d)%s
+ORDER BY row_id LIMIT %d
+	)",
+	                       GetProjection(columns), table, snapshot.snapshot_id, snapshot.snapshot_id, selection, limit);
+	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
+	                                                 DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
+	                                                 DuckLakeUtil::SQLLiteralToString(query)));
+}
+#endif
 
 unique_ptr<QueryResult> DuckLakeMetadataManager::ReadInlinedData(DuckLakeSnapshot snapshot,
                                                                  const string &inlined_table_name,

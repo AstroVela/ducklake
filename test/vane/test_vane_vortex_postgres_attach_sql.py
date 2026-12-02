@@ -83,11 +83,11 @@ def publish(attached, capture, pack, root):
     assert attached.publish(*request, 1)["revision"] == 1
 
 
-def native_search(catalog="lake", index="knn"):
+def native_search(catalog="lake", index="knn", category=CATEGORY):
     vector = row(1170)["embedding"]
     return (
         "SELECT to_json(r) FROM ducklake_vortex_search_diagnostics("
-        f"'{catalog}','main','items','{index}',{vector}::FLOAT[],5, category:={literal(CATEGORY)}) r"
+        f"'{catalog}','main','items','{index}',{vector}::FLOAT[],5, category:={literal(category)}) r"
     )
 
 
@@ -188,12 +188,7 @@ def search_checks(
     reader("BEGIN")
     reader(native_search(), "autocommit")
     reader("ROLLBACK")
-    writer(
-        "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],'new','tail' FROM range(5000,5100)t(i)"
-    )
     count = len(store.ranges)
-    reader(native_search(), "UNCOVERED_STATIC_B_ROWS")
-    assert len(store.ranges) == count
     require_no_pins(server.bound.backend)
     return {
         "status": "passed",
@@ -206,6 +201,131 @@ def search_checks(
         "origin_ranges": count,
         "warm_ranges": 0,
     }
+
+
+def append_mixed(writer):
+    vector = row(1170)["embedding"]
+    plus_one = [vector[0] + 1, *vector[1:]]
+    plus_two = [vector[0] + 2, *vector[1:]]
+    far = [vector[0] + 100, *vector[1:]]
+    writer(
+        "INSERT INTO lake.items SELECT i,"
+        f"CASE i WHEN 5000 THEN {plus_one} WHEN 5001 THEN {plus_two} ELSE {vector} END::FLOAT[],"
+        f"CASE WHEN i<5002 THEN {literal(CATEGORY)} ELSE 'green' END,'fresh-'||i FROM range(5000,5100)t(i)"
+    )
+    writer(
+        f"INSERT INTO lake.items VALUES (6000,{vector},{literal(CATEGORY)},'original-tail'),"
+        f"(6001,{plus_two},{literal(CATEGORY)},NULL),"
+        f"(6002,{vector},'masked',repeat('private',150000)),"
+        f"(6003,{far},{literal(CATEGORY)},repeat('private',150000)),"
+        f"(6099,{vector},'t-only','published via metadata')"
+    )
+
+
+def check_mixed(
+    args, writer, services, backend, store, capture, source_dir, root, socket
+):
+    append_mixed(writer)
+    with backend.connect() as c:
+        index = c.execute("SELECT key FROM objects WHERE role='index'").fetchone()[
+            "key"
+        ]
+        written = c.execute(
+            "SELECT path,path_is_relative,record_count FROM native_meta.ducklake_data_file "
+            "WHERE table_id=%s AND data_file_id<>%s AND end_snapshot IS NULL",
+            (capture["table"]["table_id"], capture["file"]["id"]),
+        ).fetchall()
+    assert len(written) == 1 and written[0]["record_count"] == 100, written
+    fresh = Path(written[0]["path"])
+    if written[0]["path_is_relative"]:
+        fresh = Path(capture["file"]["uri"]).parent / fresh
+    moved = fresh.with_suffix(".held-fd")
+    completed = []
+
+    def mutate_after_candidate_capture(key, _):
+        if key != index:
+            return
+        store.on_range = None
+        with backend.connect() as c:
+            capture_row = c.execute(
+                "SELECT b.identity FROM bound_readers b JOIN readers r ON b.reader=r.id "
+                "WHERE NOT r.closed AND r.kind='attached_b'"
+            ).fetchone()["identity"]["query"]
+            assert len(capture_row["files"]) == 2 and capture_row["tail_rows"] == 5
+        writer("BEGIN")
+        writer("UPDATE lake.items SET payload='updated-tail' WHERE id=6000")
+        writer("DELETE FROM lake.items WHERE id=5000")
+        writer("COMMIT")
+        # Simulate the native path disappearing after the mixed query opened it.
+        fresh.rename(moved)
+        completed.append(capture_row["snapshot_id"])
+
+    with sql_client(
+        args.driver, socket, root / "mixed-cache", args.postgres_extension
+    ) as reader:
+        attach(reader, services.dsn, "lake", source_dir, "native_meta")
+        oracle = native_oracle(reader, "lake")
+        store.on_range = mutate_after_candidate_capture
+        try:
+            held = json.loads(reader(native_search()))
+        finally:
+            if moved.exists():
+                moved.rename(fresh)
+        report = json.loads(held["diagnostics"])
+        routes = report["routes"]
+        assert completed == [report["snapshot_id"]]
+        assert held["hits"] == oracle, held
+        assert [hit["id"] for hit in held["hits"][:4]] == [6000, 5000, 5001, 6001]
+        assert held["hits"][0]["payload"] == "original-tail"
+        assert routes == {
+            "b_eligible_rows": 962,
+            "b_candidates": 5,
+            "b_ranked_rows": 1,
+            "f_files": 1,
+            "f_visible_rows": 100,
+            "f_eligible_rows": 2,
+            "f_ranked_rows": 2,
+            "t_visible_rows": 5,
+            "t_eligible_rows": 3,
+            "t_ranked_rows": 2,
+        }, routes
+        assert any(hit["id"] < 5000 for hit in held["hits"])
+        require_no_pins(backend)
+        updated = json.loads(reader(native_search()))
+        updated_report = json.loads(updated["diagnostics"])
+        assert updated["hits"] == native_oracle(reader, "lake")
+        assert updated["hits"][0]["payload"] == "updated-tail"
+        assert all(hit["id"] != 5000 for hit in updated["hits"])
+        assert updated_report["snapshot_id"] > report["snapshot_id"]
+        assert updated_report["routes"]["f_visible_rows"] == 99
+        mark = len(store.ranges)
+        assert (
+            json.loads(reader(native_search())) == updated and len(store.ranges) == mark
+        )
+        attach(
+            reader,
+            services.dsn,
+            "mixed_history",
+            source_dir,
+            "native_meta",
+            report["snapshot_id"],
+        )
+        assert json.loads(reader(native_search("mixed_history"))) == held
+        t_only = json.loads(reader(native_search(category="t-only")))
+        assert [hit["id"] for hit in t_only["hits"]] == [6099]
+        writer(
+            "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],'green','budget' "
+            "FROM range(10000,18193)t(i)"
+        )
+        mark = len(store.ranges)
+        reader(native_search(), "DUCKLAKE_F_BUDGET")
+        assert len(store.ranges) == mark
+        require_no_pins(backend)
+        return {
+            "before_delete": report,
+            "after_delete": updated_report,
+            "warm_ranges": 0,
+        }
 
 
 def exercise(args, services):
@@ -249,7 +369,7 @@ def exercise(args, services):
                 reader(native_search(), "UNBOUND_DUCKLAKE_INDEX")
                 assert not store.ranges
                 publish(server.attached, capture, args.pack, root)
-                return search_checks(
+                report = search_checks(
                     reader,
                     writer,
                     services,
@@ -260,6 +380,18 @@ def exercise(args, services):
                     root,
                     data,
                 )
+                report["mixed"] = check_mixed(
+                    args,
+                    writer,
+                    services,
+                    backend,
+                    store,
+                    capture,
+                    source_dir,
+                    root,
+                    path,
+                )
+                return report
         finally:
             server.shutdown()
             thread.join()

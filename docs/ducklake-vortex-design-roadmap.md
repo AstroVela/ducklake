@@ -1,10 +1,10 @@
 # DuckLake＋Vortex 总设计与 roadmap
 
-本文是 DuckLake＋Vortex 实时向量检索的统一设计入口。本轮 R7 以 `dev/ducklake-vortex` 的 `6ad7f927` 为基线。分项验证文档保留各次实验的历史，本文说明当前方案、能力边界和后续顺序。
+本文是 DuckLake＋Vortex 实时向量检索的统一设计入口。R7 的本地验证以 `dev/ducklake-vortex` 的 `6ad7f927` 为基线。R6 的原生混合查询基于 PostgreSQL 接入草稿 #120 的 `eb8216da`。分项验证文档保留各次实验的历史，本文说明当前方案、能力边界和后续顺序。
 
 本文是随代码维护的仓库总纲。初稿阅读副本见 [ChatGPT Page](https://chatgpt.com/space/page_0c2fa263e4dc81919bfaea100e8008cd)。
 
-**本地原生基本链路已实现并通过端到端验证。** 已支持提交后即时查询、后台 flush、独立 B 段构建、选择性合并、数据重写、受事务保护的 GC 和崩溃恢复。生产使用静态 SPFresh。R7 的本地验证构建提供显式 SQL 入口，用实际 SPFresh 增删并在 DuckLake 事务内发布 generation、增量游标和覆盖水位。R6 接线与持续写入稳态验证继续暂缓。
+**本地原生基本链路已实现并通过端到端验证。** 已支持提交后即时查询、后台 flush、独立 B 段构建、选择性合并、数据重写、受事务保护的 GC 和崩溃恢复。生产使用静态 SPFresh。R7 的本地验证构建提供显式 SQL 入口，用实际 SPFresh 增删并在 DuckLake 事务内发布 generation、增量游标和覆盖水位。持续写入稳态验证继续暂缓。
 
 ## 1. 基线与设计范围
 
@@ -26,7 +26,7 @@
 
 #95 在新建 `layout=1` schema 上增加 reader session、精确版本 GET 授权、持久副本验收和受预算的 pin 回收。[Reader session 验收](native-vortex-reader-sessions.md)
 
-当前生产验证范围为单进程独占 native DuckDB 元数据目录、本地受管 POSIX 文件、无分区／未加密的固定业务 schema、Float32 有限向量和平方 L2 距离。并发客户端与后台维护位于这一所有权范围内。
+已合入的本地生产链路验证范围为单进程独占 native DuckDB 元数据目录、本地受管 POSIX 文件、无分区／未加密的固定业务 schema、Float32 有限向量和平方 L2 距离。并发客户端与后台维护位于这一所有权范围内。
 
 ```sql
 CREATE TABLE lake.items (
@@ -253,7 +253,7 @@ maintenance 复用现有单 worker，对 build 恢复／回收、退休 generati
 
 #91 的协议模型覆盖 40 个固定场景、21 个负对照和两组有界状态探索。固定场景包括源删除在途时的普通事务保护、逻辑中断和 owner 接管。独立 oracle 核对每次提交的回执与源回收后的物理版本。[R6 模型验收](native-vortex-remote-publication.md#有界验证结果)
 
-#92 用真实 PostgreSQL 和隔离 MinIO 验证 broker 对 COMMIT 响应丢失、精确版本删除及服务重启的处理。回归覆盖源回收准入、在途 DELETE、owner 接管和完成后重放。原生远程 SQL 与 ANN 留待后续接入验收。[R6 后端验收](native-vortex-postgres-s3-backend.md#独立验证与故障边界)
+#92 用真实 PostgreSQL 和隔离 MinIO 验证 broker 对 COMMIT 响应丢失、精确版本删除及服务重启的处理。回归覆盖源回收准入、在途 DELETE、owner 接管和完成后重放。[R6 后端验收](native-vortex-postgres-s3-backend.md#独立验证与故障边界)
 
 ### 9.2 历史安装验证与 30 分钟观察
 
@@ -287,7 +287,7 @@ maintenance 复用现有单 worker，对 build 恢复／回收、退休 generati
 
 R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。这轮复验固定 DuckLake `c0fa417` 和 Vortex `42beeb3a`，通过 156 次 ANN 查询比较、47 项拒绝检查和 6 个真实 SIGKILL 边界，fixture 最低 recall 1.0。同步写入执行 posting 页数上限。封存前先检查 64 MiB 文件预算，只读重开后核对 posting sizes 和每个 VID 的可见性，最后复核文件清单。业务已提交而 ANN 落后时崩溃，重开保留 T 数据，完整回执重放不推进业务 snapshot。显式推进后才更新动态实验水位，私有旧视图在 canonical checkpoint GC 后继续查询。[R7 本地原生增删／checkpoint／旧 ReadView](native-vortex-spfresh-updates.md)
 
-该证据覆盖同步 posting 增删、关闭 checkpoint 和私有版本副本。实验发布指针位于本地，生产 SQL／optimizer 使用 `spfresh.static`。整份复制 checkpoint 的性能收益仍待验证。R6 远程 codec 接线继续暂缓。
+该证据覆盖同步 posting 增删、关闭 checkpoint 和私有版本副本。实验发布指针位于本地，生产 SQL／optimizer 使用 `spfresh.static`。整份复制 checkpoint 的性能收益仍待验证。
 
 ### 9.5 R7 受控 LIRE 重平衡
 
@@ -317,7 +317,7 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 | R3 物理回收与读者保护 | **已实现并验证**：重写、稀疏 B→F、退休、意图 GC、旧视图、事务完成唤醒 | 已通过受控取消／崩溃边界；持续吞吐问题转入 R4 |
 | R4 长期维护稳态 | **暂缓，未完成**。历史 A/B 候选已撤回，固定 CPU 的 A/A 未达到精度门槛。历史引用诊断测得大输入的路径处理循环平均 30.637 ms | 历史文件名预筛选已撤回，当前路径身份有异名符号链接回归。持续清理与开放停滞仍待验收。当前基线的 30 分钟稳态验证暂缓 |
 | R5 容量与产品契约 | **部分完成**。已有浮点、请求 epoch、回执、reference／WAL、容量 admission、私有查询目录和 UUID 退休的确定性验收。退休历史用例覆盖 inline 表、表级配置、源文件、generation 及原生块复用。签名安装态已用 4,096 条 128 维向量核对多 B／F／T 的召回、替换和删除后的可见性，以及同一快照下的 B3 发布、选择性合并和旧 generation 回收。接入 Vortex `dc0b9c5a` 后，10,000 条 SIFT-Small 的原始行序与哈希行序均完成 B1／B2／B3 发布。签名安装态 800 组查询全部达到 0.8 门槛，普通和稀有过滤的最低 recall@10 分别为 1.0 和 0.9。F→B3 绑定同一业务快照。384 维 Qdrant 文档嵌入验证了 64 行尾批拒绝、65 行尾批发布，400 次对照中有 28 次 `article` 过滤低于 0.8 门槛，漏项落在原 head 探测范围之外。接入 Vortex #39 后，签名安装态的 400 组 SQL 全部达标，两个阶段的最低过滤 Recall@10 均为 0.9。删除与类别替换通过 B/F/T 可见性验收。30,000 条 SIFT 向量的签名 SQL 在 48 次有匹配的稀疏查询中用满 4,096 次检查，34 次低于召回门槛，漏项均对应未进入合格判断的 head。接入 Vortex #40 后，同一封存 ReadView 的 48 条稀疏查询 Recall@10 均达到 1.0，24 条无过滤对照逐项一致。384 维的 400 组查询、B/F/T 可见性和源文件回收后的旧 ReadView 均通过。同一封存 B 的 64／65／128 个首选归属 head 验证中，64 个时 48 条查询均为精确 Top-10。超过 64 个时，96 条有界 BKT 查询中有 28 条低于 0.8，均用满 4,096 次叶检查且 posting 数低于 64，漏项的归属 head 未进入资格判断。[固定数据集召回](native-vortex-recall-baseline.md) · [SIFT-Small 验收](native-vortex-siftsmall-recall.md) · [Qdrant 文档嵌入验收](native-vortex-qdrant-docs-recall.md) · [过滤路由签名 SQL 验收](native-vortex-spfresh-filtered-sql.md) · [稀疏过滤触顶验收](native-vortex-spfresh-sparse-cap.md) · [归属 head 直达签名接入](native-vortex-spfresh-direct-sql.md) · [归属 head 上限召回](native-vortex-spfresh-owner-boundary.md) | 更大数据、超过直达预算时的 head 路由质量、延迟与吞吐，以及长期磁盘和 RSS 容量仍待验证 |
-| R6 云端与分布式 | **组件层验证，后续接线暂缓**。协议模型、PostgreSQL／MinIO broker 和 typed 元数据已有独立证据。BoundCatalog 将表 UUID、字段和快照统一绑定到发布与 ReadView，覆盖原子退休、独立 pin 和精确版本回收。Reader session 绑定视图、确立所有权，并支持失效后的受预算显式回收。[绑定组件](native-vortex-bound-readviews.md) · [Reader session](native-vortex-reader-sessions.md) | 验收真实 Vortex／SPFresh 编码、最小查询和原生入口，再验证真实 AWS／TLS／IAM、HA、固定视图 fan-out 和分布式 top-k |
+| R6 云端与分布式 | **原生混合查询已通过本地端到端验收，代码在草稿叠栈**。普通 PostgreSQL `ATTACH` 固定一个快照，合并 S3 上已发布的 B、同节点 Vortex 文件 F 与 PostgreSQL 内联行 T。[原生混合查询](native-vortex-postgres-attach.md) · [Reader session](native-vortex-reader-sessions.md) | 验收替换 B 与原生 GC 并发时的旧读者，再测量进程重启后的 NVMe 命中。真实 AWS／TLS／IAM、HA、固定视图 fan-out 和分布式 top-k 待独立验证 |
 | R7 SPFresh 原生在线更新 | **本地发布、测试签名安装态、常规混合查询、后台自动推进与显式串行 split／merge**。原生增删和串行重平衡通过同一发布事务推进 generation、游标和覆盖水位。已有种子索引的后台策略固定读事务，将已落盘的 F 推进到 B。[串行重平衡](native-vortex-dynamic-publication.md#显式串行-lire-分裂) | 验收后台 LIRE 并发，再评估质量与 I/O 收益 |
 
 原 RFC 的静态索引、实时可见、B/F/T、compaction／GC 目标在 R0–R3 有对应实现；其 Iceberg 专属物化、云端 fencing 和分布式 serving 并未因 DuckLake 本地链路通过而完成。保留原 RFC 作为历史来源，本文件作为 DuckLake 路线的总纲。
@@ -370,7 +370,13 @@ R7 后台策略复用现有优化器，显式启用后调度已落盘的 F 和�
 
 ### R6 实际文件与远程接线
 
-R6 增加 reader session 的所有权、fencing 与受预算的持久 pin 回收。MinIO GET 释放全局 control 行锁，操作连接存活时回收等待该 session 的 operation lock。Fence 推进后禁止新的 GET 授权和副本验收，已授权的单次精确版本 GET 与已持久验收的副本可以晚于 fence。普通事务的源保护继续适用。真实 Vortex／SPFresh 文件、typed row／ReadView 的物理身份及最小查询暂缓验证，STOP 与协议元数据累积的容量边界仍待验证。[Reader session 契约](native-vortex-reader-sessions.md)
+R6 增加 reader session 的所有权、fencing 与受预算的持久 pin 回收。MinIO GET 释放全局 control 行锁，操作连接存活时回收等待该 session 的 operation lock。Fence 推进后禁止新的 GET 授权和副本验收，已授权的单次精确版本 GET 与已持久验收的副本可以晚于 fence。普通事务的源保护继续适用。STOP 与协议元数据累积的容量边界仍待验证。[Reader session 契约](native-vortex-reader-sessions.md)
+
+PostgreSQL／MinIO 的原生验证覆盖按需 SPFresh posting 读取、并发更新 T、删除 F 行，以及临时移开已打开的 F 路径。历史查询与每个当前快照的结果分别和普通 DuckLake SQL 对照。热读重跑新增 0 次 S3 请求。[原生混合查询验收](native-vortex-postgres-attach.md#verification)
+
+1. 发布覆盖新 B 文件的 generation，执行原生快照过期与实际文件清理，检查旧查询能交付其结果，新查询绑定新 generation。
+2. 对同一版本对象分别验收冷启动、RAM 命中和进程重启后的 NVMe 命中，记录 S3 请求数、读取字节与延迟。
+3. 逐项验收真实 AWS 的对象版本与权限，再推进固定 ReadView 的多节点查询和全局 top-k。
 
 ## 12. 文档与实现导航
 
@@ -401,6 +407,7 @@ R6 增加 reader session 的所有权、fencing 与受预算的持久 pin 回收
 | [R6 PostgreSQL 类型化元数据与 UUID／epoch](native-vortex-postgres-typed-lifecycle.md) | PostgreSQL 物理类型、字段与行身份、全 uint64 窗口、原回执、原子退休和故障恢复 |
 | [R6 Typed UUID／发布／ReadView 绑定](native-vortex-bound-readviews.md) | 复合外键、跨 UUID 隔离、每表发布 CAS、原子退休、精确快照与受保护的旧视图 |
 | [R6 Reader session 与持久 pin 回收](native-vortex-reader-sessions.md) | PG lifetime lock、在途读取与回收排序、共享预算及故障恢复 |
+| [R6 固定版本范围读](native-vortex-remote-static-b.md)／[原生 PostgreSQL 混合查询](native-vortex-postgres-attach.md) | SPFresh posting 按需读取、B/F/T 同快照合并与普通 SQL 对照 |
 | [R7 本地 SPFresh 增删与旧 ReadView](native-vortex-spfresh-updates.md) | RocksDB／Add/Delete、关闭 checkpoint、物理行身份、旧视图与受预算回收 |
 | [R7 受控 LIRE 重平衡](native-vortex-spfresh-lire.md) | 显式单线程推进、持久 posting 与 version、最近分区核对和同输入 merge 对照 |
 | [R7 动态候选持久登记、取消与回收](native-vortex-spfresh-candidates.md) | 原子提交根、UUID 和 ReadView 绑定、继承式原生 owner 锁、源 pin、显式恢复和分批 GC |

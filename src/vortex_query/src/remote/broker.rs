@@ -50,6 +50,7 @@ pub(super) struct Object {
 pub(super) struct Descriptor {
     pub catalog_uuid: String,
     pub binding: StaticBinding,
+    pub base_file_id: Option<u64>,
     pub query_snapshot: u64,
     pub index_revision: u64,
     pub visible_offsets: Vec<u64>,
@@ -66,23 +67,34 @@ impl Descriptor {
                 table_uuid,
                 schema_hash,
             } => vortex_ensure!(
-                self.binding.table_uuid == table_uuid && self.binding.schema_hash == schema_hash,
+                self.base_file_id.is_none()
+                    && self.binding.table_uuid == table_uuid
+                    && self.binding.schema_hash == schema_hash,
                 "Invalid Static B table binding"
             ),
-            Target::Attached(capture) => vortex_ensure!(
-                self.binding.table_uuid == capture.table.table_uuid
-                    && self.binding.field_ids == capture.table.field_ids
-                    && self.binding.source_rows == capture.file.rows
-                    && self.source.size == capture.file.size
-                    && self.query_snapshot == capture.snapshot_id
-                    && self.visible_offsets.len() + capture.deleted_offsets.len()
-                        == capture.file.rows as usize
-                    && self
-                        .visible_offsets
-                        .iter()
-                        .all(|offset| capture.deleted_offsets.binary_search(offset).is_err()),
-                "Static B descriptor does not match the DuckLake attachment"
-            ),
+            Target::Attached(capture) => {
+                let base = capture
+                    .files
+                    .iter()
+                    .find(|entry| Some(entry.file.id) == self.base_file_id)
+                    .ok_or_else(|| {
+                        vortex_err!("DuckLake B is missing from the requested snapshot")
+                    })?;
+                vortex_ensure!(
+                    self.binding.table_uuid == capture.table.table_uuid
+                        && self.binding.field_ids == capture.table.field_ids
+                        && self.binding.source_rows == base.file.rows
+                        && self.source.size == base.file.size
+                        && self.query_snapshot == capture.snapshot_id
+                        && self.visible_offsets.len() + base.deleted_offsets.len()
+                            == base.file.rows as usize
+                        && self
+                            .visible_offsets
+                            .iter()
+                            .all(|offset| base.deleted_offsets.binary_search(offset).is_err()),
+                    "B descriptor does not match the DuckLake attachment"
+                );
+            }
         }
         vortex_ensure!(
             self.block_bytes == BLOCK

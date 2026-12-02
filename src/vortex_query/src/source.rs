@@ -448,7 +448,7 @@ impl VectorAdapter {
     }
 }
 
-fn decode_vectors(
+pub(crate) fn decode_vectors(
     data: &ArrayRef,
     dimension: u32,
     session: &VortexSession,

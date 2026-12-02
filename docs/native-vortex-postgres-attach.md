@@ -1,20 +1,28 @@
-# DuckLake PostgreSQL attachment for remote static B
+# DuckLake PostgreSQL attachment for B/F/T search
 
-`ducklake_vortex_search` and its diagnostics variant accept an ordinary PostgreSQL-backed DuckLake attachment. DuckLake resolves the catalog alias, schema, table, field IDs and snapshot in the caller's transaction. It supplies the snapshot's Vortex file identity and any visible inlined file-deletion offsets. The R6 broker matches those identities against the named publication and retains the source and generation pins through SQL chunk delivery. The caller supplies SQL names, the query vector, and the result limit.
+`ducklake_vortex_search` and its diagnostics variant accept an ordinary PostgreSQL-backed DuckLake attachment. DuckLake resolves the catalog alias, schema, table, field IDs and snapshot in the caller's transaction. The R6 broker binds the published SPFresh base to that snapshot and keeps the index and source pins through SQL chunk delivery. The caller supplies SQL names, the query vector, and the result limit.
 
 ```sql
 ATTACH 'ducklake:postgres:dbname=metadata' AS lake
   (DATA_PATH '/absolute/local/data/', METADATA_SCHEMA 'lake_catalog',
-   DATA_INLINING_ROW_LIMIT 0);
+   DATA_INLINING_ROW_LIMIT 16);
 
 SELECT *
 FROM ducklake_vortex_search('lake', 'main', 'items', 'knn',
                           [1.0, 0.0]::FLOAT[], 10, category := 'blue');
 ```
 
-The published base covers one committed, unencrypted Vortex data file, with its original field IDs and physical row positions. Visibility changes from DuckLake's inlined file deletions apply to the same base. Historical attachments can use the generation when their snapshot includes the same published file and is at least as recent as its build snapshot. Extra files, inlined data rows, external deletion files, remapped fields, and versions that require a row-level snapshot filter fail before reading the remote objects. The attachment route uses external access and autocommit.
+## Query path
 
-Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data path. The SQL-batched metadata writer records the actual file format. On read, static B bounds the file inventory to two metadata records and reads inlined delete offsets only for the selected file.
+- **B.** SPFresh searches the version-pinned base in S3 and Vortex reranks its candidates from the embedding column. The node checks the same snapshot's inlined file-deletion mask and category predicate. One published base file must be present with the same identity in the DuckLake snapshot.
+- **F.** Files in the same snapshot outside B are opened by file descriptor before B issues its first S3 range read. Vortex applies visible row positions and the category predicate, then reads and scores the eligible vectors. The descriptors stay open through result delivery, so removing an already opened path leaves the query's input intact. F uses the same node's local DuckLake data path.
+- **T.** PostgreSQL returns the committed inline row addresses, embeddings, and category values from that snapshot. The ReadView records the count and digest of this input. After ranking, DuckLake queries the same PostgreSQL snapshot for the `id` and `payload` of the selected inline addresses.
+
+A shared squared-L2 scorer and top-k heap merge the candidates. Equal distances use physical file ID and offset, then inline source and row ID. Vortex reads the remaining business columns for the final B and F hits. The diagnostics variant reports eligible and selected rows by route.
+
+The native route uses external access and autocommit. It admits up to 16 F files, 8,192 physical F rows, 64 MiB of F file bytes, 16 MiB of F vector bytes, and 1,024 visible T rows within a 4 MiB candidate budget. Each selected T payload has a 1 MiB limit. Historical attachments use their own visible files and deletion offsets. Unavailable bases, external deletion files, field mappings and partial snapshot files fail during admission. A fresh publication is required when DuckLake replaces the B file.
+
+Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data path. The SQL-batched metadata writer records the actual file format. DuckLake bounds the snapshot file inventory before opening the F files and queries inlined file-delete offsets only for that inventory.
 
 ## Publication
 
@@ -38,4 +46,4 @@ OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \
   --output-dir /absolute/path/to/report --object-data-dir /absolute/path/to/objects
 ```
 
-The fixture uses ordinary DuckLake writes to create the Vortex file. It compares remote results to an independent SQL scan, commits an inlined deletion while the remote query holds its pins, tests a historical attachment, and rejects a same-named table in another catalog and a new file outside B.
+The fixture compares mixed results with an independent SQL scan, including ties across F and T. It commits a T update and an F delete while a query holds its original snapshot and temporarily removes an open F path. The historical attachment and the next current query verify the two snapshots. Oversized unranked T payloads exercise ranked projection. The fixture also checks catalogue identity, the F budget, and zero extra S3 requests on a warm repeat.

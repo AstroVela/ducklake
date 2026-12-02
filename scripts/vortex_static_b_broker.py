@@ -56,20 +56,21 @@ def static_descriptor(view):
         len(view.objects) == 3 and set(objects) == {"source", "index", "manifest"},
         "BAD_STATIC_B_INVENTORY",
     )
-    return canonical(
-        {
-            "catalog_uuid": view.catalog_uuid,
-            "binding": pack_binding(source),
-            "query_snapshot": view.snapshot_id,
-            "index_revision": captured["revision"],
-            "visible_offsets": [
-                i for i, number in enumerate(source["row_ids"]) if number in visible
-            ],
-            "block_bytes": RANGE_BLOCK_BYTES,
-            "source": asdict(objects["source"]),
-            "index": asdict(objects["index"]),
-        }
-    ).encode(), objects
+    descriptor = {
+        "catalog_uuid": view.catalog_uuid,
+        "binding": pack_binding(source),
+        "query_snapshot": view.snapshot_id,
+        "index_revision": captured["revision"],
+        "visible_offsets": [
+            i for i, number in enumerate(source["row_ids"]) if number in visible
+        ],
+        "block_bytes": RANGE_BLOCK_BYTES,
+        "source": asdict(objects["source"]),
+        "index": asdict(objects["index"]),
+    }
+    if "native_file" in source:
+        descriptor["base_file_id"] = source["native_file"]["id"]
+    return canonical(descriptor).encode(), objects
 
 
 def lookup(bound, attached, stream):

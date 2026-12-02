@@ -214,7 +214,11 @@ public:
 	GetExtendedFilesForTable(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
 	                         const FilterPushdownInfo *filter_info = nullptr);
 #ifdef DUCKLAKE_ENABLE_VORTEX
-	DuckLakeVortexStaticSource GetVortexStaticSource(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot);
+	vector<DuckLakeVortexSnapshotFile> GetVortexSnapshotFiles(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
+	                                                          idx_t max_files);
+	unique_ptr<QueryResult> ReadVortexInlineProjection(DuckLakeSnapshot snapshot, const string &inlined_table,
+	                                                   const vector<string> &columns, idx_t limit,
+	                                                   const vector<idx_t> &row_ids = {});
 #endif
 	virtual vector<DuckLakeCompactionFileEntry>
 	GetFilesForCompaction(DuckLakeTableEntry &table, CompactionType type, double deletion_threshold,
