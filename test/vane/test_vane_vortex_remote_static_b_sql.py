@@ -287,27 +287,13 @@ def cancel_during_delivery(args, backend, path, query):
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         sql(query)
-        operations = []
 
-        def record(stream):
-            payload = receive(stream)
-            operations.append(payload["op"])
-            return payload
-
-        with patch.object(broker, "receive", record):
-            sql(query)
-        # The last authorization is for the SQL chunk, followed by the EOF close.
-        assert operations[-2:] == ["authorize", "close"]
-
-        def cancel_at(expected):
+        def cancel_at(operation):
             entered, release = Event(), Event()
-            seen = []
 
             def pause(stream):
                 payload = receive(stream)
-                seen.append(payload["op"])
-                if len(seen) == len(expected):
-                    assert seen == expected
+                if payload["op"] == operation:
                     entered.set()
                     assert release.wait(10)
                 return payload
@@ -315,7 +301,7 @@ def cancel_during_delivery(args, backend, path, query):
             with patch.object(broker, "receive", pause):
                 pending = pool.submit(sql, query, "Interrupted")
                 try:
-                    assert entered.wait(5), f"SQL missed {expected[-1]}"
+                    assert entered.wait(5), f"SQL missed {operation}"
                     os.kill(pid[0], signal.SIGUSR1)
                     pending.result(timeout=3)
                     require_reader_pins(backend, 2)
@@ -323,8 +309,8 @@ def cancel_during_delivery(args, backend, path, query):
                     release.set()
                 require_no_pins(backend)
 
-        cancel_at(operations[:-1])
-        cancel_at(operations)
+        cancel_at("deliver")
+        cancel_at("close")
 
 
 def send_request(stream, payload):

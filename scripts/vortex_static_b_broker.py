@@ -127,7 +127,7 @@ def lookup(server, peer, stream):
                 request = receive(stream)
                 if request == {"op": "close"}:
                     break
-                if request == {"op": "authorize"}:
+                if request in ({"op": "authorize"}, {"op": "deliver"}):
                     view.authorize()
                     send(stream)
                     continue

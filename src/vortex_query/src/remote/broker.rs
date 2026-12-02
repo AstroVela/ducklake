@@ -111,6 +111,7 @@ enum Request<'a> {
         schema_hash: &'a str,
     },
     Authorize,
+    Deliver,
     Read {
         role: Role,
         offset: u64,
@@ -229,11 +230,15 @@ impl Broker {
     }
 
     pub(super) async fn finish(self: &Arc<Self>, close: bool) -> VortexResult<()> {
-        let request = if close {
+        self.control(if close {
             Request::Close
         } else {
-            Request::Authorize
-        };
+            Request::Deliver
+        })
+        .await
+    }
+
+    async fn control(self: &Arc<Self>, request: Request<'static>) -> VortexResult<()> {
         let broker = self.clone();
         tokio::task::spawn_blocking(move || broker.request(request, 0).map(drop))
             .await
@@ -244,7 +249,7 @@ impl Broker {
         let broker = self.clone();
         Arc::new(move || {
             let broker = broker.clone();
-            async move { broker.finish(false).await }.boxed()
+            async move { broker.control(Request::Authorize).await }.boxed()
         })
     }
 }
