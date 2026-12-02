@@ -114,7 +114,7 @@ index 2e36fee..fec4fd5 100644
  
  } // namespace duckdb
 diff --git a/src/include/postgres_utils.hpp b/src/include/postgres_utils.hpp
-index 34d7368..dda346a 100644
+index 34d7368..d4a7eaf 100644
 --- a/src/include/postgres_utils.hpp
 +++ b/src/include/postgres_utils.hpp
 @@ -50,6 +50,7 @@ enum class PostgresCopyFormat { AUTO = 0, BINARY = 1, TEXT = 2 };
@@ -134,6 +134,14 @@ index 34d7368..dda346a 100644
  
  	static bool UseInformationSchemaIntrospection(optional_ptr<ClientContext> context);
  	static bool StalenessQueryEnabled(ClientContext &context);
+@@ -78,6 +79,7 @@ public:
+ 	static LogicalType RemoveAlias(const LogicalType &type);
+ 	static PostgresType CreateEmptyPostgresType(const LogicalType &type);
+ 	static string QuotePostgresIdentifier(const string &text);
++	static string QuotePostgresLiteral(const string &text);
+ 
+ 	static PostgresVersion ExtractPostgresVersion(const string &version);
+ 
 diff --git a/src/include/storage/postgres_catalog.hpp b/src/include/storage/postgres_catalog.hpp
 index c54afc2..e9d9aac 100644
 --- a/src/include/storage/postgres_catalog.hpp
@@ -303,7 +311,7 @@ index 79ee469..664a55c 100644
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index b5a1068..0692ac6 100644
+index b5a1068..ff6da62 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
 @@ -6,6 +6,8 @@
@@ -315,7 +323,7 @@ index b5a1068..0692ac6 100644
  
  namespace duckdb {
  
-@@ -15,6 +17,10 @@ OwnedPostgresConnection::OwnedPostgresConnection(PGconn *conn) : connection(conn
+@@ -15,9 +17,21 @@ OwnedPostgresConnection::OwnedPostgresConnection(PGconn *conn) : connection(conn
  }
  
  OwnedPostgresConnection::~OwnedPostgresConnection() {
@@ -326,7 +334,18 @@ index b5a1068..0692ac6 100644
  	if (!connection) {
  		return;
  	}
-@@ -41,9 +47,10 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
++	// An active command can outlive a closed socket while PostgreSQL waits for a lock.
++	if (PQtransactionStatus(connection) == PQTRANS_ACTIVE) {
++		try {
++			CancelPostgresCommand(connection);
++		} catch (const IOException &) {
++			// Close the session even if the cancellation socket fails.
++		}
++	}
+ 	PQfinish(connection);
+ 	connection = nullptr;
+ }
+@@ -41,9 +55,10 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
  	return *this;
  }
  
@@ -339,7 +358,7 @@ index b5a1068..0692ac6 100644
  	result.dsn = dsn;
  	return result;
  }
-@@ -61,8 +68,202 @@ static bool ResultHasError(PGresult *result) {
+@@ -61,8 +76,193 @@ static bool ResultHasError(PGresult *result) {
  	}
  }
  
@@ -348,15 +367,6 @@ index b5a1068..0692ac6 100644
 +bool IsCopyResult(const PostgresResult &result) {
 +	const auto status = PQresultStatus(result.res);
 +	return status == PGRES_COPY_IN || status == PGRES_COPY_OUT || status == PGRES_COPY_BOTH;
-+}
-+
-+void CancelAndClose(OwnedPostgresConnection &connection) {
-+	try {
-+		CancelPostgresCommand(connection.connection);
-+	} catch (const IOException &) {
-+		// Closing the original session also aborts its unfinished transaction.
-+	}
-+	connection.Close();
 +}
 +
 +class PostgresCall {
@@ -489,7 +499,7 @@ index b5a1068..0692ac6 100644
 +			return;
 +		}
 +		if (pending) {
-+			CancelAndClose(connection);
++			connection.Close();
 +		}
 +		throw InterruptException();
 +	}
@@ -533,7 +543,7 @@ index b5a1068..0692ac6 100644
 +	if (PQtransactionStatus(GetConn()) != PQTRANS_ACTIVE) {
 +		return false;
 +	}
-+	CancelAndClose(*connection);
++	connection->Close();
 +	return true;
 +}
 +
@@ -543,7 +553,7 @@ index b5a1068..0692ac6 100644
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(query + "\n");
  	}
-@@ -70,17 +271,17 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -70,17 +270,17 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  	                         .time_since_epoch()
  	                         .count();
  
@@ -569,7 +579,7 @@ index b5a1068..0692ac6 100644
  
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -93,9 +294,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -93,9 +293,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  
  unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientContext> context, const string &query,
                                                          optional_ptr<string> error_message,
@@ -582,7 +592,7 @@ index b5a1068..0692ac6 100644
  
  	if (ResultHasError(result)) {
  		if (error_message) {
-@@ -109,9 +311,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
+@@ -109,9 +310,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
  }
  
  unique_ptr<PostgresResult> PostgresConnection::Query(optional_ptr<ClientContext> context, const string &query,
@@ -594,7 +604,7 @@ index b5a1068..0692ac6 100644
  	if (!result) {
  		throw std::runtime_error(error_msg);
  	}
-@@ -130,25 +332,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -130,25 +331,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                         .time_since_epoch()
  	                         .count();
@@ -636,7 +646,7 @@ index b5a1068..0692ac6 100644
  	}
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -157,6 +359,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -157,6 +358,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	return results;
  }
  
@@ -716,7 +726,7 @@ index b5a1068..0692ac6 100644
  PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  	auto result = TryQuery(context, "SELECT version(), (SELECT COUNT(*) FROM pg_settings WHERE name LIKE 'rds%')");
  	if (!result) {
-@@ -176,17 +451,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
+@@ -176,17 +450,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  }
  
  bool PostgresConnection::IsOpen() {
@@ -736,7 +746,7 @@ index b5a1068..0692ac6 100644
  	if (!IsOpen()) {
  		return false;
  	}
-@@ -197,32 +469,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
+@@ -197,32 +468,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
  	if (health_check_query.empty()) {
  		return true;
  	}
@@ -1029,7 +1039,7 @@ index 3f41a8f..fceba93 100644
  		return PostgresReadResult::FINISHED;
  	}
 diff --git a/src/postgres_utils.cpp b/src/postgres_utils.cpp
-index 9edeff3..ebeb078 100644
+index 9edeff3..f3dc5af 100644
 --- a/src/postgres_utils.cpp
 +++ b/src/postgres_utils.cpp
 @@ -2,24 +2,177 @@
@@ -1091,7 +1101,13 @@ index 9edeff3..ebeb078 100644
 +	static constexpr idx_t MAX_CONCURRENT_OPENS = 8;
 +	std::shared_ptr<PostgresConnectBudget> budget;
 +};
-+
+ 
+-	// both PQStatus and PQerrorMessage check for nullptr
+-	if (PQstatus(conn) == CONNECTION_BAD) {
+-		char *msg_cstr = PQerrorMessage(conn);
+-		std::string msg = msg_cstr != nullptr ? std::string(msg_cstr) : std::string();
+-		PQfinish(conn);
+-		throw IOException("Unable to connect to Postgres at \"%s\": %s", attach_path, msg);
 +PGconn *ConnectWithDeadline(const string &dsn) {
 +	char *error = nullptr;
 +	auto parameters =
@@ -1099,7 +1115,9 @@ index 9edeff3..ebeb078 100644
 +	std::unique_ptr<char, decltype(&PQfreemem)> parse_error(error, PQfreemem);
 +	if (!parameters) {
 +		throw IOException("Invalid PostgreSQL connection parameters: %s", error ? error : "out of memory");
-+	}
+ 	}
+-	PQsetNoticeProcessor(conn, PGNoticeProcessor, nullptr);
+-	return conn;
 +
 +	// libpq loads the selected service before filling environment defaults.
 +	// Fail its local option validation after that resolution, before it opens a socket.
@@ -1201,25 +1219,40 @@ index 9edeff3..ebeb078 100644
 +}
 +
 +} // namespace
- 
--	// both PQStatus and PQerrorMessage check for nullptr
--	if (PQstatus(conn) == CONNECTION_BAD) {
--		char *msg_cstr = PQerrorMessage(conn);
--		std::string msg = msg_cstr != nullptr ? std::string(msg_cstr) : std::string();
--		PQfinish(conn);
--		throw IOException("Unable to connect to Postgres at \"%s\": %s", attach_path, msg);
++
 +PGconn *PostgresUtils::PGConnect(const string &dsn, const string &attach_path, optional_ptr<ClientContext> context) {
 +	auto conn = OpenPostgresSocket(dsn, context);
 +	if (!conn || PQstatus(conn.get()) == CONNECTION_BAD) {
 +		throw IOException("Unable to connect to Postgres at \"%s\": %s", attach_path, PQerrorMessage(conn.get()));
- 	}
--	PQsetNoticeProcessor(conn, PGNoticeProcessor, nullptr);
--	return conn;
++	}
 +	PQsetNoticeProcessor(conn.get(), PGNoticeProcessor, nullptr);
 +	return conn.release();
  }
  
  string PostgresUtils::TypeToString(const LogicalType &input) {
+@@ -616,6 +769,13 @@ string PostgresUtils::QuotePostgresIdentifier(const string &text) {
+ 	return KeywordHelper::WriteOptionallyQuoted(text, '"', false);
+ }
+ 
++string PostgresUtils::QuotePostgresLiteral(const string &text) {
++	if (text.find('\\') == string::npos) {
++		return KeywordHelper::WriteQuoted(text);
++	}
++	return "E" + KeywordHelper::WriteQuoted(StringUtil::Replace(text, "\\", "\\\\"));
++}
++
+ string PostgresUtils::EscapeConnectionString(const string &input) {
+ 	string result = "'";
+ 	for (auto c : input) {
+@@ -652,7 +812,7 @@ string PostgresUtils::WriteLiteralsCommaSeparated(const vector<string> &literals
+ 		if (i > 0) {
+ 			res.append(", ");
+ 		}
+-		res.append(KeywordHelper::WriteQuoted(lit));
++		res.append(QuotePostgresLiteral(lit));
+ 	}
+ 	return res;
+ }
 diff --git a/src/storage/postgres_catalog.cpp b/src/storage/postgres_catalog.cpp
 index 5a197d8..71db59d 100644
 --- a/src/storage/postgres_catalog.cpp
@@ -1480,6 +1513,46 @@ index 302b78a..b4ecf14 100644
  	return err_msg;
  }
  
+diff --git a/src/storage/postgres_table_set.cpp b/src/storage/postgres_table_set.cpp
+index d5142bc..b23f111 100644
+--- a/src/storage/postgres_table_set.cpp
++++ b/src/storage/postgres_table_set.cpp
+@@ -58,7 +58,7 @@ ORDER BY namespace_id, relname, attnum, constraint_id;
+ 		condition += "AND pg_namespace.nspname IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
+ 	}
+ 	if (!table.empty()) {
+-		condition += "AND relname=" + KeywordHelper::WriteQuoted(table);
++		condition += "AND relname=" + PostgresUtils::QuotePostgresLiteral(table);
+ 	}
+ 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
+ }
+@@ -85,7 +85,7 @@ ORDER BY table_schema, table_name, ordinal_position;
+ 		condition += "AND table_schema IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
+ 	}
+ 	if (!table.empty()) {
+-		condition += " AND table_name=" + KeywordHelper::WriteQuoted(table);
++		condition += " AND table_name=" + PostgresUtils::QuotePostgresLiteral(table);
+ 	}
+ 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
+ }
+@@ -218,7 +218,7 @@ string PostgresTableSet::GetStalenessQuery(ClientContext &context) const {
+ 		if (custom_query.find("${SCHEMA}") == string::npos) {
+ 			throw InvalidInputException("pg_staleness_query must contain a ${SCHEMA} placeholder");
+ 		}
+-		return StringUtil::Replace(custom_query, "${SCHEMA}", KeywordHelper::WriteQuoted(schema.name));
++		return StringUtil::Replace(custom_query, "${SCHEMA}", PostgresUtils::QuotePostgresLiteral(schema.name));
+ 	}
+ 	string base_query = R"(
+ SELECT pg_class.oid, relname, pg_class.xmin
+@@ -227,7 +227,7 @@ JOIN pg_namespace ON relnamespace = pg_namespace.oid
+ WHERE relkind IN ('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = ${SCHEMA}
+ ORDER BY pg_class.oid;
+ )";
+-	return StringUtil::Replace(base_query, "${SCHEMA}", KeywordHelper::WriteQuoted(schema.name));
++	return StringUtil::Replace(base_query, "${SCHEMA}", PostgresUtils::QuotePostgresLiteral(schema.name));
+ }
+ 
+ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(PostgresTransaction &transaction,
 diff --git a/src/storage/postgres_transaction.cpp b/src/storage/postgres_transaction.cpp
 index 98c39fb..cff6a24 100644
 --- a/src/storage/postgres_transaction.cpp

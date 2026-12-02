@@ -3273,7 +3273,8 @@ SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
 WHERE n.nspname=%s AND c.relname=%s)
 		)",
-		                                SQLString(catalog.MetadataSchemaName()), SQLString(table_name));
+		                                DuckLakeUtil::PostgresStringLiteral(catalog.MetadataSchemaName()),
+		                                DuckLakeUtil::PostgresStringLiteral(table_name));
 		auto query = StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
 		                                SQLString(catalog.MetadataDatabaseName()), SQLString(probe));
 		auto result = transaction.ExecuteRaw(query);
