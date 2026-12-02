@@ -6,9 +6,11 @@ mod local;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -292,6 +294,28 @@ pub(crate) struct ReadLease {
     _fresh: Vec<Arc<FreshRead>>,
 }
 
+async fn interruptible<T>(
+    broker: &Broker,
+    check: &dyn Fn(&str) -> VortexResult<()>,
+    query: impl Future<Output = VortexResult<T>>,
+) -> VortexResult<T> {
+    let interrupted = async {
+        loop {
+            check("remote_wait")?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        result = interrupted => result,
+        result = query => result,
+    };
+    if result.is_err() {
+        broker.abort();
+    }
+    result
+}
+
 pub(crate) fn search(
     name: &str,
     target: Target<'_>,
@@ -313,35 +337,36 @@ pub(crate) fn search(
         .get_or_init(|| Node::open().map_err(|error| error.to_string()))
         .as_ref()
         .map_err(|error| vortex_err!("{error}"))?;
-    let (broker, descriptor) = Broker::open(&node.socket, name, target)?;
-    vortex_ensure!(
-        query.len() == descriptor.binding.dimension as usize,
-        "Static B query dimension mismatch"
-    );
-    let base_id = descriptor.base_file_id.unwrap_or(SOURCE_FILE_ID);
-    let mut fresh = Vec::new();
-    if let Target::Attached(capture) = target {
-        for entry in &capture.files {
-            if entry.file.id == base_id {
-                continue;
+    let broker = Broker::connect(&node.socket)?;
+    let pending = async {
+        let descriptor = broker.open(name, target).await?;
+        vortex_ensure!(
+            query.len() == descriptor.binding.dimension as usize,
+            "Static B query dimension mismatch"
+        );
+        let base_id = descriptor.base_file_id.unwrap_or(SOURCE_FILE_ID);
+        let mut fresh = Vec::new();
+        if let Target::Attached(capture) = target {
+            for entry in &capture.files {
+                if entry.file.id == base_id {
+                    continue;
+                }
+                check("remote_open_f")?;
+                let reader = FreshRead::open(
+                    Path::new(&entry.file.uri),
+                    entry.file.size,
+                    broker.authorization(),
+                )?;
+                fresh.push((entry, Arc::new(reader)));
             }
-            check("remote_open_f")?;
-            let reader = FreshRead::open(
-                Path::new(&entry.file.uri),
-                entry.file.size,
-                broker.authorization(),
-            )?;
-            fresh.push((entry, Arc::new(reader)));
         }
-    }
-    let workspace = tempfile::Builder::new()
-        .prefix("query-")
-        .tempdir_in(&node.scratch)?;
-    let domain = descriptor.sharing_domain();
-    let scope = TieredReadScope::new(domain.clone().into(), broker.authorization())?;
-    let snapshot = descriptor.binding.snapshot(&descriptor.source.sha);
-    let fields = descriptor.binding.fields();
-    let (hits, diagnostics) = node.runtime.block_on(async {
+        let workspace = tempfile::Builder::new()
+            .prefix("query-")
+            .tempdir_in(&node.scratch)?;
+        let domain = descriptor.sharing_domain();
+        let scope = TieredReadScope::new(domain.clone().into(), broker.authorization())?;
+        let snapshot = descriptor.binding.snapshot(&descriptor.source.sha);
+        let fields = descriptor.binding.fields();
         let session = VortexSession::default().with_handle(TokioRuntime::current());
         let file_reader =
             descriptor
@@ -510,18 +535,19 @@ pub(crate) fn search(
                 "t_ranked_rows": t_ranked,
             });
         }
-        Ok::<_, vortex::error::VortexError>((hits, diagnostics))
-    })?;
-    check("remote_delivery")?;
-    broker.authorize()?;
-    Ok(Search {
-        diagnostics,
-        hits,
-        lease: ReadLease {
-            broker,
-            _fresh: fresh.into_iter().map(|(_, reader)| reader).collect(),
-        },
-    })
+        check("remote_delivery")?;
+        broker.authorization()().await?;
+        Ok(Search {
+            diagnostics,
+            hits,
+            lease: ReadLease {
+                broker: broker.clone(),
+                _fresh: fresh.into_iter().map(|(_, reader)| reader).collect(),
+            },
+        })
+    };
+    node.runtime
+        .block_on(interruptible(&broker, check, pending))
 }
 
 async fn category_offsets(
