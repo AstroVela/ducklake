@@ -3,15 +3,22 @@
 
 import argparse
 import json
+import os
+import signal
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
+from unittest.mock import patch
 from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 
+import vortex_static_b_broker as broker
 from test_vane_vortex_remote_static_b_sql import (
     CATEGORY,
     PROJECTION,
@@ -24,17 +31,29 @@ from test_vane_vortex_remote_static_b_sql import (
 from vortex_attached_catalog import source_identity
 from vortex_bound_catalog import BoundCatalog, pack_binding
 from vortex_postgres_metadata import TypedMetadata
-from vortex_remote_backend import Backend, dispatch
+from vortex_remote_backend import Backend, Budget, ContractError, dispatch
 from vortex_remote_services import Services
 from vortex_static_b_broker import RemoteSearchServer
 
 
-def attach(sql, dsn, catalog, directory, schema, snapshot=None, *, read_only=False):
+def attach(
+    sql,
+    dsn,
+    catalog,
+    directory,
+    schema,
+    snapshot=None,
+    *,
+    read_only=False,
+    isolation=None,
+):
     options = f"DATA_PATH {literal(directory)}, METADATA_SCHEMA {literal(schema)}, DATA_INLINING_ROW_LIMIT 0"
     if snapshot is not None:
         options += f", SNAPSHOT_VERSION {snapshot}"
     if read_only:
         options += ", READ_ONLY"
+    if isolation:
+        options += f", META_ISOLATION_LEVEL {literal(isolation)}"
     sql(f"ATTACH {literal('ducklake:postgres:' + dsn)} AS {catalog} ({options})")
 
 
@@ -84,6 +103,19 @@ def stage_base(attached, capture, pack, root, expected):
     unit = attached.register_attachment(
         capture, name, 16, f"native-file-{capture['file']['id']}", data, 1
     )
+    assert (
+        attached.register_attachment(capture, name, 16, "actual-vortex-file", data, 1)
+        == unit
+    )
+    different = bytes([data[0] ^ 1]) + data[1:]
+    try:
+        attached.register_attachment(
+            capture, name, 16, "actual-vortex-file", different, 1
+        )
+    except ContractError as error:
+        assert str(error) == "DUCKLAKE_SOURCE_REPLAY_CONFLICT"
+    else:
+        raise AssertionError("A changed source reused the publication ID")
     dispatch(attached.source_ticket(*context, unit, data, 1), data)
     attached.seal_source(*context, unit, 1)
     bundle = index.read_bytes()
@@ -93,11 +125,11 @@ def stage_base(attached, capture, pack, root, expected):
     return request, unit, bundle
 
 
-def native_search(catalog="lake", index="knn", category=CATEGORY):
+def native_search(catalog="lake", index="knn", category=CATEGORY, table="items"):
     vector = row(1170)["embedding"]
     return (
         "SELECT to_json(r) FROM ducklake_vortex_search_diagnostics("
-        f"'{catalog}','main','items','{index}',{vector}::FLOAT[],5, category:={literal(category)}) r"
+        f"'{catalog}','main','{table}','{index}',{vector}::FLOAT[],5, category:={literal(category)}) r"
     )
 
 
@@ -111,6 +143,108 @@ def native_oracle(sql, catalog):
             f"WHERE category={literal(CATEGORY)} ORDER BY distance,id LIMIT 5) t"
         )
     )
+
+
+def check_cancelled_metadata(reader, reader_pid, backend, store):
+    before = len(store.ranges)
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        backend.connect() as c,
+        c.transaction(),
+        backend.connect() as observer,
+    ):
+        c.execute("LOCK TABLE native_meta.ducklake_data_file IN ACCESS EXCLUSIVE MODE")
+        pending = pool.submit(reader, native_search(), "Interrupted")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if pending.done():
+                pending.result()
+                raise AssertionError("Attachment returned before it was interrupted")
+            if observer.execute(
+                "SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid<>pg_backend_pid() "
+                "AND wait_event_type='Lock' AND query LIKE '%ducklake_data_file%'"
+            ).fetchone():
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("Attachment did not wait on the PostgreSQL inventory")
+        os.kill(reader_pid, signal.SIGUSR1)
+        pending.result(timeout=3)
+        assert len(store.ranges) == before
+    require_no_pins(backend)
+
+
+def check_unpublish(reader, writer, server, context):
+    attached = server.attached
+    backend = attached.backend
+    baseline = json.loads(reader(native_search("history")))
+    with backend.connect() as c:
+        published = c.execute(
+            "SELECT r.id,r.source FROM bound_heads h JOIN requests r ON r.id=h.request "
+            "WHERE h.table_uuid=%s",
+            (context[1],),
+        ).fetchone()
+    generation = "generation:" + published["id"]
+    entered, release = Event(), Event()
+    receive = broker.receive
+
+    def delay(peer, *args):
+        request = receive(peer, *args)
+        if request == {"op": "deliver"}:
+            entered.set()
+            assert release.wait(10)
+        return request
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        patch.object(broker, "receive", delay),
+    ):
+        pending = pool.submit(reader, native_search("history"))
+        try:
+            assert entered.wait(5), (
+                "The admitted historical query did not start delivery"
+            )
+            receipt = attached.unpublish(*context, 1, 1)
+            assert receipt == {
+                "table_uuid": context[1],
+                "revision": 2,
+                "unpublished": True,
+            }
+            assert attached.unpublish(*context, 1, 1) == receipt
+            try:
+                attached.plan_gc(context[1], generation, 1, Budget())
+            except ContractError as error:
+                assert str(error) == "REFERENCED"
+            else:
+                raise AssertionError("Unpublishing released an active reader pin")
+        finally:
+            release.set()
+        assert json.loads(pending.result(timeout=5)) == baseline
+    require_no_pins(backend)
+    reader(native_search("history"), "EMPTY_INDEX")
+    writer("DROP TABLE lake.items")
+    try:
+        attached.expire_native(context[1], published["source"], 1)
+    except ContractError as error:
+        assert str(error) == "DUCKLAKE_NATIVE_SOURCE_RETAINED"
+    else:
+        raise AssertionError("Unpublishing bypassed DuckLake's historical retention")
+    budget = Budget()
+    attached.plan_gc(context[1], generation, 1, budget)
+    assert set(budget.admitted) == {generation}
+
+
+def check_postgres_write_retry(reader, writer):
+    writer("CREATE TABLE lake.retry_destination(id BIGINT)")
+    writer(
+        "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'retry_destination')"
+    )
+    writer("CREATE TABLE lake.retry_advance(id BIGINT)")
+    reader("BEGIN")
+    reader("INSERT INTO lake.retry_destination VALUES (41)")
+    writer("INSERT INTO lake.retry_advance VALUES (1)")
+    reader("COMMIT")
+    assert reader("SELECT id FROM lake.retry_destination") == "41"
 
 
 def search_checks(
@@ -191,6 +325,15 @@ def search_checks(
         read_only=True,
     )
     reader(native_search("restricted"), "permission denied")
+    assert len(store.ranges) == cold
+    with server.bound.backend.connect() as c:
+        c.execute(f"GRANT SELECT ON native_meta.{deletion_table} TO no_delete_access")
+        c.execute(f"ALTER TABLE native_meta.{deletion_table} ENABLE ROW LEVEL SECURITY")
+        c.execute(
+            f"CREATE POLICY hide_deletions ON native_meta.{deletion_table} "
+            "FOR SELECT TO no_delete_access USING (false)"
+        )
+    reader(native_search("restricted"), "require unfiltered DuckLake metadata")
     assert len(store.ranges) == cold
     reader(native_search(index="unregistered"), "UNBOUND_DUCKLAKE_INDEX")
     require_no_pins(server.bound.backend)
@@ -366,7 +509,7 @@ def exercise(args, services):
     metadata.initialize(1)
     root = args.output_dir
     path = root / "b.sock"
-    source_dir = root / "native-data"
+    source_dir = Path(os.path.relpath(root / "native-data"))
     data = root / "rows.jsonl"
     with data.open("w") as out:
         for number in range(3072):
@@ -376,9 +519,14 @@ def exercise(args, services):
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
+            reader_pid = []
             with (
                 sql_client(
-                    args.driver, path, root / "cache", args.postgres_extension
+                    args.driver,
+                    path,
+                    root / "cache",
+                    args.postgres_extension,
+                    interrupt_pid=reader_pid,
                 ) as reader,
                 sql_client(
                     args.driver, path, root / "unused-cache", args.postgres_extension
@@ -393,13 +541,56 @@ def exercise(args, services):
                         "SELECT file_format,record_count FROM native_meta.ducklake_data_file"
                     ).fetchall()
                     assert files == [{"file_format": "vortex", "record_count": 3072}]
+                    table = c.execute(
+                        "SELECT table_id FROM native_meta.ducklake_table WHERE table_name='items'"
+                    ).fetchone()
+                    snapshot = c.execute(
+                        "SELECT schema_version FROM native_meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1"
+                    ).fetchone()
+                    c.execute(
+                        "CREATE TABLE native_meta.r6_empty_inline(begin_snapshot bigint,end_snapshot bigint)"
+                    )
+                    c.execute(
+                        "INSERT INTO native_meta.ducklake_inlined_data_tables(table_id,table_name,schema_version) "
+                        "VALUES(%s,'r6_empty_inline',%s)",
+                        (table["table_id"], snapshot["schema_version"]),
+                    )
                 attach(reader, services.dsn, "lake", source_dir, "native_meta")
                 capture = describe(reader)
                 assert capture["file"]["rows"] == 3072
+                assert Path(capture["file"]["uri"]).is_absolute()
+                with backend.connect() as c, c.transaction():
+                    c.execute(
+                        "DELETE FROM native_meta.ducklake_inlined_data_tables WHERE table_name='r6_empty_inline'"
+                    )
+                    c.execute("DROP TABLE native_meta.r6_empty_inline")
+                assert describe(reader) == capture
+                attach(
+                    reader,
+                    services.dsn,
+                    "read_committed",
+                    source_dir,
+                    "native_meta",
+                    isolation="READ COMMITTED",
+                )
+                reader(
+                    native_search("read_committed"),
+                    "require repeatable read or serializable",
+                )
+                writer("CREATE VIEW lake.items_view AS SELECT * FROM lake.items")
+                reader(
+                    "SELECT * FROM ducklake_vortex_remote_source('lake','main','items_view')",
+                    "require a DuckLake base table",
+                )
+                reader(
+                    native_search(table="items_view"), "require a DuckLake base table"
+                )
                 reader(native_search(), "UNBOUND_DUCKLAKE_INDEX")
                 assert not store.ranges
                 request, _, _ = stage_base(server.attached, capture, args.pack, root, 0)
                 assert server.attached.publish(*request, 1)["revision"] == 1
+                context = request[:3]
+                check_cancelled_metadata(reader, reader_pid[0], backend, store)
                 report = search_checks(
                     reader,
                     writer,
@@ -422,6 +613,22 @@ def exercise(args, services):
                     root,
                     path,
                 )
+                check_unpublish(reader, writer, server, context)
+                check_postgres_write_retry(reader, writer)
+                attach(
+                    writer,
+                    services.dsn,
+                    "literal_schema",
+                    root / "literal-data",
+                    "lake{SNAPSHOT_ID}",
+                )
+                create_table(writer, "literal_schema", data, 128)
+                writer(
+                    "CALL ducklake_set_option('literal_schema','data_inlining_row_limit',16,table_name=>'items')"
+                )
+                assert describe(writer, "literal_schema")["deleted_offsets"] == []
+                writer("DELETE FROM literal_schema.items WHERE id=5")
+                assert describe(writer, "literal_schema")["deleted_offsets"] == [5]
                 return report
         finally:
             server.shutdown()

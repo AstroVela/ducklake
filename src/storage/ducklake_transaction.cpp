@@ -1511,7 +1511,9 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 #endif
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	const auto &metadata_type = ducklake_catalog.MetadataType();
-	const bool native_retries = retry_config.max_retry_count && (metadata_type.empty() || metadata_type == "duckdb");
+	const bool native_metadata =
+	    metadata_type.empty() || metadata_type == "duckdb" || ducklake_catalog.HasPostgresMetadata();
+	const bool native_retries = retry_config.max_retry_count && native_metadata;
 	const auto admitted_identity =
 	    native_retries ? DuckLakeVortexIndex::BoundCatalogIdentity(*this) : DuckLakeVortexCatalogIdentity {};
 #endif
