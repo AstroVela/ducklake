@@ -494,6 +494,25 @@ class BoundCatalog:
             session.disconnect()
         return receipt
 
+    def close_broker_query(self, session, reader_id):
+        """Retire the private session and its one view after the range operation ends."""
+        session_uuid = canonical_uuid(session.id)
+        with session.operation(self.backend, self.metadata) as (c, _):
+            views = c.execute(
+                "SELECT reader,session_fence FROM reader_session_views WHERE session_uuid=%s LIMIT 2",
+                (session_uuid,),
+            ).fetchall()
+            if views:
+                require(
+                    views == [{"reader": reader_id, "session_fence": session.fence}],
+                    "READER_VIEW_OWNER_MISMATCH",
+                )
+                c.execute("DELETE FROM refs WHERE kind='reader' AND holder=%s", (reader_id,))
+                c.execute("DELETE FROM reader_session_views WHERE reader=%s", (reader_id,))
+                c.execute("DELETE FROM bound_readers WHERE reader=%s", (reader_id,))
+                c.execute("DELETE FROM readers WHERE id=%s", (reader_id,))
+            c.execute("DELETE FROM reader_sessions WHERE session_uuid=%s", (session_uuid,))
+
     def capture(self, session, name, table_uuid, schema_hash, reader_id, kind="vector", source=None):
         require(kind in ("vector", "sql", "static_b"), "BAD_READER_KIND")
         static_b = kind == "static_b"

@@ -7,7 +7,7 @@ The explicit R6 SQL function queries one published SPFresh generation and one Vo
 1. The broker captures the table UUID, schema hash, published generation, query snapshot, and visible physical row IDs in one reader session. PostgreSQL supplies the metadata and visibility. The captured visible rows must all appear in the sealed source binding. A delete can reduce the visible set. A newly inserted or updated physical row fails with `UNCOVERED_STATIC_B_ROWS` until publication catches up.
 2. Vortex opens the sealed source by version and range. A category predicate projects row offsets using the captured visibility mask. SPFresh opens its sealed metadata and searches the raw posting pages required by the eligible offsets. Vortex then takes only the ranked rows and restores the SPFresh order.
 3. The Vortex read layer owns the RAM and local disk cache. Put the cache directory on NVMe. The node uses a 16 MiB RAM budget, a 64 MiB disk budget, 4 KiB blocks, and at most two concurrent origin reads per process. The broker serves signed range requests to the pinned S3 version. The source and bundle metadata use SHA-256 hashes sealed in PostgreSQL. SPFresh validates posting pages using the index's sealed page table.
-4. The broker retains the session and source and generation pins through SQL chunk delivery. DuckLake reauthorizes immediately before exposing each chunk. The end of the scan closes the session. Ending the scan early or losing the client disconnects the socket and releases ownership through the same R6 cleanup protocol.
+4. The broker retains the session and source and generation pins through SQL chunk delivery. DuckLake reauthorizes immediately before exposing each chunk. SQL interruption stops waiting for the broker and shuts down the socket. A dispatched read keeps its pins until it settles. End of scan, early exit and disconnect remove the private session and ReadView with their pins in one metadata transaction.
 
 The packed index uses `DLSPB001`, a little-endian manifest length, the native manifest and small native artifacts, and a 4 KiB-aligned posting extent at the end. SPFresh's raw format is v3. The outer R6 publication protocol still seals the source, index, and publication manifest together. Rebuild published indexes for this format and initialize a fresh R6 schema with per-block seals.
 
@@ -42,7 +42,7 @@ OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \
   --output-dir /absolute/path/to/report --object-data-dir /absolute/path/to/objects
 ```
 
-The test compares ranked SQL values with an independent distance calculation. It changes the latest S3 versions and deletes a hit during an active posting read. It then checks the query's original visibility, the next query's updated visibility, bounded cold reads, the cache hit path, and fail-closed admission.
+The test compares ranked SQL values with an independent distance calculation. It changes the latest S3 versions and deletes a hit during an active posting read. It then checks the query's original visibility, the next query's updated visibility, bounded cold reads, the cache hit path, fail-closed admission and interruption during a parked range. The interruption returns while the range is still parked. The fixture then releases the range and verifies that the broker removes its pins and reader records.
 
 The two-core fixture used 10,240 rows. Its cold search fetched 413,696 of 1,380,352 posting bytes in a total of 56 origin range requests across source and index. Repeating the query after the updated snapshot was warm issued zero origin requests.
 

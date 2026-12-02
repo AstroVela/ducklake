@@ -102,10 +102,8 @@ def lookup(bound, attached, stream):
 
     session = bound.open_session(str(uuid.uuid4()), str(uuid.uuid4()))
     reader = str(uuid.uuid4())
-    captured = False
     try:
         capture(session, reader)
-        captured = True
         with bound.open_ranges(session, reader) as view:
             descriptor, objects = static_descriptor(view)
             send(stream, descriptor)
@@ -134,9 +132,7 @@ def lookup(bound, attached, stream):
                 )
     finally:
         try:
-            if captured:
-                bound.close_view(session, reader)
-            bound.close_session(session)
+            bound.close_broker_query(session, reader)
         finally:
             session.disconnect()
     send(stream)
@@ -145,16 +141,20 @@ def lookup(bound, attached, stream):
 class RemoteSearchHandler(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(30)
-        with self.request.makefile("rwb") as stream:
-            try:
-                lookup(self.server.bound, self.server.attached, stream)
-            except (EOFError, ConnectionError, TimeoutError):
-                pass
-            except (ContractError, MetadataError) as error:
-                send(stream, str(error).encode(), error=True)
-            except Exception:
-                LOG.exception("Static B broker query failed")
-                send(stream, b"BROKER_QUERY_FAILED", error=True)
+        try:
+            with self.request.makefile("rwb") as stream:
+                try:
+                    lookup(self.server.bound, self.server.attached, stream)
+                except (EOFError, ConnectionError, TimeoutError):
+                    return
+                except (ContractError, MetadataError) as error:
+                    send(stream, str(error).encode(), error=True)
+                except Exception:
+                    LOG.exception("Static B broker query failed")
+                    send(stream, b"BROKER_QUERY_FAILED", error=True)
+        except (ConnectionError, TimeoutError):
+            # Closing a buffered stream can flush again after the peer disconnects.
+            pass
 
 
 class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
