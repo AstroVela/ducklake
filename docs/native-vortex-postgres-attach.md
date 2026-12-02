@@ -28,7 +28,7 @@ Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data p
 
 The native Vortex build uses the Vane PostgreSQL scanner built against libpq 18. Load that scanner before attaching PostgreSQL metadata. DuckLake links its internal metadata connection to the caller's interrupt state before binding or starting a snapshot. The scanner cancels the original PostgreSQL command through libpq, releases the interrupted session and its pool slot, and reports interruption to SQL. The cancel request uses the original session's native protocol key and does not log in as another PostgreSQL user. [PostgreSQL libpq cancellation](https://www.postgresql.org/docs/18/libpq-cancel.html)
 
-An interrupted caller can stop waiting during DNS resolution or authentication. An outstanding libpq connection attempt retains one of eight connection-opening slots until libpq finishes and the scanner disposes of the abandoned session. Interruptible opens use a five-second per-address handshake timeout when the DSN and libpq defaults specify no positive time limit. The native libpq multi-host behavior applies.
+An interrupted caller can stop waiting during DNS resolution or authentication. An outstanding libpq connection attempt retains one of eight connection-opening slots until libpq finishes and the scanner disposes of the abandoned session. The scanner lets libpq resolve the connection string, service profile, and environment defaults. Interruptible opens use a five-second per-address handshake timeout when the resolved configuration specifies no positive time limit. The native libpq multi-host behavior applies.
 
 ## Publication
 
@@ -64,7 +64,7 @@ OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \
 
 The fixture uses disposable PostgreSQL and versioned MinIO processes. It compares mixed results with an independent SQL scan, including ties across F and T. It commits a T update and an F delete while a query holds its original snapshot and temporarily removes an open F path. The historical attachment and the next current query verify the two snapshots. Oversized unranked T payloads exercise ranked projection. The fixture also checks catalog identity, the F budget, and zero extra S3 requests on a warm repeat.
 
-The fixture interrupts queries under PostgreSQL roles limited to one session. It covers locks during binding and inventory capture, pool admission, health checks, connection startup, and COPY reads and writes. Successful writes followed by a partial COPY read still commit.
+The fixture interrupts queries under PostgreSQL roles limited to one session. It covers locks during binding and inventory capture, pool admission, health checks, service-profile startup timeouts, and COPY reads and writes, including a large read over TLS. Successful writes followed by a partial COPY read still commit.
 
 Run the base replacement fixture with the same flags and separate output and object-data directories. It parks a SQL reader during an index range read, then runs native compaction, publishes the replacement and executes DuckLake expiry and cleanup from another process. A new reader returns the replacement result before the old reader resumes. The old reader then reads its original S3 versions and returns a row from a physically removed F path. The fixture checks the rejection of stale publication and early source release, the reader pin on remote GC, and exact-version reclamation after the old reader closes. [Base replacement fixture](../test/vane/test_vane_vortex_postgres_rollover_sql.py)
 
