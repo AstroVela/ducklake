@@ -2,14 +2,8 @@
 #include "storage/ducklake_vortex_control.hpp"
 #include "duckdb/common/opener_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/main/attached_database.hpp"
-#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
-#include "duckdb/main/config.hpp"
-#include "duckdb/main/connection.hpp"
-#include "duckdb/main/database_manager.hpp"
-#include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "common/ducklake_util.hpp"
 #include "common/ducklake_vortex_gc_io.hpp"
 #include "common/ducklake_vortex_json.hpp"
@@ -17,18 +11,12 @@
 #include "storage/ducklake_schema_entry.hpp"
 #include "storage/ducklake_table_entry.hpp"
 #include "storage/ducklake_transaction.hpp"
-#include "storage/ducklake_transaction_manager.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 #include "mbedtls_wrapper.hpp"
 
-#include <atomic>
-#include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <exception>
-#include <mutex>
-#include <thread>
 
 namespace duckdb {
 
@@ -55,181 +43,36 @@ unique_ptr<DuckLakeVortexCollectionLock::Key> LockAttachedCapture(ClientContext 
 	});
 }
 
-struct PostgresBackend {
-	int32_t pid;
-	int64_t backend_start_us;
-	int64_t server_start_us;
-};
-
-class PostgresCancelConnection {
-public:
-	PostgresCancelConnection(ClientContext &context, const string &path, const string &type,
-	                         const unordered_map<string, Value> &attachment_options)
-	    : connection(*context.db) {
-		static std::atomic<idx_t> next_id {0};
-		AttachInfo info;
-		info.name = "__ducklake_vortex_cancel_" + to_string(++next_id);
-		info.path = path;
-		AttachOptions options(attachment_options, AccessMode::READ_ONLY);
-		options.access_mode = AccessMode::READ_ONLY;
-		options.visibility = AttachVisibility::HIDDEN;
-		options.db_type = type;
-		options.options["secret_storage_table"] = Value("");
-		auto &client = *connection.context;
-		client.RunFunctionInTransaction([&] { DatabaseManager::Get(client).AttachDatabase(client, info, options); });
-		name = std::move(info.name);
-	}
-
-	~PostgresCancelConnection() {
-		try {
-			auto &client = *connection.context;
-			client.RunFunctionInTransaction(
-			    [&] { DatabaseManager::Get(client).DetachDatabase(client, name, OnEntryNotFound::RETURN_NULL); });
-		} catch (const std::exception &) {
-			// Connection teardown must not supersede the user's interruption.
-		}
-	}
-
-	void Cancel(const PostgresBackend &backend) {
-		// A reconnect can route to another server, where the PID can belong to a different query.
-		auto statement = Value(StringUtil::Format(R"(
-SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity
-WHERE pid=%d AND (EXTRACT(EPOCH FROM backend_start) * 1000000)::bigint=%lld
-  AND (EXTRACT(EPOCH FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint=%lld
-		)", backend.pid, backend.backend_start_us, backend.server_start_us)).ToSQLString();
-		connection.Query(
-		    StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", Value(name).ToSQLString(), statement));
-	}
-
-private:
-	Connection connection;
-	string name;
-};
-
-class AttachedMetadataCancellation {
-public:
-	AttachedMetadataCancellation(ClientContext &caller, DuckLakeTransaction &transaction)
-	    : caller(caller), capture(LockAttachedCapture(caller)), metadata(transaction.GetConnection()) {
-		auto &catalog = transaction.GetCatalog();
-		alias = Value(catalog.MetadataDatabaseName()).ToSQLString();
-		metadata.context->RunFunctionInTransaction([&] {
-			// Inventory binding, scanning and permission checks belong on one transaction backend.
-			auto &config = DBConfig::GetConfig(*metadata.context);
-			auto &settings = ClientConfig::GetConfig(*metadata.context).user_settings;
-			for (auto name : {"pg_use_ctid_scan", "pg_staleness_query_enabled"}) {
-				ExtensionOption option;
-				if (!config.TryGetExtensionOption(name, option)) {
-					throw InvalidConfigurationException("PostgreSQL scanner does not expose %s", name);
-				}
-				settings.SetUserSetting(option.setting_index.GetIndex(), Value::BOOLEAN(false));
-			}
-			auto &postgres = Catalog::GetCatalog(*metadata.context, catalog.MetadataDatabaseName());
-			metadata_path = postgres.GetDBPath();
-			metadata_type = catalog.MetadataType();
-			attachment_options = postgres.GetAttached().GetAttachOptions();
-		});
-		worker = std::thread([this] { Watch(); });
-	}
-
-	void VerifyMetadata(DuckLakeCatalog &catalog) {
-		auto identity = Probe(R"(
-SELECT pg_catalog.pg_backend_pid(), pg_catalog.current_setting('transaction_isolation'),
-       (EXTRACT(EPOCH FROM activity.backend_start) * 1000000)::bigint AS backend_start_us,
-       (EXTRACT(EPOCH FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint AS server_start_us
-FROM pg_catalog.pg_stat_activity activity WHERE activity.pid=pg_catalog.pg_backend_pid()
-		)");
-		{
-			std::lock_guard<std::mutex> lock(mutex);
-			backend = {identity->GetValue(0, 0).GetValue<int32_t>(), identity->GetValue(2, 0).GetValue<int64_t>(),
-			           identity->GetValue(3, 0).GetValue<int64_t>()};
-		}
-		auto isolation = identity->GetValue(1, 0).GetValue<string>();
-		if (isolation != "repeatable read" && isolation != "serializable") {
-			throw InvalidInputException("Vortex attachments require repeatable read or serializable PostgreSQL metadata");
-		}
-		auto schema = Value(catalog.MetadataSchemaName()).ToSQLString();
-		auto rows = Probe(StringUtil::Format(R"(
-SELECT pg_catalog.set_config('row_security','off',true),
+void VerifyAttachedMetadata(DuckLakeTransaction &transaction) {
+	auto &catalog = transaction.GetCatalog();
+	auto alias = Value(catalog.MetadataDatabaseName()).ToSQLString();
+	auto schema = Value(catalog.MetadataSchemaName()).ToSQLString();
+	auto sql = Value(StringUtil::Format(R"(
+SELECT pg_catalog.current_setting('transaction_isolation'),
+       pg_catalog.set_config('row_security','off',true),
        EXISTS (
            SELECT 1 FROM pg_catalog.pg_class c
            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
            WHERE n.nspname=%s AND pg_catalog.left(c.relname::text,9)='ducklake_'
                  AND c.relrowsecurity AND pg_catalog.row_security_active(c.oid)
        )
-		)", schema));
-		if (rows->GetValue(1, 0).GetValue<bool>()) {
-			throw InvalidInputException("Vortex attachments require unfiltered DuckLake metadata");
-		}
+	)", schema)).ToSQLString();
+	auto result = transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, sql));
+	if (result->HasError()) {
+		result->ThrowError();
 	}
-
-	~AttachedMetadataCancellation() {
-		{
-			std::lock_guard<std::mutex> lock(mutex);
-			finished = true;
-		}
-		changed.notify_one();
-		worker.join();
+	auto chunk = result->Fetch();
+	if (!chunk || chunk->size() != 1) {
+		throw InternalException("Invalid PostgreSQL metadata preflight result");
 	}
-
-private:
-	unique_ptr<DataChunk> Probe(const string &sql) {
-		if (caller.IsInterrupted()) {
-			throw InterruptException();
-		}
-		auto probe = metadata.Query(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias,
-		                                              Value(sql).ToSQLString()));
-		if (probe->HasError()) {
-			probe->ThrowError();
-		}
-		auto chunk = probe->Fetch();
-		if (!chunk || chunk->size() != 1) {
-			throw InternalException("Invalid PostgreSQL metadata preflight result");
-		}
-		return chunk;
+	auto isolation = chunk->GetValue(0, 0).GetValue<string>();
+	if (isolation != "repeatable read" && isolation != "serializable") {
+		throw InvalidInputException("Vortex attachments require repeatable read or serializable PostgreSQL metadata");
 	}
-
-	void Watch() {
-		unique_ptr<PostgresCancelConnection> cancellation;
-		std::unique_lock<std::mutex> lock(mutex);
-		while (!changed.wait_for(lock, std::chrono::milliseconds(20), [&] { return finished; })) {
-			if (!caller.IsInterrupted()) {
-				continue;
-			}
-			const auto target = backend;
-			lock.unlock();
-			metadata.Interrupt();
-			if (!target.pid) {
-				lock.lock();
-				continue;
-			}
-			// The sole connection in the inventory pool may own the blocking query.
-			try {
-				if (!cancellation) {
-					cancellation =
-					    make_uniq<PostgresCancelConnection>(caller, metadata_path, metadata_type, attachment_options);
-				}
-				cancellation->Cancel(target);
-			} catch (const std::exception &) {
-				// The query thread owns error reporting and rollback.
-				return;
-			}
-			lock.lock();
-		}
+	if (chunk->GetValue(2, 0).GetValue<bool>()) {
+		throw InvalidInputException("Vortex attachments require unfiltered DuckLake metadata");
 	}
-
-	ClientContext &caller;
-	unique_ptr<DuckLakeVortexCollectionLock::Key> capture;
-	Connection &metadata;
-	string alias;
-	string metadata_path;
-	string metadata_type;
-	unordered_map<string, Value> attachment_options;
-	std::mutex mutex;
-	std::condition_variable changed;
-	PostgresBackend backend {};
-	bool finished = false;
-	std::thread worker;
-};
+}
 
 string AttachmentFilePath(ClientContext &context, const string &path) {
 	auto &fs = FileSystem::GetFileSystem(context);
@@ -248,7 +91,7 @@ struct AttachedTable {
 	DuckLakeTransaction &transaction;
 	DuckLakeTableEntry &table;
 	DuckLakeSnapshot snapshot;
-	unique_ptr<AttachedMetadataCancellation> cancellation;
+	unique_ptr<DuckLakeVortexCollectionLock::Key> capture;
 };
 
 AttachedTable ResolveAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
@@ -257,9 +100,9 @@ AttachedTable ResolveAttachment(ClientContext &context, Catalog &catalog, const 
 		throw InvalidInputException("Vortex attachments require PostgreSQL DuckLake metadata and autocommit");
 	}
 	auto &lake = catalog.Cast<DuckLakeCatalog>();
-	auto &transaction = DuckLakeTransactionManager::GetForVortexAttachment(context, lake);
-	auto cancellation = make_uniq<AttachedMetadataCancellation>(context, transaction);
-	cancellation->VerifyMetadata(lake);
+	auto capture = LockAttachedCapture(context);
+	auto &transaction = DuckLakeTransaction::Get(context, lake);
+	VerifyAttachedMetadata(transaction);
 	auto snapshot = transaction.GetSnapshot();
 	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table_name, QueryErrorContext());
 	auto entry = lake.GetEntry(context, schema_name, lookup, OnEntryNotFound::THROW_EXCEPTION);
@@ -270,7 +113,7 @@ AttachedTable ResolveAttachment(ClientContext &context, Catalog &catalog, const 
 	if (table.IsTransactionLocal()) {
 		throw InvalidInputException("Vortex attachments require a committed table");
 	}
-	return {lake, transaction, table, snapshot, std::move(cancellation)};
+	return {lake, transaction, table, snapshot, std::move(capture)};
 }
 
 vector<FieldIndex> AttachmentTableJSON(ViewJSON &json, yyjson_mut_val *root, AttachedTable &attached) {
@@ -478,8 +321,8 @@ void DuckLakeVortexAttachedQuery::FetchTailBusiness(ClientContext &context, cons
 	if (selected.empty()) {
 		return;
 	}
-	AttachedMetadataCancellation cancellation(context, transaction);
-	cancellation.VerifyMetadata(transaction.GetCatalog());
+	auto capture = LockAttachedCapture(context);
+	VerifyAttachedMetadata(transaction);
 	auto &metadata = transaction.GetMetadataManager();
 	for (auto &group : selected) {
 		auto columns = tail_business_columns.find(group.first);
