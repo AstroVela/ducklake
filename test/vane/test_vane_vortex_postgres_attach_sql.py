@@ -55,9 +55,21 @@ def describe(sql, catalog="lake"):
     return json.loads(sql(statement))
 
 
-def publish(attached, capture, pack, root):
+def stage_request(attached, context, unit, bundle, expected, request_id):
+    request = (*context, 1, request_id)
+    attached.prepare(*request, unit, bundle, expected, 1)
+    for role, data in (("index", bundle), ("manifest", None)):
+        if data is None:
+            data = attached.manifest(*request, 1)
+        dispatch(attached.payload_ticket(*request, role, data, 1), data)
+        attached.seal(*request, role, 1)
+    return request
+
+
+def stage_base(attached, capture, pack, root, expected):
     binding = pack_binding(source_identity(capture, 16))
     source = Path(capture["file"]["uri"])
+    root.mkdir(mode=0o700, exist_ok=True)
     binding_file = root / "binding.json"
     binding_file.write_text(json.dumps(binding))
     index = root / "index.bundle"
@@ -68,19 +80,15 @@ def publish(attached, capture, pack, root):
     context = (name, binding["table_uuid"], binding["schema_hash"])
     data = source.read_bytes()
     unit = attached.register_attachment(
-        capture, name, 16, "actual-vortex-file", data, 1
+        capture, name, 16, f"native-file-{capture['file']['id']}", data, 1
     )
     dispatch(attached.source_ticket(*context, unit, data, 1), data)
     attached.seal_source(*context, unit, 1)
-    request = (*context, 1, "attached-base")
     bundle = index.read_bytes()
-    attached.prepare(*request, unit, bundle, 0, 1)
-    dispatch(attached.payload_ticket(*request, "index", bundle, 1), bundle)
-    attached.seal(*request, "index", 1)
-    manifest = attached.manifest(*request, 1)
-    dispatch(attached.payload_ticket(*request, "manifest", manifest, 1), manifest)
-    attached.seal(*request, "manifest", 1)
-    assert attached.publish(*request, 1)["revision"] == 1
+    request = stage_request(
+        attached, context, unit, bundle, expected, f"attached-base-{expected + 1}"
+    )
+    return request, unit, bundle
 
 
 def native_search(catalog="lake", index="knn", category=CATEGORY):
@@ -368,7 +376,8 @@ def exercise(args, services):
                 assert capture["file"]["rows"] == 3072
                 reader(native_search(), "UNBOUND_DUCKLAKE_INDEX")
                 assert not store.ranges
-                publish(server.attached, capture, args.pack, root)
+                request, _, _ = stage_base(server.attached, capture, args.pack, root, 0)
+                assert server.attached.publish(*request, 1)["revision"] == 1
                 report = search_checks(
                     reader,
                     writer,

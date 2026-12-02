@@ -48,5 +48,6 @@ The two-core fixture used 10,240 rows. Its cold search fetched 413,696 of 1,380,
 
 ## Roadmap
 
-1. Qualify replacing the published B file and reclaiming retired native files across processes.
-2. Qualify disk-cache hits across worker restarts and measure cold, RAM, and NVMe latency and origin bytes independently.
+Native PostgreSQL compaction, replacement publication and file cleanup have a cross-process SQL fixture. [Base replacement and cleanup](native-vortex-postgres-attach.md#base-replacement-and-cleanup)
+
+Next, qualify disk-cache hits across worker restarts and measure cold, RAM and NVMe latency and origin bytes independently.

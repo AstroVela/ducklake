@@ -650,15 +650,19 @@ class Backend:
 
     def expire_native(self, source, token):
         with self.transaction(token) as (c, _):
-            require(
-                not c.execute("SELECT 1 FROM readers WHERE kind='sql' AND NOT closed").fetchone(),
-                "ORDINARY_TRANSACTION",
-            )
-            require(
-                not c.execute("SELECT 1 FROM refs WHERE kind='named' AND unit=%s", (source,)).fetchone(),
-                "NATIVE_STILL_CURRENT",
-            )
-            c.execute("DELETE FROM refs WHERE kind='native' AND unit=%s", (source,))
+            self.release_native_ref(c, source)
+
+    @staticmethod
+    def release_native_ref(c, source):
+        require(
+            not c.execute("SELECT 1 FROM readers WHERE kind='sql' AND NOT closed").fetchone(),
+            "ORDINARY_TRANSACTION",
+        )
+        require(
+            not c.execute("SELECT 1 FROM refs WHERE kind='named' AND unit=%s", (source,)).fetchone(),
+            "NATIVE_STILL_CURRENT",
+        )
+        c.execute("DELETE FROM refs WHERE kind='native' AND unit=%s", (source,))
 
     def plan_gc(self, unit, token, budget):
         with self.transaction(token) as (c, _):

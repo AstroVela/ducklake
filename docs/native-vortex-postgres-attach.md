@@ -32,6 +32,14 @@ Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data p
 
 R6 owns a versioned copy of the original native Vortex file under its S3 prefix. The object pin therefore controls the bytes the query reads even when the DuckLake catalog expires snapshots or cleans its own files. The attached path stores the native file descriptor and publication binding in R6; DuckLake remains responsible for row visibility, and R6 stores the pins and object seals.
 
+## Base replacement and cleanup
+
+DuckLake compaction can replace the base and fresh files with one committed Vortex file. Export it through `ducklake_vortex_remote_source`, seal a new source and bundle, and publish using the current R6 revision as the expected revision. The broker uses the same PostgreSQL database as DuckLake metadata, with its own schema. Publication locks the matching live native file row until the R6 head commits. A prepared request whose file has already been replaced fails with `DUCKLAKE_BASE_REPLACED`.
+
+Until the replacement is published, a query snapshot that lacks the named base fails with `DUCKLAKE_BASE_OUTSIDE_SNAPSHOT`. An in-flight query continues with its original S3 source and index versions and its open local F descriptors. A new query after publication captures the replacement revision and its own native snapshot.
+
+Run DuckLake snapshot expiry and file cleanup under the table's retention policy. `AttachedCatalog.expire_native` releases the old R6 source reference only after its DuckLake file record and cleanup queue entry are gone. An active R6 reader still blocks collection of both its old source and generation. After the reader closes, R6 reclaims the old payload versions with its normal version-specific GC.
+
 ## Verification
 
 Build the native `ducklake_vortex_static_b_driver` and the packer, and use a PostgreSQL scanner built for the same DuckDB engine. The test uses disposable PostgreSQL and versioned MinIO processes.
@@ -47,3 +55,5 @@ OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \
 ```
 
 The fixture compares mixed results with an independent SQL scan, including ties across F and T. It commits a T update and an F delete while a query holds its original snapshot and temporarily removes an open F path. The historical attachment and the next current query verify the two snapshots. Oversized unranked T payloads exercise ranked projection. The fixture also checks catalogue identity, the F budget, and zero extra S3 requests on a warm repeat.
+
+Run the [base replacement fixture](../test/vane/test_vane_vortex_postgres_rollover_sql.py) with the same flags and separate output and object-data directories. It parks a SQL reader during an index range read, then runs native compaction, publishes the replacement and executes DuckLake expiry and cleanup from another process. A new reader returns the replacement result before the old reader resumes. The old reader then reads its original S3 versions and returns a row from a physically removed F path. The fixture checks the rejection of stale publication and early source release, the reader pin on remote GC, and exact-version reclamation after the old reader closes.
