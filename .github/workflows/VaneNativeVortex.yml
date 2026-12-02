@@ -170,6 +170,7 @@ jobs:
           OMP_NUM_THREADS: '1'
           OMP_THREAD_LIMIT: '1'
           GOMAXPROCS: '2'
+          DUCKLAKE_VORTEX_TEST_REQUIRE_SIGNED_POSTGRES: '1'
         run: |
           python -m venv "$RUNNER_TEMP/r6-sql-venv"
           "$RUNNER_TEMP/r6-sql-venv/bin/python" -m pip install -r extension/test/vane/requirements-remote-backend.txt
@@ -187,8 +188,12 @@ jobs:
             --pg-bin "$pg_bin" --minio "$RUNNER_TEMP/r6-minio" \
             --output-dir "$RUNNER_TEMP/r6-static-b-proof" --object-data-dir "$RUNNER_TEMP/r6-static-b-objects" \
             2>&1 | tee build/logs/r6-static-b.log
-          scanner="$PWD/build/runtime/duckdb/extension/postgres_scanner/postgres_scanner.duckdb_extension"
-          test -f "$scanner"
+          scanner="$PWD/build/signed/postgres_scanner.duckdb_extension"
+          mkdir -p "$(dirname "$scanner")"
+          python -I vane/scripts/sign_test_dynamic_extension.py \
+            "$PWD/build/runtime/duckdb/extension/postgres_scanner/postgres_scanner.duckdb_extension" "$scanner" \
+            --private-key vane/external/duckdb/test/mbedtls/private.pem
+          cp postgres-scanner/LICENSE build/signed/postgres-scanner-LICENSE
           taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_postgres_attach_sql.py \
             --driver "$PWD/build/runtime/ducklake_vortex_static_b_driver" \
             --pack "$PWD/build/runtime/cargo/build/x86_64-unknown-linux-gnu/ci/ducklake-vortex-static-b-pack" \
@@ -426,6 +431,8 @@ jobs:
           name: vane-native-vortex-proof
           path: |
             build/logs
+            build/signed/postgres_scanner.duckdb_extension
+            build/signed/postgres-scanner-LICENSE
             build/spfresh-dynamic-proof/report.json
             build/spfresh-dynamic-proof/**/*.log
             build/spfresh-update-build/build.json
