@@ -53,11 +53,11 @@ Transaction &DuckLakeTransactionManager::StartTransaction(ClientContext &context
 	transaction->vortex_read_capture = DuckLakeVortexReadView::IsCapturing(context);
 #endif
 	transaction->Start();
-	bool load_snapshot = get_snapshot && Settings::Get<ImmediateTransactionModeSetting>(context);
+	bool load_snapshot = Settings::Get<ImmediateTransactionModeSetting>(context);
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	load_snapshot = load_snapshot && deferred_attachment_context != &context;
 #endif
-	if (load_snapshot) {
+	if (load_snapshot && get_snapshot) {
 		get_snapshot = false;
 		// no snapshot loaded yet for this transaction - load it
 		transaction->GetSnapshot();
