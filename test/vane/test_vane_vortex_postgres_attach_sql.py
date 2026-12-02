@@ -144,16 +144,16 @@ def native_oracle(sql, catalog):
     )
 
 
-def wait_for_postgres(observer, pending, event, text):
+def wait_for_postgres(observer, pending, event, text, role="r6_single_slot"):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         if pending.done():
             pending.result()
             raise AssertionError("The SQL statement finished before interruption")
         if observer.execute(
-            "SELECT 1 FROM pg_stat_activity WHERE usename='r6_single_slot' "
+            "SELECT 1 FROM pg_stat_activity WHERE usename=%s "
             "AND wait_event=%s AND query LIKE %s",
-            (event, f"%{text}%"),
+            (role, event, f"%{text}%"),
         ).fetchone():
             return
         time.sleep(0.01)
@@ -255,6 +255,21 @@ def check_cancelled_metadata(reader, reader_pid, backend, store, services, sourc
             reader("HOLDER ROLLBACK")
         assert describe(reader, "limited") == expected
 
+        reader("HOLDER BEGIN")
+        reader(
+            "HOLDER SELECT * FROM postgres_query('__ducklake_metadata_limited','SELECT 1')"
+        )
+        with locker.transaction():
+            locker.execute(
+                "LOCK TABLE native_meta.r6_health_check IN ACCESS EXCLUSIVE MODE"
+            )
+            reader(
+                pool_options
+                + ", health_check_query='SELECT count(*) FROM native_meta.r6_health_check')"
+            )
+            pool.submit(reader, "HOLDER COMMIT").result(timeout=3)
+        reader(pool_options + ", health_check_query='SELECT 1')")
+
         pending = pool.submit(
             reader,
             "SELECT * FROM postgres_query('__ducklake_metadata_limited','SELECT 1 AS value FROM pg_sleep(60)')",
@@ -279,7 +294,87 @@ def check_cancelled_metadata(reader, reader_pid, backend, store, services, sourc
             with connection:
                 interrupt(pending)
         assert describe(reader, "limited") == expected
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(5)
+            slow_port = listener.getsockname()[1]
+            dsn = services.dsn.replace("host=127.0.0.1", "hostaddr=127.0.0.1,127.0.0.1")
+            dsn = dsn.replace(
+                f"port={services.pg_port}", f"port={slow_port},{services.pg_port}"
+            )
+            pending = pool.submit(
+                attach,
+                reader,
+                dsn + " connect_timeout=2",
+                "multi_host",
+                source_dir,
+                "native_meta",
+                read_only=True,
+            )
+            connection, _ = listener.accept()
+            with connection:
+                pending.result(timeout=6)
+        assert describe(reader, "multi_host") == expected
+        invalid_dsn = literal(
+            "ducklake:postgres:" + services.dsn + " connect_timeout=foo"
+        )
+        reader(
+            f"ATTACH {invalid_dsn} AS invalid_timeout (DATA_PATH {literal(source_dir)})",
+            "invalid integer value",
+        )
     require_no_pins(backend)
+
+
+def check_postgres_copy(reader, reader_pid, backend, services):
+    with backend.connect() as postgres:
+        postgres.execute(
+            "CREATE TABLE native_meta.r6_copy_write(id bigint PRIMARY KEY)"
+        )
+        postgres.execute("CREATE ROLE r6_copy_slot LOGIN CONNECTION LIMIT 1")
+        postgres.execute("GRANT USAGE ON SCHEMA native_meta TO r6_copy_slot")
+        postgres.execute(
+            "GRANT SELECT, INSERT ON native_meta.r6_copy_write TO r6_copy_slot"
+        )
+    reader("SET SESSION pg_staleness_query_enabled=false")
+    dsn = literal(services.dsn.replace("user=r6", "user=r6_copy_slot"))
+    reader(f"ATTACH {dsn} AS copy_writer (TYPE postgres, SECRET_STORAGE_TABLE '')")
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        backend.connect() as locker,
+        backend.connect() as observer,
+        locker.transaction(),
+    ):
+        locker.execute("INSERT INTO native_meta.r6_copy_write VALUES (41)")
+        pending = pool.submit(
+            reader,
+            "INSERT INTO copy_writer.native_meta.r6_copy_write VALUES (41)",
+            "Interrupted",
+        )
+        wait_for_postgres(
+            observer, pending, "transactionid", "r6_copy_write", "r6_copy_slot"
+        )
+        os.kill(reader_pid, signal.SIGUSR1)
+        pending.result(timeout=3)
+
+    reader("SET preserve_insertion_order=false")
+    reader("BEGIN")
+    reader("INSERT INTO copy_writer.native_meta.r6_copy_write VALUES (42)")
+    result = reader(
+        "SELECT i FROM postgres_query('copy_writer','SELECT generate_series(1,100000) AS i') "
+        "WHERE i % 2=0 LIMIT 1"
+    )
+    assert result == "2"
+    reader("COMMIT")
+    assert reader("SELECT count(*) FROM copy_writer.native_meta.r6_copy_write") == "2"
+    with backend.connect() as postgres:
+        assert postgres.execute(
+            "SELECT id FROM native_meta.r6_copy_write ORDER BY id"
+        ).fetchall() == [{"id": 41}, {"id": 42}]
+    reader("DETACH copy_writer")
+    reader("RESET preserve_insertion_order")
+    reader("RESET SESSION pg_staleness_query_enabled")
 
 
 def check_unpublish(reader, writer, server, context):
@@ -600,6 +695,7 @@ def exercise(args, services):
                 check_cancelled_metadata(
                     reader, reader_pid[0], backend, store, services, source_dir
                 )
+                check_postgres_copy(reader, reader_pid[0], backend, services)
                 report = search_checks(
                     reader,
                     writer,
