@@ -144,16 +144,18 @@ class BoundCatalog:
         require(size["n"] <= LIMITS["rows"] and size["bytes"] <= LIMITS["source"], "TYPED_CAPTURE_BUDGET")
         rows = self.metadata._rows(c, table["table_uuid"], snapshot)
         digest = hashlib.sha256()
+        projection = hashlib.sha256()
         for row in rows:
             digest.update(struct.pack("!q", row["physical_row_id"]))
-            digest.update(
-                encoded_row(normalized({k: v for k, v in row.items() if k != "physical_row_id"}, table["dimension"]))
-            )
+            typed = normalized({k: v for k, v in row.items() if k != "physical_row_id"}, table["dimension"])
+            digest.update(encoded_row(typed))
+            projection.update(encoded_row(dict(typed, f32=None, f64=None, data=None, numbers=None)))
         identity = dict(
             self.schema(c, table),
             snapshot_id=snapshot,
             row_ids=[r["physical_row_id"] for r in rows],
             row_digest=digest.hexdigest(),
+            projection_digest=projection.hexdigest(),
         )
         return identity, rows
 

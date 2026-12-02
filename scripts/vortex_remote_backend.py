@@ -343,14 +343,7 @@ class Backend:
 
     def state(self):
         with self.connect() as c:
-            state = c.execute("SELECT * FROM control WHERE singleton").fetchone()
-            require(
-                state["bucket"] == self.objects.bucket
-                and state["prefix"] == self.objects.prefix
-                and state["endpoint"] == self.objects.client.meta.endpoint_url,
-                "STORE_BINDING_MISMATCH",
-            )
-            return state
+            return self._control(c, lock=False)
 
     @staticmethod
     def request(c, name, token=None):
@@ -490,6 +483,7 @@ class Backend:
 
     def status(self, name):
         with self.connect() as c:
+            self._control(c, lock=False)
             return self.request(c, name)
 
     def adopt(self, name, token):
@@ -620,8 +614,8 @@ class Backend:
             )
 
     def materialize(self, name):
-        self.state()
         with self.connect() as c:
+            self._control(c, lock=False)
             view = c.execute("SELECT * FROM readers WHERE id=%s AND NOT closed", (name,)).fetchone()
             require(view is not None, "VIEW_CLOSED")
             require(

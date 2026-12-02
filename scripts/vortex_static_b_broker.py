@@ -13,7 +13,7 @@ import struct
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from select import POLLERR, POLLHUP, POLLRDHUP, poll
+from select import POLLERR, POLLHUP, POLLIN, POLLRDHUP, poll
 from threading import BoundedSemaphore, Lock
 from weakref import WeakValueDictionary
 
@@ -25,17 +25,24 @@ LOG = logging.getLogger(__name__)
 MAX_REQUEST = 4096
 MAX_RESPONSE = 4 * 1024 * 1024
 ORIGIN_READS_PER_PROCESS = 2
+DISCONNECTED = POLLERR | POLLHUP | POLLRDHUP
 
 
-def receive(stream):
-    header = stream.read(4)
-    if not header:
-        raise EOFError
-    require(len(header) == 4, "BROKER_FRAME_TRUNCATED")
-    length = int.from_bytes(header, "big")
+def read_exact(peer, length):
+    data = bytearray(length)
+    remaining = memoryview(data)
+    while remaining:
+        received = peer.recv_into(remaining)
+        if not received:
+            raise EOFError
+        remaining = remaining[received:]
+    return data
+
+
+def receive(peer):
+    length = int.from_bytes(read_exact(peer, 4), "big")
     require(0 < length <= MAX_REQUEST, "BROKER_REQUEST_BUDGET")
-    payload = stream.read(length)
-    require(len(payload) == length, "BROKER_FRAME_TRUNCATED")
+    payload = read_exact(peer, length)
     try:
         request = json.loads(payload)
     except (UnicodeError, ValueError) as error:
@@ -44,11 +51,10 @@ def receive(stream):
     return request
 
 
-def send(stream, data=b"", error=False):
+def send(peer, data=b"", error=False):
     require(len(data) + 1 <= MAX_RESPONSE, "BROKER_RESPONSE_BUDGET")
-    stream.write(struct.pack("!IB", len(data) + 1, int(error)))
-    stream.write(data)
-    stream.flush()
+    peer.sendall(struct.pack("!IB", len(data) + 1, int(error)))
+    peer.sendall(data)
 
 
 def static_descriptor(view):
@@ -69,6 +75,7 @@ def static_descriptor(view):
                 "source_snapshot": source["snapshot_id"],
                 "source_rows": len(source["row_ids"]),
                 "row_digest": source["row_digest"],
+                "projection_digest": source["projection_digest"],
                 "field_ids": source["field_ids"],
                 "dimension": source["dimension"],
             },
@@ -91,9 +98,21 @@ def peer_credentials(peer):
     )
 
 
-def lookup(server, peer, stream):
+def read_with_slot(slots, disconnected, view, key, offset, length):
+    while not slots.acquire(timeout=0.05):
+        if disconnected.poll(0):
+            raise EOFError
+    try:
+        if disconnected.poll(0):
+            raise EOFError
+        return view.read(key, offset, length)
+    finally:
+        slots.release()
+
+
+def lookup(server, peer):
     bound = server.bound
-    start = receive(stream)
+    start = receive(peer)
     require(
         set(start) == {"op", "name", "table_uuid", "schema_hash"}
         and start["op"] == "open"
@@ -113,24 +132,27 @@ def lookup(server, peer, stream):
         )
         with bound.open_ranges(session, reader) as view:
             descriptor, objects = static_descriptor(view)
-            send(stream, descriptor)
+            send(peer, descriptor)
             origin_slots = server.origin_slots(peer_credentials(peer)[0])
+            # A suspended SQL client keeps a valid view, and a dead PG lifetime
+            # holder wakes the broker so the reclaimer can take the operation lock.
+            lifetime = session.connection.fileno()
+            waiting = poll()
+            waiting.register(peer, POLLIN | DISCONNECTED)
+            waiting.register(lifetime, DISCONNECTED)
             disconnected = poll()
-            disconnected.register(peer, POLLERR | POLLHUP | POLLRDHUP)
+            disconnected.register(peer, DISCONNECTED)
+            disconnected.register(lifetime, DISCONNECTED)
             while True:
-                # An open query may pause between frames while it delivers results.
-                peer.settimeout(None)
-                try:
-                    if not stream.peek(1):
-                        raise EOFError
-                finally:
-                    peer.settimeout(server.frame_timeout)
-                request = receive(stream)
+                waiting.poll()
+                if disconnected.poll(0):
+                    raise EOFError
+                request = receive(peer)
                 if request == {"op": "close"}:
                     break
                 if request in ({"op": "authorize"}, {"op": "deliver"}):
                     view.authorize()
-                    send(stream)
+                    send(peer)
                     continue
                 require(
                     set(request) == {"op", "role", "offset", "length"}
@@ -139,40 +161,38 @@ def lookup(server, peer, stream):
                     and request["role"] in ("source", "index"),
                     "BAD_BROKER_READ",
                 )
-                # The SQL caller can give up before an origin request settles.
-                with origin_slots:
-                    if disconnected.poll(0):
-                        raise EOFError
-                    data = view.read(
-                        objects[request["role"]].key,
-                        request["offset"],
-                        request["length"],
-                    )
-                send(stream, data)
+                data = read_with_slot(
+                    origin_slots,
+                    disconnected,
+                    view,
+                    objects[request["role"]].key,
+                    request["offset"],
+                    request["length"],
+                )
+                send(peer, data)
     finally:
         try:
             bound.close_broker_query(session, reader)
         finally:
             session.disconnect()
-    send(stream)
+    send(peer)
 
 
 class RemoteSearchHandler(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(self.server.frame_timeout)
         try:
-            with self.request.makefile("rwb") as stream:
-                try:
-                    lookup(self.server, self.request, stream)
-                except (EOFError, ConnectionError, TimeoutError):
-                    return
-                except (ContractError, MetadataError) as error:
-                    send(stream, str(error).encode(), error=True)
-                except Exception:
-                    LOG.exception("Static B broker query failed")
-                    send(stream, b"BROKER_QUERY_FAILED", error=True)
+            try:
+                lookup(self.server, self.request)
+            except (EOFError, ConnectionError, TimeoutError):
+                return
+            except (ContractError, MetadataError) as error:
+                send(self.request, str(error).encode(), error=True)
+            except Exception:
+                LOG.exception("Static B broker query failed")
+                send(self.request, b"BROKER_QUERY_FAILED", error=True)
         except (ConnectionError, TimeoutError):
-            # Closing a buffered stream can flush again after the peer disconnects.
+            # The peer can disconnect while the broker is reporting an error.
             pass
 
 
