@@ -20,7 +20,7 @@ Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data p
 
 The native Vortex build uses the Vane PostgreSQL scanner built against libpq 18. Load that scanner before attaching PostgreSQL metadata. DuckLake links its internal metadata connection to the caller's interrupt state before binding or starting a snapshot. The scanner cancels the original PostgreSQL command through libpq, releases the interrupted session and its pool slot, and reports interruption to SQL. The cancel request uses the original session's native protocol key and does not log in as another PostgreSQL user. [PostgreSQL libpq cancellation](https://www.postgresql.org/docs/18/libpq-cancel.html)
 
-An interrupted caller can stop waiting during DNS resolution or authentication. An outstanding libpq connection attempt retains one of eight connection-opening slots until libpq finishes and the scanner disposes of the abandoned session. Interruptible opens use a five-second per-address handshake timeout when the DSN and libpq defaults specify no positive time limit. The native libpq multi-host behavior applies.
+An interrupted caller can stop waiting during DNS resolution or authentication. An outstanding libpq connection attempt retains one of eight connection-opening slots until libpq finishes and the scanner disposes of the abandoned session. The scanner lets libpq resolve the connection string, service profile, and environment defaults. Interruptible opens use a five-second per-address handshake timeout when the resolved configuration specifies no positive time limit. The native libpq multi-host behavior applies.
 
 ## Publication
 
@@ -46,4 +46,4 @@ OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \
   --output-dir /absolute/path/to/report --object-data-dir /absolute/path/to/objects
 ```
 
-The fixture uses disposable PostgreSQL and versioned MinIO processes. It compares remote results to an independent SQL scan, commits an inlined deletion while the remote query holds its pins, and tests a historical attachment. It also interrupts queries under PostgreSQL roles limited to one session. It covers locks during binding and inventory capture, pool admission, health checks, connection startup, and COPY reads and writes. Successful writes followed by a partial COPY read still commit.
+The fixture uses disposable PostgreSQL and versioned MinIO processes. It compares remote results to an independent SQL scan, commits an inlined deletion while the remote query holds its pins, and tests a historical attachment. It interrupts queries under PostgreSQL roles limited to one session, including locks during binding and inventory capture and during COPY reads and writes. It also covers a saturated pool, service-profile startup timeouts, and a large COPY read over TLS. Successful writes followed by a partial COPY read still commit.

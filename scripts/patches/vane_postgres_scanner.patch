@@ -134,6 +134,27 @@ index 34d7368..dda346a 100644
  
  	static bool UseInformationSchemaIntrospection(optional_ptr<ClientContext> context);
  	static bool StalenessQueryEnabled(ClientContext &context);
+diff --git a/src/include/storage/postgres_catalog.hpp b/src/include/storage/postgres_catalog.hpp
+index c54afc2..e9d9aac 100644
+--- a/src/include/storage/postgres_catalog.hpp
++++ b/src/include/storage/postgres_catalog.hpp
+@@ -36,6 +36,7 @@ public:
+ 
+ public:
+ 	void Initialize(bool load_builtin) override;
++	void Initialize(optional_ptr<ClientContext> context, bool load_builtin) override;
+ 	string GetCatalogType() override {
+ 		return "postgres";
+ 	}
+@@ -108,7 +109,7 @@ public:
+ private:
+ 	void DropSchema(ClientContext &context, DropInfo &info) override;
+ 
+-	void RegisterSecretStorage();
++	void RegisterSecretStorage(optional_ptr<ClientContext> context);
+ 
+ 	static unique_ptr<SecretEntry> GetSecretEntry(ClientContext &ctx, const std::string &secret_name);
+ 	static string CreateConnectionString(optional_ptr<SecretEntry> secret_entry, const string &attach_path);
 diff --git a/src/include/storage/postgres_connection_pool.hpp b/src/include/storage/postgres_connection_pool.hpp
 index b366423..2ddb188 100644
 --- a/src/include/storage/postgres_connection_pool.hpp
@@ -153,6 +174,21 @@ index b366423..2ddb188 100644
  
  	std::string GetHealthCheckQuery();
  	void SetHealthCheckQuery(const std::string &query);
+diff --git a/src/include/storage/postgres_secret_storage.hpp b/src/include/storage/postgres_secret_storage.hpp
+index 8eda172..104ec1a 100644
+--- a/src/include/storage/postgres_secret_storage.hpp
++++ b/src/include/storage/postgres_secret_storage.hpp
+@@ -23,8 +23,8 @@ struct SecretStorageTable {
+ 	bool specified_explicitly;
+ 
+ 	SecretStorageTable(string name_p, bool specified_explicitly_p);
+-	bool Exists(PostgresConnection &connection);
+-	string Create(PostgresConnection &connection);
++	bool Exists(PostgresConnection &connection, optional_ptr<ClientContext> context);
++	string Create(PostgresConnection &connection, optional_ptr<ClientContext> context);
+ 	bool DisabledByUser();
+ };
+ 
 diff --git a/src/include/storage/postgres_transaction_manager.hpp b/src/include/storage/postgres_transaction_manager.hpp
 index 24b82b4..a026583 100644
 --- a/src/include/storage/postgres_transaction_manager.hpp
@@ -267,7 +303,7 @@ index 79ee469..664a55c 100644
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index b5a1068..ec2f23e 100644
+index b5a1068..0692ac6 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
 @@ -6,6 +6,8 @@
@@ -303,7 +339,7 @@ index b5a1068..ec2f23e 100644
  	result.dsn = dsn;
  	return result;
  }
-@@ -61,8 +68,197 @@ static bool ResultHasError(PGresult *result) {
+@@ -61,8 +68,202 @@ static bool ResultHasError(PGresult *result) {
  	}
  }
  
@@ -326,7 +362,8 @@ index b5a1068..ec2f23e 100644
 +class PostgresCall {
 +public:
 +	PostgresCall(OwnedPostgresConnection &connection_p, optional_ptr<ClientContext> context, bool pending = false)
-+	    : connection(connection_p), interrupt(context), conn(connection.connection), pending(pending) {
++	    : connection(connection_p), interrupt(context), conn(connection.connection),
++	      pending(pending || PQtransactionStatus(conn) == PQTRANS_ACTIVE) {
 +		Check();
 +		if (PQsetnonblocking(conn, 1) != 0) {
 +			Fail();
@@ -340,13 +377,14 @@ index b5a1068..ec2f23e 100644
 +	}
 +
 +	template <class SendCommand>
-+	void Send(SendCommand send) {
++	void Send(SendCommand send, PostgresWaitMode wait_mode = PostgresWaitMode::INTERRUPTIBLE) {
 +		DrainPrevious();
 +		Check();
 +		if (!send(conn)) {
 +			Fail();
 +		}
 +		pending = true;
++		acknowledging = wait_mode == PostgresWaitMode::ACKNOWLEDGE;
 +		Flush();
 +	}
 +
@@ -447,7 +485,7 @@ index b5a1068..ec2f23e 100644
 +	}
 +
 +	void Check() {
-+		if (!interrupt.IsInterrupted()) {
++		if (acknowledging || !interrupt.IsInterrupted()) {
 +			return;
 +		}
 +		if (pending) {
@@ -458,7 +496,9 @@ index b5a1068..ec2f23e 100644
 +
 +	void Wait(short events) {
 +		Check();
-+		if (PollPostgresSocket(PQsocket(conn), events) && !PQconsumeInput(conn)) {
++		PollPostgresSocket(PQsocket(conn), events);
++		// TLS can have decrypted bytes buffered even when its socket is not readable.
++		if (!PQconsumeInput(conn)) {
 +			Fail();
 +		}
 +	}
@@ -473,6 +513,7 @@ index b5a1068..ec2f23e 100644
 +	VanePostgresInterrupt interrupt;
 +	PGconn *conn;
 +	bool pending;
++	bool acknowledging = false;
 +};
 +
 +} // namespace
@@ -502,7 +543,7 @@ index b5a1068..ec2f23e 100644
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(query + "\n");
  	}
-@@ -70,17 +266,18 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -70,17 +271,17 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  	                         .time_since_epoch()
  	                         .count();
  
@@ -510,11 +551,10 @@ index b5a1068..ec2f23e 100644
 -	PGresult *res = nullptr;
 -
 +	GetConn();
-+	auto interrupt_owner = wait_mode == PostgresWaitMode::INTERRUPTIBLE ? context : nullptr;
-+	PostgresCall call(*connection, interrupt_owner);
++	PostgresCall call(*connection, context);
  	if (params.Empty()) {
 -		res = PQexec(GetConn(), query.c_str());
-+		call.Send([&](PGconn *conn) { return PQsendQuery(conn, query.c_str()); });
++		call.Send([&](PGconn *conn) { return PQsendQuery(conn, query.c_str()); }, wait_mode);
  	} else {
 -		// Unlike PQexec, PQexecParams allows at most one SQL command in the given string.
 -		int format = 0; // text format
@@ -523,13 +563,13 @@ index b5a1068..ec2f23e 100644
 +		call.Send([&](PGconn *conn) {
 +			return PQsendQueryParams(conn, query.c_str(), params.Count(), params.Types(), params.Values(),
 +			                         params.Lengths(), params.Formats(), 0);
-+		});
++		}, wait_mode);
  	}
 +	auto res = call.LastResult();
  
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -93,9 +290,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -93,9 +294,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  
  unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientContext> context, const string &query,
                                                          optional_ptr<string> error_message,
@@ -542,7 +582,7 @@ index b5a1068..ec2f23e 100644
  
  	if (ResultHasError(result)) {
  		if (error_message) {
-@@ -109,9 +307,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
+@@ -109,9 +311,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
  }
  
  unique_ptr<PostgresResult> PostgresConnection::Query(optional_ptr<ClientContext> context, const string &query,
@@ -554,7 +594,7 @@ index b5a1068..ec2f23e 100644
  	if (!result) {
  		throw std::runtime_error(error_msg);
  	}
-@@ -130,25 +328,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -130,25 +332,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                         .time_since_epoch()
  	                         .count();
@@ -596,7 +636,7 @@ index b5a1068..ec2f23e 100644
  	}
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -157,6 +355,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -157,6 +359,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	return results;
  }
  
@@ -676,7 +716,7 @@ index b5a1068..ec2f23e 100644
  PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  	auto result = TryQuery(context, "SELECT version(), (SELECT COUNT(*) FROM pg_settings WHERE name LIKE 'rds%')");
  	if (!result) {
-@@ -176,17 +447,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
+@@ -176,17 +451,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  }
  
  bool PostgresConnection::IsOpen() {
@@ -696,7 +736,7 @@ index b5a1068..ec2f23e 100644
  	if (!IsOpen()) {
  		return false;
  	}
-@@ -197,32 +465,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
+@@ -197,32 +469,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
  	if (health_check_query.empty()) {
  		return true;
  	}
@@ -989,10 +1029,10 @@ index 3f41a8f..fceba93 100644
  		return PostgresReadResult::FINISHED;
  	}
 diff --git a/src/postgres_utils.cpp b/src/postgres_utils.cpp
-index 9edeff3..978879c 100644
+index 9edeff3..ebeb078 100644
 --- a/src/postgres_utils.cpp
 +++ b/src/postgres_utils.cpp
-@@ -2,24 +2,170 @@
+@@ -2,24 +2,177 @@
  #include "storage/postgres_schema_entry.hpp"
  #include "storage/postgres_transaction.hpp"
  #include "postgres_type_oids.hpp"
@@ -1061,38 +1101,45 @@ index 9edeff3..978879c 100644
 +		throw IOException("Invalid PostgreSQL connection parameters: %s", error ? error : "out of memory");
 +	}
 +
-+	auto defaults =
-+	    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)>(PQconndefaults(), PQconninfoFree);
-+	const char *timeout = nullptr;
-+	for (auto info : {parameters.get(), defaults.get()}) {
-+		for (auto option = info; option && option->keyword; ++option) {
-+			if (option->val && *option->val && strcmp(option->keyword, "connect_timeout") == 0) {
-+				timeout = option->val;
-+				break;
-+			}
-+		}
-+		if (timeout) {
-+			break;
-+		}
++	// libpq loads the selected service before filling environment defaults.
++	// Fail its local option validation after that resolution, before it opens a socket.
++	const char *probe_keys[] = {"dbname", "target_session_attrs", nullptr};
++	const char *probe_values[] = {dsn.c_str(), "vane-resolve-options", nullptr};
++	auto probe = PendingPostgresSocket(PQconnectStartParams(probe_keys, probe_values, 1), PQfinish);
++	if (!probe || PQsocket(probe.get()) >= 0) {
++		throw IOException("Could not resolve PostgreSQL connection options without opening a socket");
 +	}
-+	if (timeout) {
++	auto resolved =
++	    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)>(PQconninfo(probe.get()), PQconninfoFree);
++	if (!resolved) {
++		throw IOException("Could not read resolved PostgreSQL connection options");
++	}
++
++	const char *timeout = "5";
++	for (auto option = resolved.get(); option->keyword; ++option) {
++		if (!option->val || strcmp(option->keyword, "connect_timeout") != 0) {
++			continue;
++		}
++		if (!*option->val) {
++			throw IOException("invalid integer value \"\" for connection option \"connect_timeout\"");
++		}
 +		char *end;
 +		errno = 0;
-+		const auto value = strtol(timeout, &end, 10);
-+		const bool has_digits = timeout != end;
++		const auto value = strtol(option->val, &end, 10);
++		const bool has_digits = option->val != end;
 +		while (isspace(static_cast<unsigned char>(*end))) {
 +			++end;
 +		}
-+		// Let libpq retain the configured positive timeout or report an invalid one.
 +		if (errno || !has_digits || *end || value > 0 || value < std::numeric_limits<int>::min()) {
-+			return PQconnectdb(dsn.c_str());
++			timeout = option->val;
 +		}
++		break;
 +	}
 +
-+	// Abandoned startup work must have a finite handshake deadline even if the
-+	// original DSN omitted it or asked for an unlimited connection wait.
++	// Send the resolved timeout explicitly so a second service lookup cannot
++	// turn this bounded attempt back into an unlimited one.
 +	const char *keys[] = {"dbname", "connect_timeout", nullptr};
-+	const char *values[] = {dsn.c_str(), "5", nullptr};
++	const char *values[] = {dsn.c_str(), timeout, nullptr};
 +	return PQconnectdbParams(keys, values, 1);
 +}
 +
@@ -1174,18 +1221,70 @@ index 9edeff3..978879c 100644
  
  string PostgresUtils::TypeToString(const LogicalType &input) {
 diff --git a/src/storage/postgres_catalog.cpp b/src/storage/postgres_catalog.cpp
-index 5a197d8..f5dd676 100644
+index 5a197d8..71db59d 100644
 --- a/src/storage/postgres_catalog.cpp
 +++ b/src/storage/postgres_catalog.cpp
-@@ -49,7 +49,7 @@ PostgresCatalog::PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, str
+@@ -1,4 +1,5 @@
+ #include "storage/postgres_catalog.hpp"
++#include "dbconnector/defer.hpp"
+ #include "storage/postgres_schema_entry.hpp"
+ #include "storage/postgres_transaction.hpp"
+ #include "postgres_oauth.hpp"
+@@ -49,8 +50,9 @@ PostgresCatalog::PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, str
  	PostgresPoolConnection connection;
  	{
  		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(ctx);
 -		connection = connection_pool->GetConnection();
 +		connection = connection_pool->GetConnection(ctx);
  	}
++	auto release = dbconnector::Defer([&] { PostgresConnectionPool::ReturnConnection(connection, ctx); });
  	this->version = connection.GetConnection().GetPostgresVersion(ctx);
  }
+ 
+@@ -132,8 +134,12 @@ string PostgresCatalog::GetConnectionString() {
+ PostgresCatalog::~PostgresCatalog() = default;
+ 
+ void PostgresCatalog::Initialize(bool load_builtin) {
++	Initialize(nullptr, load_builtin);
++}
++
++void PostgresCatalog::Initialize(optional_ptr<ClientContext> context, bool load_builtin) {
+ 	(void)load_builtin;
+-	RegisterSecretStorage();
++	RegisterSecretStorage(context);
+ }
+ 
+ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) {
+@@ -211,7 +217,7 @@ void PostgresCatalog::ClearCache() {
+ 	schemas.ClearEntries();
+ }
+ 
+-void PostgresCatalog::RegisterSecretStorage() {
++void PostgresCatalog::RegisterSecretStorage(optional_ptr<ClientContext> context) {
+ 	// SECRET_STORAGE_TABLE = '' is specified, in this case
+ 	// we don't even proble the DB
+ 	if (secret_storage_table.DisabledByUser()) {
+@@ -219,8 +225,9 @@ void PostgresCatalog::RegisterSecretStorage() {
+ 	}
+ 
+ 	// Look up whether the table exists in DB
+-	auto connection = connection_pool->GetConnection();
+-	bool secret_storage_table_exists = secret_storage_table.Exists(connection.GetConnection());
++	auto connection = connection_pool->GetConnection(context);
++	auto release = dbconnector::Defer([&] { PostgresConnectionPool::ReturnConnection(connection, context); });
++	bool secret_storage_table_exists = secret_storage_table.Exists(connection.GetConnection(), context);
+ 
+ 	string attached_database_name = GetAttached().GetName();
+ 
+@@ -232,7 +239,7 @@ void PostgresCatalog::RegisterSecretStorage() {
+ 		}
+ 
+ 		// Table does not exist and was requested by user - creating it in this PG catalog
+-		string create_table_error = secret_storage_table.Create(connection.GetConnection());
++		string create_table_error = secret_storage_table.Create(connection.GetConnection(), context);
+ 		if (!create_table_error.empty()) {
+ 			throw IOException("Error initializing secrets storage table, name: \"%s\" in attached database: \"%s\": %s",
+ 			                  secret_storage_table.name, attached_database_name, create_table_error);
 diff --git a/src/storage/postgres_catalog_set.cpp b/src/storage/postgres_catalog_set.cpp
 index fdd4d96..c90e2e7 100644
 --- a/src/storage/postgres_catalog_set.cpp
@@ -1328,8 +1427,57 @@ index 03188d6..adcde0a 100644
  		insert_op.bound_constraints = std::move(bound_constraints);
  		for (auto &def : op.bound_defaults) {
  			insert_op.bound_defaults.push_back(def->Copy());
+diff --git a/src/storage/postgres_secret_storage.cpp b/src/storage/postgres_secret_storage.cpp
+index 302b78a..b4ecf14 100644
+--- a/src/storage/postgres_secret_storage.cpp
++++ b/src/storage/postgres_secret_storage.cpp
+@@ -20,7 +20,7 @@ SecretStorageTable::SecretStorageTable(string name_p, bool specified_explicitly_
+     : name(specified_explicitly_p ? std::move(name_p) : default_name), specified_explicitly(specified_explicitly_p) {
+ }
+ 
+-bool SecretStorageTable::Exists(PostgresConnection &connection) {
++bool SecretStorageTable::Exists(PostgresConnection &connection, optional_ptr<ClientContext> context) {
+ 	if (name.empty()) {
+ 		return false;
+ 	}
+@@ -29,7 +29,7 @@ bool SecretStorageTable::Exists(PostgresConnection &connection) {
+ 	{
+ 		string query = StringUtil::Format("SELECT to_regclass('%s')", name);
+ 		string err_msg;
+-		auto res = connection.TryQuery(nullptr, query, &err_msg);
++		auto res = connection.TryQuery(context, query, &err_msg);
+ 		if (err_msg.empty()) {
+ 			return !res->IsNull(0, 0);
+ 		}
+@@ -60,7 +60,7 @@ bool SecretStorageTable::Exists(PostgresConnection &connection) {
+ 				END
+ 	))";
+ 		string err_msg;
+-		auto res = connection.TryQuery(nullptr, query, &err_msg);
++		auto res = connection.TryQuery(context, query, &err_msg);
+ 		if (!err_msg.empty()) {
+ 			// Information schema query also errored, giving up
+ 			return false;
+@@ -69,7 +69,7 @@ bool SecretStorageTable::Exists(PostgresConnection &connection) {
+ 	}
+ }
+ 
+-string SecretStorageTable::Create(PostgresConnection &connection) {
++string SecretStorageTable::Create(PostgresConnection &connection, optional_ptr<ClientContext> context) {
+ 	// Create the table to store secrets, 'IF NOT EXISTS' added due to the race on the
+ 	// existence pre-check in PostgresCatalog::Initialize
+ 	string create_table_query = StringUtil::Format(R"(
+@@ -81,7 +81,7 @@ string SecretStorageTable::Create(PostgresConnection &connection) {
+ 	)",
+ 	                                               name);
+ 	string err_msg;
+-	connection.TryQuery(nullptr, create_table_query, &err_msg);
++	connection.TryQuery(context, create_table_query, &err_msg, PostgresParameters(), PostgresWaitMode::ACKNOWLEDGE);
+ 	return err_msg;
+ }
+ 
 diff --git a/src/storage/postgres_transaction.cpp b/src/storage/postgres_transaction.cpp
-index 98c39fb..9bfcd95 100644
+index 98c39fb..cff6a24 100644
 --- a/src/storage/postgres_transaction.cpp
 +++ b/src/storage/postgres_transaction.cpp
 @@ -6,6 +6,7 @@
@@ -1356,11 +1504,14 @@ index 98c39fb..9bfcd95 100644
  
  optional_ptr<ClientContext> PostgresTransaction::GetContext() {
  	return context.lock();
-@@ -28,8 +32,13 @@ void PostgresTransaction::Start() {
+@@ -27,9 +31,16 @@ void PostgresTransaction::Start() {
+ 	transaction_state = PostgresTransactionState::TRANSACTION_NOT_YET_STARTED;
  }
  void PostgresTransaction::Commit() {
- 	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
++	if (connection) {
 +		GetConnectionRaw().DrainPending(GetContext());
++	}
+ 	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
  		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
 -		GetConnectionRaw().Execute(GetContext(), "COMMIT");
 +		auto result = GetConnectionRaw().Query(GetContext(), "COMMIT", PostgresParameters(),
@@ -1371,28 +1522,30 @@ index 98c39fb..9bfcd95 100644
  	}
  	vector<pair<reference<PostgresCatalogSet>, string>> to_promote;
  	{
-@@ -41,9 +50,13 @@ void PostgresTransaction::Commit() {
+@@ -41,9 +52,15 @@ void PostgresTransaction::Commit() {
  	}
  }
  void PostgresTransaction::Rollback() {
 -	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
-+	auto &conn = GetConnectionRaw();
-+	if (!conn.IsOpen() || conn.AbortPending() || VanePostgresInterrupt(GetContext()).IsInterrupted()) {
-+		connection.Invalidate();
- 		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
+-		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
 -		GetConnectionRaw().Execute(GetContext(), "ROLLBACK");
-+	} else if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
-+		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
-+		conn.Execute(GetContext(), "ROLLBACK");
++	auto state = transaction_state;
++	transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
++	if (connection) {
++		auto &conn = GetConnectionRaw();
++		if (!conn.IsOpen() || conn.AbortPending() || VanePostgresInterrupt(GetContext()).IsInterrupted()) {
++			connection.Invalidate();
++		} else if (state == PostgresTransactionState::TRANSACTION_STARTED) {
++			conn.Execute(GetContext(), "ROLLBACK");
++		}
  	}
  	lock_guard<mutex> l(pending_signatures_lock);
  	pending_signatures.clear();
-@@ -121,7 +134,9 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
+@@ -121,7 +138,8 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
  	if (access_mode == AccessMode::READ_ONLY) {
  		throw std::runtime_error("Execution without a Transaction is not possible in Read Only Mode");
  	}
 -	return con.Query(GetContext(), query);
-+	VanePostgresInterrupt(GetContext()).Check();
 +	// Keep waiting for the result of explicit autocommit SQL once dispatched.
 +	return con.Query(GetContext(), query, PostgresParameters(), PostgresWaitMode::ACKNOWLEDGE);
  }

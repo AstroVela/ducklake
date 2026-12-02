@@ -100,9 +100,17 @@ def sql_environment(socket, cache):
 
 @contextmanager
 def sql_client(
-    executable, socket, cache, postgres_extension=None, *, interrupt_pid=None
+    executable,
+    socket,
+    cache,
+    postgres_extension=None,
+    *,
+    interrupt_pid=None,
+    extra_env=None,
 ):
     env = sql_environment(socket, cache)
+    if extra_env:
+        env.update(extra_env)
     if interrupt_pid is not None:
         env["DUCKLAKE_VORTEX_TEST_INTERRUPT"] = "1"
     command = [str(executable)]

@@ -161,7 +161,9 @@ def wait_for_postgres(observer, pending, event, text, role="r6_single_slot"):
     raise AssertionError(f"PostgreSQL did not reach {event} while running {text}")
 
 
-def check_cancelled_metadata(reader, reader_pid, backend, store, services, source_dir):
+def check_cancelled_metadata(
+    reader, reader_pid, backend, store, services, source_dir, service_file
+):
     before = len(store.ranges)
     with backend.connect() as postgres:
         postgres.execute("CREATE TABLE native_meta.r6_health_check(id bigint)")
@@ -293,10 +295,13 @@ def check_cancelled_metadata(reader, reader_pid, backend, store, services, sourc
             listener.listen(8)
             listener.settimeout(5)
             host, port = listener.getsockname()
+            service_file.write_text(
+                f"[stalled]\nhostaddr={host}\nport={port}\nsslmode=disable\nconnect_timeout=0\n"
+            )
             for attempt in range(8):
                 pending = pool.submit(
                     reader,
-                    f"ATTACH 'ducklake:postgres:hostaddr={host} port={port} dbname=stall sslmode=disable' "
+                    "ATTACH 'ducklake:postgres:service=stalled dbname=stall' "
                     f"AS pending_postgres_{attempt} (DATA_PATH {literal(source_dir)})",
                     "Interrupted",
                 )
@@ -336,13 +341,31 @@ def check_cancelled_metadata(reader, reader_pid, backend, store, services, sourc
             with connection:
                 pending.result(timeout=6)
         assert describe(reader, "multi_host") == expected
-        invalid_dsn = literal(
-            "ducklake:postgres:" + services.dsn + " connect_timeout=foo"
-        )
+        for value in ("foo", "''"):
+            invalid_dsn = literal(
+                f"ducklake:postgres:{services.dsn} connect_timeout={value}"
+            )
+            reader(
+                f"ATTACH {invalid_dsn} AS invalid_timeout (DATA_PATH {literal(source_dir)})",
+                "invalid integer value",
+            )
+
         reader(
-            f"ATTACH {invalid_dsn} AS invalid_timeout (DATA_PATH {literal(source_dir)})",
-            "invalid integer value",
+            "SET GLOBAL pg_pool_health_check_query='SELECT count(*) FROM native_meta.r6_health_check'"
         )
+        with locker.transaction():
+            locker.execute(
+                "LOCK TABLE native_meta.r6_health_check IN ACCESS EXCLUSIVE MODE"
+            )
+            dsn = literal("ducklake:postgres:" + services.dsn)
+            pending = pool.submit(
+                reader,
+                f"ATTACH {dsn} AS health_blocked (DATA_PATH {literal(source_dir)}, METADATA_SCHEMA 'native_meta')",
+                "Interrupted",
+            )
+            wait_for_postgres(observer, pending, "relation", "r6_health_check", "r6")
+            interrupt(pending)
+        reader("RESET GLOBAL pg_pool_health_check_query")
     require_no_pins(backend)
 
 
@@ -413,6 +436,47 @@ def check_postgres_copy(reader, reader_pid, backend, services):
         "NULL-byte",
     )
     reader("ROLLBACK")
+
+    reader("BEGIN")
+    assert (
+        reader(
+            "SELECT i FROM postgres_query('copy_writer', "
+            "'SELECT CASE WHEN g=90000 THEN 1/(g-90000) ELSE g END AS i FROM generate_series(1,100000) g', "
+            "use_transaction=false) WHERE i % 2=0 LIMIT 1"
+        )
+        == "2"
+    )
+    reader("COMMIT", "division by zero")
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        backend.connect() as locker,
+        backend.connect() as observer,
+        locker.transaction(),
+    ):
+        locker.execute("SELECT pg_advisory_xact_lock(90000)")
+        reader("BEGIN")
+        assert (
+            reader(
+                "SELECT i FROM postgres_query('copy_writer', "
+                "'SELECT CASE WHEN g=90000 THEN (SELECT g FROM pg_advisory_xact_lock(g)) "
+                "ELSE g END AS i FROM generate_series(1,100000) g', "
+                "use_transaction=false) WHERE i % 2=0 LIMIT 1"
+            )
+            == "2"
+        )
+        pending = pool.submit(
+            reader,
+            "CALL postgres_execute('copy_writer', 'INSERT INTO native_meta.r6_copy_write VALUES (45)', "
+            "use_transaction=false)",
+            "Interrupted",
+        )
+        wait_for_postgres(
+            observer, pending, "advisory", "pg_advisory_xact_lock", "r6_copy_slot"
+        )
+        os.kill(reader_pid, signal.SIGUSR1)
+        pending.result(timeout=3)
+    reader("ROLLBACK")
     assert reader("SELECT count(*) FROM copy_writer.native_meta.r6_copy_write") == "3"
     assert reader("SELECT count(*) FROM copy_writer.native_meta.r6_copy_invalid") == "0"
     with backend.connect() as postgres:
@@ -422,6 +486,35 @@ def check_postgres_copy(reader, reader_pid, backend, services):
     reader("DETACH copy_writer")
     reader("RESET preserve_insertion_order")
     reader("RESET SESSION pg_staleness_query_enabled")
+
+
+def check_postgres_tls(reader, services):
+    dsn = literal(services.dsn.replace("sslmode=disable", "sslmode=require"))
+    reader(f"ATTACH {dsn} AS tls_reader (TYPE postgres, SECRET_STORAGE_TABLE '')")
+    result = reader(
+        "SELECT sum(length(payload)) FROM postgres_query('tls_reader', "
+        "'SELECT repeat(md5(i::text),27) AS payload FROM generate_series(1,1508) i')"
+    )
+    assert result == str(1508 * 27 * 32)
+    reader("DETACH tls_reader")
+
+
+def check_empty_postgres_transactions(reader, services):
+    dsn = literal(services.dsn)
+    reader(f"ATTACH {dsn} AS try_slot (TYPE postgres, SECRET_STORAGE_TABLE '')")
+    reader(
+        "FROM postgres_configure_pool(catalog_name='try_slot', acquire_mode='try', max_connections=1)"
+    )
+    reader("HOLDER BEGIN")
+    reader("HOLDER SELECT * FROM postgres_query('try_slot','SELECT 1')")
+    try:
+        reader("SET SESSION immediate_transaction_mode=true")
+        for finish in ("ROLLBACK", "COMMIT"):
+            reader("BEGIN")
+            assert reader("SELECT 1") == "1"
+            reader(finish)
+    finally:
+        reader("HOLDER ROLLBACK")
 
 
 def check_unpublish(reader, writer, server, context):
@@ -652,6 +745,7 @@ def exercise(args, services):
     metadata.initialize(1)
     root = args.output_dir
     path = root / "b.sock"
+    service_file = root / "pg-service.conf"
     source_dir = Path(os.path.relpath(root / "native-data"))
     data = root / "rows.jsonl"
     with data.open("w") as out:
@@ -670,6 +764,10 @@ def exercise(args, services):
                     root / "cache",
                     args.postgres_extension,
                     interrupt_pid=reader_pid,
+                    extra_env={
+                        "PGSERVICEFILE": str(service_file),
+                        "PGCONNECT_TIMEOUT": "2",
+                    },
                 ) as reader,
                 sql_client(
                     args.driver, path, root / "unused-cache", args.postgres_extension
@@ -740,9 +838,24 @@ def exercise(args, services):
                 assert not store.ranges
                 context = publish(server.attached, capture, args.pack, root)
                 check_cancelled_metadata(
-                    reader, reader_pid[0], backend, store, services, source_dir
+                    reader,
+                    reader_pid[0],
+                    backend,
+                    store,
+                    services,
+                    source_dir,
+                    service_file,
                 )
                 check_postgres_copy(reader, reader_pid[0], backend, services)
+                check_postgres_tls(reader, services)
+                with sql_client(
+                    args.driver,
+                    path,
+                    root / "try-pool-cache",
+                    args.postgres_extension,
+                    interrupt_pid=[],
+                ) as try_pool:
+                    check_empty_postgres_transactions(try_pool, services)
                 report = search_checks(
                     reader,
                     writer,
@@ -803,7 +916,11 @@ def main():
     args.output_dir = args.output_dir.resolve()
     args.output_dir.mkdir(mode=0o700)
     with Services(
-        args.output_dir / "services", args.pg_bin, args.minio, args.object_data_dir
+        args.output_dir / "services",
+        args.pg_bin,
+        args.minio,
+        args.object_data_dir,
+        postgres_tls=True,
     ) as services:
         report = exercise(args, services)
     (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
