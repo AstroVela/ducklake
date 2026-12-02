@@ -140,6 +140,10 @@ def native_oracle(sql, catalog):
 
 def check_cancelled_metadata(reader, reader_pid, backend, store):
     before = len(store.ranges)
+    reader(
+        "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_lake', "
+        "acquire_mode='wait', max_connections=1, wait_timeout_millis=250)"
+    )
     with (
         ThreadPoolExecutor(max_workers=1) as pool,
         backend.connect() as c,
@@ -165,6 +169,17 @@ def check_cancelled_metadata(reader, reader_pid, backend, store):
         pending.result(timeout=3)
         assert len(store.ranges) == before
     require_no_pins(backend)
+    assert (
+        reader(
+            "SELECT count(*) FROM duckdb_databases() "
+            "WHERE starts_with(database_name,'__ducklake_vortex_cancel_')"
+        )
+        == "0"
+    )
+    reader(
+        "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_lake', "
+        "acquire_mode='force')"
+    )
 
 
 def check_unpublish(reader, writer, server, context):
@@ -402,6 +417,7 @@ def exercise(args, services):
                 ) as writer,
             ):
                 reader("LOAD parquet")
+                reader("SET GLOBAL pg_staleness_query_enabled=false")
                 writer("LOAD parquet")
                 attach(writer, services.dsn, "lake", source_dir, "native_meta")
                 create_table(writer, "lake", data, 3072)
@@ -469,6 +485,24 @@ def exercise(args, services):
                     root,
                     data,
                 )
+                with sql_client(
+                    args.driver, path, root / "locked-cache", args.postgres_extension
+                ) as locked:
+                    attach(
+                        locked,
+                        services.dsn,
+                        "history",
+                        source_dir,
+                        "native_meta",
+                        report["held_snapshot"],
+                    )
+                    locked("SET GLOBAL pg_use_ctid_scan=true")
+                    locked("SET lock_configuration=true")
+                    result = json.loads(locked(native_search("history")))
+                    assert result["hits"][0]["id"] == 1170
+                    assert (
+                        locked("SELECT current_setting('pg_use_ctid_scan')") == "true"
+                    )
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
                 attach(
