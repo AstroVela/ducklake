@@ -675,6 +675,25 @@ def check_empty_postgres_transactions(reader, services):
         reader("HOLDER ROLLBACK")
 
 
+def check_interrupt_before_metadata_commit(reader, services, data, root):
+    directory = root / "commit-boundary-data"
+    attach(reader, services.dsn, "commit_boundary", directory, "commit_boundary_meta")
+    create_table(reader, "commit_boundary", data, 128)
+    original = set(directory.rglob("*.vortex"))
+    assert original
+    reader("BEGIN")
+    reader(
+        "INSERT INTO commit_boundary.items "
+        "SELECT 9001,embedding,category,payload FROM commit_boundary.items WHERE id=0"
+    )
+    assert set(directory.rglob("*.vortex")) > original
+    error = reader("INTERRUPT POSTGRES COMMIT commit_boundary", "Interrupted")
+    assert "outcome is unknown" not in error
+    assert set(directory.rglob("*.vortex")) == original
+    assert reader("SELECT count(*) FROM commit_boundary.items") == "128"
+    reader("DETACH commit_boundary")
+
+
 def check_unpublish(reader, writer, server, context):
     attached = server.attached
     backend = attached.backend
@@ -1183,6 +1202,7 @@ def exercise(args, services):
                 )
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
+                check_interrupt_before_metadata_commit(reader, services, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 return report
         finally:

@@ -13,9 +13,11 @@
 #include "storage/ducklake_transaction_changes.hpp"
 #include "common/ducklake_util.hpp"
 #include "common/ducklake_snapshot.hpp"
+#include "common/vane_postgres_interrupt.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
 #include <chrono>
@@ -27,15 +29,24 @@ namespace duckdb {
 
 namespace {
 
-class DuckLakeLocalCommitObserver : public ClientContextState {
+class DuckLakeCommitObserver : public ClientContextState {
 public:
+	optional_idx postgres_catalog;
 	bool rolled_back = false;
 
 	void TransactionRollback(MetaTransaction &, ClientContext &, optional_ptr<ErrorData> error) override {
+		if (!error) {
+			return;
+		}
+		if (postgres_catalog.IsValid()) {
+			const auto &info = error->ExtraInfo();
+			const auto marker = info.find(VanePostgresInterruptOwner::CommitNotDispatchedKey());
+			rolled_back = marker != info.end() && marker->second == to_string(postgres_catalog.GetIndex());
+			return;
+		}
 		// Only native constraint/transaction failures confirm a completed rollback.
 		// An I/O or fatal error, including after COMMIT, still has an unknown outcome.
-		rolled_back =
-		    error && (error->Type() == ExceptionType::CONSTRAINT || error->Type() == ExceptionType::TRANSACTION);
+		rolled_back = error->Type() == ExceptionType::CONSTRAINT || error->Type() == ExceptionType::TRANSACTION;
 	}
 };
 
@@ -77,18 +88,20 @@ DuckLakeTransactionState::~DuckLakeTransactionState() {
 }
 
 void DuckLakeTransactionState::CommitMetadataConnection(Connection &connection, Catalog &metadata_catalog) {
-	shared_ptr<DuckLakeLocalCommitObserver> observer;
-	if (metadata_catalog.GetCatalogType() == "duckdb") {
-		observer = connection.context->registered_state->GetOrCreate<DuckLakeLocalCommitObserver>(
-		    "ducklake_local_metadata_commit_observer");
+	const auto catalog_type = metadata_catalog.GetCatalogType();
+	shared_ptr<DuckLakeCommitObserver> observer;
+	if (catalog_type == "duckdb" || catalog_type == "postgres") {
+		observer = connection.context->registered_state->GetOrCreate<DuckLakeCommitObserver>(
+		    "ducklake_metadata_commit_observer");
+		observer->postgres_catalog =
+		    catalog_type == "postgres" ? optional_idx(metadata_catalog.GetAttached().oid) : optional_idx();
 		observer->rolled_back = false;
 	}
 	try {
 		connection.Commit();
 	} catch (...) {
 		if (observer && observer->rolled_back) {
-			// The native engine confirmed the abort before wrapping its typed error.
-			// Preserve normal conflict retries; remote errors never take this path.
+			// The metadata transaction confirmed the abort before DuckDB wrapped its typed error.
 			commit_outcome = DuckLakeCommitOutcome::NOT_COMMITTED;
 		}
 		throw;

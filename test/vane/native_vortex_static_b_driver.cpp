@@ -1,5 +1,8 @@
 #include "duckdb.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "ducklake_extension.hpp"
+#include "storage/ducklake_transaction.hpp"
 #include "vortex_extension.hpp"
 
 #include <algorithm>
@@ -25,6 +28,21 @@ int64_t WaitForPostgresCopyTest(int64_t row) {
 	}
 	return row;
 }
+
+class InterruptMetadataCommit final : public duckdb::ClientContextState {
+public:
+	explicit InterruptMetadataCommit(duckdb::Connection &caller) : caller(caller) {
+	}
+
+	void QueryBegin(duckdb::ClientContext &context) override {
+		if (context.GetCurrentQuery() == "COMMIT") {
+			caller.Interrupt();
+		}
+	}
+
+private:
+	duckdb::Connection &caller;
+};
 } // namespace
 
 int main(int argc, char **argv) {
@@ -72,9 +90,20 @@ int main(int argc, char **argv) {
 			}
 		});
 	}
+	const std::string interrupt_commit = "INTERRUPT POSTGRES COMMIT ";
 	std::string sql;
 	while (std::getline(std::cin, sql)) {
 		release_copy_test.store(false);
+		if (test_interrupt && sql.compare(0, interrupt_commit.size(), interrupt_commit) == 0) {
+			auto &context = *connection.context;
+			context.RunFunctionInTransaction([&] {
+				auto &catalog = duckdb::Catalog::GetCatalog(context, sql.substr(interrupt_commit.size()));
+				auto &transaction = duckdb::DuckLakeTransaction::Get(context, catalog);
+				transaction.GetConnection().context->registered_state->Insert(
+				    "interrupt_metadata_commit", duckdb::make_shared_ptr<InterruptMetadataCommit>(connection));
+			});
+			sql = "COMMIT";
+		}
 		const auto use_holder = holder && sql.compare(0, 7, "HOLDER ") == 0;
 		auto result = use_holder ? holder->Query(sql.substr(7)) : connection.Query(sql);
 		if (result->HasError()) {
