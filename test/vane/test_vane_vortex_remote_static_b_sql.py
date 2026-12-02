@@ -445,15 +445,41 @@ def check_broker_restart(path, backend, context, services):
         "--prefix",
         "static-b/",
     ]
-    for _ in range(2):
+
+    def accepting():
+        with unix_socket.socket(unix_socket.AF_UNIX, unix_socket.SOCK_STREAM) as peer:
+            peer.connect(str(path))
+            return True
+
+    for hard_stop in (True, False):
         with subprocess.Popen(command, env=env) as process:
             try:
-                wait_ready(path.is_socket, process)
-                with broker_peer(path, context):
-                    require_reader_pins(backend, 2)
-                    process.terminate()
-                    assert process.wait(timeout=10) == 0
-                assert not path.exists()
+                wait_ready(accepting, process)
+                if hard_stop:
+                    contender = subprocess.run(
+                        command,
+                        check=False,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    assert (
+                        contender.returncode != 0
+                        and "BROKER_SOCKET_IN_USE" in contender.stderr
+                    ), contender.stderr
+                    with broker_peer(path, context) as (_, stream):
+                        send_request(stream, {"op": "close"})
+                        assert not response(stream)
+                    process.kill()
+                    assert process.wait(timeout=10) == -signal.SIGKILL
+                    assert path.is_socket()
+                else:
+                    with broker_peer(path, context):
+                        require_reader_pins(backend, 2)
+                        process.terminate()
+                        assert process.wait(timeout=10) == 0
+                    assert not path.exists()
                 require_no_pins(backend)
             finally:
                 if process.poll() is None:

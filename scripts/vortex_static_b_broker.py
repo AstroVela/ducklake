@@ -1,6 +1,7 @@
 """Serve one R6 static B ReadView per authenticated local connection."""
 
 import argparse
+import fcntl
 import json
 import logging
 import os
@@ -194,10 +195,61 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
         self._origin_slots = WeakValueDictionary()
         self._peers = set()
         self._peer_lock = Lock()
+        self._path_lock = None
         self.entry = None
         super().__init__(str(self.path), RemoteSearchHandler)
 
+    def lock_path(self):
+        lock = os.open(
+            str(self.path) + ".lock",
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+        try:
+            entry = os.fstat(lock)
+            require(
+                stat.S_ISREG(entry.st_mode)
+                and entry.st_uid == os.geteuid()
+                and entry.st_mode & 0o077 == 0
+                and entry.st_nlink == 1,
+                "BROKER_SOCKET_REQUIRES_PRIVATE_LOCK",
+            )
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ContractError("BROKER_SOCKET_IN_USE") from error
+        except BaseException:
+            os.close(lock)
+            raise
+        self._path_lock = lock
+
+    def remove_stale_socket(self):
+        try:
+            entry = self.path.lstat()
+        except FileNotFoundError:
+            return
+        require(
+            stat.S_ISSOCK(entry.st_mode) and entry.st_uid == os.geteuid(),
+            "BROKER_SOCKET_PATH_OCCUPIED",
+        )
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            try:
+                probe.connect(str(self.path))
+            except ConnectionRefusedError:
+                pass
+            else:
+                raise ContractError("BROKER_SOCKET_IN_USE")
+        current = self.path.lstat()
+        require(
+            (current.st_dev, current.st_ino) == (entry.st_dev, entry.st_ino),
+            "BROKER_SOCKET_PATH_CHANGED",
+        )
+        self.path.unlink()
+
     def server_bind(self):
+        self.lock_path()
+        self.remove_stale_socket()
         super().server_bind()
         entry = self.path.lstat()
         self.entry = entry.st_dev, entry.st_ino
@@ -238,22 +290,28 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
         self.slots.release()
 
     def server_close(self):
-        with self._peer_lock:
-            for peer in self._peers:
-                try:
-                    peer.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-        super().server_close()
-        # The parent directory is exclusive to this UID.
         try:
-            entry = self.path.lstat()
-            if (entry.st_dev, entry.st_ino) == self.entry and stat.S_ISSOCK(
-                entry.st_mode
-            ):
-                self.path.unlink()
-        except FileNotFoundError:
-            pass
+            with self._peer_lock:
+                for peer in self._peers:
+                    try:
+                        peer.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            super().server_close()
+            if self.entry is not None:
+                try:
+                    entry = self.path.lstat()
+                    if (entry.st_dev, entry.st_ino) == self.entry and stat.S_ISSOCK(
+                        entry.st_mode
+                    ):
+                        self.path.unlink()
+                except FileNotFoundError:
+                    pass
+        finally:
+            self.entry = None
+            if self._path_lock is not None:
+                os.close(self._path_lock)
+                self._path_lock = None
 
 
 def main():
