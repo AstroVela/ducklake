@@ -367,11 +367,15 @@ def check_postgres_copy(reader, reader_pid, backend, services):
     )
     assert result == "2"
     reader("COMMIT")
-    assert reader("SELECT count(*) FROM copy_writer.native_meta.r6_copy_write") == "2"
+    reader(
+        "CALL postgres_execute('copy_writer', 'INSERT INTO native_meta.r6_copy_write VALUES (43)', "
+        "use_transaction=false)"
+    )
+    assert reader("SELECT count(*) FROM copy_writer.native_meta.r6_copy_write") == "3"
     with backend.connect() as postgres:
         assert postgres.execute(
             "SELECT id FROM native_meta.r6_copy_write ORDER BY id"
-        ).fetchall() == [{"id": 41}, {"id": 42}]
+        ).fetchall() == [{"id": 41}, {"id": 42}, {"id": 43}]
     reader("DETACH copy_writer")
     reader("RESET preserve_insertion_order")
     reader("RESET SESSION pg_staleness_query_enabled")
