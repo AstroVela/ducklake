@@ -2,11 +2,16 @@
 #include "storage/ducklake_vortex_control.hpp"
 #include "duckdb/common/opener_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "common/ducklake_util.hpp"
 #include "common/ducklake_vortex_gc_io.hpp"
 #include "common/ducklake_vortex_json.hpp"
-#include "common/ducklake_util.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_schema_entry.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -15,12 +20,13 @@
 #include "duckdb/transaction/transaction_context.hpp"
 #include "mbedtls_wrapper.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
-#include <exception>
-#include <thread>
-#include <mutex>
 #include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
 
 namespace duckdb {
 
@@ -34,6 +40,56 @@ using vortex_detail::ViewJSON;
 constexpr idx_t MAX_T_ROWS = 1024;
 constexpr idx_t MAX_T_BYTES = 4 * 1024 * 1024;
 
+struct PostgresBackend {
+	int32_t pid;
+	int64_t backend_start_us;
+	int64_t server_start_us;
+};
+
+class PostgresCancelConnection {
+public:
+	PostgresCancelConnection(ClientContext &context, const string &path, const string &type,
+	                         const unordered_map<string, Value> &attachment_options)
+	    : connection(*context.db) {
+		static std::atomic<idx_t> next_id {0};
+		AttachInfo info;
+		info.name = "__ducklake_vortex_cancel_" + to_string(++next_id);
+		info.path = path;
+		AttachOptions options(attachment_options, AccessMode::READ_ONLY);
+		options.access_mode = AccessMode::READ_ONLY;
+		options.visibility = AttachVisibility::HIDDEN;
+		options.db_type = type;
+		auto &client = *connection.context;
+		client.RunFunctionInTransaction([&] { DatabaseManager::Get(client).AttachDatabase(client, info, options); });
+		name = std::move(info.name);
+	}
+
+	~PostgresCancelConnection() {
+		try {
+			auto &client = *connection.context;
+			client.RunFunctionInTransaction(
+			    [&] { DatabaseManager::Get(client).DetachDatabase(client, name, OnEntryNotFound::RETURN_NULL); });
+		} catch (const std::exception &) {
+			// Connection teardown must not supersede the user's interruption.
+		}
+	}
+
+	void Cancel(const PostgresBackend &backend) {
+		// A reconnect can route to another server, where the PID can belong to a different query.
+		auto statement = Value(StringUtil::Format(R"(
+SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity
+WHERE pid=%d AND (EXTRACT(EPOCH FROM backend_start) * 1000000)::bigint=%lld
+  AND (EXTRACT(EPOCH FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint=%lld
+		)", backend.pid, backend.backend_start_us, backend.server_start_us)).ToSQLString();
+		connection.Query(
+		    StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", Value(name).ToSQLString(), statement));
+	}
+
+private:
+	Connection connection;
+	string name;
+};
+
 class AttachedMetadataCancellation {
 public:
 	AttachedMetadataCancellation(ClientContext &caller, DuckLakeTransaction &transaction)
@@ -43,11 +99,17 @@ public:
 		}
 		// Keep every inventory scan on the transaction backend used for cancellation
 		// and for the snapshot's PostgreSQL-local permissions.
-		auto scan = metadata.Query("SET SESSION pg_use_ctid_scan=false");
-		if (scan->HasError()) {
-			scan->ThrowError();
+		ExtensionOption ctid_scan;
+		if (!DBConfig::GetConfig(*metadata.context).TryGetExtensionOption("pg_use_ctid_scan", ctid_scan)) {
+			throw InvalidConfigurationException("PostgreSQL scanner does not expose pg_use_ctid_scan");
 		}
+		ClientConfig::GetConfig(*metadata.context)
+		    .user_settings.SetUserSetting(ctid_scan.setting_index.GetIndex(), Value::BOOLEAN(false));
 		auto &catalog = transaction.GetCatalog();
+		auto &postgres = Catalog::GetCatalog(*metadata.context, catalog.MetadataDatabaseName());
+		metadata_path = postgres.GetDBPath();
+		metadata_type = catalog.MetadataType();
+		attachment_options = postgres.GetAttached().GetAttachOptions();
 		auto alias = Value(catalog.MetadataDatabaseName()).ToSQLString();
 		auto schema = Value(catalog.MetadataSchemaName()).ToSQLString();
 		auto settings = Value(StringUtil::Format(R"(
@@ -58,7 +120,10 @@ SELECT pg_catalog.pg_backend_pid(), pg_catalog.current_setting('transaction_isol
            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
            WHERE n.nspname=%s AND pg_catalog.left(c.relname::text,9)='ducklake_'
                  AND c.relrowsecurity AND pg_catalog.row_security_active(c.oid)
-       )
+       ),
+       (EXTRACT(EPOCH FROM activity.backend_start) * 1000000)::bigint,
+       (EXTRACT(EPOCH FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint
+FROM pg_catalog.pg_stat_activity activity WHERE activity.pid=pg_catalog.pg_backend_pid()
 		)", schema)).ToSQLString();
 		auto probe = metadata.Query(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, settings));
 		if (probe->HasError()) {
@@ -75,10 +140,10 @@ SELECT pg_catalog.pg_backend_pid(), pg_catalog.current_setting('transaction_isol
 		if (chunk->GetValue(3, 0).GetValue<bool>()) {
 			throw InvalidInputException("Vortex attachments require unfiltered DuckLake metadata");
 		}
-		auto pid = chunk->GetValue(0, 0).GetValue<int32_t>();
-		auto statement = Value(StringUtil::Format("SELECT pg_cancel_backend(%d)", pid)).ToSQLString();
-		auto query = StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, statement);
-		worker = std::thread([this, query] { Watch(query); });
+		const PostgresBackend backend {chunk->GetValue(0, 0).GetValue<int32_t>(),
+		                               chunk->GetValue(4, 0).GetValue<int64_t>(),
+		                               chunk->GetValue(5, 0).GetValue<int64_t>()};
+		worker = std::thread([this, backend] { Watch(backend); });
 	}
 
 	~AttachedMetadataCancellation() {
@@ -91,7 +156,8 @@ SELECT pg_catalog.pg_backend_pid(), pg_catalog.current_setting('transaction_isol
 	}
 
 private:
-	void Watch(const string &query) {
+	void Watch(const PostgresBackend &backend) {
+		unique_ptr<PostgresCancelConnection> cancellation;
 		std::unique_lock<std::mutex> lock(mutex);
 		while (!changed.wait_for(lock, std::chrono::milliseconds(20), [&] { return finished; })) {
 			if (!caller.IsInterrupted()) {
@@ -99,13 +165,16 @@ private:
 			}
 			lock.unlock();
 			metadata.Interrupt();
-			// The scanner uses blocking libpq calls. Cancel the owned PostgreSQL
-			// transaction from a separate session authenticated as the same role.
+			// The sole connection in the inventory pool may own the blocking query.
 			try {
-				Connection cancel(*caller.db);
-				cancel.Query(query);
+				if (!cancellation) {
+					cancellation =
+					    make_uniq<PostgresCancelConnection>(caller, metadata_path, metadata_type, attachment_options);
+				}
+				cancellation->Cancel(backend);
 			} catch (const std::exception &) {
 				// The query thread owns error reporting and rollback.
+				return;
 			}
 			lock.lock();
 		}
@@ -113,6 +182,9 @@ private:
 
 	ClientContext &caller;
 	Connection &metadata;
+	string metadata_path;
+	string metadata_type;
+	unordered_map<string, Value> attachment_options;
 	std::mutex mutex;
 	std::condition_variable changed;
 	bool finished = false;
