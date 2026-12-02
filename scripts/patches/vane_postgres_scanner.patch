@@ -1629,10 +1629,17 @@ index 98c39fb..cff6a24 100644
  
  vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientContext &context, const string &queries) {
 diff --git a/src/storage/postgres_transaction_manager.cpp b/src/storage/postgres_transaction_manager.cpp
-index b1347ba..25503a4 100644
+index b1347ba..331478e 100644
 --- a/src/storage/postgres_transaction_manager.cpp
 +++ b/src/storage/postgres_transaction_manager.cpp
-@@ -17,18 +17,26 @@ Transaction &PostgresTransactionManager::StartTransaction(ClientContext &context
+@@ -1,5 +1,6 @@
+ #include "storage/postgres_transaction_manager.hpp"
+ #include "duckdb/main/attached_database.hpp"
++#include "vane_postgres_interrupt.hpp"
+ 
+ namespace duckdb {
+ 
+@@ -17,18 +18,30 @@ Transaction &PostgresTransactionManager::StartTransaction(ClientContext &context
  }
  
  ErrorData PostgresTransactionManager::CommitTransaction(ClientContext &context, Transaction &transaction) {
@@ -1643,6 +1650,10 @@ index b1347ba..25503a4 100644
 +	auto owned = TakeTransaction(transaction);
 +	try {
 +		owned->Commit();
++	} catch (const InterruptException &error) {
++		// COMMIT waits for its result once dispatched, so this interruption happened before dispatch.
++		return ErrorData(Exception({{VanePostgresInterruptOwner::CommitNotDispatchedKey(), to_string(db.oid)}},
++		                           ExceptionType::INTERRUPT, ErrorData(error).RawMessage()));
 +	} catch (const std::exception &error) {
 +		return ErrorData(error);
 +	}
