@@ -572,6 +572,29 @@ def check_broker_restart(path, backend, context, services):
         "--prefix",
         "static-b/",
     ]
+    before_publish = """
+import os
+import signal
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+import vortex_static_b_broker as broker
+broker.RemoteSearchServer.publish_socket = lambda *_: os.kill(os.getpid(), signal.SIGKILL)
+broker.main()
+"""
+    stopped = subprocess.run(
+        [
+            *command[:2],
+            "-c",
+            before_publish,
+            str(Path(broker.__file__).parent),
+            *command[3:],
+        ],
+        check=False,
+        env=env,
+        timeout=10,
+    )
+    assert stopped.returncode == -signal.SIGKILL and not path.exists()
+    assert (path.with_name(path.name + ".bind") / "socket").is_socket()
 
     def accepting():
         with unix_socket.socket(unix_socket.AF_UNIX, unix_socket.SOCK_STREAM) as peer:
