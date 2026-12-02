@@ -58,7 +58,7 @@ THREADS = (
 )
 RULE = {
     "schema": 1,
-    "layouts": {"storage": 1, "typed": 1},
+    "layouts": {"storage": 2, "typed": 2},
     "mode": "mandatory typed bindings",
     "acceptance": "All real-service assertions and independent physical-state checks pass; no timing gate.",
     "scope": "Component identity/visibility only; opaque object fixtures, no native remote ANN qualification.",
@@ -308,7 +308,7 @@ def check_request_guards(h, name, source, receipt):
     # Keep the bound requests, active readers and their pins in the fresh schema.
     with h.b.connect() as c:
         state = c.execute("DELETE FROM typed_catalog WHERE singleton RETURNING *").fetchone()
-        require(state["layout"] == 1, "Missing-layout fixture did not start in layout 1")
+        require(state["layout"] == 2, "Missing-layout fixture did not start in layout 2")
         try:
             before = RS.observe(h.b, h.s, O, BASE, T)[:2]
             copies = deepcopy(h.copies())

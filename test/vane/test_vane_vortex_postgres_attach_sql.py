@@ -499,6 +499,64 @@ def check_postgres_tls(reader, services):
     reader("DETACH tls_reader")
 
 
+def check_stopped_parallel_copy(reader, backend, services):
+    with backend.connect() as postgres:
+        postgres.execute("CREATE ROLE r6_parallel LOGIN")
+        postgres.execute("GRANT USAGE ON SCHEMA native_meta TO r6_parallel")
+        postgres.execute(
+            "CREATE TABLE native_meta.r6_scan_slow AS "
+            "SELECT i::bigint AS id FROM generate_series(1, 15000) i"
+        )
+        postgres.execute(
+            "CREATE TABLE native_meta.r6_scan_fast AS TABLE native_meta.r6_scan_slow"
+        )
+        postgres.execute(
+            "CREATE FUNCTION native_meta.r6_pause_scan(i bigint) RETURNS boolean "
+            "VOLATILE LANGUAGE plpgsql AS $$ BEGIN IF i=5000 THEN "
+            "PERFORM pg_advisory_xact_lock(448822); END IF; RETURN true; END $$"
+        )
+        postgres.execute("ALTER TABLE native_meta.r6_scan_slow ENABLE ROW LEVEL SECURITY")
+        postgres.execute(
+            "CREATE POLICY pause_scan ON native_meta.r6_scan_slow "
+            "USING (native_meta.r6_pause_scan(id))"
+        )
+        postgres.execute(
+            "GRANT SELECT ON native_meta.r6_scan_slow,native_meta.r6_scan_fast TO r6_parallel"
+        )
+        postgres.execute("ANALYZE native_meta.r6_scan_slow")
+        postgres.execute("ANALYZE native_meta.r6_scan_fast")
+        assert postgres.execute(
+            "SELECT min(relpages) AS pages FROM pg_class "
+            "WHERE relnamespace='native_meta'::regnamespace "
+            "AND relname IN ('r6_scan_slow','r6_scan_fast')"
+        ).fetchone()["pages"] >= 64
+
+    dsn = literal(services.dsn.replace("user=r6", "user=r6_parallel"))
+    reader(f"ATTACH {dsn} AS parallel_pg (TYPE postgres, READ_ONLY, SECRET_STORAGE_TABLE '')")
+    reader("SET SESSION pg_pages_per_task=32")
+    reader("SET SESSION pg_staleness_query_enabled=false")
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        backend.connect() as locker,
+        locker.transaction(),
+    ):
+        locker.execute("SELECT pg_advisory_xact_lock(448822)")
+        pending = pool.submit(
+            reader,
+            "SELECT CASE WHEN slow THEN error('stop parallel copy ' || id) ELSE '' END "
+            "FROM (SELECT id, true AS slow FROM parallel_pg.native_meta.r6_scan_slow UNION ALL "
+            "SELECT id, false AS slow FROM parallel_pg.native_meta.r6_scan_fast)",
+            "stop parallel copy",
+        )
+        # The local projection fails after one chunk, leaving the auxiliary COPY
+        # with more rows. Releasing the pool lease must not wait for those rows.
+        pending.result(timeout=3)
+    assert reader("SELECT count(*) FROM parallel_pg.native_meta.r6_scan_fast") == "15000"
+    reader("DETACH parallel_pg")
+    reader("RESET SESSION pg_pages_per_task")
+    reader("RESET SESSION pg_staleness_query_enabled")
+
+
 def check_empty_postgres_transactions(reader, services):
     dsn = literal(services.dsn)
     reader(f"ATTACH {dsn} AS try_slot (TYPE postgres, SECRET_STORAGE_TABLE '')")
@@ -968,6 +1026,7 @@ def exercise(args, services):
                 )
                 check_postgres_copy(reader, reader_pid[0], backend, services)
                 check_postgres_tls(reader, services)
+                check_stopped_parallel_copy(reader, backend, services)
                 with sql_client(
                     args.driver,
                     path,
