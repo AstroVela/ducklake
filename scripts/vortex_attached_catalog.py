@@ -31,7 +31,7 @@ def table_identity(table):
     fields = table["field_ids"]
     require(type(fields) is list and len(fields) == 4, "BAD_DUCKLAKE_FIELDS")
     for field in fields:
-        integer(field, 0, 2**32 - 1, "BAD_DUCKLAKE_FIELDS")
+        integer(field, 0, MAX_ID, "BAD_DUCKLAKE_FIELDS")
     require(len(set(fields)) == 4, "BAD_DUCKLAKE_FIELDS")
 
 

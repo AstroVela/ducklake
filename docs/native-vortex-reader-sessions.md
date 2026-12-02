@@ -6,7 +6,7 @@
 
 ## 明确的一次会话身份
 
-[ReaderSession／ReaderReclaimer](../scripts/vortex_reader_sessions.py)与 [BoundCatalog](../scripts/vortex_bound_catalog.py)使用新初始化的 PostgreSQL schema。Storage 和 typed 都是 **`layout=1`**。新建 schema 时创建以下三张表。
+[ReaderSession／ReaderReclaimer](../scripts/vortex_reader_sessions.py)与 [BoundCatalog](../scripts/vortex_bound_catalog.py)使用新初始化的 PostgreSQL schema。本节记录初版两层 `layout=1` 的表设计。静态 B 的逐块封存使用 storage `layout=2` 和 typed `layout=1`。新建 schema 时创建以下三张 reader 表。
 
 | 持久表 | 内容 |
 | --- | --- |

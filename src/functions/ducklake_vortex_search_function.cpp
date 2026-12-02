@@ -174,6 +174,10 @@ static void CheckRemoteSearchResult(ClientContext &context, const DuckLakeVortex
 	}
 }
 
+static uint8_t CheckRemoteSearchInterrupt(void *owner, const uint8_t *, uint64_t) {
+	return static_cast<ClientContext *>(owner)->IsInterrupted();
+}
+
 static void OpenRemoteSearch(ClientContext &context, VortexSearchState &state, DataChunk &output,
                              const VortexRemoteTarget &target, const DuckLakeVortexSearchRequest &request,
                              bool diagnostics, const DuckLakeVortexAttachedQuery *attachment = nullptr) {
@@ -198,15 +202,13 @@ static void OpenRemoteSearch(ClientContext &context, VortexSearchState &state, D
 	                                       bytes(request.category),
 	                                       request.category.size(),
 	                                       uint8_t(request.filter_category),
-	                                       [](void *owner, const uint8_t *, uint64_t) -> uint8_t {
-		                                       return static_cast<ClientContext *>(owner)->IsInterrupted();
-	                                       },
+	                                       CheckRemoteSearchInterrupt,
 	                                       &context};
 	state.remote.reset(ducklake_vortex_remote_query(&remote));
 	CheckRemoteSearchResult(context, state.remote.get());
 	auto rows = DuckLakeVortexSearch::DecodeRows(*state.remote, request);
 	if (attachment) {
-		ducklake_vortex_remote_authorize(state.remote.get());
+		ducklake_vortex_remote_authorize(state.remote.get(), CheckRemoteSearchInterrupt, &context);
 		CheckRemoteSearchResult(context, state.remote.get());
 		attachment->FetchTailBusiness(*state.remote, rows);
 	}
@@ -224,7 +226,7 @@ static void PublishSearchRows(ClientContext &context, VortexSearchState &state, 
 	}
 	if (state.offset == state.rows.size()) {
 		if (state.remote) {
-			ducklake_vortex_remote_close(state.remote.get());
+			ducklake_vortex_remote_close(state.remote.get(), CheckRemoteSearchInterrupt, &context);
 			CheckRemoteSearchResult(context, state.remote.get());
 			state.remote.reset();
 		}
@@ -237,7 +239,7 @@ static void PublishSearchRows(ClientContext &context, VortexSearchState &state, 
 		}
 	}
 	if (state.remote) {
-		ducklake_vortex_remote_authorize(state.remote.get());
+		ducklake_vortex_remote_authorize(state.remote.get(), CheckRemoteSearchInterrupt, &context);
 		CheckRemoteSearchResult(context, state.remote.get());
 	}
 	output.SetCardinality(count);

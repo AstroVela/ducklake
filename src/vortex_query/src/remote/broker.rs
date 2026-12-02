@@ -71,7 +71,8 @@ impl Descriptor {
             } => vortex_ensure!(
                 self.base_file_id.is_none()
                     && self.binding.table_uuid == table_uuid
-                    && self.binding.schema_hash == schema_hash,
+                    && self.binding.schema_hash == schema_hash
+                    && self.binding.projection_digest.is_some(),
                 "Invalid Static B table binding"
             ),
             Target::Attached(capture) => {
@@ -84,6 +85,7 @@ impl Descriptor {
                     })?;
                 vortex_ensure!(
                     self.binding.table_uuid == capture.table.table_uuid
+                        && self.binding.projection_digest.is_none()
                         && self.binding.field_ids == capture.table.field_ids
                         && self.binding.source_rows == base.file.rows
                         && self.source.size == base.file.size
@@ -149,6 +151,7 @@ enum Request<'a> {
         capture: &'a AttachedCapture,
     },
     Authorize,
+    Deliver,
     Read {
         role: Role,
         offset: u64,
@@ -281,24 +284,27 @@ impl Broker {
         Ok(bytes)
     }
 
-    pub(crate) fn authorize(&self) -> VortexResult<()> {
-        self.request(Request::Authorize, 0).map(drop)
+    pub(super) async fn finish(self: &Arc<Self>, close: bool) -> VortexResult<()> {
+        self.control(if close {
+            Request::Close
+        } else {
+            Request::Deliver
+        })
+        .await
     }
 
-    pub(crate) fn close(&self) -> VortexResult<()> {
-        self.request(Request::Close, 0).map(drop)
+    async fn control(self: &Arc<Self>, request: Request<'static>) -> VortexResult<()> {
+        let broker = self.clone();
+        tokio::task::spawn_blocking(move || broker.request(request, 0).map(drop))
+            .await
+            .map_err(|error| vortex_err!("Static B broker operation failed: {error}"))?
     }
 
     pub(super) fn authorization(self: &Arc<Self>) -> Arc<ReadAuthorization> {
         let broker = self.clone();
         Arc::new(move || {
             let broker = broker.clone();
-            async move {
-                tokio::task::spawn_blocking(move || broker.authorize())
-                    .await
-                    .map_err(|error| vortex_err!("Static B authorization failed: {error}"))?
-            }
-            .boxed()
+            async move { broker.control(Request::Authorize).await }.boxed()
         })
     }
 }
