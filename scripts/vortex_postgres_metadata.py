@@ -11,6 +11,7 @@ import uuid
 
 
 MAX_EPOCH = 2**64 - 1
+TYPED_LAYOUT = 2
 LIMITS = {
     "requests": 100000,
     "operations": 1000,
@@ -130,9 +131,9 @@ def encoded_row(row):
 
 
 DDL = f"""
-CREATE TABLE typed_catalog(singleton boolean PRIMARY KEY CHECK(singleton),layout integer NOT NULL CHECK(layout=1),
+CREATE TABLE typed_catalog(singleton boolean PRIMARY KEY CHECK(singleton),layout integer NOT NULL CHECK(layout={TYPED_LAYOUT}),
  snapshot bigint NOT NULL CHECK(snapshot>=0),next_table_id bigint NOT NULL,next_row_id bigint NOT NULL);
-INSERT INTO typed_catalog VALUES(true,1,0,1,1);
+INSERT INTO typed_catalog VALUES(true,{TYPED_LAYOUT},0,1,1);
 CREATE TABLE bound_tables(table_uuid uuid PRIMARY KEY,table_id bigint NOT NULL,
  schema_hash bytea NOT NULL CHECK(octet_length(schema_hash)=32),dimension integer NOT NULL CHECK(dimension BETWEEN 1 AND 4096),
  UNIQUE(table_uuid,table_id,schema_hash,dimension));
@@ -213,7 +214,7 @@ class TypedMetadata:
     @staticmethod
     def catalog(c):
         state = c.execute("SELECT * FROM typed_catalog WHERE singleton").fetchone()
-        require(state and state["layout"] == 1, "UNSUPPORTED_TYPED_LAYOUT")
+        require(state and state["layout"] == TYPED_LAYOUT, "UNSUPPORTED_TYPED_LAYOUT")
         return state
 
     @staticmethod

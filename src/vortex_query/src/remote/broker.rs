@@ -86,7 +86,7 @@ impl Descriptor {
                 vortex_ensure!(
                     self.binding.table_uuid == capture.table.table_uuid
                         && self.binding.projection_digest.is_none()
-                        && self.binding.field_ids == capture.table.field_ids
+                        && self.binding.field_ids.as_slice() == capture.table.field_ids
                         && self.binding.source_rows == base.file.rows
                         && self.source.size == base.file.size
                         && self.query_snapshot == capture.snapshot_id

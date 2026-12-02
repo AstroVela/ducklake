@@ -69,7 +69,7 @@ struct StaticBinding {
     source_rows: u64,
     row_digest: String,
     projection_digest: Option<String>,
-    field_ids: [u64; 4],
+    field_ids: Vec<u64>,
     dimension: u32,
 }
 
@@ -203,14 +203,22 @@ impl StaticBinding {
         canonical_uuid(&self.table_uuid)?;
         validate_digest(&self.schema_hash)?;
         validate_digest(&self.row_digest)?;
-        if let Some(projected) = &self.projection_digest {
-            validate_digest(projected)?;
-        }
+        let (field_count, min_field_id) = match &self.projection_digest {
+            Some(projected) => {
+                validate_digest(projected)?;
+                (8, 1)
+            }
+            None => (4, 0),
+        };
         vortex_ensure!(
             (65..=MAX_SOURCE_ROWS).contains(&self.source_rows)
                 && (1..=4096).contains(&self.dimension)
                 && self.source_rows * u64::from(self.dimension) * 4 <= MAX_OBJECT
-                && self.field_ids.iter().all(|id| *id <= i64::MAX as u64)
+                && self.field_ids.len() == field_count
+                && self
+                    .field_ids
+                    .iter()
+                    .all(|id| (min_field_id..=i64::MAX as u64).contains(id))
                 && self
                     .field_ids
                     .iter()
@@ -902,7 +910,7 @@ async fn verify_projection(source: &PhysicalSource, expected: &str) -> VortexRes
     Ok(())
 }
 
-/// Build a raw SPFresh bundle from a verified Vortex export of the R6 source binding.
+/// Build a raw SPFresh bundle from a Vortex file bound to an R6 export or a native attachment.
 pub fn pack_static_b(binding: &Path, source: &Path, output: &Path) -> VortexResult<()> {
     let binding: StaticBinding = serde_json::from_slice(&read_pack_input(binding, 4096)?)
         .map_err(|error| vortex_err!("Invalid Static B source binding: {error}"))?;

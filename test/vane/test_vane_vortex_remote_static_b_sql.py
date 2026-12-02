@@ -195,7 +195,10 @@ def publish(bound, context, snapshot, sql, pack, root):
     source = root / "source.vortex"
     export(source, "ASC")
     binding = root / "binding.json"
-    binding.write_text(json.dumps(pack_binding(identity)))
+    explicit_binding = pack_binding(identity)
+    assert explicit_binding["field_ids"] == identity["field_ids"]
+    assert len(explicit_binding["field_ids"]) == 8
+    binding.write_text(json.dumps(explicit_binding))
 
     reordered = root / "reordered.vortex"
     export(reordered, "DESC")
@@ -218,6 +221,11 @@ def publish(bound, context, snapshot, sql, pack, root):
         assert not invalid_bundle.exists()
 
     reject(binding, reordered, "differ from the captured R6 projection or order")
+    truncated = root / "truncated-binding.json"
+    truncated.write_text(
+        json.dumps({**explicit_binding, "field_ids": explicit_binding["field_ids"][:4]})
+    )
+    reject(truncated, source, "Invalid Static B source or field binding")
     pipe = root / "pack-input.fifo"
     os.mkfifo(pipe, 0o600)
     reject(pipe, source, "pack input must be a regular file")
