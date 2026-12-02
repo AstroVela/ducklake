@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::num::NonZeroUsize;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -7,6 +8,7 @@ use std::time::Duration;
 
 use futures::{FutureExt, future::BoxFuture};
 use ring::digest::{SHA256, digest};
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
 use rustix::{net::sockopt::socket_peercred, process::geteuid};
 use serde::{Deserialize, Serialize};
 use vortex::array::buffer::BufferHandle;
@@ -118,61 +120,95 @@ enum Request<'a> {
 }
 
 pub(crate) struct Broker {
-    stream: Mutex<UnixStream>,
+    stream: UnixStream,
+    requests: Mutex<()>,
 }
 
 impl Broker {
-    pub(super) fn open(
-        path: &Path,
-        name: &str,
-        table_uuid: &str,
-        schema_hash: &str,
-    ) -> VortexResult<(Arc<Self>, Descriptor)> {
+    pub(super) fn connect(path: &Path) -> VortexResult<Arc<Self>> {
         vortex_ensure!(
             path.is_absolute(),
             "Static B broker socket requires an absolute path"
         );
-        let stream = UnixStream::connect(path)?;
+        // A full accept queue must not block an SQL thread before its request starts.
+        let fd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .map_err(std::io::Error::from)?;
+        let address = SocketAddrUnix::new(path).map_err(std::io::Error::from)?;
+        connect(&fd, &address).map_err(std::io::Error::from)?;
+        let stream = UnixStream::from(fd);
         vortex_ensure!(
             socket_peercred(&stream).map_err(std::io::Error::from)?.uid == geteuid(),
             "Static B broker peer must run as the same user"
         );
+        stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(15)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let broker = Arc::new(Self {
-            stream: Mutex::new(stream),
-        });
-        let bytes = broker.request(
-            Request::Open {
-                name,
-                table_uuid,
-                schema_hash,
-            },
-            MAX_DESCRIPTOR,
-        )?;
+        Ok(Arc::new(Self {
+            stream,
+            requests: Mutex::new(()),
+        }))
+    }
+
+    pub(super) async fn open(
+        self: &Arc<Self>,
+        name: &str,
+        table_uuid: &str,
+        schema_hash: &str,
+    ) -> VortexResult<Descriptor> {
+        let request = serde_json::to_vec(&Request::Open {
+            name,
+            table_uuid,
+            schema_hash,
+        })
+        .map_err(|error| vortex_err!("{error}"))?;
+        let broker = self.clone();
+        let bytes = tokio::task::spawn_blocking(move || broker.exchange(&request, MAX_DESCRIPTOR))
+            .await
+            .map_err(|error| vortex_err!("Static B broker open failed: {error}"))??;
         let descriptor: Descriptor = serde_json::from_slice(&bytes)
             .map_err(|error| vortex_err!("Invalid Static B broker descriptor: {error}"))?;
         descriptor.validate(table_uuid, schema_hash)?;
-        Ok((broker, descriptor))
+        Ok(descriptor)
+    }
+
+    pub(super) fn abort(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
     }
 
     fn request(&self, request: Request<'_>, limit: usize) -> VortexResult<Vec<u8>> {
-        let mut stream = self
-            .stream
-            .lock()
-            .map_err(|_| vortex_err!("Static B broker transport failed"))?;
-        let request = serde_json::to_vec(&request).map_err(|error| vortex_err!("{error}"))?;
+        let bytes = serde_json::to_vec(&request).map_err(|error| vortex_err!("{error}"))?;
+        self.exchange(&bytes, limit)
+    }
+
+    fn exchange(&self, request: &[u8], limit: usize) -> VortexResult<Vec<u8>> {
         vortex_ensure!(
             request.len() <= 4096,
             "Static B broker request exceeds its byte budget"
         );
+        let _request = self
+            .requests
+            .lock()
+            .map_err(|_| vortex_err!("Static B broker transport failed"))?;
+        let result = self.exchange_locked(request, limit);
+        if result.is_err() {
+            self.abort();
+        }
+        result
+    }
+
+    fn exchange_locked(&self, request: &[u8], limit: usize) -> VortexResult<Vec<u8>> {
+        let mut stream = &self.stream;
         stream.write_all(&(request.len() as u32).to_be_bytes())?;
-        stream.write_all(&request)?;
+        stream.write_all(request)?;
         let mut header = [0; 5];
         stream.read_exact(&mut header)?;
         let [a, b, c, d, status] = header;
-        let length = u32::from_be_bytes([a, b, c, d]) as usize;
-        let length = length
+        let length = (u32::from_be_bytes([a, b, c, d]) as usize)
             .checked_sub(1)
             .ok_or_else(|| vortex_err!("Invalid Static B broker frame"))?;
         let failed = match status {

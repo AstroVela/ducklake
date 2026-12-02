@@ -5,9 +5,11 @@ mod bundle;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -184,6 +186,28 @@ pub(crate) struct Search {
     pub broker: Arc<Broker>,
 }
 
+async fn interruptible<T>(
+    broker: &Broker,
+    check: &dyn Fn(&str) -> VortexResult<()>,
+    query: impl Future<Output = VortexResult<T>>,
+) -> VortexResult<T> {
+    let interrupted = async {
+        loop {
+            check("remote_wait")?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        result = interrupted => result,
+        result = query => result,
+    };
+    if result.is_err() {
+        broker.abort();
+    }
+    result
+}
+
 pub(crate) fn search(
     name: &str,
     table_uuid: &str,
@@ -207,19 +231,20 @@ pub(crate) fn search(
         .get_or_init(|| Node::open().map_err(|error| error.to_string()))
         .as_ref()
         .map_err(|error| vortex_err!("{error}"))?;
-    let (broker, descriptor) = Broker::open(&node.socket, name, table_uuid, schema_hash)?;
-    vortex_ensure!(
-        query.len() == descriptor.binding.dimension as usize,
-        "Static B query dimension mismatch"
-    );
-    let workspace = tempfile::Builder::new()
-        .prefix("query-")
-        .tempdir_in(&node.scratch)?;
-    let domain = descriptor.sharing_domain();
-    let scope = TieredReadScope::new(domain.clone().into(), broker.authorization())?;
-    let snapshot = descriptor.binding.snapshot(&descriptor.source.sha);
-    let fields = descriptor.binding.fields();
-    let (hits, eligible_count, generation) = node.runtime.block_on(async {
+    let broker = Broker::connect(&node.socket)?;
+    let pending = async {
+        let descriptor = broker.open(name, table_uuid, schema_hash).await?;
+        vortex_ensure!(
+            query.len() == descriptor.binding.dimension as usize,
+            "Static B query dimension mismatch"
+        );
+        let workspace = tempfile::Builder::new()
+            .prefix("query-")
+            .tempdir_in(&node.scratch)?;
+        let domain = descriptor.sharing_domain();
+        let scope = TieredReadScope::new(domain.clone().into(), broker.authorization())?;
+        let snapshot = descriptor.binding.snapshot(&descriptor.source.sha);
+        let fields = descriptor.binding.fields();
         let session = VortexSession::default().with_handle(TokioRuntime::current());
         let file_reader =
             descriptor
@@ -296,14 +321,18 @@ pub(crate) fn search(
             &session,
         )
         .await?;
-        Ok::<_, vortex::error::VortexError>((
+        check("remote_delivery")?;
+        broker.authorization()().await?;
+        Ok((
+            descriptor,
             rows,
             eligible.len(),
             index.metadata().generation.clone(),
         ))
-    })?;
-    check("remote_delivery")?;
-    broker.authorize()?;
+    };
+    let (descriptor, hits, eligible_count, generation) = node
+        .runtime
+        .block_on(interruptible(&broker, check, pending))?;
     Ok(Search {
         diagnostics: serde_json::json!({
             "source_snapshot": descriptor.binding.source_snapshot,
