@@ -41,11 +41,16 @@ def identity(c, table_uuid, snapshot):
         (table_uuid, snapshot, snapshot),
     ).fetchall()
     digest = hashlib.sha256()
+    projection = hashlib.sha256()
     for row in rows:
         packed = bytearray(
             row["physical_row_id"].to_bytes(8, "big", signed=True) + row["id"].to_bytes(8, "big", signed=True)
         )
         for name in ("embedding", "category", "payload", "f32", "f64", "data", "numbers"):
+            if name == "f32":
+                # Exclude the physical ID and encode the four omitted fields as null.
+                projection.update(packed[8:])
+                projection.update(bytes(4))
             value = row[name]
             packed += bytes([value is not None])
             if value is None:
@@ -69,6 +74,7 @@ def identity(c, table_uuid, snapshot):
         snapshot_id=snapshot,
         row_ids=[r["physical_row_id"] for r in rows],
         row_digest=digest.hexdigest(),
+        projection_digest=projection.hexdigest(),
     )
     return result, rows
 

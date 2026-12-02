@@ -22,7 +22,7 @@ A shared squared-L2 scorer and top-k heap merge the candidates. Equal distances 
 
 The native route uses external access and autocommit. It admits up to 16 F files, 8,192 physical F rows, 64 MiB of F file bytes, 16 MiB of F vector bytes, and 1,024 visible T rows within a 4 MiB candidate budget. Each selected T payload has a 1 MiB limit. Historical attachments use their own visible files and deletion offsets. Unavailable bases, external deletion files, field mappings and partial snapshot files fail during admission. A fresh publication is required when DuckLake replaces the B file.
 
-Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data path. The SQL-batched metadata writer records the actual file format. DuckLake bounds the snapshot file inventory before opening the F files and queries inlined file-delete offsets only for that inventory.
+Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data path. The SQL-batched metadata writer records the actual file format. DuckLake bounds the snapshot file inventory before opening the F files and queries inlined file-delete offsets only for that inventory. The attachment role needs SELECT on its inlined deletion table when present. Metadata access errors abort the search before the broker opens a view.
 
 ## Publication
 

@@ -50,7 +50,7 @@ pub struct CatalogSegment {
 pub struct SegmentManifest {
     pub format_version: u32,
     pub table_uuid: String,
-    pub field_id: u32,
+    pub field_id: u64,
     pub dimension: u32,
     pub root: PathBuf,
     pub publication: String,
@@ -121,8 +121,7 @@ struct BinaryAdmission {
 
 pub fn prepare_binary(
     bytes: &[u8],
-    name: &str,
-    dynamic: bool,
+    index_name: Option<&str>,
 ) -> VortexResult<(MixedCapture, Option<CatalogIndex>)> {
     if bytes.len() > 32 * 1024 * 1024 {
         vortex_bail!("Binary admission metadata exceeds its byte budget");
@@ -132,9 +131,9 @@ pub fn prepare_binary(
     if admission.format_version != 1 {
         vortex_bail!("Binary admission version mismatch");
     }
-    match (&admission.index, dynamic) {
-        (Some(index), false) => index.validate(name, &admission.capture)?,
-        (None, true) => {}
+    match (&admission.index, index_name) {
+        (Some(index), Some(name)) => index.validate(name, &admission.capture)?,
+        (None, None) => {}
         _ => vortex_bail!("Binary admission index mode mismatch"),
     }
     Ok((admission.capture, admission.index))
