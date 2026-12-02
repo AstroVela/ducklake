@@ -16,7 +16,7 @@ from types import MappingProxyType
 
 from psycopg.types.json import Jsonb
 
-from vortex_remote_backend import CommitUnknown, LIMITS, canonical, require, sha
+from vortex_remote_backend import CommitUnknown, LIMITS, RANGE_BLOCK_BYTES, canonical, require, sha
 from vortex_postgres_metadata import MAX_EPOCH, canonical_uuid, encoded_row, integer, normalized
 from vortex_reader_sessions import ReaderSession
 
@@ -29,14 +29,16 @@ class PinnedObject:
     etag: str
     size: int
     sha: str
+    range_hashes: str
 
 
 class RangeReadView:
     """Objects and visibility from an owned query, valid while its operation lock is held."""
 
-    def __init__(self, objects, captured, authorize, store):
+    def __init__(self, objects, captured, catalog_uuid, authorize, store):
         self.objects = MappingProxyType(objects)
         self.snapshot_id = captured["snapshot_id"]
+        self.catalog_uuid = catalog_uuid
         self.identity = captured["identity"]
         self._authorize = authorize
         self._store = store
@@ -155,7 +157,8 @@ class BoundCatalog:
         )
         return identity, rows
 
-    def unit(self, c, unit, table_uuid):
+    @staticmethod
+    def stored_unit(c, unit, table_uuid):
         canonical_uuid(table_uuid)
         binding = c.execute(
             "SELECT b.*,u.kind,u.state,u.table_uuid AS storage_uuid FROM bound_units b JOIN units u ON u.id=b.unit WHERE b.unit=%s",
@@ -165,6 +168,10 @@ class BoundCatalog:
             binding and str(binding["table_uuid"]) == table_uuid and str(binding["storage_uuid"]) == table_uuid,
             "UNIT_BINDING_MISMATCH",
         )
+        return binding
+
+    def unit(self, c, unit, table_uuid):
+        binding = self.stored_unit(c, unit, table_uuid)
         table = c.execute("SELECT * FROM typed_tables WHERE table_uuid=%s", (binding["table_uuid"],)).fetchone()
         require(table is not None, "UNKNOWN_TABLE_UUID")
         identity, _ = self.snapshot(c, table, binding["identity"]["snapshot_id"])
@@ -334,13 +341,7 @@ class BoundCatalog:
             req = self.request(c, name, table_uuid, schema_hash, epoch, request_id, token)
             obj = next(o for o in self.backend.files(c, "generation:" + req["id"]) if o["role"] == role)
             require(obj["sha"] is not None, "NOT_UPLOADABLE")
-            raw = self.backend.objects.read(obj["key"])
-            self.backend.identity(obj, raw)
-            require(not obj["sealed"] or obj["version"] == raw["version"], "SEALED_VERSION_CHANGED")
-            c.execute(
-                "UPDATE objects SET sealed=true,version=%s,etag=%s WHERE key=%s",
-                (raw["version"], raw["etag"], obj["key"]),
-            )
+            self.backend.seal_object(c, obj)
 
     def manifest(self, name, table_uuid, schema_hash, epoch, request_id, token):
         with self.metadata._write_transaction(token) as (c, state):
@@ -478,16 +479,30 @@ class BoundCatalog:
         return receipt
 
     def capture(self, session, name, table_uuid, schema_hash, reader_id, kind="vector", source=None):
-        require(kind in ("vector", "sql"), "BAD_READER_KIND")
+        require(kind in ("vector", "sql", "static_b"), "BAD_READER_KIND")
+        static_b = kind == "static_b"
         with session.operation(self.backend, self.metadata) as (c, _):
             table = self.target(c, name, table_uuid, schema_hash)
-            query, _ = self.snapshot(c, table, self.metadata.catalog(c)["snapshot"])
+            snapshot = self.metadata.catalog(c)["snapshot"]
+            if static_b:
+                schema = self.schema(c, table)
+                ids = c.execute(
+                    """SELECT physical_row_id FROM typed_rows WHERE table_uuid=%s
+                    AND begin_snapshot<=%s AND (end_snapshot IS NULL OR end_snapshot>%s)
+                    ORDER BY id LIMIT %s""",
+                    (table["table_uuid"], snapshot, snapshot, LIMITS["rows"] + 1),
+                ).fetchall()
+                require(len(ids) <= LIMITS["rows"], "TYPED_CAPTURE_BUDGET")
+                query = dict(schema, snapshot_id=snapshot, row_ids=[r["physical_row_id"] for r in ids])
+            else:
+                query, _ = self.snapshot(c, table, snapshot)
             head = c.execute("SELECT * FROM bound_heads WHERE table_uuid=%s", (table["table_uuid"],)).fetchone()
-            if kind == "vector":
+            resolve = self.stored_unit if static_b else self.unit
+            if kind in ("vector", "static_b"):
                 require(head["request"] is not None, "EMPTY_INDEX")
                 req = self.backend.request(c, head["request"])
                 units = sorted([req["source"], "generation:" + req["id"]])
-                source_identity = self.unit(c, req["source"], table_uuid)["identity"]
+                source_identity = resolve(c, req["source"], table_uuid)["identity"]
             else:
                 require(
                     source is not None
@@ -497,16 +512,26 @@ class BoundCatalog:
                 source_identity = self.unit(c, source, table_uuid)["identity"]
                 self.backend._require_source_gc_idle(c)
                 units = [source]
+            visible = sorted(set(query["row_ids"]) & set(source_identity["row_ids"]))
+            if static_b:
+                require(len(visible) == len(query["row_ids"]), "UNCOVERED_STATIC_B_ROWS")
+                require(
+                    all(source_identity[k] == schema[k] for k in schema)
+                    and source_identity["snapshot_id"] <= snapshot,
+                    "STATIC_B_SCHEMA_CHANGED",
+                )
             for unit in units:
-                bound = self.unit(c, unit, table_uuid)
+                bound = resolve(c, unit, table_uuid)
                 require(bound["state"] == "ready", "OBJECT_RETIRING")
+                if static_b:
+                    require(bound["identity"] == source_identity, "SOURCE_BINDING_CHANGED")
                 c.execute("INSERT INTO refs VALUES('reader',%s,%s)", (reader_id, unit))
             identity = {
                 "query": query,
                 "source": source_identity,
                 "root": head["request"],
                 "revision": head["revision"],
-                "visible_source_rows": sorted(set(query["row_ids"]) & set(source_identity["row_ids"])),
+                "visible_source_rows": visible,
             }
             c.execute(
                 "INSERT INTO readers VALUES(%s,%s,%s,%s,%s,false)",
@@ -522,12 +547,14 @@ class BoundCatalog:
             )
         return identity
 
-    def _materialization_view(self, c, session, reader_id):
+    def _materialization_view(self, c, session, reader_id, *, include_identity=True):
         self.backend._control(c)
         session.require_active(c)
         session.view(c, reader_id)
+        identity = ",b.identity" if include_identity else ""
         view = c.execute(
-            "SELECT r.*,b.identity,b.table_uuid,b.snapshot_id FROM readers r JOIN bound_readers b ON b.reader=r.id WHERE r.id=%s AND NOT r.closed",
+            "SELECT r.*,b.table_uuid,b.snapshot_id" + identity
+            + " FROM readers r JOIN bound_readers b ON b.reader=r.id WHERE r.id=%s AND NOT r.closed",
             (reader_id,),
         ).fetchone()
         require(view is not None, "VIEW_CLOSED")
@@ -552,25 +579,39 @@ class BoundCatalog:
         with session.serialized_operation(self.backend, self.metadata) as c:
             with self.backend._transaction(c, rollback=True):
                 captured = self._materialization_view(c, session, reader_id)
-                require(captured["kind"] == "vector", "RANGE_VIEW_REQUIRES_VECTOR")
+                require(captured["kind"] in ("vector", "static_b"), "RANGE_VIEW_REQUIRES_VECTOR")
+                static_b = captured["kind"] == "static_b"
+                catalog_uuid = str(self.backend._control(c, lock=False)["catalog"])
                 objects = {}
                 for unit in captured["units"]:
-                    self.unit(c, unit, str(captured["table_uuid"]))
+                    if static_b:
+                        binding = self.stored_unit(c, unit, str(captured["table_uuid"]))
+                        require(binding["identity"] == captured["identity"]["source"], "SOURCE_BINDING_CHANGED")
+                    else:
+                        self.unit(c, unit, str(captured["table_uuid"]))
                     for obj in self.backend.files(c, unit):
                         require(
                             obj["sealed"] and obj["version"] not in (None, "null")
-                            and obj["etag"] and obj["sha"] and obj["size"] > 0,
+                            and obj["etag"] and obj["sha"] and obj["size"] > 0
+                            and obj["range_hashes"]
+                            and len(obj["range_hashes"]) == ((obj["size"] + RANGE_BLOCK_BYTES - 1) // RANGE_BLOCK_BYTES) * 64,
                             "UNSEALED_READVIEW",
                         )
                         objects[obj["key"]] = PinnedObject(
                             obj["key"], obj["role"], obj["version"], obj["etag"], obj["size"], obj["sha"],
+                            obj["range_hashes"],
                         )
+
+            # Identity is insert-only through this catalog. Static B validates the
+            # full binding once and rechecks the same pin and fence on each read.
+            expected = {k: v for k, v in captured.items() if k != "identity"} if static_b else captured
 
             def authorize():
                 with self.backend._transaction(c, rollback=True):
-                    require(self._materialization_view(c, session, reader_id) == captured, "READVIEW_BINDING_CHANGED")
+                    current = self._materialization_view(c, session, reader_id, include_identity=not static_b)
+                    require(current == expected, "READVIEW_BINDING_CHANGED")
 
-            ranges = RangeReadView(objects, captured, authorize, self.backend.objects)
+            ranges = RangeReadView(objects, captured, catalog_uuid, authorize, self.backend.objects)
             completed = False
             try:
                 yield ranges
@@ -583,6 +624,7 @@ class BoundCatalog:
             # This snapshot is read-only. Roll back its row lock before any S3 request.
             with self.backend._transaction(c, rollback=True):
                 view = self._materialization_view(c, session, reader_id)
+                require(view["kind"] != "static_b", "STATIC_B_REQUIRES_RANGES")
                 table = c.execute("SELECT * FROM typed_tables WHERE table_uuid=%s", (view["table_uuid"],)).fetchone()
                 query, rows = self.snapshot(c, table, view["snapshot_id"])
                 require(query == view["identity"]["query"], "READVIEW_BINDING_CHANGED")

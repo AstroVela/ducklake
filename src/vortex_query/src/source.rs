@@ -81,7 +81,7 @@ pub struct BusinessRow {
     pub payload: Option<String>,
 }
 
-fn physical_name(field: u32) -> String {
+pub(crate) fn physical_name(field: u32) -> String {
     format!("__ducklake_vortex_v1_field_{field}")
 }
 
@@ -355,8 +355,6 @@ impl PhysicalSource {
             groups.entry(row.file_id).or_default().push((rank, *row));
         }
         let mut result = vec![None; rows.len()];
-        let dimension = self.capture.dimension as usize;
-        let mut context = self.session.create_execution_ctx();
         for (id, group) in groups {
             let selected: Vec<_> = group.iter().map(|(_, row)| *row).collect();
             let source = self
@@ -367,24 +365,9 @@ impl PhysicalSource {
             if taken.rows != selected {
                 vortex_bail!("Business take changed row order");
             }
-            let vectors = self.adapter().vectors(&taken)?;
-            let data = taken.data.execute::<StructArray>(&mut context)?;
-            let ids = data
-                .unmasked_field(1)
-                .clone()
-                .execute::<PrimitiveArray>(&mut context)?;
-            let validity = ids.validity()?.execute_mask(ids.len(), &mut context)?;
-            let categories = strings(data.unmasked_field(2).clone(), &mut context)?;
-            let payloads = strings(data.unmasked_field(3).clone(), &mut context)?;
-            for (offset, (rank, _)) in group.iter().enumerate() {
-                result[*rank] = Some(BusinessRow {
-                    id: validity
-                        .value(offset)
-                        .then(|| ids.as_slice::<i64>()[offset]),
-                    embedding: vectors[offset * dimension..(offset + 1) * dimension].to_vec(),
-                    category: categories[offset].clone(),
-                    payload: payloads[offset].clone(),
-                });
+            let decoded = decode_business(&taken.data, self.capture.dimension, &self.session)?;
+            for ((rank, _), row) in group.into_iter().zip(decoded) {
+                result[rank] = Some(row);
             }
         }
         self.business_rows
@@ -403,6 +386,40 @@ impl PhysicalSource {
             session: self.session.clone(),
         }
     }
+}
+
+pub(crate) fn decode_business(
+    data: &ArrayRef,
+    dimension: u32,
+    session: &VortexSession,
+) -> VortexResult<Vec<BusinessRow>> {
+    let vectors = decode_vectors(data, dimension, session)?;
+    let mut context = session.create_execution_ctx();
+    let data = data.clone().execute::<StructArray>(&mut context)?;
+    let ids = data
+        .unmasked_field(1)
+        .clone()
+        .execute::<PrimitiveArray>(&mut context)?;
+    if ids.ptype() != PType::I64 {
+        vortex_bail!("Business id requires BIGINT");
+    }
+    let validity = ids.validity()?.execute_mask(ids.len(), &mut context)?;
+    let categories = strings(data.unmasked_field(2).clone(), &mut context)?;
+    let payloads = strings(data.unmasked_field(3).clone(), &mut context)?;
+    Ok(vectors
+        .chunks_exact(dimension as usize)
+        .zip(categories)
+        .zip(payloads)
+        .enumerate()
+        .map(|(offset, ((embedding, category), payload))| BusinessRow {
+            id: validity
+                .value(offset)
+                .then(|| ids.as_slice::<i64>()[offset]),
+            embedding: embedding.to_vec(),
+            category,
+            payload,
+        })
+        .collect())
 }
 
 fn strings(array: ArrayRef, context: &mut ExecutionCtx) -> VortexResult<Vec<Option<String>>> {
@@ -427,55 +444,64 @@ fn strings(array: ArrayRef, context: &mut ExecutionCtx) -> VortexResult<Vec<Opti
 
 impl VectorAdapter {
     fn vectors(&self, batch: &SourceBatch) -> VortexResult<Vec<f32>> {
-        let mut context = self.session.create_execution_ctx();
-        let data = batch.data.clone().execute::<StructArray>(&mut context)?;
-        let list_view = data
-            .unmasked_field(0)
-            .clone()
-            .execute::<ListViewArray>(&mut context)?;
-        let lists = list_from_list_view(list_view, &mut context)?;
-        if !lists
-            .validity()?
-            .execute_mask(lists.len(), &mut context)?
-            .all_true()
-        {
-            vortex_bail!("Index vectors cannot contain NULL lists");
-        }
-        let lists = lists.reset_offsets(false, &mut context)?;
-        let offsets = lists
-            .offsets()
-            .clone()
-            .execute::<PrimitiveArray>(&mut context)?;
-        let dimension = self.dimension as usize;
-        let valid_sizes = vortex::array::match_each_integer_ptype!(offsets.ptype(), |O| {
-            offsets
-                .as_slice::<O>()
-                .windows(2)
-                .all(|pair| i128::from(pair[1]) - i128::from(pair[0]) == i128::from(self.dimension))
-        });
-        if !valid_sizes {
-            vortex_bail!("Index vector dimension mismatch");
-        }
-        let elements = lists
-            .elements()
-            .clone()
-            .execute::<PrimitiveArray>(&mut context)?;
-        if elements.ptype() != PType::F32
-            || !elements
-                .validity()?
-                .execute_mask(elements.len(), &mut context)?
-                .all_true()
-        {
-            vortex_bail!("Index vectors cannot contain NULL components");
-        }
-        let values = elements.as_slice::<f32>();
-        let count = lists.len() * dimension;
-        if values.len() < count || values[..count].iter().any(|value| !value.is_finite()) {
-            vortex_bail!("Index vectors must have finite components");
-        }
-        Ok(values[..count].to_vec())
+        decode_vectors(&batch.data, self.dimension, &self.session)
     }
+}
 
+fn decode_vectors(
+    data: &ArrayRef,
+    dimension: u32,
+    session: &VortexSession,
+) -> VortexResult<Vec<f32>> {
+    let mut context = session.create_execution_ctx();
+    let data = data.clone().execute::<StructArray>(&mut context)?;
+    let list_view = data
+        .unmasked_field(0)
+        .clone()
+        .execute::<ListViewArray>(&mut context)?;
+    let lists = list_from_list_view(list_view, &mut context)?;
+    if !lists
+        .validity()?
+        .execute_mask(lists.len(), &mut context)?
+        .all_true()
+    {
+        vortex_bail!("Index vectors cannot contain NULL lists");
+    }
+    let lists = lists.reset_offsets(false, &mut context)?;
+    let offsets = lists
+        .offsets()
+        .clone()
+        .execute::<PrimitiveArray>(&mut context)?;
+    let valid_sizes = vortex::array::match_each_integer_ptype!(offsets.ptype(), |O| {
+        offsets
+            .as_slice::<O>()
+            .windows(2)
+            .all(|pair| i128::from(pair[1]) - i128::from(pair[0]) == i128::from(dimension))
+    });
+    if !valid_sizes {
+        vortex_bail!("Index vector dimension mismatch");
+    }
+    let elements = lists
+        .elements()
+        .clone()
+        .execute::<PrimitiveArray>(&mut context)?;
+    if elements.ptype() != PType::F32
+        || !elements
+            .validity()?
+            .execute_mask(elements.len(), &mut context)?
+            .all_true()
+    {
+        vortex_bail!("Index vectors cannot contain NULL components");
+    }
+    let values = elements.as_slice::<f32>();
+    let count = lists.len() * dimension as usize;
+    if values.len() < count || values[..count].iter().any(|value| !value.is_finite()) {
+        vortex_bail!("Index vectors must have finite components");
+    }
+    Ok(values[..count].to_vec())
+}
+
+impl VectorAdapter {
     fn batch(&self, rows: Vec<RowAddress>, values: Vec<f32>) -> VortexResult<SourceBatch> {
         let vectors = FixedSizeListArray::new(
             PrimitiveArray::new(Buffer::from(values), Validity::NonNullable).into_array(),

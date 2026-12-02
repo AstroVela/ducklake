@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Run native DuckLake SQL against a versioned MinIO SPFresh bundle and PostgreSQL ReadView."""
+
+import argparse
+import json
+import os
+import select
+import subprocess
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+from threading import Thread
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1] / "scripts"))
+
+from vortex_bound_catalog import BoundCatalog
+from vortex_postgres_metadata import TypedMetadata
+from vortex_remote_backend import RANGE_BLOCK_BYTES, Backend, S3Objects, dispatch
+from vortex_remote_services import Services
+from vortex_static_b_broker import RemoteSearchServer
+
+CATEGORY = "blue'猫"
+PROJECTION = ("id", "embedding", "category", "payload")
+
+
+def literal(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def row(i):
+    return {
+        "id": i,
+        "embedding": [
+            float(1000 * (i // 64) + i % 64),
+            *[float((i + j) % 7) for j in range(15)],
+        ],
+        "category": None if i % 17 == 0 else (CATEGORY if i % 3 == 0 else "green"),
+        "payload": None
+        if i % 23 == 0
+        else "".join(sha256(f"{i}:{j}".encode()).hexdigest() for j in range(8)),
+        "f32": None,
+        "f64": None,
+        "data": None,
+        "numbers": None,
+    }
+
+
+class AuditedObjects(S3Objects):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.query_only = False
+        self.ranges = []
+        self.on_range = None
+        self.corrupt_key = None
+
+    def read(self, *args, **kwargs):
+        assert not self.query_only, "Full-object GET during native SQL"
+        return super().read(*args, **kwargs)
+
+    def read_exact_once(self, *args, **kwargs):
+        assert not self.query_only, "Full-version GET during native SQL"
+        return super().read_exact_once(*args, **kwargs)
+
+    def read_range_once(self, key, version, etag, size, offset, length):
+        data = super().read_range_once(key, version, etag, size, offset, length)
+        self.ranges.append((key, version, offset, length))
+        if self.on_range:
+            self.on_range(key, offset)
+        if key == self.corrupt_key:
+            self.corrupt_key = None
+            return bytes([data[0] ^ 1]) + data[1:]
+        return data
+
+
+@contextmanager
+def sql_client(executable, socket, cache):
+    env = dict(
+        os.environ,
+        DUCKLAKE_VORTEX_BROKER_SOCKET=str(socket),
+        DUCKLAKE_VORTEX_CACHE_DIRECTORY=str(cache),
+    )
+    with subprocess.Popen(
+        [str(executable)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env=env,
+    ) as child:
+
+        def query(sql, error=None):
+            child.stdin.write(sql + "\n")
+            child.stdin.flush()
+            assert select.select([child.stdout], [], [], 60)[0], "SQL did not answer"
+            line = child.stdout.readline().rstrip("\n")
+            status, _, result = line.partition(" ")
+            if error:
+                assert status == "ERROR" and error in result, line
+            else:
+                assert status == "OK", line
+            return result
+
+        try:
+            yield query
+        finally:
+            child.stdin.close()
+            try:
+                assert child.wait(timeout=15) == 0
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+                raise
+
+
+def publish(bound, context, snapshot, sql, pack, root):
+    name, table_uuid, schema_hash = context
+    with bound.backend.transaction() as (c, _):
+        table = bound.target(c, *context)
+        identity, rows = bound.snapshot(c, table, snapshot)
+    assert [item["physical_row_id"] for item in rows] == identity["row_ids"]
+    assert identity["row_ids"] != sorted(identity["row_ids"]), (
+        "Fixture must distinguish the two possible orders"
+    )
+    typed = root / "source.jsonl"
+    with typed.open("w") as out:
+        for offset, record in enumerate(rows):
+            out.write(
+                json.dumps(
+                    dict(
+                        source_ordinal=offset,
+                        **{key: record[key] for key in PROJECTION},
+                    )
+                )
+                + "\n"
+            )
+    fields = ", ".join(
+        f'{field} AS "__ducklake_vortex_v1_field_{number}"'
+        for field, number in zip(
+            PROJECTION, identity["field_ids"][: len(PROJECTION)], strict=True
+        )
+    )
+    source = root / "source.vortex"
+    sql(
+        "COPY (SELECT "
+        + fields
+        + " FROM read_json("
+        + literal(typed)
+        + ", columns={source_ordinal:'BIGINT',id:'BIGINT',embedding:'FLOAT[]',category:'VARCHAR',payload:'VARCHAR'})"
+        + " ORDER BY source_ordinal) TO "
+        + literal(source)
+        + " (FORMAT VORTEX)"
+    )
+    binding = root / "binding.json"
+    binding.write_text(
+        json.dumps(
+            {
+                "table_uuid": table_uuid,
+                "schema_hash": schema_hash,
+                "source_snapshot": snapshot,
+                "source_rows": len(rows),
+                "row_digest": identity["row_digest"],
+                "field_ids": identity["field_ids"],
+                "dimension": identity["dimension"],
+            }
+        )
+    )
+    bundle = root / "index.bundle"
+    subprocess.run(
+        [str(pack), str(binding), str(source), str(bundle)], check=True, timeout=90
+    )
+    source_bytes, index_bytes = source.read_bytes(), bundle.read_bytes()
+    unit = bound.register_source(*context, snapshot, "b-source", source_bytes, 1)
+    dispatch(bound.source_ticket(*context, unit, source_bytes, 1), source_bytes)
+    bound.seal_source(*context, unit, 1)
+    request = (name, table_uuid, schema_hash, 1, "b-head")
+    bound.prepare(*request, unit, index_bytes, 0, 1)
+    for role, data in (("index", index_bytes), ("manifest", None)):
+        if data is None:
+            data = bound.manifest(*request, 1)
+        dispatch(bound.payload_ticket(*request, role, data, 1), data)
+        bound.seal(*request, role, 1)
+    assert bound.publish(*request, 1)["revision"] == 1
+    length = int.from_bytes(index_bytes[8:12], "little")
+    assert index_bytes[:8] == b"DLSPB001"
+    artifacts = json.loads(index_bytes[12 : 12 + length])["artifacts"]
+    prefix = (
+        12
+        + length
+        + sum(
+            a["size"] for a in artifacts if a["path"] != "spfresh/native/postings.bin"
+        )
+    )
+    posting_start = (
+        (prefix + RANGE_BLOCK_BYTES - 1) // RANGE_BLOCK_BYTES * RANGE_BLOCK_BYTES
+    )
+    with bound.backend.transaction() as (c, _):
+        objects = c.execute("SELECT * FROM objects ORDER BY role").fetchall()
+    return {obj["role"]: obj for obj in objects}, posting_start
+
+
+def require_no_pins(backend):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        with backend.connect() as c:
+            live = c.execute(
+                "SELECT EXISTS(SELECT 1 FROM refs WHERE kind='reader') OR "
+                "EXISTS(SELECT 1 FROM reader_sessions WHERE state='active') AS live"
+            ).fetchone()["live"]
+        if not live:
+            return
+        time.sleep(0.01)
+    raise AssertionError("SQL left a reader session or pin behind")
+
+
+def exercise(args, services):
+    store = AuditedObjects(services.root_client, services.bucket, "static-b/")
+    backend = Backend(services.dsn, "r6_static_b", store)
+    backend.initialize(str(uuid.uuid4()), str(uuid.uuid4()))
+    metadata = TypedMetadata(backend)
+    metadata.initialize(1)
+    name, table_uuid = "vectors", str(uuid.uuid4())
+    table = metadata.create(name, table_uuid, 16, 1, (2, 5, 8, 12, 18, 31, 42, 55))
+    context = (name, table_uuid, table["schema_hash"])
+    rows = [row(i) for i in range(10_240)]
+    for begin in (512, 0, *range(1024, len(rows), 512)):
+        snapshot = metadata.mutate(
+            name,
+            table_uuid,
+            1,
+            f"seed-{begin}",
+            rows[begin : begin + 512],
+            [],
+            context[2],
+            1,
+        )
+    socket = args.output_dir / "broker.sock"
+    with RemoteSearchServer(socket, BoundCatalog(backend, metadata)) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with sql_client(
+                args.driver, socket, args.output_dir / "cache-corrupt"
+            ) as sql:
+                objects, posting_start = publish(
+                    server.bound,
+                    context,
+                    snapshot["snapshot_id"],
+                    sql,
+                    args.pack,
+                    args.output_dir,
+                )
+                # An unqualified GET now lands on a different S3 version.
+                for role in ("source", "index"):
+                    services.root_client.put_object(
+                        Bucket=services.bucket,
+                        Key=objects[role]["key"],
+                        Body=b"unpublished version",
+                    )
+                store.query_only = True
+                store.corrupt_key = objects["source"]["key"]
+                sql(
+                    f"SELECT id FROM ducklake_vortex_remote_search({search_args(context, rows[1170]['embedding'])})",
+                    "object block checksum mismatch",
+                )
+                assert store.corrupt_key is None
+                require_no_pins(backend)
+            store.ranges.clear()
+            with sql_client(args.driver, socket, args.output_dir / "cache") as sql:
+                return search_checks(
+                    sql,
+                    server.bound,
+                    metadata,
+                    context,
+                    rows,
+                    snapshot,
+                    objects,
+                    posting_start,
+                    store,
+                )
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def search_args(context, vector):
+    table = ",".join(map(literal, context))
+    return f"{table},{vector}::FLOAT[],5"
+
+
+def search_checks(
+    sql, bound, metadata, context, rows, seed, objects, posting_start, store
+):
+    name, table_uuid, schema_hash = context
+    target = rows[1170]
+    q = target["embedding"]
+    args = search_args(context, q)
+    filtered = args + f", category:={literal(CATEGORY)}"
+    diagnoses = "SELECT to_json(d) FROM ducklake_vortex_remote_search_diagnostics("
+
+    def expected(eligible):
+        hits = [
+            {
+                **{key: record[key] for key in PROJECTION},
+                "distance": sum(
+                    (x - y) ** 2 for x, y in zip(record["embedding"], q, strict=True)
+                ),
+            }
+            for record in eligible
+        ]
+        return sorted(hits, key=lambda record: (record["distance"], record["id"]))[:5]
+
+    def query(arguments):
+        result = json.loads(sql(diagnoses + arguments + ") d"))
+        return json.loads(result["diagnostics"]), result["hits"]
+
+    mutations = []
+
+    def pinned_mutation(key, offset):
+        if key != objects["index"]["key"] or offset < posting_start:
+            return
+        store.on_range = None
+        with bound.backend.connect() as c:
+            pinned = c.execute("SELECT unit FROM refs WHERE kind='reader'").fetchall()
+            assert {item["unit"] for item in pinned} == {
+                objects[role]["unit"] for role in ("source", "index")
+            }
+        mutations.append(
+            metadata.mutate(
+                name, table_uuid, 1, "delete-hit", [], [target["id"]], schema_hash, 1
+            )
+        )
+
+    store.on_range = pinned_mutation
+    # A remote query has only the persisted seal and visible row IDs from PG.
+    with patch.object(
+        bound, "snapshot", side_effect=AssertionError("SQL fetched whole typed PG rows")
+    ):
+        diagnostic, hits = query(filtered)
+        eligible = [record for record in rows if record["category"] == CATEGORY]
+        assert hits == expected(eligible), hits
+        assert diagnostic["generation"].startswith("generation-")
+        assert diagnostic == {
+            "eligible_rows": len(eligible),
+            "ranked_take_rows": len(hits),
+            "snapshot_id": seed["snapshot_id"],
+            "source_snapshot": seed["snapshot_id"],
+            "visible_rows": len(rows),
+            "index_revision": 1,
+            "generation": diagnostic["generation"],
+        }, diagnostic
+        assert len(mutations) == 1 and hits[0]["id"] == target["id"]
+        require_no_pins(bound.backend)
+        cold = list(store.ranges)
+        source_bytes = sum(
+            length for key, _, _, length in cold if key == objects["source"]["key"]
+        )
+        posting_bytes = sum(
+            length
+            for key, _, off, length in cold
+            if key == objects["index"]["key"] and off >= posting_start
+        )
+        assert 0 < source_bytes < objects["source"]["size"], (
+            source_bytes,
+            objects["source"]["size"],
+        )
+        assert 0 < posting_bytes < objects["index"]["size"] - posting_start, (
+            posting_bytes,
+            objects["index"]["size"],
+        )
+        assert {(key, version) for key, version, _, _ in cold} == {
+            (objects[role]["key"], objects[role]["version"])
+            for role in ("source", "index")
+        }
+        after_delete, hits = query(filtered)
+        assert hits == expected(
+            [record for record in eligible if record["id"] != target["id"]]
+        ), hits
+        assert (
+            after_delete["snapshot_id"] == mutations[0]["snapshot_id"]
+            and after_delete["visible_rows"] == len(rows) - 1
+        )
+        # The first take after DELETE can request new source pages; the exact retry is warm.
+        post_delete = len(store.ranges)
+        assert query(filtered) == (after_delete, hits)
+        assert len(store.ranges) == post_delete, "Warm SQL reissued reads to S3"
+        assert query(args + ", category:='absent'")[1] == []
+        sql(f"SELECT id FROM ducklake_vortex_remote_search({filtered}) LIMIT 1")
+        keep = [record for record in rows if record["id"] != target["id"]]
+        assert query(args)[1] == expected(keep)
+        require_no_pins(bound.backend)
+        count = len(store.ranges)
+        sql(diagnoses + args.replace(schema_hash, "a" * 64) + ") d", "STALE_SCHEMA")
+        metadata.mutate(
+            name, table_uuid, 1, "fresh-row", [row(len(rows))], [], schema_hash, 1
+        )
+        sql(diagnoses + filtered + ") d", "UNCOVERED_STATIC_B_ROWS")
+        sql("BEGIN")
+        sql(diagnoses + filtered + ") d", "requires autocommit")
+        sql("ROLLBACK")
+        sql("SET enable_external_access=false")
+        sql(diagnoses + filtered + ") d", "requires external access")
+        assert len(store.ranges) == count
+        require_no_pins(bound.backend)
+    return {
+        "status": "passed",
+        "source_bytes": source_bytes,
+        "source_size": objects["source"]["size"],
+        "posting_bytes": posting_bytes,
+        "posting_size": objects["index"]["size"] - posting_start,
+        "cold_ranges": len(cold),
+        "warm_ranges": 0,
+        "source_rows": len(rows),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("driver", "pack", "pg-bin", "minio", "object-data-dir", "output-dir"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    args = parser.parse_args()
+    args.output_dir = args.output_dir.resolve()
+    args.output_dir.mkdir(mode=0o700)
+    with Services(
+        args.output_dir / "services", args.pg_bin, args.minio, args.object_data_dir
+    ) as services:
+        evidence = exercise(args, services)
+    (args.output_dir / "report.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    print(json.dumps(evidence))
+
+
+if __name__ == "__main__":
+    main()

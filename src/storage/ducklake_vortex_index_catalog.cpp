@@ -532,7 +532,7 @@ string VerifyGeneration(FileSystem &fs, const DuckLakeVortexIndex &index, const 
 	Parsed parsed(bytes);
 	auto metadata = parsed.Root();
 	Object(metadata, 9);
-	if (Number(metadata, "format_version") != 1 || Number(metadata, "backend_version") != 1 ||
+	if (Number(metadata, "format_version") != 1 || Number(metadata, "backend_version") != 3 ||
 	    Text(metadata, "backend") != "spfresh.static" || Text(metadata, "generation") != index.generation ||
 	    Text(metadata, "name").empty()) {
 		throw InvalidInputException("Vortex sealed backend/generation mismatch");

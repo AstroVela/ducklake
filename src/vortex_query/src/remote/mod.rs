@@ -1,0 +1,500 @@
+//! Native static B queries over an R6 reader session.
+
+mod broker;
+mod bundle;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::stream::BoxStream;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use vortex::VortexSessionDefault;
+use vortex::array::stream::ArrayStreamExt;
+use vortex::array::{VortexSessionExecute, arrays::PrimitiveArray};
+use vortex::buffer::{Buffer, ByteBuffer};
+use vortex::dtype::FieldNames;
+use vortex::error::{VortexResult, vortex_ensure, vortex_err};
+use vortex::expr::{eq, get_item, lit, root, select};
+use vortex::file::{OpenOptionsSessionExt, VortexFile};
+use vortex::io::runtime::{single::block_on, tokio::TokioRuntime};
+use vortex::io::session::RuntimeSessionExt;
+use vortex::io::tiered_read_at::{TieredReadCache, TieredReadOptions, TieredReadScope};
+use vortex::layout::layouts::row_idx::row_idx;
+use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
+use vortex::session::VortexSession;
+use vortex_index::file::file_version;
+use vortex_index::{
+    IndexSource, RowAddress, RowFilter, SearchMode, Snapshot, SourceBatch, SourceFile,
+    VectorSearchOptions,
+};
+
+pub(crate) use broker::Broker;
+use broker::{BLOCK, MAX_OBJECT, MAX_RANGE};
+
+use crate::build_generation;
+use crate::mixed::MixedHit;
+use crate::source::{BusinessFields, Capture, PhysicalSource, decode_business, physical_name};
+
+const SOURCE_FILE_ID: u64 = 1;
+const MAX_SOURCE_ROWS: u64 = 100_000;
+const SEARCH_OPTIONS: &[u8] = b"{\"max_check\":4096,\"internal_results\":64,\"search_pages\":12}";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StaticBinding {
+    table_uuid: String,
+    schema_hash: String,
+    source_snapshot: u64,
+    source_rows: u64,
+    row_digest: String,
+    field_ids: Vec<u32>,
+    dimension: u32,
+}
+
+fn canonical_uuid(value: &str) -> VortexResult<()> {
+    vortex_ensure!(
+        Uuid::parse_str(value).is_ok_and(|uuid| uuid.to_string() == value),
+        "Static B requires a canonical UUID"
+    );
+    Ok(())
+}
+
+fn validate_digest(value: &str) -> VortexResult<()> {
+    vortex_ensure!(
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v)),
+        "Static B requires a SHA-256 digest"
+    );
+    Ok(())
+}
+
+fn address(row_offset: u64) -> RowAddress {
+    RowAddress {
+        file_id: SOURCE_FILE_ID,
+        row_offset,
+    }
+}
+
+impl StaticBinding {
+    fn validate(&self) -> VortexResult<()> {
+        canonical_uuid(&self.table_uuid)?;
+        validate_digest(&self.schema_hash)?;
+        validate_digest(&self.row_digest)?;
+        vortex_ensure!(
+            (65..=MAX_SOURCE_ROWS).contains(&self.source_rows)
+                && (1..=4096).contains(&self.dimension)
+                && self.source_rows * u64::from(self.dimension) * 4 <= MAX_OBJECT
+                && self.field_ids.len() == 8
+                && self
+                    .field_ids
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == self.field_ids.len(),
+            "Invalid Static B source or field binding"
+        );
+        Ok(())
+    }
+
+    fn snapshot(&self, sha: &str) -> Snapshot {
+        Snapshot {
+            dataset_id: format!("ducklake-table:{}", self.table_uuid),
+            version: format!(
+                "ducklake-static-b-v1:{}:{}",
+                self.source_snapshot, self.row_digest
+            ),
+            schema_fingerprint: format!(
+                "ducklake-r6:{}:{}:{}",
+                self.schema_hash, self.field_ids[1], self.dimension
+            ),
+            files: vec![SourceFile {
+                id: SOURCE_FILE_ID,
+                uri: format!("ducklake-r6-source:{}", self.table_uuid),
+                version: format!("sha256:{sha}"),
+                row_count: self.source_rows,
+            }],
+        }
+    }
+
+    fn fields(&self) -> [String; 4] {
+        [1, 0, 2, 3].map(|i| physical_name(self.field_ids[i]))
+    }
+}
+
+struct Node {
+    runtime: tokio::runtime::Runtime,
+    cache: Arc<TieredReadCache>,
+    scratch: PathBuf,
+    socket: PathBuf,
+}
+
+impl Node {
+    fn open() -> VortexResult<Self> {
+        let required = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .ok_or_else(|| vortex_err!("Missing Static B configuration {name}"))
+        };
+        let socket = required("DUCKLAKE_VORTEX_BROKER_SOCKET")?;
+        let scratch = required("DUCKLAKE_VORTEX_CACHE_DIRECTORY")?;
+        vortex_ensure!(
+            socket.is_absolute() && scratch.is_absolute(),
+            "Static B node paths must be absolute"
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()?;
+        let cache = runtime.block_on(TieredReadCache::open(
+            &scratch,
+            TieredReadOptions {
+                memory_bytes: 16 * 1024 * 1024,
+                disk_bytes: 64 * 1024 * 1024,
+                block_bytes: BLOCK,
+                in_flight_bytes: 2 * MAX_RANGE,
+                max_range_bytes: MAX_RANGE,
+                concurrency: NonZeroUsize::new(2)
+                    .ok_or_else(|| vortex_err!("Invalid cache concurrency"))?,
+            },
+        ))?;
+        Ok(Self {
+            runtime,
+            cache: Arc::new(cache),
+            scratch,
+            socket,
+        })
+    }
+}
+
+static NODE: OnceLock<Result<Node, String>> = OnceLock::new();
+
+pub(crate) struct Search {
+    pub hits: Vec<MixedHit>,
+    pub diagnostics: serde_json::Value,
+    pub broker: Arc<Broker>,
+}
+
+pub(crate) fn search(
+    name: &str,
+    table_uuid: &str,
+    schema_hash: &str,
+    query: &[f32],
+    k: usize,
+    category: Option<&str>,
+    check: &dyn Fn(&str) -> VortexResult<()>,
+) -> VortexResult<Search> {
+    canonical_uuid(table_uuid)?;
+    validate_digest(schema_hash)?;
+    vortex_ensure!(
+        (1..=80).contains(&name.len())
+            && (1..=64).contains(&k)
+            && (1..=4096).contains(&query.len())
+            && query.iter().all(|v| v.is_finite()),
+        "Invalid Static B search arguments"
+    );
+    check("remote_open")?;
+    let node = NODE
+        .get_or_init(|| Node::open().map_err(|error| error.to_string()))
+        .as_ref()
+        .map_err(|error| vortex_err!("{error}"))?;
+    let (broker, descriptor) = Broker::open(&node.socket, name, table_uuid, schema_hash)?;
+    vortex_ensure!(
+        query.len() == descriptor.binding.dimension as usize,
+        "Static B query dimension mismatch"
+    );
+    let workspace = tempfile::Builder::new()
+        .prefix("query-")
+        .tempdir_in(&node.scratch)?;
+    let domain = descriptor.sharing_domain();
+    let scope = TieredReadScope::new(domain.clone().into(), broker.authorization())?;
+    let snapshot = descriptor.binding.snapshot(&descriptor.source.sha);
+    let fields = descriptor.binding.fields();
+    let (hits, eligible_count, generation) = node.runtime.block_on(async {
+        let session = VortexSession::default().with_handle(TokioRuntime::current());
+        let file_reader =
+            descriptor
+                .source
+                .cached_reader(&broker, &node.cache, scope.clone(), &domain)?;
+        let file = session
+            .open_options()
+            .with_file_size(descriptor.source.size)
+            .with_initial_read_size(16 * 1024)
+            .open_read(file_reader)
+            .await?;
+        vortex_ensure!(
+            file.row_count() == descriptor.binding.source_rows,
+            "Static B source row count mismatches the seal"
+        );
+        let index = bundle::open(
+            &descriptor,
+            scope,
+            &domain,
+            &broker,
+            &node.cache,
+            workspace.path(),
+            &snapshot,
+            &fields[0],
+        )
+        .await?;
+        check("remote_predicate")?;
+        let eligible = match category {
+            Some(category) => {
+                category_offsets(
+                    &file,
+                    &descriptor.visible_offsets,
+                    &fields[2],
+                    category,
+                    &session,
+                )
+                .await?
+            }
+            None => descriptor.visible_offsets.clone(),
+        };
+        let allowed = eligible
+            .iter()
+            .copied()
+            .map(address)
+            .collect::<BTreeSet<_>>();
+        let filter = RowFilter::try_new(snapshot, Some(allowed), BTreeSet::new())?;
+        check("remote_ann")?;
+        let hits = index
+            .as_vector()
+            .ok_or_else(|| vortex_err!("Static B requires the vector capability"))?
+            .search(
+                query,
+                &VectorSearchOptions {
+                    k: NonZeroUsize::new(k).ok_or_else(|| vortex_err!("Invalid Static B k"))?,
+                    mode: SearchMode::Approximate,
+                    backend_options: Bytes::from_static(SEARCH_OPTIONS),
+                },
+                &filter,
+            )
+            .await?;
+        vortex_ensure!(
+            hits.len() <= k
+                && hits
+                    .iter()
+                    .all(|hit| filter.includes(hit.row) && hit.distance.is_finite()),
+            "Static B produced ineligible hits"
+        );
+        check("remote_ranked_take")?;
+        let rows = ranked_take(
+            &file,
+            &fields,
+            &hits,
+            descriptor.binding.dimension,
+            &session,
+        )
+        .await?;
+        Ok::<_, vortex::error::VortexError>((
+            rows,
+            eligible.len(),
+            index.metadata().generation.clone(),
+        ))
+    })?;
+    check("remote_delivery")?;
+    broker.authorize()?;
+    Ok(Search {
+        diagnostics: serde_json::json!({
+            "source_snapshot": descriptor.binding.source_snapshot,
+            "snapshot_id": descriptor.query_snapshot,
+            "index_revision": descriptor.index_revision,
+            "generation": generation,
+            "visible_rows": descriptor.visible_offsets.len(),
+            "eligible_rows": eligible_count,
+            "ranked_take_rows": hits.len(),
+        }),
+        hits,
+        broker,
+    })
+}
+
+async fn category_offsets(
+    file: &VortexFile,
+    visible: &[u64],
+    field: &str,
+    category: &str,
+    session: &VortexSession,
+) -> VortexResult<Vec<u64>> {
+    if visible.is_empty() {
+        return Ok(Vec::new());
+    }
+    let projected = file
+        .scan()?
+        .with_projection(row_idx().bind(file.dtype())?)
+        .with_filter(eq(get_item(field, root()), lit(category)).bind(file.dtype())?)
+        .with_row_indices(StrictSortedBuffer::try_new(Buffer::copy_from(visible))?)
+        .with_ordered(true)
+        .with_concurrency(1)
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let mut context = session.create_execution_ctx();
+    let offsets = projected.execute::<PrimitiveArray>(&mut context)?;
+    let offsets = offsets.as_slice::<u64>();
+    vortex_ensure!(
+        offsets.windows(2).all(|pair| pair[0] < pair[1])
+            && offsets
+                .iter()
+                .all(|offset| visible.binary_search(offset).is_ok()),
+        "Static B predicate returned rows outside the ReadView"
+    );
+    Ok(offsets.to_vec())
+}
+
+async fn ranked_take(
+    file: &VortexFile,
+    fields: &[String],
+    hits: &[vortex_index::SearchHit],
+    dimension: u32,
+    session: &VortexSession,
+) -> VortexResult<Vec<MixedHit>> {
+    if hits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut offsets: Vec<_> = hits.iter().map(|hit| hit.row.row_offset).collect();
+    offsets.sort_unstable();
+    let indices = StrictSortedBuffer::try_new(Buffer::copy_from(&offsets))?;
+    let array = file
+        .scan()?
+        .with_projection(
+            select(
+                FieldNames::from_iter(fields.iter().map(String::as_str)),
+                root(),
+            )
+            .bind(file.dtype())?,
+        )
+        .with_row_indices(indices)
+        .with_ordered(true)
+        .with_concurrency(1)
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    vortex_ensure!(
+        array.len() == offsets.len(),
+        "Static B ranked take returned an unexpected row count"
+    );
+    let rows = decode_business(&array, dimension, session)?;
+    let mut rows = offsets.into_iter().zip(rows).collect::<BTreeMap<_, _>>();
+    hits.iter()
+        .map(|hit| {
+            Ok(MixedHit {
+                row_ref: hit.row.into(),
+                distance: hit.distance,
+                row: rows
+                    .remove(&hit.row.row_offset)
+                    .ok_or_else(|| vortex_err!("Missing Static B ranked row"))?,
+            })
+        })
+        .collect()
+}
+
+struct PackedSource {
+    physical: PhysicalSource,
+    snapshot: Snapshot,
+}
+
+#[async_trait]
+impl IndexSource for PackedSource {
+    fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    fn scan(
+        &self,
+        files: &[u64],
+        fields: &[String],
+    ) -> VortexResult<BoxStream<'static, VortexResult<SourceBatch>>> {
+        self.physical.scan(files, fields)
+    }
+
+    async fn take(&self, rows: &[RowAddress], fields: &[String]) -> VortexResult<SourceBatch> {
+        self.physical.take(rows, fields).await
+    }
+}
+
+/// Build a raw SPFresh bundle from a Vortex file exported in the order of the R6 source binding.
+pub fn pack_static_b(binding: &Path, source: &Path, output: &Path) -> VortexResult<()> {
+    vortex_ensure!(
+        fs::metadata(binding)?.len() <= 4096
+            && (1..=MAX_OBJECT).contains(&fs::metadata(source)?.len()),
+        "Static B pack inputs exceed their byte budgets"
+    );
+    let binding: StaticBinding = serde_json::from_slice(&fs::read(binding)?)
+        .map_err(|error| vortex_err!("Invalid Static B source binding: {error}"))?;
+    binding.validate()?;
+    let source = ByteBuffer::from(fs::read(source)?);
+    let hash = file_version(source.as_slice());
+    let sha = hash
+        .strip_prefix("sha256:")
+        .ok_or_else(|| vortex_err!("Invalid Vortex source SHA-256"))?;
+    let snapshot = binding.snapshot(sha);
+    let capture = Capture {
+        format_version: 1,
+        table_uuid: binding.table_uuid,
+        snapshot_id: binding.source_snapshot,
+        schema_version: 0,
+        field_id: binding.field_ids[1],
+        dimension: binding.dimension,
+        files: snapshot.files.clone(),
+        visible: (0..binding.source_rows).map(address).collect(),
+        business_fields: Some(BusinessFields {
+            id: binding.field_ids[0],
+            category: binding.field_ids[2],
+            payload: binding.field_ids[3],
+        }),
+    };
+    let bytes = serde_json::to_vec(&capture).map_err(|error| vortex_err!("{error}"))?;
+    let temporary = tempfile::tempdir()?;
+    let field = physical_name(capture.field_id);
+    block_on(|handle| async {
+        let session = VortexSession::default().with_handle(handle);
+        let physical = PhysicalSource::open_buffers(
+            &bytes,
+            session.clone(),
+            MAX_OBJECT as usize,
+            BTreeMap::from([(SOURCE_FILE_ID, source)]),
+        )
+        .await?;
+        let index_source = Arc::new(PackedSource {
+            physical,
+            snapshot: snapshot.clone(),
+        });
+        let (snapshot, generation) = build_generation(
+            index_source,
+            field.clone(),
+            capture.dimension,
+            temporary.path(),
+            session,
+        )
+        .await?;
+        let path = output
+            .parent()
+            .ok_or_else(|| vortex_err!("Static B pack needs an output directory"))?;
+        let mut staged = tempfile::NamedTempFile::new_in(path)?;
+        bundle::pack(
+            temporary.path(),
+            &generation,
+            &snapshot,
+            &field,
+            staged.as_file_mut(),
+        )
+        .await?;
+        staged.as_file().sync_all()?;
+        staged
+            .persist_noclobber(output)
+            .map_err(|error| error.error)?;
+        File::open(path)?.sync_all()?;
+        Ok(())
+    })
+}

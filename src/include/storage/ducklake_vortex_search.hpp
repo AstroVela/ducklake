@@ -1,5 +1,6 @@
 #pragma once
 
+#include "storage/ducklake_vortex_query_ffi.hpp"
 #include "storage/ducklake_vortex_read_view.hpp"
 
 namespace duckdb {
@@ -23,6 +24,8 @@ public:
 	static DuckLakeVortexSearchResult Execute(ClientContext &context, const DuckLakeVortexViewOptions &options,
 	                                          const DuckLakeVortexSearchRequest &request,
 	                                          const std::function<void(const string &)> &observe = nullptr);
+	static vector<vector<Value>> DecodeRows(const DuckLakeVortexQueryOutput &result,
+	                                        const DuckLakeVortexSearchRequest &request);
 };
 
 void RegisterDuckLakeVortexSearch(ExtensionLoader &loader);

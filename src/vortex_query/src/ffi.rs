@@ -5,6 +5,7 @@ use std::path::Path;
 use std::ptr;
 use std::slice;
 use std::str;
+use std::sync::Arc;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -14,6 +15,7 @@ use std::{
 use crate::{
     lease::ViewBudget,
     mixed::{DynamicCandidates, MixedHit, MixedView},
+    remote::{self, Broker},
 };
 use vortex::{
     VortexSessionDefault,
@@ -71,6 +73,24 @@ pub struct Input {
 }
 
 #[repr(C)]
+pub struct RemoteInput {
+    name: *const u8,
+    name_len: u64,
+    table_uuid: *const u8,
+    table_uuid_len: u64,
+    schema_hash: *const u8,
+    schema_hash_len: u64,
+    query: *const f32,
+    dimension: u64,
+    k: u64,
+    category: *const u8,
+    category_len: u64,
+    filter_category: u8,
+    control: extern "C" fn(*mut c_void, *const u8, u64) -> u8,
+    context: *mut c_void,
+}
+
+#[repr(C)]
 pub struct Row {
     id: i64,
     distance: f32,
@@ -89,6 +109,7 @@ pub struct Output {
     hits: Vec<MixedHit>,
     diagnostics: CString,
     error: Option<CString>,
+    broker: Option<Arc<Broker>>,
 }
 
 impl Output {
@@ -96,8 +117,13 @@ impl Output {
         Self {
             hits: vec![],
             diagnostics: CString::default(),
-            error: Some(CString::new(error.replace('\0', "\\0")).expect("NUL escaped")),
+            error: Some(Self::error_text(error)),
+            broker: None,
         }
+    }
+
+    fn error_text(error: String) -> CString {
+        CString::new(error.replace('\0', "\\0")).expect("NUL escaped")
     }
 }
 
@@ -319,6 +345,7 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
                 hits: result.hits,
                 diagnostics: CString::new(diagnostics).map_err(|e| vortex_err!("{e}"))?,
                 error: None,
+                broker: None,
             })
         })
     })();
@@ -331,6 +358,98 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
             "Query failed: {error}; scratch close failed: {cleanup}"
         )),
     }
+}
+
+unsafe fn execute_remote(input: &RemoteInput) -> VortexResult<Output> {
+    let read_text = |pointer: *const u8, len: u64, max: u64| {
+        if pointer.is_null() || len > max {
+            vortex_bail!("Invalid Static B SQL text argument");
+        }
+        str::from_utf8(unsafe { slice::from_raw_parts(pointer, len as usize) })
+            .map_err(|error| vortex_err!("Invalid Static B SQL text: {error}"))
+    };
+    if input.query.is_null()
+        || !(1..=4096).contains(&input.dimension)
+        || !(1..=64).contains(&input.k)
+        || input.filter_category > 1
+    {
+        vortex_bail!("Invalid Static B SQL query");
+    }
+    let category = (input.filter_category == 1)
+        .then(|| read_text(input.category, input.category_len, 64 * 1024))
+        .transpose()?;
+    let check = |stage: &str| {
+        if (input.control)(input.context, stage.as_ptr(), stage.len() as u64) != 0 {
+            vortex_bail!("Static B SQL query interrupted");
+        }
+        Ok(())
+    };
+    let result = remote::search(
+        read_text(input.name, input.name_len, 80)?,
+        read_text(input.table_uuid, input.table_uuid_len, 36)?,
+        read_text(input.schema_hash, input.schema_hash_len, 64)?,
+        unsafe { slice::from_raw_parts(input.query, input.dimension as usize) },
+        input.k as usize,
+        category,
+        &check,
+    )?;
+    Ok(Output {
+        hits: result.hits,
+        diagnostics: CString::new(result.diagnostics.to_string())
+            .map_err(|e| vortex_err!("{e}"))?,
+        error: None,
+        broker: Some(result.broker),
+    })
+}
+
+/// # Safety
+/// Input buffers and callbacks must remain valid for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ducklake_vortex_remote_query(input: &RemoteInput) -> *mut Output {
+    let result = catch_unwind(AssertUnwindSafe(|| unsafe { execute_remote(input) }));
+    Box::into_raw(Box::new(match result {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => Output::error(error.to_string()),
+        Err(_) => Output::error("Static B SQL query panicked".to_owned()),
+    }))
+}
+
+fn finish_remote(output: &mut Output, close: bool) -> u8 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> VortexResult<()> {
+        if close {
+            if let Some(broker) = output.broker.take() {
+                broker.close()?;
+            }
+            Ok(())
+        } else {
+            output
+                .broker
+                .as_ref()
+                .ok_or_else(|| vortex_err!("Static B ReadView is closed"))?
+                .authorize()
+        }
+    }));
+    let error = match result {
+        Ok(Ok(())) => return 0,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "Static B ReadView operation panicked".to_owned(),
+    };
+    output.error = Some(Output::error_text(error));
+    1
+}
+
+/// # Safety
+/// The caller owns the result exclusively and keeps it alive during authorization.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ducklake_vortex_remote_authorize(output: &mut Output) -> u8 {
+    finish_remote(output, false)
+}
+
+/// # Safety
+/// The caller owns the result exclusively and keeps it alive during closure.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ducklake_vortex_remote_close(output: &mut Output) -> u8 {
+    finish_remote(output, true)
 }
 
 #[repr(C)]
@@ -379,6 +498,7 @@ unsafe fn collect_scratch(input: &ScratchInput) -> VortexResult<Output> {
         hits: vec![],
         diagnostics: CString::new(bytes).map_err(|e| vortex_err!("{e}"))?,
         error: None,
+        broker: None,
     })
 }
 
@@ -441,6 +561,7 @@ pub unsafe extern "C" fn ducklake_vortex_with_query_scratch(
                 hits: vec![],
                 diagnostics: CString::default(),
                 error: None,
+                broker: None,
             })
         })();
         let cleanup = scratch.close(&check);
