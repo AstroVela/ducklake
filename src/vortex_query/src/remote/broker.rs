@@ -68,11 +68,14 @@ impl Descriptor {
                 table_uuid,
                 schema_hash,
             } => vortex_ensure!(
-                self.binding.table_uuid == table_uuid && self.binding.schema_hash == schema_hash,
+                self.binding.table_uuid == table_uuid
+                    && self.binding.schema_hash == schema_hash
+                    && self.binding.projection_digest.is_some(),
                 "Invalid Static B table binding"
             ),
             Target::Attached(capture) => vortex_ensure!(
                 self.binding.table_uuid == capture.table.table_uuid
+                    && self.binding.projection_digest.is_none()
                     && self.binding.field_ids == capture.table.field_ids
                     && self.binding.source_rows == capture.file.rows
                     && self.source.size == capture.file.size

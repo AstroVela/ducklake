@@ -25,7 +25,15 @@ sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 import vortex_static_b_broker as broker
 from vortex_bound_catalog import BoundCatalog, pack_binding
 from vortex_postgres_metadata import TypedMetadata
-from vortex_remote_backend import RANGE_BLOCK_BYTES, Backend, S3Objects, dispatch
+from vortex_reader_sessions import ReaderReclaimer
+from vortex_remote_backend import (
+    RANGE_BLOCK_BYTES,
+    Backend,
+    Budget,
+    ContractError,
+    S3Objects,
+    dispatch,
+)
 from vortex_remote_services import Services, wait_ready
 from vortex_static_b_broker import RemoteSearchServer
 
@@ -161,19 +169,42 @@ def publish(bound, context, snapshot, sql, pack, root):
             PROJECTION, identity["field_ids"][: len(PROJECTION)], strict=True
         )
     )
+
+    def export(path, order):
+        sql(
+            "COPY (SELECT "
+            + fields
+            + " FROM read_json("
+            + literal(typed)
+            + ", columns={source_ordinal:'BIGINT',id:'BIGINT',embedding:'FLOAT[]',category:'VARCHAR',payload:'VARCHAR'})"
+            + " ORDER BY source_ordinal "
+            + order
+            + ") TO "
+            + literal(path)
+            + " (FORMAT VORTEX)"
+        )
+
     source = root / "source.vortex"
-    sql(
-        "COPY (SELECT "
-        + fields
-        + " FROM read_json("
-        + literal(typed)
-        + ", columns={source_ordinal:'BIGINT',id:'BIGINT',embedding:'FLOAT[]',category:'VARCHAR',payload:'VARCHAR'})"
-        + " ORDER BY source_ordinal) TO "
-        + literal(source)
-        + " (FORMAT VORTEX)"
-    )
+    export(source, "ASC")
     binding = root / "binding.json"
     binding.write_text(json.dumps(pack_binding(identity)))
+
+    reordered = root / "reordered.vortex"
+    export(reordered, "DESC")
+    invalid_bundle = root / "reordered.bundle"
+    rejected = subprocess.run(
+        [str(pack.resolve()), str(binding), str(reordered), str(invalid_bundle)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert (
+        rejected.returncode != 0
+        and "differ from the captured R6 projection or order" in rejected.stderr
+    ), rejected.stderr
+    assert not invalid_bundle.exists()
+
     bundle = root / "index.bundle"
     subprocess.run(
         [str(pack.resolve()), str(binding), str(source), bundle.name],
@@ -226,14 +257,17 @@ def require_no_pins(backend):
     raise AssertionError("SQL left a reader session or pin behind")
 
 
-def require_reader_pins(backend, expected):
-    with backend.connect() as c:
-        assert (
-            c.execute("SELECT count(*) AS n FROM refs WHERE kind='reader'").fetchone()[
-                "n"
-            ]
-            == expected
-        )
+def require_reader_pins(backend, expected, *, wait=0):
+    deadline = time.monotonic() + wait
+    while True:
+        with backend.connect() as c:
+            pins = c.execute(
+                "SELECT count(*) AS n FROM refs WHERE kind='reader'"
+            ).fetchone()["n"]
+        if pins == expected:
+            return
+        assert time.monotonic() < deadline, (pins, expected)
+        time.sleep(0.01)
 
 
 def cancel_during_range(args, backend, socket, store, query):
@@ -355,7 +389,7 @@ def check_idle_view(server, context):
     require_no_pins(server.bound.backend)
 
 
-def check_cancelled_origin_limit(server, store, context):
+def check_cancelled_origin_limit(args, server, store, context, query):
     first, second, third, fourth = (
         {"op": "read", "role": "source", "offset": offset, "length": RANGE_BLOCK_BYTES}
         for offset in range(0, 4 * RANGE_BLOCK_BYTES, RANGE_BLOCK_BYTES)
@@ -373,9 +407,9 @@ def check_cancelled_origin_limit(server, store, context):
         return payload
 
     def pause(_, offset):
-        if offset in parked:
+        if offset in parked and not parked[offset].is_set():
             parked[offset].set()
-            assert release.wait(10)
+            assert release.wait(15)
         elif offset == third["offset"]:
             third_started.set()
 
@@ -399,7 +433,14 @@ def check_cancelled_origin_limit(server, store, context):
             assert not third_started.wait(0.3), (
                 "Cancellation released an active origin slot"
             )
-            require_reader_pins(server.bound.backend, 8)
+            require_reader_pins(server.bound.backend, 6, wait=3)
+            assert len(store.ranges) == before + 2
+            with sql_client(
+                args.driver, server.path, args.output_dir / "cache-other"
+            ) as sql:
+                sql(query)
+            require_reader_pins(server.bound.backend, 6)
+            after_foreign = len(store.ranges)
             release.set()
             assert len(response(stream)) == RANGE_BLOCK_BYTES
             send_request(stream, {"op": "close"})
@@ -408,9 +449,85 @@ def check_cancelled_origin_limit(server, store, context):
         release.set()
         store.on_range = None
     require_no_pins(server.bound.backend)
-    assert sorted(entry[2] for entry in store.ranges[before:]) == [
-        item["offset"] for item in (first, second, third)
-    ]
+    assert [entry[2] for entry in store.ranges[after_foreign:]] == [third["offset"]]
+
+
+def check_reader_lifetime(server, store, context, *, active_get):
+    backend = server.bound.backend
+    reclaimer = ReaderReclaimer(backend, server.bound.metadata)
+    entered, release = Event(), Event()
+
+    def pause(*_):
+        entered.set()
+        assert release.wait(10)
+
+    try:
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            broker_peer(server.path, context) as (_, stream),
+        ):
+            if active_get:
+                store.on_range = pause
+                send_request(
+                    stream,
+                    {
+                        "op": "read",
+                        "role": "source",
+                        "offset": 0,
+                        "length": RANGE_BLOCK_BYTES,
+                    },
+                )
+                assert entered.wait(5)
+            with backend.connect() as c:
+                row = c.execute(
+                    "SELECT session_uuid, backend_pid, reader FROM reader_sessions "
+                    "JOIN reader_session_views USING (session_uuid)"
+                ).fetchone()
+                session = str(row["session_uuid"])
+                if not active_get:
+                    healthy = pool.submit(reclaimer.begin, session, 1, 1, Budget())
+                    try:
+                        healthy.result(timeout=3)
+                    except ContractError as error:
+                        assert str(error) == "READER_ACTIVE"
+                    else:
+                        raise AssertionError("Reclaimer accepted a live idle reader")
+                assert c.execute(
+                    "SELECT pg_terminate_backend(%s, 5000) AS stopped",
+                    (row["backend_pid"],),
+                ).fetchone()["stopped"]
+            reader = row["reader"]
+            budget = Budget(objects=2)
+            pending = pool.submit(reclaimer.begin, session, 1, 1, budget)
+            try:
+                if active_get:
+                    time.sleep(0.3)
+                    assert not pending.done(), (
+                        "Reclaimer overtook the active S3 request"
+                    )
+                    require_reader_pins(backend, 2)
+                    release.set()
+                assert pending.result(timeout=4)["fence"] == 2
+            finally:
+                release.set()
+            assert (
+                len(reclaimer.view(session, 1, reader, 1, budget)["released_units"])
+                == 2
+            )
+            assert reclaimer.finish(session, 1, 1, budget)["finished"]
+            require_reader_pins(backend, 0)
+    finally:
+        release.set()
+        store.on_range = None
+    # Reclaim receipts are retained. Remove this fixture's completed records
+    # before checking the clean private-session lifecycle in subsequent cases.
+    with backend.connect() as c, c.transaction():
+        c.execute("DELETE FROM reader_reclaims WHERE reader=%s", (reader,))
+        c.execute("DELETE FROM reader_session_views WHERE reader=%s", (reader,))
+        c.execute("DELETE FROM bound_readers WHERE reader=%s", (reader,))
+        c.execute("DELETE FROM readers WHERE id=%s", (reader,))
+        c.execute("DELETE FROM reader_sessions WHERE session_uuid=%s", (session,))
+    require_no_pins(backend)
 
 
 def check_broker_restart(path, backend, context, services):
@@ -486,6 +603,37 @@ def check_cache_recovery(args, server, store, query, index_key, posting_start):
     with sql_client(args.driver, server.path, retry) as sql:
         sql(query, "cache directory must be private")
         retry.unlink()
+        unowned = retry / "query-work"
+        unowned.mkdir(mode=0o700, parents=True)
+        retry.chmod(0o700)
+        keep = unowned / "keep"
+        keep.write_text("unrelated")
+        foreign_blocks = retry / "blocks"
+        large = 65 * 1024 * 1024
+        with foreign_blocks.open("wb") as file:
+            file.seek(large)
+            file.write(b"tail")
+        foreign_blocks.chmod(0o600)
+        sql(query, "cache directory is unowned")
+        assert foreign_blocks.stat().st_size == large + 4
+        with foreign_blocks.open("rb") as file:
+            file.seek(large)
+            assert file.read() == b"tail"
+        assert keep.read_text() == "unrelated"
+        foreign_blocks.unlink()
+        keep.unlink()
+        unowned.rmdir()
+        sql(query)
+    require_no_pins(backend)
+
+    owned = retry / "query-work"
+    (owned / ".ducklake-vortex-workspace-v1").unlink()
+    marker_conflict = owned / "keep"
+    marker_conflict.write_text("unrelated staging")
+    with sql_client(args.driver, server.path, retry) as sql:
+        sql(query, "staging directory is unowned")
+        assert marker_conflict.read_text() == "unrelated staging"
+        marker_conflict.unlink()
         sql(query)
     require_no_pins(backend)
 
@@ -524,15 +672,59 @@ def check_cache_recovery(args, server, store, query, index_key, posting_start):
     assert list(workspace.iterdir()), "The hard stop must leave a stale workspace"
     keep = cache / "other-file"
     keep.write_text("keep")
+    archive = workspace / "query-archive"
+    archive.mkdir()
+    (archive / "keep").write_text("keep archive")
     with sql_client(args.driver, server.path, cache) as sql:
         sql(query)
-        assert list(workspace.iterdir()) == []
+        assert list(workspace.glob("query-*")) == [archive]
         assert keep.read_text() == "keep"
+        assert (archive / "keep").read_text() == "keep archive"
     require_no_pins(backend)
+
+
+def check_storage_layout(services, store):
+    old = Backend(services.dsn, "r6_static_b_old_layout", store)
+    old.initialize(str(uuid.uuid4()), str(uuid.uuid4()))
+    unit = old.register_source("captured", b"source", "1", 1)
+    with old.connect() as c:
+        c.execute(
+            "INSERT INTO readers VALUES('old-reader','vector',NULL,0,jsonb_build_array(%s::text),false)",
+            (unit,),
+        )
+        c.execute("INSERT INTO refs VALUES('reader','old-reader',%s)", (unit,))
+        c.execute(
+            "INSERT INTO requests(id,payload_hash,source,expected,claim,state) "
+            "VALUES('old-request','hash',%s,0,1,'prepared')",
+            (unit,),
+        )
+        c.execute("ALTER TABLE control DROP CONSTRAINT control_layout_check")
+        c.execute("UPDATE control SET layout=1 WHERE singleton")
+        c.execute("ALTER TABLE objects DROP COLUMN range_hashes")
+    with patch.object(store, "query_only", True):
+        for operation, arguments in (
+            (old.register_source, ("obsolete-layout", b"source", "1", 1)),
+            (old.materialize, ("old-reader",)),
+            (old.status, ("old-request",)),
+            (old.reconcile, ("old-request", "hash")),
+        ):
+            try:
+                operation(*arguments)
+            except ContractError as error:
+                assert str(error) == "UNSUPPORTED_LAYOUT"
+            else:
+                raise AssertionError(
+                    f"Old storage schema accepted {operation.__name__}"
+                )
+    assert not old.copies
+    with old.connect() as c:
+        assert c.execute("SELECT id FROM units").fetchall() == [{"id": unit}]
+        assert c.execute("SELECT unit FROM objects").fetchall() == [{"unit": unit}]
 
 
 def exercise(args, services):
     store = AuditedObjects(services.root_client, services.bucket, "static-b/")
+    check_storage_layout(services, store)
     backend = Backend(services.dsn, "r6_static_b", store)
     backend.initialize(str(uuid.uuid4()), str(uuid.uuid4()))
     metadata = TypedMetadata(backend)
@@ -589,7 +781,9 @@ def exercise(args, services):
             cancel_during_range(args, backend, socket, store, query)
             cancel_during_delivery(args, backend, socket, query)
             check_idle_view(server, context)
-            check_cancelled_origin_limit(server, store, context)
+            check_cancelled_origin_limit(args, server, store, context, query)
+            check_reader_lifetime(server, store, context, active_get=False)
+            check_reader_lifetime(server, store, context, active_get=True)
             check_broker_restart(
                 args.output_dir / "restart.sock", backend, context, services
             )
