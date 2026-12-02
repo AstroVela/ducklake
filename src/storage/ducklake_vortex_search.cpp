@@ -46,7 +46,7 @@ unique_ptr<DuckLakeVortexCollectionLock::Key> LockAttachedCapture(ClientContext 
 void VerifyAttachedMetadata(DuckLakeTransaction &transaction) {
 	auto &catalog = transaction.GetCatalog();
 	auto alias = Value(catalog.MetadataDatabaseName()).ToSQLString();
-	auto schema = Value(catalog.MetadataSchemaName()).ToSQLString();
+	auto schema = DuckLakeUtil::PostgresStringLiteral(catalog.MetadataSchemaName());
 	auto sql = Value(StringUtil::Format(R"(
 SELECT pg_catalog.current_setting('transaction_isolation'),
        pg_catalog.set_config('row_security','off',true),

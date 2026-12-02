@@ -16,6 +16,8 @@ from threading import Event, Thread
 from unittest.mock import patch
 from uuid import uuid4
 
+from psycopg import sql as pg_sql
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
@@ -152,12 +154,13 @@ def wait_for_postgres(observer, pending, event, text, role="r6_single_slot"):
         if pending.done():
             pending.result()
             raise AssertionError("The SQL statement finished before interruption")
-        if observer.execute(
-            "SELECT 1 FROM pg_stat_activity WHERE usename=%s "
+        match = observer.execute(
+            "SELECT pid FROM pg_stat_activity WHERE usename=%s "
             "AND wait_event=%s AND query LIKE %s",
             (role, event, f"%{text}%"),
-        ).fetchone():
-            return
+        ).fetchone()
+        if match:
+            return match["pid"]
         time.sleep(0.01)
     raise AssertionError(f"PostgreSQL did not reach {event} while running {text}")
 
@@ -500,7 +503,72 @@ def check_postgres_tls(reader, services):
     reader("DETACH tls_reader")
 
 
-def check_stopped_parallel_copy(reader, backend, services):
+def check_postgres_namespace(reader, writer, backend, services, data, root):
+    name = "lake{SNAPSHOT_ID}\\n'quoted"
+    source = root / "literal-data"
+    attach(writer, services.dsn, "literal_schema", source, name)
+    create_table(writer, "literal_schema", data, 128)
+    writer(
+        "CALL ducklake_set_option('literal_schema','data_inlining_row_limit',16,table_name=>'items')"
+    )
+    original = describe(writer, "literal_schema")
+    assert original["table"]["metadata_schema"] == name
+    assert original["deleted_offsets"] == []
+
+    schema = pg_sql.Identifier(name)
+    with backend.connect() as postgres:
+        postgres.execute("CREATE ROLE r6_namespace LOGIN")
+        postgres.execute("ALTER ROLE r6_namespace SET standard_conforming_strings=off")
+        postgres.execute(
+            pg_sql.SQL("GRANT USAGE ON SCHEMA {} TO r6_namespace").format(schema)
+        )
+        postgres.execute(
+            pg_sql.SQL(
+                "GRANT SELECT ON ALL TABLES IN SCHEMA {} TO r6_namespace"
+            ).format(schema)
+        )
+    dsn = services.dsn.replace("user=r6", "user=r6_namespace")
+    attach(reader, dsn, "quoted_reader", source, name, read_only=True)
+    assert (
+        reader(
+            "FROM postgres_query('__ducklake_metadata_quoted_reader', "
+            "'SELECT current_setting(''standard_conforming_strings'')')"
+        )
+        == "off"
+    )
+    assert describe(reader, "quoted_reader") == original
+    writer("DELETE FROM literal_schema.items WHERE id=5")
+    # The reader has already cached the catalog before its first inlined DELETE.
+    with backend.connect() as postgres:
+        postgres.execute(
+            pg_sql.SQL(
+                "GRANT SELECT ON ALL TABLES IN SCHEMA {} TO r6_namespace"
+            ).format(schema)
+        )
+    expected = describe(writer, "literal_schema")
+    assert expected["deleted_offsets"] == [5]
+    assert describe(reader, "quoted_reader") == expected
+
+    with backend.connect() as postgres:
+        table = pg_sql.Identifier(name, "ducklake_rls_probe")
+        postgres.execute(pg_sql.SQL("CREATE TABLE {} (id bigint)").format(table))
+        postgres.execute(pg_sql.SQL("GRANT SELECT ON {} TO r6_namespace").format(table))
+        postgres.execute(
+            pg_sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(table)
+        )
+        postgres.execute(
+            pg_sql.SQL(
+                "CREATE POLICY hidden_probe ON {} FOR SELECT TO r6_namespace USING (false)"
+            ).format(table)
+        )
+    reader(
+        "SELECT attachment FROM ducklake_vortex_remote_source('quoted_reader','main','items')",
+        "require unfiltered DuckLake metadata",
+    )
+    reader("DETACH quoted_reader")
+
+
+def check_stopped_parallel_copy(reader, reader_pid, backend, services):
     with backend.connect() as postgres:
         postgres.execute("CREATE ROLE r6_parallel LOGIN")
         postgres.execute("GRANT USAGE ON SCHEMA native_meta TO r6_parallel")
@@ -516,7 +584,9 @@ def check_stopped_parallel_copy(reader, backend, services):
             "VOLATILE LANGUAGE plpgsql AS $$ BEGIN IF i=5000 THEN "
             "PERFORM pg_advisory_xact_lock(448822); END IF; RETURN true; END $$"
         )
-        postgres.execute("ALTER TABLE native_meta.r6_scan_slow ENABLE ROW LEVEL SECURITY")
+        postgres.execute(
+            "ALTER TABLE native_meta.r6_scan_slow ENABLE ROW LEVEL SECURITY"
+        )
         postgres.execute(
             "CREATE POLICY pause_scan ON native_meta.r6_scan_slow "
             "USING (native_meta.r6_pause_scan(id))"
@@ -526,34 +596,63 @@ def check_stopped_parallel_copy(reader, backend, services):
         )
         postgres.execute("ANALYZE native_meta.r6_scan_slow")
         postgres.execute("ANALYZE native_meta.r6_scan_fast")
-        assert postgres.execute(
-            "SELECT min(relpages) AS pages FROM pg_class "
-            "WHERE relnamespace='native_meta'::regnamespace "
-            "AND relname IN ('r6_scan_slow','r6_scan_fast')"
-        ).fetchone()["pages"] >= 64
+        assert (
+            postgres.execute(
+                "SELECT min(relpages) AS pages FROM pg_class "
+                "WHERE relnamespace='native_meta'::regnamespace "
+                "AND relname IN ('r6_scan_slow','r6_scan_fast')"
+            ).fetchone()["pages"]
+            >= 64
+        )
 
     dsn = literal(services.dsn.replace("user=r6", "user=r6_parallel"))
-    reader(f"ATTACH {dsn} AS parallel_pg (TYPE postgres, READ_ONLY, SECRET_STORAGE_TABLE '')")
     reader("SET SESSION pg_pages_per_task=32")
     reader("SET SESSION pg_staleness_query_enabled=false")
-    with (
-        ThreadPoolExecutor(max_workers=1) as pool,
-        backend.connect() as locker,
-        locker.transaction(),
-    ):
-        locker.execute("SELECT pg_advisory_xact_lock(448822)")
-        pending = pool.submit(
-            reader,
-            "SELECT CASE WHEN slow THEN error('stop parallel copy ' || id) ELSE '' END "
-            "FROM (SELECT id, true AS slow FROM parallel_pg.native_meta.r6_scan_slow UNION ALL "
-            "SELECT id, false AS slow FROM parallel_pg.native_meta.r6_scan_fast)",
-            "stop parallel copy",
+    for max_connections, lifetime in ((4, 0), (0, 0), (4, 5)):
+        reader(
+            f"ATTACH {dsn} AS parallel_pg (TYPE postgres, READ_ONLY, SECRET_STORAGE_TABLE '')"
         )
-        # The local projection fails after one chunk, leaving the auxiliary COPY
-        # with more rows. Releasing the pool lease must not wait for those rows.
-        pending.result(timeout=3)
-    assert reader("SELECT count(*) FROM parallel_pg.native_meta.r6_scan_fast") == "15000"
-    reader("DETACH parallel_pg")
+        reader(
+            "FROM postgres_configure_pool(catalog_name='parallel_pg', "
+            f"max_connections={max_connections}, max_lifetime_millis={lifetime})"
+        )
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            backend.connect() as observer,
+            backend.connect() as locker,
+            locker.transaction(),
+        ):
+            locker.execute("SELECT pg_advisory_xact_lock(448822)")
+            pending = pool.submit(
+                reader,
+                "SELECT CASE WHEN slow THEN error('stop parallel copy ' || "
+                "wait_for_postgres_copy_test(id)) ELSE '' END "
+                "FROM (SELECT id, true AS slow FROM parallel_pg.native_meta.r6_scan_slow UNION ALL "
+                "SELECT id, false AS slow FROM parallel_pg.native_meta.r6_scan_fast)",
+                "stop parallel copy",
+            )
+            blocked_pid = wait_for_postgres(
+                observer, pending, "advisory", "r6_scan_slow", "r6_parallel"
+            )
+            if lifetime:
+                time.sleep(2 * lifetime / 1000)
+            os.kill(reader_pid, signal.SIGUSR2)
+            pending.result(timeout=3)
+            deadline = time.monotonic() + 3
+            while observer.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE pid=%s", (blocked_pid,)
+            ).fetchone():
+                assert time.monotonic() < deadline, (
+                    max_connections,
+                    lifetime,
+                    blocked_pid,
+                )
+                time.sleep(0.01)
+        assert (
+            reader("SELECT count(*) FROM parallel_pg.native_meta.r6_scan_fast")
+            == "15000"
+        )
+        reader("DETACH parallel_pg")
     reader("RESET SESSION pg_pages_per_task")
     reader("RESET SESSION pg_staleness_query_enabled")
 
@@ -1033,7 +1132,7 @@ def exercise(args, services):
                 )
                 check_postgres_copy(reader, reader_pid[0], backend, services)
                 check_postgres_tls(reader, services)
-                check_stopped_parallel_copy(reader, backend, services)
+                check_stopped_parallel_copy(reader, reader_pid[0], backend, services)
                 with sql_client(
                     args.driver,
                     path,
@@ -1084,20 +1183,7 @@ def exercise(args, services):
                 )
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
-                attach(
-                    writer,
-                    services.dsn,
-                    "literal_schema",
-                    root / "literal-data",
-                    "lake{SNAPSHOT_ID}",
-                )
-                create_table(writer, "literal_schema", data, 128)
-                writer(
-                    "CALL ducklake_set_option('literal_schema','data_inlining_row_limit',16,table_name=>'items')"
-                )
-                assert describe(writer, "literal_schema")["deleted_offsets"] == []
-                writer("DELETE FROM literal_schema.items WHERE id=5")
-                assert describe(writer, "literal_schema")["deleted_offsets"] == [5]
+                check_postgres_namespace(reader, writer, backend, services, data, root)
                 return report
         finally:
             server.shutdown()

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <pthread.h>
@@ -11,12 +12,28 @@
 #include <string>
 #include <thread>
 
+namespace {
+std::atomic<bool> release_copy_test {false};
+
+int64_t WaitForPostgresCopyTest(int64_t row) {
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!release_copy_test.load()) {
+		if (std::chrono::steady_clock::now() >= deadline) {
+			throw duckdb::IOException("Timed out waiting to release the PostgreSQL COPY test");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	return row;
+}
+} // namespace
+
 int main(int argc, char **argv) {
 	const auto test_interrupt = std::getenv("DUCKLAKE_VORTEX_TEST_INTERRUPT") != nullptr;
 	sigset_t interrupts;
 	if (test_interrupt) {
 		sigemptyset(&interrupts);
 		sigaddset(&interrupts, SIGUSR1);
+		sigaddset(&interrupts, SIGUSR2);
 		if (pthread_sigmask(SIG_BLOCK, &interrupts, nullptr) != 0) {
 			return 1;
 		}
@@ -42,17 +59,22 @@ int main(int argc, char **argv) {
 	std::thread watcher;
 	if (test_interrupt) {
 		holder = duckdb::make_uniq<duckdb::Connection>(database);
+		connection.CreateScalarFunction("wait_for_postgres_copy_test", WaitForPostgresCopyTest);
 		watcher = std::thread([&] {
 			while (!finished.load()) {
 				timespec timeout {0, 20000000};
-				if (sigtimedwait(&interrupts, nullptr, &timeout) == SIGUSR1) {
+				auto received = sigtimedwait(&interrupts, nullptr, &timeout);
+				if (received == SIGUSR1) {
 					connection.Interrupt();
+				} else if (received == SIGUSR2) {
+					release_copy_test.store(true);
 				}
 			}
 		});
 	}
 	std::string sql;
 	while (std::getline(std::cin, sql)) {
+		release_copy_test.store(false);
 		const auto use_holder = holder && sql.compare(0, 7, "HOLDER ") == 0;
 		auto result = use_holder ? holder->Query(sql.substr(7)) : connection.Query(sql);
 		if (result->HasError()) {
