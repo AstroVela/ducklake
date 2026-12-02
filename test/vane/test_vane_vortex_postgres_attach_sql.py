@@ -100,18 +100,12 @@ def stage_base(attached, capture, pack, root, expected):
     name = "knn"
     context = (name, binding["table_uuid"], binding["schema_hash"])
     data = source.read_bytes()
-    unit = attached.register_attachment(
-        capture, name, 16, f"native-file-{capture['file']['id']}", data, 1
-    )
-    assert (
-        attached.register_attachment(capture, name, 16, "actual-vortex-file", data, 1)
-        == unit
-    )
+    source_id = f"native-file-{capture['file']['id']}"
+    unit = attached.register_attachment(capture, name, 16, source_id, data, 1)
+    assert attached.register_attachment(capture, name, 16, source_id, data, 1) == unit
     different = bytes([data[0] ^ 1]) + data[1:]
     try:
-        attached.register_attachment(
-            capture, name, 16, "actual-vortex-file", different, 1
-        )
+        attached.register_attachment(capture, name, 16, source_id, different, 1)
     except ContractError as error:
         assert str(error) == "DUCKLAKE_SOURCE_REPLAY_CONFLICT"
     else:
@@ -147,6 +141,10 @@ def native_oracle(sql, catalog):
 
 def check_cancelled_metadata(reader, reader_pid, backend, store):
     before = len(store.ranges)
+    reader(
+        "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_lake', "
+        "acquire_mode='wait', max_connections=1, wait_timeout_millis=250)"
+    )
     with (
         ThreadPoolExecutor(max_workers=1) as pool,
         backend.connect() as c,
@@ -172,6 +170,17 @@ def check_cancelled_metadata(reader, reader_pid, backend, store):
         pending.result(timeout=3)
         assert len(store.ranges) == before
     require_no_pins(backend)
+    assert (
+        reader(
+            "SELECT count(*) FROM duckdb_databases() "
+            "WHERE starts_with(database_name,'__ducklake_vortex_cancel_')"
+        )
+        == "0"
+    )
+    reader(
+        "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_lake', "
+        "acquire_mode='force')"
+    )
 
 
 def check_unpublish(reader, writer, server, context):
@@ -533,6 +542,7 @@ def exercise(args, services):
                 ) as writer,
             ):
                 reader("LOAD parquet")
+                reader("SET GLOBAL pg_staleness_query_enabled=false")
                 writer("LOAD parquet")
                 attach(writer, services.dsn, "lake", source_dir, "native_meta")
                 create_table(writer, "lake", data, 3072)
@@ -602,6 +612,24 @@ def exercise(args, services):
                     root,
                     data,
                 )
+                with sql_client(
+                    args.driver, path, root / "locked-cache", args.postgres_extension
+                ) as locked:
+                    attach(
+                        locked,
+                        services.dsn,
+                        "history",
+                        source_dir,
+                        "native_meta",
+                        report["held_snapshot"],
+                    )
+                    locked("SET GLOBAL pg_use_ctid_scan=true")
+                    locked("SET lock_configuration=true")
+                    result = json.loads(locked(native_search("history")))
+                    assert result["hits"][0]["id"] == 1170
+                    assert (
+                        locked("SELECT current_setting('pg_use_ctid_scan')") == "true"
+                    )
                 report["mixed"] = check_mixed(
                     args,
                     writer,
