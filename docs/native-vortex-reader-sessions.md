@@ -123,3 +123,5 @@ Vane 基础 launcher 在 CPU 6–11、独立非 Ray／Ray 进程通过 **1,222�
 Session 是可信 broker 的对象访问边界，不是针对持有 PG／S3 管理凭证的恶意进程的隔离机制。任意 PG／Vane SQL 事务尚未自动注册成这些 reader；原生事务保护与 native DuckDB／本地 POSIX 限制保持。
 
 下一项推荐 **R6 实际 Vortex／SPFresh 文件与 typed row／ReadView 的编码接线验证**，先证明字段／物理行映射、真实对象闭包与最小查询，再接原生 SQL／普通事务自动登记。真实 AWS／TLS／IAM、HA／掉电、fan-out／读位置等待／分布式 top-k、协议 metadata／STOP 总空间上界及 R7 在线更新仍未完成。
+
+原生 SQL broker 为每次查询创建一个私有 session。正常结束、取消或客户端断开时，broker 等已发出的读请求结束，再原子清除 session、ReadView 和 pin。broker 进程异常退出或关闭事务无法提交时，持久状态由已有的 reader 回收协议处理。
