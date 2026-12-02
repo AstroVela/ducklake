@@ -132,6 +132,7 @@ jobs:
       - name: Prepare the pinned PostgreSQL scanner
         run: |
           sudo apt-get install -y libpq-dev
+          dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libpq-dev)" ge 18
           git -C postgres-scanner submodule update --init --depth 1 database-connector
           printf 'duckdb_extension_load(postgres_scanner DONT_LINK SOURCE_DIR "%s")\n' \
             "$PWD/postgres-scanner" > build/postgres-scanner.cmake
