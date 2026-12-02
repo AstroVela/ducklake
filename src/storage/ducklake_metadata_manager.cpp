@@ -3222,13 +3222,31 @@ string DuckLakeMetadataManager::GetInlinedDeletionTableName(TableIndex table_id,
 		return table_name;
 	}
 
-	// Read path: table visibility implies it was committed, safe to cache at catalog level
-	auto query = StringUtil::Format("SELECT NULL FROM {METADATA_CATALOG}.%s LIMIT 1", table_name);
-	auto result = transaction.Query(snapshot, query);
-	// TODO: Using the error state to check for existence here is fragile.
-	// Even if the table exists, a transient error in the catalog query would lead us to assume it does not exist.
-	// Maybe persist the existence of the deletion inlining table on the table metadata instead?
-	if (!result->HasError()) {
+	bool exists;
+	if (catalog.HasPostgresMetadata()) {
+		// A missing SELECT grant on the deletion table must not turn into an empty mask.
+		auto probe = StringUtil::Format(R"(
+SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+WHERE n.nspname=%s AND c.relname=%s)
+		)",
+		                                SQLString(catalog.MetadataSchemaName()), SQLString(table_name));
+		auto query = StringUtil::Format("SELECT * FROM postgres_query({METADATA_CATALOG_NAME_LITERAL}, %s)",
+		                                SQLString(probe));
+		auto result = transaction.Query(snapshot, query);
+		if (result->HasError()) {
+			result->GetErrorObject().Throw("Failed to check DuckLake PostgreSQL inlined deletion inventory: ");
+		}
+		auto row = result->Fetch();
+		if (!row || row->size() != 1) {
+			throw InternalException("Invalid PostgreSQL deletion inventory result");
+		}
+		exists = row->GetValue(0, 0).GetValue<bool>();
+	} else {
+		auto query = StringUtil::Format("SELECT NULL FROM {METADATA_CATALOG}.%s LIMIT 1", table_name);
+		exists = !transaction.Query(snapshot, query)->HasError();
+	}
+	if (exists) {
 		delete_inlined_table_cache.insert(table_id.index);
 		catalog.CacheInlinedDeletionTableResult(table_id, snapshot, true);
 		return table_name;

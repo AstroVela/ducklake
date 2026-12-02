@@ -29,10 +29,12 @@ from vortex_remote_services import Services
 from vortex_static_b_broker import RemoteSearchServer
 
 
-def attach(sql, dsn, catalog, directory, schema, snapshot=None):
+def attach(sql, dsn, catalog, directory, schema, snapshot=None, *, read_only=False):
     options = f"DATA_PATH {literal(directory)}, METADATA_SCHEMA {literal(schema)}, DATA_INLINING_ROW_LIMIT 0"
     if snapshot is not None:
         options += f", SNAPSHOT_VERSION {snapshot}"
+    if read_only:
+        options += ", READ_ONLY"
     sql(f"ATTACH {literal('ducklake:postgres:' + dsn)} AS {catalog} ({options})")
 
 
@@ -161,6 +163,26 @@ def search_checks(
     assert diagnostic["visible_rows"] == capture["file"]["rows"] - 1
     cold = len(store.ranges)
     assert cold > 0 and json.loads(reader(native_search())) == result
+    assert len(store.ranges) == cold
+    with server.bound.backend.connect() as c:
+        c.execute("CREATE ROLE no_delete_access LOGIN")
+        c.execute("GRANT USAGE ON SCHEMA native_meta TO no_delete_access")
+        c.execute(
+            "GRANT SELECT ON ALL TABLES IN SCHEMA native_meta TO no_delete_access"
+        )
+        deletion_table = f"ducklake_inlined_delete_{capture['table']['table_id']}"
+        c.execute(
+            f"REVOKE SELECT ON native_meta.{deletion_table} FROM no_delete_access"
+        )
+    attach(
+        reader,
+        services.dsn.replace("user=r6", "user=no_delete_access"),
+        "restricted",
+        source_dir,
+        "native_meta",
+        read_only=True,
+    )
+    reader(native_search("restricted"), "permission denied")
     assert len(store.ranges) == cold
     reader(native_search(index="unregistered"), "UNBOUND_DUCKLAKE_INDEX")
     require_no_pins(server.bound.backend)

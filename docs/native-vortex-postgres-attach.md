@@ -14,7 +14,7 @@ FROM ducklake_vortex_search('lake', 'main', 'items', 'knn',
 
 The published base covers one committed, unencrypted Vortex data file, with its original field IDs and physical row positions. Visibility changes from DuckLake's inlined file deletions apply to the same base. Historical attachments can use the generation when their snapshot includes the same published file and is at least as recent as its build snapshot. Extra files, inlined data rows, external deletion files, remapped fields, and versions that require a row-level snapshot filter fail before reading the remote objects. The attachment route uses external access and autocommit.
 
-Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data path. The SQL-batched metadata writer records the actual file format. On read, static B bounds the file inventory to two metadata records and reads inlined delete offsets only for the selected file.
+Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data path. The SQL-batched metadata writer records the actual file format. On read, static B bounds the file inventory to two metadata records and reads inlined delete offsets only for the selected file. The attachment role needs SELECT on its inlined deletion table when present. Metadata access errors abort the search before the broker opens a view.
 
 ## Publication
 
