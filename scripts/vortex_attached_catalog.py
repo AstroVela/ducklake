@@ -143,6 +143,7 @@ class AttachedCatalog(BoundCatalog):
 
     def register_attachment(self, capture, name, dimension, source_id, data, token):
         self.index_name(name)
+        self.label(source_id)
         identity = source_identity(capture, dimension)
         require(
             len(data) == identity["native_file"]["size"],
@@ -170,7 +171,63 @@ class AttachedCatalog(BoundCatalog):
                     and bytes(registered["schema_hash"]) == schema_hash,
                     "DUCKLAKE_TABLE_BINDING_CHANGED",
                 )
+            unit = f"source:{identity['table_uuid']}:{source_id}"
+            previous = c.execute(
+                """
+                SELECT u.state,b.identity,o.size,o.sha,EXISTS(
+                    SELECT 1 FROM refs r WHERE r.unit=u.id AND r.kind IN ('build','native','named')
+                ) AS retained
+                FROM units u LEFT JOIN bound_units b ON b.unit=u.id
+                LEFT JOIN objects o ON o.unit=u.id AND o.role='source'
+                WHERE u.id=%s
+                """,
+                (unit,),
+            ).fetchone()
+            if previous is not None:
+                require(
+                    previous["state"] in ("allocated", "ready")
+                    and previous["retained"]
+                    and previous["identity"] == identity
+                    and previous["size"] == len(data)
+                    and previous["sha"] == sha(data),
+                    "DUCKLAKE_SOURCE_REPLAY_CONFLICT",
+                )
+                return unit
             return self._allocate_source(c, identity, source_id, data, token)
+
+    def unpublish(self, name, table_uuid, schema_hash, expected, token):
+        integer(expected, 1, MAX_ID - 1, "BAD_REVISION")
+        with self.metadata._write_transaction(token) as (c, _):
+            table = self.target(c, name, table_uuid, schema_hash)
+            table_id = table["table_uuid"]
+            head = c.execute(
+                "SELECT revision,request FROM bound_heads WHERE table_uuid=%s",
+                (table_id,),
+            ).fetchone()
+            receipt = {
+                "table_uuid": table_uuid,
+                "revision": expected + 1,
+                "unpublished": True,
+            }
+            if head["request"] is None and head["revision"] == receipt["revision"]:
+                return receipt
+            require(
+                head["request"] is not None and head["revision"] == expected,
+                "REVISION_CONFLICT",
+            )
+            c.execute(
+                "DELETE FROM refs WHERE kind='named' AND holder=%s",
+                ("bound:" + table_uuid,),
+            )
+            c.execute(
+                "UPDATE units SET state='retired' WHERE id=%s AND state='ready'",
+                ("generation:" + head["request"],),
+            )
+            c.execute(
+                "UPDATE bound_heads SET revision=%s,request=NULL WHERE table_uuid=%s",
+                (receipt["revision"], table_id),
+            )
+            return receipt
 
     def capture_attachment(self, session, name, capture, reader):
         self.index_name(name)

@@ -20,17 +20,19 @@ FROM ducklake_vortex_search('lake', 'main', 'items', 'knn',
 
 A shared squared-L2 scorer and top-k heap merge the candidates. Equal distances use physical file ID and offset, then inline source and row ID. Vortex reads the remaining business columns for the final B and F hits. The diagnostics variant reports eligible and selected rows by route.
 
-The native route uses external access and autocommit. It admits up to 16 F files, 8,192 physical F rows, 64 MiB of F file bytes, 16 MiB of F vector bytes, and 1,024 visible T rows within a 4 MiB candidate budget. Each selected T payload has a 1 MiB limit. Historical attachments use their own visible files and deletion offsets. Unavailable bases, external deletion files, field mappings and partial snapshot files fail during admission. A fresh publication is required when DuckLake replaces the B file.
+The native route requires external access, autocommit, and a PostgreSQL metadata transaction at repeatable read or serializable isolation. The metadata role must have a complete view of the inventory. It admits up to 16 F files, 8,192 physical F rows, 64 MiB of F file bytes, 16 MiB of F vector bytes, and 1,024 visible T rows within a 4 MiB candidate budget. Each selected T payload has a 1 MiB limit. Historical attachments use their own visible files and deletion offsets. Unavailable bases, external deletion files, field mappings and partial snapshot files fail during admission. A fresh publication is required when DuckLake replaces the B file.
 
 Ordinary DuckLake Vortex writes work with PostgreSQL metadata and a local data path. The SQL-batched metadata writer records the actual file format. DuckLake bounds the snapshot file inventory before opening the F files and queries inlined file-delete offsets only for that inventory. The attachment role needs SELECT on its inlined deletion table when present. Metadata access errors abort the search before the broker opens a view.
 
 ## Publication
 
 1. From a trusted DuckLake client, call `SELECT attachment FROM ducklake_vortex_remote_source('lake','main','items')`. This reads snapshot metadata and returns the committed source file descriptor, schema and table UUIDs, metadata schema, physical field IDs, and delete offsets.
-2. Read the immutable Vortex bytes at the descriptor's URI. Use `source_identity(capture, dimension)` from `scripts/vortex_attached_catalog.py` with `pack_binding` from `scripts/vortex_bound_catalog.py` to produce the packer input. Build the SPFresh bundle from those exact bytes.
+2. Read the immutable Vortex bytes at the descriptor's absolute local URI. Use `source_identity(capture, dimension)` from `scripts/vortex_attached_catalog.py` with `pack_binding` from `scripts/vortex_bound_catalog.py` to produce the packer input. Build the SPFresh bundle from those exact bytes.
 3. Use `AttachedCatalog.register_attachment` with the capture, index name, dimension and source bytes. Upload and seal the source and publish the bundle with the [R6 publication sequence](native-vortex-remote-static-b.md#publish-and-serve). Use a fresh R6 schema. The registered inventory binds one named index per native table and reserves its table UUID.
 
 R6 owns a versioned copy of the original native Vortex file under its S3 prefix. The object pin therefore controls the bytes the query reads even when the DuckLake catalog expires snapshots or cleans its own files. The attached path stores the native file descriptor and publication binding in R6; DuckLake remains responsible for row visibility, and R6 stores the pins and object seals.
+
+Retry source registration with the same source ID, capture, and bytes to recover its existing allocation. Use `AttachedCatalog.unpublish(name, table_uuid, schema_hash, expected_revision, owner_token)` to withdraw the named head. Existing queries retain their pins. Once the source's native reference is expired, use the normal budgeted R6 collection operations.
 
 ## Verification
 

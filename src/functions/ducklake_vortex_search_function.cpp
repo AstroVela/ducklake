@@ -210,7 +210,7 @@ static void OpenRemoteSearch(ClientContext &context, VortexSearchState &state, D
 	if (attachment) {
 		ducklake_vortex_remote_authorize(state.remote.get(), CheckRemoteSearchInterrupt, &context);
 		CheckRemoteSearchResult(context, state.remote.get());
-		attachment->FetchTailBusiness(*state.remote, rows);
+		attachment->FetchTailBusiness(context, *state.remote, rows);
 	}
 	if (diagnostics) {
 		state.rows.push_back(FormatDiagnostics(output, ducklake_vortex_query_diagnostics(state.remote.get()),

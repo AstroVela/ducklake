@@ -146,7 +146,8 @@ if(DUCKLAKE_ENABLE_VORTEX)
   target_link_libraries(ducklake_vortex_static_b_driver ducklake_extension vortex_extension duckdb_static ${DUCKDB_EXTRA_LINK_FLAGS})
   link_threads(ducklake_vortex_static_b_driver "")
   link_extension_libraries(ducklake_vortex_static_b_driver "")
-  set_target_properties(ducklake_vortex_static_b_driver PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  set_target_properties(ducklake_vortex_static_b_driver PROPERTIES
+                        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" ENABLE_EXPORTS ON)
   add_executable(ducklake_vortex_source_gc_benchmark EXCLUDE_FROM_ALL
                  test/vane/native_vortex_source_gc_benchmark.cpp)
   target_include_directories(ducklake_vortex_source_gc_benchmark PRIVATE "${DUCKLAKE_VORTEX_SOURCE}/src/include")
