@@ -23,8 +23,9 @@ int main(int argc, char **argv) {
 	}
 	duckdb::DBConfig config;
 	config.SetOptionByName("threads", duckdb::Value::BIGINT(1));
-	// An explicit path allows the locally built PostgreSQL scanner in this test driver.
-	config.SetOptionByName("allow_unsigned_extensions", duckdb::Value::BOOLEAN(argc == 2));
+	// The packaged scanner runs with signature checks. Local source builds may use their raw artifact.
+	const auto allow_unsigned = argc == 2 && !std::getenv("DUCKLAKE_VORTEX_TEST_REQUIRE_SIGNED_POSTGRES");
+	config.SetOptionByName("allow_unsigned_extensions", duckdb::Value::BOOLEAN(allow_unsigned));
 	duckdb::DuckDB database(nullptr, &config);
 	database.LoadStaticExtension<duckdb::DucklakeExtension>();
 	database.LoadStaticExtension<VortexExtension>();
