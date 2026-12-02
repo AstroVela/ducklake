@@ -5,17 +5,70 @@ inferred from the storage fixture's catalog-wide table seed, and no old layout
 or unbound request is adopted on failure.
 """
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
 import re
 import struct
 from threading import Lock
+from types import MappingProxyType
 
 from psycopg.types.json import Jsonb
 
 from vortex_remote_backend import CommitUnknown, LIMITS, canonical, require, sha
 from vortex_postgres_metadata import MAX_EPOCH, canonical_uuid, encoded_row, integer, normalized
 from vortex_reader_sessions import ReaderSession
+
+
+@dataclass(frozen=True)
+class PinnedObject:
+    key: str
+    role: str
+    version: str
+    etag: str
+    size: int
+    sha: str
+
+
+class RangeReadView:
+    """Objects and visibility from an owned query, valid while its operation lock is held."""
+
+    def __init__(self, objects, captured, authorize, store):
+        self.objects = MappingProxyType(objects)
+        self.snapshot_id = captured["snapshot_id"]
+        self.identity = captured["identity"]
+        self._authorize = authorize
+        self._store = store
+        self._active = True
+        self._lock = Lock()
+
+    def _check(self):
+        require(self._active, "RANGE_VIEW_RELEASED")
+        self._authorize()
+
+    def authorize(self):
+        with self._lock:
+            self._check()
+
+    def read(self, key, offset, length):
+        # The operation connection is shared. Finish waits for an active GET before
+        # releasing the PG advisory lock that fences physical reclamation.
+        with self._lock:
+            self._check()
+            obj = self.objects.get(key)
+            require(obj is not None, "OBJECT_NOT_IN_READVIEW")
+            data = self._store.read_range_once(obj.key, obj.version, obj.etag, obj.size, offset, length)
+            self._check()
+            return data
+
+    def _finish(self, validate):
+        with self._lock:
+            try:
+                if validate:
+                    self._check()
+            finally:
+                self._active = False
 
 
 class BoundCatalog:
@@ -492,6 +545,38 @@ class BoundCatalog:
             ).fetchone()
             require(accepted is not None, "READER_VIEW_OWNER_MISMATCH")
         return accepted["accepted_materializations"]
+
+    @contextmanager
+    def open_ranges(self, session, reader_id):
+        """Hold one bound vector view through range reads and final query authorization."""
+        with session.serialized_operation(self.backend, self.metadata) as c:
+            with self.backend._transaction(c, rollback=True):
+                captured = self._materialization_view(c, session, reader_id)
+                require(captured["kind"] == "vector", "RANGE_VIEW_REQUIRES_VECTOR")
+                objects = {}
+                for unit in captured["units"]:
+                    self.unit(c, unit, str(captured["table_uuid"]))
+                    for obj in self.backend.files(c, unit):
+                        require(
+                            obj["sealed"] and obj["version"] not in (None, "null")
+                            and obj["etag"] and obj["sha"] and obj["size"] > 0,
+                            "UNSEALED_READVIEW",
+                        )
+                        objects[obj["key"]] = PinnedObject(
+                            obj["key"], obj["role"], obj["version"], obj["etag"], obj["size"], obj["sha"],
+                        )
+
+            def authorize():
+                with self.backend._transaction(c, rollback=True):
+                    require(self._materialization_view(c, session, reader_id) == captured, "READVIEW_BINDING_CHANGED")
+
+            ranges = RangeReadView(objects, captured, authorize, self.backend.objects)
+            completed = False
+            try:
+                yield ranges
+                completed = True
+            finally:
+                ranges._finish(completed)
 
     def materialize(self, session, reader_id):
         with session.serialized_operation(self.backend, self.metadata) as c:

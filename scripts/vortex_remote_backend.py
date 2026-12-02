@@ -24,6 +24,7 @@ from psycopg.types.json import Jsonb
 
 
 MIB = 1024 * 1024
+MAX_RANGE_BYTES = MIB
 LIMITS = {
     "source": 64 * MIB,
     "artifact": 64 * MIB,
@@ -165,6 +166,33 @@ class S3Objects:
             data = response.read(LIMITS["source"] + 1)
             require(len(data) == size, "INCOMPLETE_OBJECT")
             return {"version": version_id, "etag": etag, "data": data, "sha": sha(data), "size": size}
+
+    def read_range_once(self, key, version, etag, size, offset, length):
+        """Serve one bounded, signed range from a version captured by the caller."""
+        self.key(key)
+        require(version and version != "null", "EXACT_VERSION_REQUIRED")
+        require(
+            type(offset) is int and type(length) is int and 0 <= offset < size
+            and 0 < length <= min(MAX_RANGE_BYTES, size - offset),
+            "BAD_OBJECT_RANGE",
+        )
+        end = offset + length - 1
+        header = f"bytes={offset}-{end}"
+        params = {"Bucket": self.bucket, "Key": key, "VersionId": version, "Range": header}
+        ticket = self._signed_ticket("get_object", "GET", params, {"Range": header})
+        config = self.client.meta.config
+        with _send_once(ticket, connect_timeout=config.connect_timeout, read_timeout=config.read_timeout) as response:
+            require(response.status == 206, f"HTTP_{response.status}")
+            require(
+                response.getheader("x-amz-version-id") == version
+                and response.getheader("ETag") == etag
+                and response.getheader("Content-Range") == f"bytes {offset}-{end}/{size}"
+                and response.length == length,
+                "OBJECT_RANGE_RESPONSE_MISMATCH",
+            )
+            data = response.read(length)
+            require(len(data) == length, "INCOMPLETE_OBJECT_RANGE")
+            return data
 
     def read(self, key, version=None):
         self.key(key)

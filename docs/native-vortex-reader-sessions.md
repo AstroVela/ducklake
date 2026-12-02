@@ -34,6 +34,12 @@ Materialize 使用独立 PG 连接，并以同一 key 的两个 32 位整数获�
 
 `disconnect` 只关闭自己的 lifetime 连接，不修改持久 pin。正常 `close_session` 要求所属视图全部关闭。成功提交后在同一 operation lock 的保护下断开 lifetime 连接。关闭的 COMMIT 不确定也会断开该连接，后续通过原 session 身份核对结果或显式回收。
 
+## 按范围读取
+
+`BoundCatalog.open_ranges` 为当前向量 ReadView 捕获已封存的对象描述符，并持有该 session 的 operation lock。单次读取上限为 1 MiB。签名绑定对象的 VersionId 和 Range，响应须返回精确的版本、ETag、区间和字节长度。发送前和返回字节前各用一个短事务复核 session fence、ReadView 和持久 pin。Range 请求在全局行锁外执行。
+
+查询在同一个上下文中消费数据并接受最终授权。调用退出前完成在途读取并复核 ReadView，随后以显式 `close_view` 释放持久 pin。该接口提供 Vortex 和 SPFresh 所需的原始范围，内容仍以封存的分块校验清单为准。
+
 ## 显式、受预算的回收
 
 | 步骤 | 原子边界 |

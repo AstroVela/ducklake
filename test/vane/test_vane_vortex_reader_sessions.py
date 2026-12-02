@@ -648,6 +648,71 @@ def check_reader_get_attempts(h, report, source):
         )
 
 
+def check_range_view(h, report, saved):
+    reader = "bound-range-query"
+    h.view(h.session, reader)
+    observed = []
+
+    def check_read(callback):
+        send = HTTPConnection.send
+
+        def record(connection, message):
+            send(connection, message)
+            lines = message.decode("ascii").split("\r\n")
+            method, target, _ = lines[0].split(" ", 2)
+            query = parse_qs(urlsplit(target).query)
+            observed.append({
+                "method": method,
+                "version": query.get("versionId", [None])[0],
+                "signed_range": "range" in query.get("X-Amz-SignedHeaders", [""])[0].split(";"),
+                "range": next((line.split(": ", 1)[1] for line in lines[1:] if line.lower().startswith("range:")), None),
+            })
+
+        with patch.object(HTTPConnection, "send", record):
+            return callback()
+
+    def query():
+        with h.x.open_ranges(h.session, reader) as view:
+            require(view.identity == saved["identity"], "Range view changed snapshot or visibility")
+            require(set(view.objects) == set(saved["objects"]), "Range view exposes a foreign object")
+            for key, obj in view.objects.items():
+                expected = saved["objects"][key]
+                require(view.snapshot_id == view.identity["query"]["snapshot_id"], "Range snapshot changed")
+                data = check_read(lambda: view.read(key, 1, 3))
+                require(data == expected[1:4] and obj.size == len(expected), "Incorrect pinned object slice")
+                require(observed[-1] == {
+                    "method": "GET", "version": obj.version, "signed_range": True, "range": "bytes=1-3",
+                }, "GET did not sign the exact range and version")
+            return view
+
+    view = h.call("pinned-range-readview", query)
+    require(len(observed) == len(view.objects), "Range view issued a surplus storage request")
+    h.call("closed-range-view-rejected", view.authorize, rejected="RANGE_VIEW_RELEASED")
+
+    def bad_read(key, offset, length):
+        with h.x.open_ranges(h.session, reader) as active:
+            return check_read(lambda: active.read(key, offset, length))
+
+    key = next(iter(view.objects))
+    h.call("range-bounds-rejected", bad_read, key, view.objects[key].size, 1, rejected="BAD_OBJECT_RANGE")
+    h.call("foreign-range-rejected", bad_read, "foreign/neighbor", 0, 1, rejected="OBJECT_NOT_IN_READVIEW")
+    require(len(observed) == len(view.objects), "Rejected range reached storage")
+    require(accepted_materializations(h, reader) == 0 and reader not in h.copies(), "Range read created a private copy")
+    h.call("close-range-query", h.x.close_view, h.session, reader)
+    revoked_reader = "revoke-range-at-delivery"
+    h.view(h.session, revoked_reader)
+    try:
+        with h.x.open_ranges(h.session, revoked_reader) as active:
+            check_read(lambda: active.read(key, 1, 3))
+            h.call("revoke-range-before-delivery", h.x.close_view, h.session, revoked_reader)
+    except B.ContractError as error:
+        require(str(error) == "VIEW_CLOSED", "Final range check rejected for the wrong reason")
+    else:
+        raise AssertionError("Range query completed after its view closed")
+    h.call("revoked-range-context-released", active.authorize, rejected="RANGE_VIEW_RELEASED")
+    report["faults"].append({"operation": "bound-range-query", "requests": len(observed), "signed_ranges": True})
+
+
 def rejected_materialization(pending, code):
     try:
         pending.result(timeout=15)
@@ -1156,6 +1221,7 @@ def exercise(h, report, root):
     h.capture("neighbor", "control-copy")
     saved = deepcopy(h.call("materialize-control", h.x.materialize, h.session, "control-copy"))
     h.call("control-copy-unpin", h.x.release_copy_pin, h.session, "control-copy")
+    check_range_view(h, report, saved)
     ownership(h)
     proxy_eof(h, report)
     worker_crash(h, source_a, report, root)
