@@ -144,38 +144,47 @@ def check_cancelled_metadata(reader, reader_pid, backend, store):
         "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_lake', "
         "acquire_mode='wait', max_connections=1, wait_timeout_millis=250)"
     )
-    with (
-        ThreadPoolExecutor(max_workers=1) as pool,
-        backend.connect() as c,
-        c.transaction(),
-        backend.connect() as observer,
+    for attempt, (table, immediate) in enumerate(
+        [("ducklake_data_file", "false"), ("ducklake_snapshot", "true")], start=1
     ):
-        c.execute("LOCK TABLE native_meta.ducklake_data_file IN ACCESS EXCLUSIVE MODE")
-        pending = pool.submit(reader, native_search(), "Interrupted")
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if pending.done():
-                pending.result()
-                raise AssertionError("Attachment returned before it was interrupted")
-            if observer.execute(
-                "SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid<>pg_backend_pid() "
-                "AND wait_event_type='Lock' AND query LIKE '%ducklake_data_file%'"
-            ).fetchone():
-                break
-            time.sleep(0.01)
-        else:
-            raise AssertionError("Attachment did not wait on the PostgreSQL inventory")
-        os.kill(reader_pid, signal.SIGUSR1)
-        pending.result(timeout=3)
-        assert len(store.ranges) == before
-    require_no_pins(backend)
-    assert (
+        reader(f"SET SESSION immediate_transaction_mode={immediate}")
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            backend.connect() as c,
+            c.transaction(),
+            backend.connect() as observer,
+        ):
+            c.execute(f"LOCK TABLE native_meta.{table} IN ACCESS EXCLUSIVE MODE")
+            pending = pool.submit(reader, native_search(), "Interrupted")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if pending.done():
+                    pending.result()
+                    raise AssertionError(
+                        "Attachment returned before it was interrupted"
+                    )
+                if observer.execute(
+                    "SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid<>pg_backend_pid() "
+                    "AND wait_event_type='Lock' AND query LIKE %s",
+                    (f"%{table}%",),
+                ).fetchone():
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError(f"Attachment did not wait on PostgreSQL {table}")
+            os.kill(reader_pid, signal.SIGUSR1)
+            pending.result(timeout=3)
+            assert len(store.ranges) == before
+        require_no_pins(backend)
         reader(
-            "SELECT count(*) FROM duckdb_databases() "
-            "WHERE starts_with(database_name,'__ducklake_vortex_cancel_')"
+            f"SELECT * FROM postgres_query('__ducklake_vortex_cancel_{attempt}','SELECT 1')",
+            "Failed to find attached database",
         )
-        == "0"
-    )
+        assert (
+            reader("SELECT current_setting('immediate_transaction_mode')") == immediate
+        )
+    reader("RESET SESSION immediate_transaction_mode")
+    assert reader("SELECT current_setting('pg_staleness_query_enabled')") == "true"
     reader(
         "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_lake', "
         "acquire_mode='force')"
@@ -537,7 +546,7 @@ def exercise(args, services):
                 ) as writer,
             ):
                 reader("LOAD parquet")
-                reader("SET GLOBAL pg_staleness_query_enabled=false")
+                reader("SET GLOBAL pg_staleness_query_enabled=true")
                 writer("LOAD parquet")
                 attach(writer, services.dsn, "lake", source_dir, "native_meta")
                 create_table(writer, "lake", data, 3072)
@@ -570,6 +579,13 @@ def exercise(args, services):
                     )
                     c.execute("DROP TABLE native_meta.r6_empty_inline")
                 assert describe(reader) == capture
+                reader("SET threads=2")
+                reader("SET disabled_optimizers='common_subplan'")
+                source = "SELECT attachment FROM ducklake_vortex_remote_source('lake','main','items')"
+                assert (
+                    reader(f"SELECT count(*) FROM ({source} UNION ALL {source})") == "2"
+                )
+                reader("RESET disabled_optimizers")
                 attach(
                     reader,
                     services.dsn,
