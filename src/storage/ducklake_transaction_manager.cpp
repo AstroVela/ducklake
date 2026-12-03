@@ -62,12 +62,17 @@ public:
 	}
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> query_error) override {
-		if (query_error && error.HasError() && outcome != DuckLakeCommitOutcome::COMMITTED &&
-		    !committed_catalogs.empty() && error.Type() != ExceptionType::INTERNAL &&
-		    !Exception::InvalidatesDatabase(error.Type())) {
-			*query_error = ErrorData(TransactionException(
-			    "DuckLake PostgreSQL metadata already committed for %s. Commit for %s failed: %s",
-			    StringUtil::Join(committed_catalogs, ", "), failed_catalog, error.RawMessage()));
+		const bool later_failure = error.HasError() && outcome != DuckLakeCommitOutcome::COMMITTED &&
+		                           error.Type() != ExceptionType::INTERNAL && !Exception::InvalidatesDatabase(error.Type());
+		const bool untracked_failure = query_error && !error.HasError() && query_error->Type() != ExceptionType::INTERRUPT &&
+		                               query_error->Type() != ExceptionType::INTERNAL &&
+		                               !Exception::InvalidatesDatabase(query_error->Type());
+		if (query_error && !committed_catalogs.empty() && (later_failure || untracked_failure)) {
+			auto failure = later_failure
+			                   ? StringUtil::Format("Commit for %s failed: %s", failed_catalog, error.RawMessage())
+			                   : ErrorData(query_error->Message()).RawMessage();
+			*query_error = ErrorData(TransactionException("DuckLake PostgreSQL metadata already committed for %s. %s",
+			                                              StringUtil::Join(committed_catalogs, ", "), failure));
 			context.ProcessError(*query_error, query);
 		} else if (query_error && query.empty() && error.HasError()) {
 			// Autocommit errors are attached to the result after the usual executor error formatting.
@@ -207,8 +212,14 @@ ErrorData DuckLakeTransactionManager::CommitTransaction(ClientContext &context, 
 		}
 	}
 #ifdef DUCKLAKE_ENABLE_VORTEX
+	if (!postgres_result && error.HasError()) {
+		// A later attachment can fail even when it has no PostgreSQL metadata writes to commit.
+		postgres_result = context.registered_state->Get<PostgresCommitResult>(PostgresCommitResult::Key());
+	}
 	if (postgres_result) {
-		postgres_result->Record(ducklake_catalog.GetName(), error, ducklake_transaction.state->commit_outcome);
+		const auto outcome = ducklake_catalog.HasPostgresMetadata() ? ducklake_transaction.state->commit_outcome
+		                                                          : DuckLakeCommitOutcome::NOT_COMMITTED;
+		postgres_result->Record(ducklake_catalog.GetName(), error, outcome);
 	}
 #endif
 	RemoveTransaction(transaction);
