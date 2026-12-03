@@ -666,9 +666,21 @@ DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnaps
 	    ducklake_catalog.Separator());
 }
 
+DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshotWithoutInlineTables(DuckLakeSnapshot snapshot) {
+	auto &catalog = transaction.GetCatalog();
+	return BuildCatalogForSnapshot(snapshot, [this](DuckLakeSnapshot s, string q) { return Query(s, q); },
+	                               catalog.DataPath(), catalog.Separator(), false);
+}
+
 DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(
     DuckLakeSnapshot snapshot, const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
     const string &base_data_path, const string &separator) {
+	return BuildCatalogForSnapshot(snapshot, query_executor, base_data_path, separator, true);
+}
+
+DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(
+    DuckLakeSnapshot snapshot, const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
+    const string &base_data_path, const string &separator, bool include_inline_tables) {
 	DuckLakeCatalogInfo catalog;
 	// load the schema information
 	auto result = query_executor(snapshot, R"(
@@ -708,6 +720,17 @@ WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_s
 	    {"name", "table_name"},
 	    {"schema_version", "schema_version"},
 	};
+	string inlined_data_tables = "NULL";
+	if (include_inline_tables) {
+		inlined_data_tables = StringUtil::Format(R"(
+	(
+		SELECT %s
+		FROM {METADATA_CATALOG}.ducklake_inlined_data_tables inlined_data_tables
+		WHERE inlined_data_tables.table_id = tbl.table_id
+	)
+)",
+		                                         ListAggregation(INLINED_DATA_TABLES_FIELDS));
+	}
 
 	// load the table information
 	result = query_executor(snapshot,
@@ -719,11 +742,7 @@ SELECT schema_id, tbl.table_id, table_uuid::VARCHAR, table_name,
 		WHERE object_id=table_id AND
 		      {SNAPSHOT_ID} >= tag.begin_snapshot AND ({SNAPSHOT_ID} < tag.end_snapshot OR tag.end_snapshot IS NULL)
 	) AS tag,
-	(
-		SELECT %s
-		FROM {METADATA_CATALOG}.ducklake_inlined_data_tables inlined_data_tables
-		WHERE inlined_data_tables.table_id = tbl.table_id
-	) AS inlined_data_tables,
+	%s AS inlined_data_tables,
 	path, path_is_relative,
 	col.column_id, column_name, column_type, initial_default, default_value, nulls_allowed, parent_column,
 	(
@@ -738,7 +757,7 @@ WHERE {SNAPSHOT_ID} >= tbl.begin_snapshot AND ({SNAPSHOT_ID} < tbl.end_snapshot 
   AND (({SNAPSHOT_ID} >= col.begin_snapshot AND ({SNAPSHOT_ID} < col.end_snapshot OR col.end_snapshot IS NULL)) OR column_id IS NULL)
 ORDER BY table_id, parent_column NULLS FIRST, column_order
 )",
-	                                           ListAggregation(TAG_FIELDS), ListAggregation(INLINED_DATA_TABLES_FIELDS),
+	                                           ListAggregation(TAG_FIELDS), inlined_data_tables,
 	                                           ListAggregation(TAG_FIELDS)));
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to get table information from DuckLake: ");
