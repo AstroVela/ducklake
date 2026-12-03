@@ -1078,8 +1078,13 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
     flush_inlined = fault == "flush_interrupted"
     metadata_only = fault == "metadata_commit_interrupted"
     mixed_attachments = fault == "partial_commit_interrupted"
+    ack_unanswered = fault == "ack_unanswered"
     committed = (
-        fault == "ack_paused" or flush_inlined or metadata_only or mixed_attachments
+        fault == "ack_paused"
+        or ack_unanswered
+        or flush_inlined
+        or metadata_only
+        or mixed_attachments
     )
     data_format = "parquet" if flush_inlined else "vortex"
     proxy_mode = "ack_paused" if committed else fault
@@ -1180,7 +1185,7 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
             else:
                 if mixed_attachments:
                     message = "metadata already committed for"
-                elif committed:
+                elif committed and not ack_unanswered:
                     message = "metadata commit succeeded before interruption"
                 else:
                     message = "outcome is unknown"
@@ -1209,7 +1214,8 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                                 raise AssertionError(
                                     "COMMIT returned before its acknowledgement"
                                 )
-                            proxy.release_ack.set()
+                            if not ack_unanswered:
+                                proxy.release_ack.set()
                         result = pending.result(timeout=8)
                         commit_message = (
                             json.loads(result)["exception_message"] if result else ""
@@ -1258,6 +1264,49 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                     finally:
                         proxy.disconnect()
                 assert set(directory.rglob(f"*.{data_format}")) == staged
+
+
+def check_read_only_commit_interrupt(args, writer, services, data, root):
+    directory = root / "read-only-commit-data"
+    schema = "read_only_commit_meta"
+    attach(writer, services.dsn, "read_source", directory, schema)
+    create_table(writer, "read_source", data, 128)
+    expected = describe(writer, "read_source")
+    connection = conninfo_to_dict(services.dsn)
+    with CommitProxy(
+        connection["host"], int(connection["port"]), "ack_paused"
+    ) as proxy:
+        dsn = make_conninfo(
+            services.dsn,
+            host="127.0.0.1",
+            port=proxy.port,
+            sslmode="disable",
+            gssencmode="disable",
+        )
+        pid = []
+        with sql_client(
+            args.driver,
+            root / "unused.sock",
+            root / "read-only-commit-cache",
+            args.postgres_extension,
+            interrupt_pid=pid,
+        ) as reader:
+            attach(reader, dsn, "read_source", directory, schema, read_only=True)
+            proxy.armed.set()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(
+                    reader,
+                    "SELECT attachment FROM ducklake_vortex_remote_source('read_source','main','items')",
+                    "Interrupted",
+                )
+                try:
+                    assert proxy.ack_paused.wait(5), proxy.observation
+                    assert proxy.observation["server_committed"], proxy.observation
+                    os.kill(pid[0], signal.SIGUSR1)
+                    pending.result(timeout=3)
+                finally:
+                    proxy.release_ack.set()
+            assert describe(reader, "read_source") == expected
 
 
 def check_later_read_commit_error(args, services, backend, data, root):
@@ -1738,6 +1787,7 @@ def exercise(args, services):
                     "status_ack_lost",
                     "error_ready_paused",
                     "ack_paused",
+                    "ack_unanswered",
                     "flush_interrupted",
                     "metadata_commit_interrupted",
                     "partial_commit_interrupted",
@@ -1745,6 +1795,7 @@ def exercise(args, services):
                     check_postgres_commit_reply(
                         args, services, backend, data, root, fault
                     )
+                check_read_only_commit_interrupt(args, writer, services, data, root)
                 check_later_read_commit_error(args, services, backend, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 check_capture_with_local_flush(writer, services, data, root)
