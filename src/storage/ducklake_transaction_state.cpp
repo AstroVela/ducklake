@@ -38,9 +38,8 @@ public:
 	const bool retryable;
 };
 
-class DuckLakeCommitObserver : public ClientContextState {
+class DuckLakeCommitObserver : public VanePostgresCommitObservation {
 public:
-	optional_idx postgres_catalog;
 	bool rolled_back = false;
 	bool retryable = false;
 
@@ -102,26 +101,33 @@ DuckLakeTransactionState::~DuckLakeTransactionState() {
 
 void DuckLakeTransactionState::CommitMetadataConnection(Connection &connection, Catalog &metadata_catalog) {
 	const auto catalog_type = metadata_catalog.GetCatalogType();
+	const bool postgres = catalog_type == "postgres";
 	shared_ptr<DuckLakeCommitObserver> observer;
-	if (catalog_type == "duckdb" || catalog_type == "postgres") {
+	if (catalog_type == "duckdb" || postgres) {
 		observer = connection.context->registered_state->GetOrCreate<DuckLakeCommitObserver>(
-		    "ducklake_metadata_commit_observer");
+		    VanePostgresCommitObservation::Key());
 		observer->postgres_catalog =
-		    catalog_type == "postgres" ? optional_idx(metadata_catalog.GetAttached().oid) : optional_idx();
+		    postgres ? optional_idx(metadata_catalog.GetAttached().oid) : optional_idx();
 		observer->rolled_back = false;
 		observer->retryable = false;
 	}
 	try {
 		connection.Commit();
 	} catch (const std::exception &ex) {
+		if (observer) {
+			observer->postgres_catalog = optional_idx();
+		}
 		if (observer && observer->rolled_back) {
 			// The metadata transaction confirmed the abort before DuckDB wrapped its typed error.
 			commit_outcome = DuckLakeCommitOutcome::NOT_COMMITTED;
-			if (observer->postgres_catalog.IsValid()) {
+			if (postgres) {
 				throw DuckLakePostgresCommitAbortedException(ErrorData(ex), observer->retryable);
 			}
 		}
 		throw;
+	}
+	if (observer) {
+		observer->postgres_catalog = optional_idx();
 	}
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/common/exception/transaction_exception.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
@@ -9,6 +10,15 @@ namespace duckdb {
 class VanePostgresCommitConflictException final : public TransactionException {
 public:
 	using TransactionException::TransactionException;
+};
+
+class VanePostgresCommitObservation : public ClientContextState {
+public:
+	static constexpr const char *Key() {
+		return "ducklake_metadata_commit_observer";
+	}
+
+	optional_idx postgres_catalog;
 };
 
 // Shared by DuckLake and the PostgreSQL scanner built for the same DuckDB engine.
