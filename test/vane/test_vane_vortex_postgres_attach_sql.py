@@ -585,12 +585,17 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         postgres_log.seek(0, os.SEEK_END)
         assert describe(reader, "quoted_reader") == original
         statements = postgres_log.readlines()
-    for relation, limit in (("ducklake_data_file", 2), ("ducklake_delete_file", 1)):
+    for relation, limit in (
+        ("ducklake_data_file", 2),
+        ("ducklake_delete_file", 1),
+        ("ducklake_inlined_data_tables", 65),
+    ):
         inventory = [
             entry for entry in statements if "COPY (" in entry and relation in entry
         ]
         assert len(inventory) == 1, inventory
-        assert "end_snapshot IS NULL" in inventory[0], inventory[0]
+        if relation != "ducklake_inlined_data_tables":
+            assert "end_snapshot IS NULL" in inventory[0], inventory[0]
         assert f"LIMIT {limit}" in inventory[0], inventory[0]
     assert reader("SELECT count(*) FROM quoted_reader.items") == "128"
     assert reader("SELECT id FROM quoted_reader.items WHERE id=5") == "5"
@@ -628,6 +633,20 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     )
 
     with backend.connect() as postgres:
+        registry = pg_sql.Identifier(name, "ducklake_inlined_data_tables")
+        postgres.execute(
+            pg_sql.SQL(
+                "INSERT INTO {}(table_id,table_name,schema_version) "
+                "SELECT %s, 'r6_over_budget_'||n, n FROM generate_series(100,164) n"
+            ).format(registry),
+            (original["table"]["table_id"],),
+        )
+    reader(
+        "SELECT attachment FROM ducklake_vortex_remote_source('quoted_reader','main','items')",
+        "inline table registry exceeds its relation budget",
+    )
+
+    with backend.connect() as postgres:
         table = pg_sql.Identifier(name, "ducklake_rls_probe")
         postgres.execute(pg_sql.SQL("CREATE TABLE {} (id bigint)").format(table))
         postgres.execute(pg_sql.SQL("GRANT SELECT ON {} TO r6_namespace").format(table))
@@ -644,6 +663,31 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         "require unfiltered DuckLake metadata",
     )
     reader("DETACH quoted_reader")
+
+
+def check_capture_with_local_flush(writer, services, data, root):
+    directory = root / "capture-flush-data"
+    attach(writer, services.dsn, "capture_flush", directory, "capture_flush_meta")
+    create_table(writer, "capture_flush", data, 128)
+    writer(
+        "CALL ducklake_set_option('capture_flush','data_inlining_row_limit',16,table_name=>'items')"
+    )
+    writer(
+        "INSERT INTO capture_flush.items SELECT 9001,embedding,category,payload "
+        "FROM capture_flush.items WHERE id=0"
+    )
+    original = set(directory.rglob("*.vortex"))
+    assert len(original) == 1
+    writer(
+        "WITH flushed AS MATERIALIZED ("
+        "SELECT * FROM ducklake_flush_inlined_data('capture_flush', table_name=>'items')) "
+        "SELECT attachment FROM (SELECT count(*) AS n FROM flushed) f "
+        "CROSS JOIN ducklake_vortex_remote_source('capture_flush','main','items') "
+        "WHERE f.n > 0",
+        "attached table has uncommitted changes",
+    )
+    assert writer("SELECT count(*) FROM capture_flush.items WHERE id=9001") == "1"
+    assert set(directory.rglob("*.vortex")) == original
 
 
 def check_stopped_parallel_copy(reader, reader_pid, backend, services):
@@ -1215,6 +1259,14 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
 def check_later_read_commit_error(args, services, backend, data, root):
     directory = root / "partial-read-data"
     schema = "partial_read_meta"
+
+    def end_read_session(postgres):
+        ended = postgres.execute(
+            "SELECT pg_terminate_backend(pid, 2000) AS terminated FROM pg_stat_activity "
+            "WHERE application_name='r6_expired_reader' AND state='idle in transaction'"
+        ).fetchall()
+        assert ended == [{"terminated": True}]
+
     with sql_client(
         args.driver,
         root / "unused.sock",
@@ -1234,16 +1286,44 @@ def check_later_read_commit_error(args, services, backend, data, root):
             "FROM successful_writer.items WHERE id=0"
         )
         with backend.connect() as postgres:
-            ended = postgres.execute(
-                "SELECT pg_terminate_backend(pid, 2000) AS terminated FROM pg_stat_activity "
-                "WHERE application_name='r6_expired_reader' AND state='idle in transaction'"
-            ).fetchall()
-            assert ended == [{"terminated": True}]
+            end_read_session(postgres)
         result = reader("COMMIT", "metadata already committed for")
         message = json.loads(result)["exception_message"]
         assert '"successful_writer"' in message
         assert 'Commit for "expired_reader" failed' in message
         assert reader("SELECT count(*) FROM successful_writer.items") == "129"
+
+        reader("SET errors_as_json=false")
+        with backend.connect() as postgres:
+            postgres.execute(f"CREATE TABLE {schema}.copy_commit_gate(id bigint)")
+            postgres.execute(
+                f"CREATE FUNCTION {schema}.hold_copy_commit() RETURNS trigger LANGUAGE plpgsql "
+                f"AS $$ BEGIN PERFORM 1 FROM {schema}.copy_commit_gate; RETURN NULL; END; $$"
+            )
+            postgres.execute(
+                f"CREATE CONSTRAINT TRIGGER hold_copy_commit AFTER INSERT ON {schema}.ducklake_data_file "
+                f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.hold_copy_commit()"
+            )
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            backend.connect() as locker,
+            backend.connect() as observer,
+        ):
+            with locker.transaction():
+                locker.execute(
+                    f"LOCK TABLE {schema}.copy_commit_gate IN ACCESS EXCLUSIVE MODE"
+                )
+                pending = pool.submit(
+                    reader,
+                    "COPY FROM DATABASE expired_reader TO successful_writer (DATA)",
+                    "metadata already committed for",
+                )
+                wait_for_postgres(observer, pending, "relation", "COMMIT", "r6")
+                end_read_session(observer)
+            message = pending.result(timeout=8)
+        assert '"successful_writer"' in message
+        assert 'Commit for "expired_reader" failed' in message
+        assert reader("SELECT count(*) FROM successful_writer.items") == "258"
 
 
 def check_unpublish(reader, writer, server, context):
@@ -1821,6 +1901,7 @@ def exercise(args, services):
                     )
                 check_later_read_commit_error(args, services, backend, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
+                check_capture_with_local_flush(writer, services, data, root)
                 return report
         finally:
             server.shutdown()
