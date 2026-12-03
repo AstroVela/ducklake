@@ -547,6 +547,8 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         == "off"
     )
     assert describe(reader, "quoted_reader") == original
+    assert reader("SELECT count(*) FROM quoted_reader.items") == "128"
+    assert reader("SELECT id FROM quoted_reader.items WHERE id=5") == "5"
     writer("DELETE FROM literal_schema.items WHERE id=5")
     # The reader has cached the uppercase sibling before the lowercase deletion table exists.
     with backend.connect() as postgres:
@@ -561,6 +563,23 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     assert observed == expected, (
         observed["deleted_offsets"],
         expected["deleted_offsets"],
+    )
+    assert reader("SELECT count(*) FROM quoted_reader.items WHERE id=5") == "0"
+    assert reader("SELECT count(*) FROM quoted_reader.items") == "127"
+    before_delete = original["snapshot_id"]
+    assert (
+        reader(
+            f"SELECT id FROM quoted_reader.items AT (VERSION => {before_delete}) WHERE id=5"
+        )
+        == "5"
+    )
+    delete_snapshot = expected["snapshot_id"]
+    assert (
+        reader(
+            "SELECT id FROM ducklake_table_deletions("
+            f"'quoted_reader','main','items',{delete_snapshot},{delete_snapshot})"
+        )
+        == "5"
     )
 
     with backend.connect() as postgres:
