@@ -1,9 +1,15 @@
 #pragma once
 
+#include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
 namespace duckdb {
+
+class VanePostgresCommitConflictException final : public TransactionException {
+public:
+	using TransactionException::TransactionException;
+};
 
 // Shared by DuckLake and the PostgreSQL scanner built for the same DuckDB engine.
 class VanePostgresInterruptOwner final : public ClientContextState {
@@ -21,6 +27,9 @@ public:
 
 	static constexpr const char *CommitAbortedKey() {
 		return "vane_postgres_commit_aborted";
+	}
+	static constexpr const char *CommitRetryableKey() {
+		return "vane_postgres_commit_retryable";
 	}
 
 	bool IsInterrupted() const {
