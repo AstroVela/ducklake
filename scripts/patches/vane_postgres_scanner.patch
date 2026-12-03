@@ -345,7 +345,7 @@ index 79ee469..664a55c 100644
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index b5a1068..7e1076a 100644
+index b5a1068..60a9fc4 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
 @@ -6,6 +6,8 @@
@@ -392,11 +392,13 @@ index b5a1068..7e1076a 100644
  	result.dsn = dsn;
  	return result;
  }
-@@ -61,8 +76,193 @@ static bool ResultHasError(PGresult *result) {
+@@ -61,8 +76,228 @@ static bool ResultHasError(PGresult *result) {
  	}
  }
  
 +namespace {
++
++constexpr std::chrono::seconds POSTGRES_COMMIT_RESOLUTION_TIMEOUT(5);
 +
 +bool IsCopyResult(const PostgresResult &result) {
 +	const auto status = PQresultStatus(result.res);
@@ -404,6 +406,8 @@ index b5a1068..7e1076a 100644
 +}
 +
 +class PostgresCall {
++	using Clock = std::chrono::steady_clock;
++
 +public:
 +	PostgresCall(OwnedPostgresConnection &connection_p, optional_ptr<ClientContext> context, bool pending = false)
 +	    : connection(connection_p), interrupt(context), conn(connection.connection),
@@ -418,6 +422,10 @@ index b5a1068..7e1076a 100644
 +		if (connection.connection && PQsetnonblocking(conn, 0) != 0) {
 +			connection.Close();
 +		}
++	}
++
++	void LimitWait(std::chrono::seconds timeout) {
++		deadline = Clock::now() + timeout;
 +	}
 +
 +	template <class SendCommand>
@@ -444,14 +452,34 @@ index b5a1068..7e1076a 100644
 +		return make_uniq<PostgresResult>(result);
 +	}
 +
-+	PGresult *LastResult() {
++	PGresult *LastResult(bool preserve_commit_ack = false) {
 +		unique_ptr<PostgresResult> last;
-+		while (auto result = NextResult()) {
-+			const auto copy = IsCopyResult(*result);
-+			last = std::move(result);
-+			if (copy) {
-+				break;
++		unique_ptr<PostgresResult> commit_ack;
++		try {
++			while (auto result = NextResult()) {
++				if (preserve_commit_ack && PQresultStatus(result->res) == PGRES_COMMAND_OK) {
++					const auto tag = PQcmdStatus(result->res);
++					if (strcmp(tag, "COMMIT") == 0 || strcmp(tag, "ROLLBACK") == 0) {
++						commit_ack = std::move(result);
++						LimitWait(POSTGRES_COMMIT_RESOLUTION_TIMEOUT);
++						continue;
++					}
++				}
++				const auto copy = IsCopyResult(*result);
++				last = std::move(result);
++				if (copy) {
++					break;
++				}
 +			}
++		} catch (const IOException &) {
++			if (!commit_ack) {
++				throw;
++			}
++			connection.Close();
++		}
++		if (commit_ack) {
++			// PostgreSQL can report an error processing a notification after confirming COMMIT.
++			last = std::move(commit_ack);
 +		}
 +		if (!last) {
 +			return nullptr;
@@ -529,6 +557,12 @@ index b5a1068..7e1076a 100644
 +	}
 +
 +	void Check() {
++		if (deadline != Clock::time_point::max() && Clock::now() >= deadline) {
++			if (pending) {
++				connection.Close();
++			}
++			throw IOException("Timed out checking PostgreSQL commit status");
++		}
 +		if (acknowledging || !interrupt.IsInterrupted()) {
 +			return;
 +		}
@@ -558,6 +592,7 @@ index b5a1068..7e1076a 100644
 +	PGconn *conn;
 +	bool pending;
 +	bool acknowledging = false;
++	Clock::time_point deadline = Clock::time_point::max();
 +};
 +
 +} // namespace
@@ -587,7 +622,7 @@ index b5a1068..7e1076a 100644
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(query + "\n");
  	}
-@@ -70,17 +270,17 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -70,17 +305,17 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  	                         .time_since_epoch()
  	                         .count();
  
@@ -609,11 +644,11 @@ index b5a1068..7e1076a 100644
 +			                         params.Lengths(), params.Formats(), 0);
 +		}, wait_mode);
  	}
-+	auto res = call.LastResult();
++	auto res = call.LastResult(wait_mode == PostgresWaitMode::ACKNOWLEDGE && query == "COMMIT");
  
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -93,9 +293,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -93,9 +328,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  
  unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientContext> context, const string &query,
                                                          optional_ptr<string> error_message,
@@ -626,7 +661,7 @@ index b5a1068..7e1076a 100644
  
  	if (ResultHasError(result)) {
  		if (error_message) {
-@@ -109,9 +310,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
+@@ -109,9 +345,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
  }
  
  unique_ptr<PostgresResult> PostgresConnection::Query(optional_ptr<ClientContext> context, const string &query,
@@ -638,7 +673,7 @@ index b5a1068..7e1076a 100644
  	if (!result) {
  		throw std::runtime_error(error_msg);
  	}
-@@ -123,6 +324,63 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
+@@ -123,6 +359,82 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
  	Query(context, query, params);
  }
  
@@ -648,11 +683,15 @@ index b5a1068..7e1076a 100644
 +	string xid;
 +	if (track_outcome && PQtransactionStatus(GetConn()) == PQTRANS_INTRANS) {
 +		try {
-+			PostgresResult id(PQExecute(context, "SELECT pg_catalog.pg_current_xact_id_if_assigned()"));
++			// A role can commit writes even when the server does not let it inspect transaction IDs.
++			PostgresResult id(PQExecute(context, "SAVEPOINT vane_metadata_xid; "
++			                                     "SELECT pg_catalog.pg_current_xact_id_if_assigned()"));
 +			if (ResultHasError(id.res)) {
-+				throw IOException("%s", id.res ? PQresultErrorMessage(id.res) : "no transaction ID response");
-+			}
-+			if (id.Count() == 1 && !id.IsNull(0, 0)) {
++				PostgresResult recovery(PQExecute(context, "ROLLBACK TO SAVEPOINT vane_metadata_xid"));
++				if (ResultHasError(recovery.res)) {
++					throw IOException("%s", recovery.res ? PQresultErrorMessage(recovery.res) : "no savepoint response");
++				}
++			} else if (id.Count() == 1 && !id.IsNull(0, 0)) {
 +				xid = id.GetString(0, 0);
 +			}
 +		} catch (const InterruptException &) {
@@ -676,21 +715,36 @@ index b5a1068..7e1076a 100644
 +	const auto sqlstate = result.res ? PQresultErrorField(result.res, PG_DIAG_SQLSTATE) : nullptr;
 +	const auto message = result.res ? PQresultErrorMessage(result.res) : "no result received";
 +	const auto session = IsOpen() ? GetConn() : nullptr;
-+	bool aborted = false;
-+	if (sqlstate && !xid.empty() && session && PQstatus(session) == CONNECTION_OK &&
-+	    PQtransactionStatus(session) == PQTRANS_IDLE) {
-+		// An idle session and an error can also follow post-commit cleanup. Verify the recorded outcome.
++	if (!sqlstate || !session || PQstatus(session) != CONNECTION_OK || PQtransactionStatus(session) != PQTRANS_IDLE) {
++		throw IOException("PostgreSQL COMMIT failed: %s", message);
++	}
++	const bool retryable = strcmp(sqlstate, "40001") == 0 || strcmp(sqlstate, "40P01") == 0;
++	bool aborted = retryable || strncmp(sqlstate, "23", 2) == 0;
++	if (!xid.empty()) {
++		// Finish resolving the dispatched commit even if the original caller was interrupted.
++		aborted = false;
 +		try {
-+			PostgresParameters parameters({0}, {Value(xid)});
-+			PostgresResult status(PQExecute(context, "SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)", parameters));
-+			aborted = !ResultHasError(status.res) && status.Count() == 1 && !status.IsNull(0, 0) &&
-+			          status.GetString(0, 0) == "aborted";
++			PostgresCall status_query(*connection, nullptr);
++			status_query.LimitWait(POSTGRES_COMMIT_RESOLUTION_TIMEOUT);
++			const auto parameter = xid.c_str();
++			status_query.Send([&](PGconn *conn) {
++				return PQsendQueryParams(conn, "SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)", 1, nullptr,
++				                         &parameter, nullptr, nullptr, 0);
++			});
++			PostgresResult status(status_query.LastResult());
++			if (!ResultHasError(status.res) && status.Count() == 1 && !status.IsNull(0, 0)) {
++				const auto outcome = status.GetString(0, 0);
++				if (outcome == "committed") {
++					return;
++				}
++				aborted = outcome == "aborted";
++			}
 +		} catch (const std::exception &) {
 +			// A failed status query provides no evidence about the dispatched commit.
 +		}
 +	}
 +	if (aborted) {
-+		if (strcmp(sqlstate, "40001") == 0 || strcmp(sqlstate, "40P01") == 0) {
++		if (retryable) {
 +			throw VanePostgresCommitConflictException("PostgreSQL commit conflict (SQLSTATE %s): %s", sqlstate,
 +			                                           message);
 +		}
@@ -702,7 +756,7 @@ index b5a1068..7e1076a 100644
  vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientContext &context, const string &queries) {
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(queries + "\n");
-@@ -130,25 +388,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -130,25 +442,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                         .time_since_epoch()
  	                         .count();
@@ -744,7 +798,7 @@ index b5a1068..7e1076a 100644
  	}
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -157,6 +415,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -157,6 +469,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	return results;
  }
  
@@ -824,7 +878,7 @@ index b5a1068..7e1076a 100644
  PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  	auto result = TryQuery(context, "SELECT version(), (SELECT COUNT(*) FROM pg_settings WHERE name LIKE 'rds%')");
  	if (!result) {
-@@ -176,17 +507,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
+@@ -176,17 +561,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  }
  
  bool PostgresConnection::IsOpen() {
@@ -844,7 +898,7 @@ index b5a1068..7e1076a 100644
  	if (!IsOpen()) {
  		return false;
  	}
-@@ -197,32 +525,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
+@@ -197,32 +579,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
  	if (health_check_query.empty()) {
  		return true;
  	}
