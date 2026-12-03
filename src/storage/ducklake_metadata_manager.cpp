@@ -561,23 +561,40 @@ optional_idx DuckLakeMetadataManager::GetExactDataFileRowCount(TableIndex table_
 	return optional_idx();
 }
 
+static vector<DuckLakeInlinedTableInfo> ParseInlinedTableRegistry(QueryResult &result) {
+	if (result.HasError()) {
+		result.GetErrorObject().Throw("Failed to read DuckLake inline table registry: ");
+	}
+	vector<DuckLakeInlinedTableInfo> tables;
+	for (auto &row : result) {
+		tables.push_back({row.GetValue<string>(0), row.GetValue<idx_t>(1)});
+	}
+	return tables;
+}
+
 vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadInlinedTableRegistry(TableIndex table_id,
                                                                                  DuckLakeSnapshot snapshot) {
 	auto result = transaction.Query(
 	    snapshot, StringUtil::Format("SELECT table_name, schema_version FROM {METADATA_CATALOG}.ducklake_inlined_data_tables "
 	                                 "WHERE table_id = %llu ORDER BY schema_version, table_name",
 	                                 table_id.index));
-	if (result->HasError()) {
-		result->GetErrorObject().Throw("Failed to read DuckLake inline table registry: ");
-	}
-	vector<DuckLakeInlinedTableInfo> tables;
-	for (auto &row : *result) {
-		tables.push_back({row.GetValue<string>(0), row.GetValue<idx_t>(1)});
+	return ParseInlinedTableRegistry(*result);
+}
+
+#ifdef DUCKLAKE_ENABLE_VORTEX
+vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadVortexInlineTableRegistry(TableIndex table_id) {
+	constexpr idx_t MAX_INLINE_TABLES = 64;
+	auto filter = StringUtil::Format(" WHERE table_id = %llu ORDER BY schema_version, table_name LIMIT %llu",
+	                                 table_id.index, MAX_INLINE_TABLES + 1);
+	auto result =
+	    QueryPostgresVortexRelation("ducklake_inlined_data_tables", "table_name, schema_version", filter);
+	auto tables = ParseInlinedTableRegistry(*result);
+	if (tables.size() > MAX_INLINE_TABLES) {
+		throw InvalidInputException("DuckLake Vortex inline table registry exceeds its relation budget");
 	}
 	return tables;
 }
 
-#ifdef DUCKLAKE_ENABLE_VORTEX
 unique_ptr<QueryResult> DuckLakeMetadataManager::QueryPostgresVortexRelation(const string &table, const string &projection,
                                                                             const string &suffix) {
 	auto &catalog = transaction.GetCatalog();

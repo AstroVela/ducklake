@@ -92,6 +92,13 @@ struct AttachedTable {
 	DuckLakeTableEntry &table;
 	DuckLakeSnapshot snapshot;
 	unique_ptr<DuckLakeVortexCollectionLock::Key> capture;
+	vector<DuckLakeInlinedTableInfo> inlined_tables;
+
+	void CheckLocalChanges() const {
+		if (transaction.HasAnyLocalChanges(table.GetTableId())) {
+			throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached table has uncommitted changes");
+		}
+	}
 };
 
 AttachedTable ResolveAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
@@ -113,7 +120,10 @@ AttachedTable ResolveAttachment(ClientContext &context, Catalog &catalog, const 
 	if (table.IsTransactionLocal()) {
 		throw InvalidInputException("Vortex attachments require a committed table");
 	}
-	return {lake, transaction, table, snapshot, std::move(capture)};
+	AttachedTable attached {lake, transaction, table, snapshot, std::move(capture), {}};
+	attached.CheckLocalChanges();
+	attached.inlined_tables = transaction.GetMetadataManager().ReadVortexInlineTableRegistry(table.GetTableId());
+	return attached;
 }
 
 vector<FieldIndex> AttachmentTableJSON(ViewJSON &json, yyjson_mut_val *root, AttachedTable &attached) {
@@ -195,6 +205,7 @@ string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog 
 	auto root = json.Object();
 	AttachmentTableJSON(json, root, attached);
 	AttachmentFileJSON(context, json, root, files.front());
+	attached.CheckLocalChanges();
 	if (context.IsInterrupted()) {
 		throw InterruptException();
 	}
@@ -229,7 +240,7 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 	ViewJSON tail;
 	auto candidates = tail.Array();
 	idx_t expected = 0, count = 0, bytes = 0;
-	for (auto &source : metadata.ReadInlinedTableRegistry(attached.table.GetTableId(), attached.snapshot)) {
+	for (auto &source : attached.inlined_tables) {
 		auto visibility = metadata.QueryVisibleVortexRelation(attached.snapshot, source.table_name, "COUNT(*)");
 		if (visibility->HasError()) {
 			visibility->GetErrorObject().Throw("Failed to read DuckLake Vortex inline table visibility: ");
@@ -303,6 +314,7 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 	json.Number(inventory, "tail_rows", count);
 	json.Text(inventory, "tail_sha", vortex_detail::Hex(duckdb_mbedtls::MbedTlsWrapper::ComputeSha256Hash(query.tail)));
 	query.inventory = json.Finish(inventory);
+	attached.CheckLocalChanges();
 	if (context.IsInterrupted()) {
 		throw InterruptException();
 	}
