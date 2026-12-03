@@ -40,7 +40,7 @@ public:
 		}
 		if (postgres_catalog.IsValid()) {
 			const auto &info = error->ExtraInfo();
-			const auto marker = info.find(VanePostgresInterruptOwner::CommitNotDispatchedKey());
+			const auto marker = info.find(VanePostgresInterruptOwner::CommitAbortedKey());
 			rolled_back = marker != info.end() && marker->second == to_string(postgres_catalog.GetIndex());
 			return;
 		}

@@ -693,6 +693,65 @@ def check_interrupt_before_metadata_commit(reader, services, data, root):
     reader("DETACH commit_boundary")
 
 
+def check_postgres_commit_rejection(reader, backend, services, data, root):
+    directory = root / "commit-rejection-data"
+    attach(reader, services.dsn, "commit_rejection", directory, "commit_rejection_meta")
+    create_table(reader, "commit_rejection", data, 128)
+    original = set(directory.rglob("*.vortex"))
+    assert original
+    snapshot_query = (
+        "SELECT max(snapshot_id) AS id FROM commit_rejection_meta.ducklake_snapshot"
+    )
+    with backend.connect() as postgres:
+        snapshot = postgres.execute(snapshot_query).fetchone()["id"]
+        postgres.execute(
+            "CREATE FUNCTION commit_rejection_meta.reject_commit() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'forced deferred DuckLake write rejection' "
+            "USING ERRCODE='23514'; END; $$"
+        )
+        postgres.execute(
+            "CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON commit_rejection_meta.ducklake_data_file "
+            "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION commit_rejection_meta.reject_commit()"
+        )
+
+    insert = (
+        "INSERT INTO commit_rejection.items SELECT 9001,embedding,category,payload "
+        "FROM commit_rejection.items WHERE id=0"
+    )
+    reader("BEGIN")
+    reader(insert)
+    assert set(directory.rglob("*.vortex")) > original
+    error = reader("COMMIT", "forced deferred DuckLake write rejection")
+    assert "outcome is unknown" not in error, error
+    assert set(directory.rglob("*.vortex")) == original
+    assert reader("SELECT count(*) FROM commit_rejection.items") == "128"
+
+    with backend.connect() as postgres:
+        assert postgres.execute(snapshot_query).fetchone()["id"] == snapshot
+        postgres.execute("CREATE SEQUENCE commit_rejection_meta.retry_attempt")
+        postgres.execute(
+            "CREATE OR REPLACE FUNCTION commit_rejection_meta.reject_commit() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN IF nextval('commit_rejection_meta.retry_attempt')=1 THEN "
+            "RAISE EXCEPTION 'forced serialization failure' USING ERRCODE='40001'; END IF; RETURN NULL; END; $$"
+        )
+    reader("BEGIN")
+    reader(insert)
+    staged = set(directory.rglob("*.vortex"))
+    assert staged > original
+    reader("COMMIT")
+    assert set(directory.rglob("*.vortex")) == staged
+    assert reader("SELECT count(*) FROM commit_rejection.items") == "129"
+    with backend.connect() as postgres:
+        assert postgres.execute(snapshot_query).fetchone()["id"] == snapshot + 1
+        assert (
+            postgres.execute(
+                "SELECT last_value FROM commit_rejection_meta.retry_attempt"
+            ).fetchone()["last_value"]
+            == 2
+        )
+    reader("DETACH commit_rejection")
+
+
 def check_unpublish(reader, writer, server, context):
     attached = server.attached
     backend = attached.backend
@@ -1093,6 +1152,7 @@ def exercise(args, services):
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
                 check_interrupt_before_metadata_commit(reader, services, data, root)
+                check_postgres_commit_rejection(reader, backend, services, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 return report
         finally:
