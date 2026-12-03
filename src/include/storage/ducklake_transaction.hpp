@@ -387,6 +387,7 @@ private:
 	atomic<bool> requires_new_inlined_table {false};
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	friend class DuckLakeTransactionManager;
+	bool HasMetadataChanges() const;
 	bool vortex_read_capture = false;
 #endif
 	//! Per-transaction mutable change state (new/dropped/renamed entries, local file changes, flushed

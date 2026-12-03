@@ -158,7 +158,7 @@ ErrorData DuckLakeTransactionManager::CommitTransaction(ClientContext &context, 
 	// An explicit SQL COMMIT can execute on a worker while the caller records an interrupt.
 	shared_ptr<PostgresCommitResult> postgres_result;
 	if (ducklake_catalog.HasPostgresMetadata() && transaction.active_query != MAXIMUM_QUERY_ID &&
-	    ducklake_transaction.ChangesMade()) {
+	    (ducklake_transaction.ChangesMade() || ducklake_transaction.HasMetadataChanges())) {
 		postgres_result = context.registered_state->GetOrCreate<PostgresCommitResult>(PostgresCommitResult::Key(),
 		                                                                             context.GetCurrentQuery());
 	}

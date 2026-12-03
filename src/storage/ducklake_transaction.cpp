@@ -36,6 +36,7 @@
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "storage/ducklake_vortex_optimizer.hpp"
 #include "storage/ducklake_vortex_write.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #endif
 
 namespace duckdb {
@@ -823,7 +824,18 @@ void DuckLakeTransaction::Commit() {
 #endif
 			FlushChanges();
 		} else if (connection) {
-			connection->Commit();
+			bool track_postgres_commit = false;
+#ifdef DUCKLAKE_ENABLE_VORTEX
+			track_postgres_commit = ducklake_catalog.HasPostgresMetadata() && HasMetadataChanges();
+#endif
+			if (track_postgres_commit) {
+				auto &metadata_catalog = Catalog::GetCatalog(*connection->context, ducklake_catalog.MetadataDatabaseName());
+				state->commit_outcome = DuckLakeCommitOutcome::UNKNOWN;
+				state->CommitMetadataConnection(*connection, metadata_catalog);
+				state->commit_outcome = DuckLakeCommitOutcome::COMMITTED;
+			} else {
+				connection->Commit();
+			}
 			if (!state->flushed_inlined_tables.empty()) {
 				DropEmptySupersededInlinedTablesClientSide();
 			}
@@ -920,6 +932,16 @@ bool DuckLakeTransaction::ChangesMade() const {
 	return state->SchemaChangesMade() || state->local_changes.HasChanges() || !state->dropped_files.empty() ||
 	       !new_name_maps.name_maps.empty() || !pending_data_file_formats.empty();
 }
+
+#ifdef DUCKLAKE_ENABLE_VORTEX
+bool DuckLakeTransaction::HasMetadataChanges() const {
+	if (!connection || !connection->context->transaction.HasActiveTransaction()) {
+		return false;
+	}
+	auto modified_db = connection->context->ActiveTransaction().ModifiedDatabase();
+	return modified_db && StringUtil::CIEquals(modified_db->GetName(), ducklake_catalog.MetadataDatabaseName());
+}
+#endif
 
 void GetTransactionTableChanges(reference<CatalogEntry> table_entry, TransactionChangeInformation &changes) {
 	while (true) {
