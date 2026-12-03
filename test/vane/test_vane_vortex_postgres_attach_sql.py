@@ -581,6 +581,10 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         )
         == "2"
     )
+    reader("USE quoted_reader")
+    # Advance the schema version after USE so the unqualified function binds cold.
+    writer("CREATE TABLE literal_schema.unrelated(id BIGINT)")
+    original = describe(writer, "literal_schema")
     with (services.root / "postgres.log").open() as postgres_log:
         postgres_log.seek(0, os.SEEK_END)
         assert describe(reader, "quoted_reader") == original
@@ -662,6 +666,7 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         "SELECT attachment FROM ducklake_vortex_remote_source('quoted_reader','main','items')",
         "require unfiltered DuckLake metadata",
     )
+    reader("USE memory")
     reader("DETACH quoted_reader")
 
 
