@@ -705,16 +705,28 @@ def check_interrupt_before_metadata_commit(reader, services, data, root):
     reader("DETACH commit_boundary")
 
 
-def check_postgres_commit_rejection(reader, backend, services, data, root):
+def check_postgres_commit_rejection(reader, reader_pid, backend, services, data, root):
     directory = root / "commit-rejection-data"
     with backend.connect() as postgres:
         postgres.execute("CREATE ROLE r6_commit_writer LOGIN")
         postgres.execute(
             "CREATE SCHEMA commit_rejection_meta AUTHORIZATION r6_commit_writer"
         )
+        postgres.execute(
+            "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_current_xact_id_if_assigned() FROM PUBLIC"
+        )
     writer_dsn = services.dsn.replace("user=r6", "user=r6_commit_writer")
-    attach(reader, writer_dsn, "commit_rejection", directory, "commit_rejection_meta")
-    create_table(reader, "commit_rejection", data, 128)
+    try:
+        attach(
+            reader, writer_dsn, "commit_rejection", directory, "commit_rejection_meta"
+        )
+        create_table(reader, "commit_rejection", data, 128)
+        assert reader("SELECT count(*) FROM commit_rejection.items") == "128"
+    finally:
+        with backend.connect() as postgres:
+            postgres.execute(
+                "GRANT EXECUTE ON FUNCTION pg_catalog.pg_current_xact_id_if_assigned() TO PUBLIC"
+            )
     original = set(directory.rglob("*.vortex"))
     assert original
     snapshot_query = (
@@ -725,6 +737,10 @@ def check_postgres_commit_rejection(reader, backend, services, data, root):
         postgres.execute("CREATE SEQUENCE commit_rejection_meta.retry_attempt")
         postgres.execute(
             "GRANT USAGE ON SEQUENCE commit_rejection_meta.retry_attempt TO r6_commit_writer"
+        )
+        postgres.execute("CREATE TABLE commit_rejection_meta.commit_gate(id bigint)")
+        postgres.execute(
+            "GRANT SELECT ON commit_rejection_meta.commit_gate TO r6_commit_writer"
         )
         postgres.execute(
             "CREATE FUNCTION commit_rejection_meta.reject_commit() RETURNS trigger LANGUAGE plpgsql "
@@ -739,7 +755,11 @@ def check_postgres_commit_rejection(reader, backend, services, data, root):
         "INSERT INTO commit_rejection.items SELECT 9001,embedding,category,payload "
         "FROM commit_rejection.items WHERE id=0"
     )
-    for error_code in (" USING ERRCODE='23514'", ""):
+    for error_code, interrupt in (
+        (" USING ERRCODE='23514'", False),
+        ("", False),
+        (" USING ERRCODE='23514'", True),
+    ):
         with backend.connect() as postgres:
             postgres.execute(
                 "ALTER SEQUENCE commit_rejection_meta.retry_attempt RESTART WITH 1"
@@ -747,13 +767,40 @@ def check_postgres_commit_rejection(reader, backend, services, data, root):
             postgres.execute(
                 "CREATE OR REPLACE FUNCTION commit_rejection_meta.reject_commit() RETURNS trigger LANGUAGE plpgsql "
                 "AS $$ BEGIN IF nextval('commit_rejection_meta.retry_attempt')=1 THEN "
+                "PERFORM 1 FROM commit_rejection_meta.commit_gate; "
                 f"RAISE EXCEPTION 'forced deferred DuckLake write rejection: constraint conflict'{error_code}; "
                 "END IF; RETURN NULL; END; $$"
             )
         reader("BEGIN")
         reader(insert)
         assert set(directory.rglob("*.vortex")) > original
-        error = reader("COMMIT", "forced deferred DuckLake write rejection")
+        rejection = "forced deferred DuckLake write rejection"
+        if interrupt:
+            with (
+                ThreadPoolExecutor(max_workers=1) as pool,
+                backend.connect() as locker,
+                backend.connect() as observer,
+            ):
+                with locker.transaction():
+                    locker.execute(
+                        "LOCK TABLE commit_rejection_meta.commit_gate IN ACCESS EXCLUSIVE MODE"
+                    )
+                    pending = pool.submit(reader, "COMMIT", rejection)
+                    wait_for_postgres(
+                        observer, pending, "relation", "COMMIT", "r6_commit_writer"
+                    )
+                    os.kill(reader_pid, signal.SIGUSR1)
+                    try:
+                        pending.result(timeout=0.15)
+                    except TimeoutError:
+                        pass
+                    else:
+                        raise AssertionError(
+                            "A dispatched COMMIT stopped waiting for PostgreSQL"
+                        )
+                error = pending.result(timeout=5)
+        else:
+            error = reader("COMMIT", rejection)
         assert "outcome is unknown" not in error, error
         assert set(directory.rglob("*.vortex")) == original
         assert reader("SELECT count(*) FROM commit_rejection.items") == "128"
@@ -792,6 +839,42 @@ def check_postgres_commit_rejection(reader, backend, services, data, root):
             == 2
         )
     reader("DETACH commit_rejection")
+
+
+def check_postgres_commit_notice(reader, backend, services, data, root):
+    directory = root / "commit-notice-data"
+    with backend.connect() as postgres:
+        postgres.execute("CREATE ROLE r6_commit_notice LOGIN")
+        postgres.execute("ALTER ROLE r6_commit_notice SET client_encoding TO 'LATIN1'")
+        postgres.execute(
+            "CREATE SCHEMA commit_notice_meta AUTHORIZATION r6_commit_notice"
+        )
+    writer_dsn = services.dsn.replace("user=r6", "user=r6_commit_notice")
+    attach(reader, writer_dsn, "commit_notice", directory, "commit_notice_meta")
+    create_table(reader, "commit_notice", data, 128)
+    original = set(directory.rglob("*.vortex"))
+    assert original
+    with backend.connect() as postgres:
+        postgres.execute(
+            "CREATE FUNCTION commit_notice_meta.notify_on_commit() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN LISTEN r6_committed; PERFORM pg_notify('r6_committed', chr(128512)); RETURN NULL; END; $$"
+        )
+        postgres.execute(
+            "CREATE CONSTRAINT TRIGGER notify_on_commit AFTER INSERT ON commit_notice_meta.ducklake_data_file "
+            "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION commit_notice_meta.notify_on_commit()"
+        )
+    reader("BEGIN")
+    reader(
+        "INSERT INTO commit_notice.items SELECT 9001,embedding,category,payload "
+        "FROM commit_notice.items WHERE id=0"
+    )
+    staged = set(directory.rglob("*.vortex"))
+    assert staged > original
+    # PostgreSQL 15 emits the COMMIT acknowledgement before reporting the notification encoding error.
+    reader("COMMIT")
+    assert set(directory.rglob("*.vortex")) == staged
+    assert reader("SELECT count(*) FROM commit_notice.items") == "129"
+    reader("DETACH commit_notice")
 
 
 def check_unpublish(reader, writer, server, context):
@@ -1194,7 +1277,10 @@ def exercise(args, services):
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
                 check_interrupt_before_metadata_commit(reader, services, data, root)
-                check_postgres_commit_rejection(reader, backend, services, data, root)
+                check_postgres_commit_rejection(
+                    reader, reader_pid[0], backend, services, data, root
+                )
+                check_postgres_commit_notice(reader, backend, services, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 return report
         finally:
