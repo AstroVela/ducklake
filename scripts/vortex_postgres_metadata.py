@@ -1,7 +1,6 @@
 """Experimental typed PostgreSQL metadata using the R6 broker transaction boundary.
 
-This component has one fresh, explicit layout. It does not change DuckLake's
-existing inline codec or connect native SQL to the remote publication adapter.
+This component owns the fresh R6 layout for explicit native static B search.
 """
 
 from decimal import Decimal

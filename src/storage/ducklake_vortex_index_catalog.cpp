@@ -532,9 +532,13 @@ string VerifyGeneration(FileSystem &fs, const DuckLakeVortexIndex &index, const 
 	Parsed parsed(bytes);
 	auto metadata = parsed.Root();
 	Object(metadata, 9);
-	if (Number(metadata, "format_version") != 1 || Number(metadata, "backend_version") != 1 ||
-	    Text(metadata, "backend") != "spfresh.static" || Text(metadata, "generation") != index.generation ||
-	    Text(metadata, "name").empty()) {
+	auto backend = Text(metadata, "backend");
+	auto backend_version = Number(metadata, "backend_version");
+	if (backend == "spfresh.static" && backend_version == 1) {
+		throw InvalidInputException("SPFresh v1 requires a full rebuild with ducklake_build_vortex_index");
+	}
+	if (Number(metadata, "format_version") != 1 || backend_version != 3 || backend != "spfresh.static" ||
+	    Text(metadata, "generation") != index.generation || Text(metadata, "name").empty()) {
 		throw InvalidInputException("Vortex sealed backend/generation mismatch");
 	}
 	// Parse the sealed snapshot through the same exact physical binding contract.

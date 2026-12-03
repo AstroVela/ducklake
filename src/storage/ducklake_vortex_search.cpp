@@ -1,5 +1,4 @@
 #include "storage/ducklake_vortex_search.hpp"
-#include "storage/ducklake_vortex_query_ffi.hpp"
 #include "storage/ducklake_vortex_control.hpp"
 #include "duckdb/common/opener_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -216,20 +215,28 @@ DuckLakeVortexSearchResult DuckLakeVortexSearch::Execute(ClientContext &context,
 	}
 #endif
 	output.diagnostics = json.Finish(details);
-	auto count = ducklake_vortex_query_count(result.get());
+	output.rows = DecodeRows(*result, request);
+	return output;
+}
+
+vector<vector<Value>> DuckLakeVortexSearch::DecodeRows(const DuckLakeVortexQueryOutput &result,
+                                                     const DuckLakeVortexSearchRequest &request) {
+	auto count = ducklake_vortex_query_count(&result);
 	if (count > request.k) {
 		throw InternalException("Native Vortex query returned excess rows");
 	}
+	vector<vector<Value>> rows;
+	rows.reserve(count);
 	for (idx_t i = 0; i < count; i++) {
 		DuckLakeVortexQueryRow row;
-		if (ducklake_vortex_query_row(result.get(), i, &row) || row.dimension != request.query.size()) {
+		if (ducklake_vortex_query_row(&result, i, &row) || row.dimension != request.query.size()) {
 			throw InternalException("Native Vortex query returned an invalid typed row");
 		}
 		vector<Value> embedding;
 		for (idx_t j = 0; j < row.dimension; j++) {
 			embedding.push_back(Value::FLOAT(row.embedding[j]));
 		}
-		output.rows.push_back(
+		rows.push_back(
 		    {row.id_null ? Value(LogicalType::BIGINT) : Value::BIGINT(row.id),
 		     Value::LIST(LogicalType::FLOAT, std::move(embedding)),
 		     row.category_null ? Value(LogicalType::VARCHAR)
@@ -238,6 +245,6 @@ DuckLakeVortexSearchResult DuckLakeVortexSearch::Execute(ClientContext &context,
 		                      : Value(string(reinterpret_cast<const char *>(row.payload), row.payload_len)),
 		     Value::FLOAT(row.distance)});
 	}
-	return output;
+	return rows;
 }
 } // namespace duckdb

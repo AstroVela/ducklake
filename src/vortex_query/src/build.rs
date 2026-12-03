@@ -13,7 +13,8 @@ use vortex_index::{
     Snapshot,
 };
 use vortex_index_spfresh::{
-    SPFRESH_ID, SpFreshBuildLimits, SpFreshBuildOptions, SpFreshIndexBuilder,
+    SPFRESH_FORMAT_VERSION, SPFRESH_ID, SpFreshBuildLimits, SpFreshBuildOptions,
+    SpFreshIndexBuilder,
 };
 pub(crate) const POSTING_PAGE_LIMIT: u32 = 12;
 
@@ -32,7 +33,7 @@ fn build_options(snapshot: &Snapshot, dimension: u32) -> VortexResult<SpFreshBui
         .div_ceil(u64::from(POSTING_PAGE_LIMIT) * 4096)
         .clamp(64, rows - 1);
     Ok(SpFreshBuildOptions {
-        format_version: 1,
+        format_version: SPFRESH_FORMAT_VERSION,
         dimension,
         head_count: heads as u32,
         posting_page_limit: POSTING_PAGE_LIMIT,
@@ -111,7 +112,7 @@ pub(crate) async fn build_generation_at(
         name: field.clone(),
         generation,
         backend: SPFRESH_ID.into(),
-        backend_version: 1,
+        backend_version: SPFRESH_FORMAT_VERSION,
         snapshot: source.snapshot().clone(),
         fields: vec![field],
         covered_files: source.snapshot().files.iter().map(|file| file.id).collect(),

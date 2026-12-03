@@ -24,6 +24,9 @@ from psycopg.types.json import Jsonb
 
 
 MIB = 1024 * 1024
+MAX_RANGE_BYTES = MIB
+RANGE_BLOCK_BYTES = 4096
+STORAGE_LAYOUT = 2
 LIMITS = {
     "source": 64 * MIB,
     "artifact": 64 * MIB,
@@ -166,6 +169,33 @@ class S3Objects:
             require(len(data) == size, "INCOMPLETE_OBJECT")
             return {"version": version_id, "etag": etag, "data": data, "sha": sha(data), "size": size}
 
+    def read_range_once(self, key, version, etag, size, offset, length):
+        """Serve one bounded, signed range from a version captured by the caller."""
+        self.key(key)
+        require(version and version != "null", "EXACT_VERSION_REQUIRED")
+        require(
+            type(offset) is int and type(length) is int and 0 <= offset < size
+            and 0 < length <= min(MAX_RANGE_BYTES, size - offset),
+            "BAD_OBJECT_RANGE",
+        )
+        end = offset + length - 1
+        header = f"bytes={offset}-{end}"
+        params = {"Bucket": self.bucket, "Key": key, "VersionId": version, "Range": header}
+        ticket = self._signed_ticket("get_object", "GET", params, {"Range": header})
+        config = self.client.meta.config
+        with _send_once(ticket, connect_timeout=config.connect_timeout, read_timeout=config.read_timeout) as response:
+            require(response.status == 206, f"HTTP_{response.status}")
+            require(
+                response.getheader("x-amz-version-id") == version
+                and response.getheader("ETag") == etag
+                and response.getheader("Content-Range") == f"bytes {offset}-{end}/{size}"
+                and response.length == length,
+                "OBJECT_RANGE_RESPONSE_MISMATCH",
+            )
+            data = response.read(length)
+            require(len(data) == length, "INCOMPLETE_OBJECT_RANGE")
+            return data
+
     def read(self, key, version=None):
         self.key(key)
         params = {"Bucket": self.bucket, "Key": key}
@@ -207,16 +237,19 @@ class Budget:
         require(len(self.admitted) < self.objects and sum(self.admitted.values()) + charge <= self.bytes, "GC_BUDGET")
 
 
-DDL = """
+DDL = f"""
 CREATE TABLE control (
- singleton boolean PRIMARY KEY CHECK(singleton), layout integer NOT NULL CHECK(layout=1),
+ singleton boolean PRIMARY KEY CHECK(singleton), layout integer NOT NULL CHECK(layout={STORAGE_LAYOUT}),
  catalog uuid NOT NULL, table_uuid uuid NOT NULL, epoch bigint NOT NULL CHECK(epoch>0),
  owner bigint NOT NULL CHECK(owner>0), revision bigint NOT NULL, head text,
  bucket text NOT NULL, prefix text NOT NULL, endpoint text NOT NULL);
 CREATE TABLE units (id text PRIMARY KEY, kind text NOT NULL, charge bigint NOT NULL CHECK(charge>0),
  state text NOT NULL, snapshot text,table_uuid uuid NOT NULL,UNIQUE(id,table_uuid));
 CREATE TABLE objects (key text PRIMARY KEY, unit text NOT NULL REFERENCES units(id), role text NOT NULL,
- size bigint NOT NULL, sha text, version text, etag text, sealed boolean NOT NULL DEFAULT false);
+ size bigint NOT NULL, sha text, version text, etag text, sealed boolean NOT NULL DEFAULT false,
+ range_hashes text,
+ CHECK (NOT sealed OR (size > 0 AND range_hashes IS NOT NULL AND
+     length(range_hashes) = ((size+{RANGE_BLOCK_BYTES - 1})/{RANGE_BLOCK_BYTES})*64)));
 CREATE TABLE requests (id text PRIMARY KEY, payload_hash text NOT NULL, source text NOT NULL REFERENCES units(id),
  expected bigint NOT NULL, claim bigint NOT NULL, state text NOT NULL, manifest text, receipt jsonb);
 CREATE TABLE refs (kind text NOT NULL, holder text NOT NULL, unit text NOT NULL REFERENCES units(id),
@@ -224,7 +257,7 @@ CREATE TABLE refs (kind text NOT NULL, holder text NOT NULL, unit text NOT NULL 
 CREATE TABLE readers (id text PRIMARY KEY, kind text NOT NULL, root text, revision bigint NOT NULL,
  units jsonb NOT NULL, closed boolean NOT NULL DEFAULT false);
 CREATE TABLE gc (unit text PRIMARY KEY REFERENCES units(id), nonce uuid NOT NULL, claim bigint NOT NULL,
- targets jsonb NOT NULL DEFAULT '{}', barriers jsonb NOT NULL DEFAULT '[]', receipt jsonb);
+ targets jsonb NOT NULL DEFAULT '{{}}', barriers jsonb NOT NULL DEFAULT '[]', receipt jsonb);
 """
 
 
@@ -232,7 +265,7 @@ class Backend:
     """Storage/transaction primitives and single-root fixtures in a fresh schema.
 
     control-row locking serializes metadata mutations across broker processes.
-    BoundCatalog is the typed publication entry. Native SQL is not connected.
+    BoundCatalog is the typed publication and read admission entry.
     """
 
     def __init__(self, dsn, schema, objects):
@@ -256,8 +289,9 @@ class Backend:
                 c.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema)))
                 c.execute(DDL)
                 c.execute(
-                    "INSERT INTO control VALUES(true,1,%s,%s,%s,1,0,NULL,%s,%s,%s)",
+                    "INSERT INTO control VALUES(true,%s,%s,%s,%s,1,0,NULL,%s,%s,%s)",
                     (
+                        STORAGE_LAYOUT,
                         catalog,
                         table_uuid,
                         epoch,
@@ -291,7 +325,7 @@ class Backend:
     def _control(self, c, token=None, *, lock=True):
         query = "SELECT * FROM control WHERE singleton"
         state = c.execute(query + " FOR UPDATE" if lock else query).fetchone()
-        require(state and state["layout"] == 1, "UNSUPPORTED_LAYOUT")
+        require(state and state["layout"] == STORAGE_LAYOUT, "UNSUPPORTED_LAYOUT")
         require(
             state["bucket"] == self.objects.bucket
             and state["prefix"] == self.objects.prefix
@@ -309,14 +343,7 @@ class Backend:
 
     def state(self):
         with self.connect() as c:
-            state = c.execute("SELECT * FROM control WHERE singleton").fetchone()
-            require(
-                state["bucket"] == self.objects.bucket
-                and state["prefix"] == self.objects.prefix
-                and state["endpoint"] == self.objects.client.meta.endpoint_url,
-                "STORE_BINDING_MISMATCH",
-            )
-            return state
+            return self._control(c, lock=False)
 
     @staticmethod
     def request(c, name, token=None):
@@ -339,6 +366,21 @@ class Backend:
     @staticmethod
     def identity(obj, raw):
         require(raw is not None and raw["sha"] == obj["sha"] and raw["size"] == obj["size"], "IDENTITY_MISMATCH")
+
+    def seal_object(self, c, obj):
+        raw = self.objects.read(obj["key"])
+        self.identity(obj, raw)
+        data = memoryview(raw["data"])
+        hashes = "".join(sha(data[i:i + RANGE_BLOCK_BYTES]) for i in range(0, len(data), RANGE_BLOCK_BYTES))
+        require(
+            not obj["sealed"] or (obj["version"], obj["etag"], obj["range_hashes"])
+            == (raw["version"], raw["etag"], hashes),
+            "SEALED_VERSION_CHANGED",
+        )
+        c.execute(
+            "UPDATE objects SET sealed=true,version=%s,etag=%s,range_hashes=%s WHERE key=%s",
+            (raw["version"], raw["etag"], hashes, obj["key"]),
+        )
 
     def takeover(self, expected):
         require(type(expected) is int and 1 <= expected <= 2**63 - 1, "BAD_OWNER")
@@ -386,12 +428,7 @@ class Backend:
 
     def _seal_source(self, c, unit):
         obj = self._source_for_build(c, unit)
-        raw = self.objects.read(obj["key"])
-        self.identity(obj, raw)
-        c.execute(
-            "UPDATE objects SET sealed=true,version=%s,etag=%s WHERE key=%s",
-            (raw["version"], raw["etag"], obj["key"]),
-        )
+        self.seal_object(c, obj)
         c.execute("UPDATE units SET state='ready' WHERE id=%s", (unit,))
         c.execute("UPDATE refs SET kind='native' WHERE kind='build' AND holder=%s AND unit=%s", (unit, unit))
 
@@ -446,6 +483,7 @@ class Backend:
 
     def status(self, name):
         with self.connect() as c:
+            self._control(c, lock=False)
             return self.request(c, name)
 
     def adopt(self, name, token):
@@ -467,13 +505,7 @@ class Backend:
             self.request(c, name, token)
             obj = c.execute("SELECT * FROM objects WHERE unit=%s AND role=%s", ("generation:" + name, role)).fetchone()
             require(obj is not None and obj["sha"] is not None, "NOT_UPLOADABLE")
-            raw = self.objects.read(obj["key"])
-            self.identity(obj, raw)
-            require(not obj["sealed"] or obj["version"] == raw["version"], "SEALED_VERSION_CHANGED")
-            c.execute(
-                "UPDATE objects SET sealed=true,version=%s,etag=%s WHERE key=%s",
-                (raw["version"], raw["etag"], obj["key"]),
-            )
+            self.seal_object(c, obj)
 
     def manifest(self, name, token):
         with self.transaction(token) as (c, state):
@@ -582,8 +614,8 @@ class Backend:
             )
 
     def materialize(self, name):
-        self.state()
         with self.connect() as c:
+            self._control(c, lock=False)
             view = c.execute("SELECT * FROM readers WHERE id=%s AND NOT closed", (name,)).fetchone()
             require(view is not None, "VIEW_CLOSED")
             require(

@@ -35,6 +35,8 @@ struct Identity {
     inode: u64,
 }
 
+// The Unix stat field widths depend on the target.
+#[allow(clippy::unnecessary_cast)]
 fn identity(stat: &Stat) -> Identity {
     Identity {
         device: stat.st_dev as u64,
@@ -235,12 +237,14 @@ pub fn namespace(parent: &Path, data_path: &Path) -> VortexResult<PathBuf> {
     )))
 }
 
+type ScratchCheck<'a> = &'a dyn Fn(&str) -> VortexResult<()>;
+
 impl Root {
     fn open(
         path: &Path,
         data_path: &Path,
         create: bool,
-        wait_check: Option<&dyn Fn(&str) -> VortexResult<()>>,
+        wait_check: Option<ScratchCheck<'_>>,
     ) -> VortexResult<Self> {
         let parent_path = path
             .parent()
@@ -634,10 +638,7 @@ fn validate_plan(payload: &OwnedFd, plan: &[Entry]) -> VortexResult<()> {
                 if entry.progress != Progress::Removed
                     && found.identity == entry.identity
                     && found.bytes == entry.bytes
-                    && found.directory == entry.directory =>
-            {
-                ()
-            }
+                    && found.directory == entry.directory => {}
             None if entry.progress != Progress::Present => (),
             _ => vortex_bail!("Scratch deletion manifest filesystem mismatch"),
         }
@@ -700,7 +701,7 @@ fn finish_allocation(
     check: &dyn Fn(&str) -> VortexResult<()>,
 ) -> VortexResult<()> {
     root.validate_bindings()?;
-    if let Some(_) = exists(&root.work, &record.owner)? {
+    if exists(&root.work, &record.owner)?.is_some() {
         let work = child(&root.work, &record.owner)?;
         validate_work(&work, record, false)?;
         if exists(&work, "payload")?.is_some() && !names(&child(&work, "payload")?)?.is_empty() {

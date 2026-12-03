@@ -6,7 +6,7 @@
 
 ## 明确的一次会话身份
 
-[ReaderSession／ReaderReclaimer](../scripts/vortex_reader_sessions.py)与 [BoundCatalog](../scripts/vortex_bound_catalog.py)使用新初始化的 PostgreSQL schema。Storage 和 typed 都是 **`layout=1`**。新建 schema 时创建以下三张表。
+[ReaderSession／ReaderReclaimer](../scripts/vortex_reader_sessions.py)与 [BoundCatalog](../scripts/vortex_bound_catalog.py)使用新初始化的 PostgreSQL schema。本节记录初版两层 `layout=1` 的表设计。静态 B 的逐块封存使用 storage `layout=2` 和 typed `layout=1`。新建 schema 时创建以下三张 reader 表。
 
 | 持久表 | 内容 |
 | --- | --- |
@@ -33,6 +33,12 @@ Materialize 使用独立 PG 连接，并以同一 key 的两个 32 位整数获�
 显式回收和正常关闭 session 都先等待目标 session 的 operation lock，再取得全局 control 行锁。等待期间其他表可以提交。关闭单个视图或解除 pin 在验收事务前提交时会阻止验收，包括首次物化 COMMIT 已提交且确认仍在传输时。Fence 推进后，旧 session 无法获得任何新授权或提交新验收。若操作连接终止，回收可以先完成；此前已授权的那一次精确版本 GET 可能在 fence 推进后才发出或返回，旧调用无法继续下一次授权或验收。此前已持久验收且获得确认的副本可以在 fence 推进后登记、返回，并继续读取。
 
 `disconnect` 只关闭自己的 lifetime 连接，不修改持久 pin。正常 `close_session` 要求所属视图全部关闭。成功提交后在同一 operation lock 的保护下断开 lifetime 连接。关闭的 COMMIT 不确定也会断开该连接，后续通过原 session 身份核对结果或显式回收。
+
+## 按范围读取
+
+`BoundCatalog.open_ranges` 为当前向量 ReadView 捕获已封存的对象描述符，并持有该 session 的 operation lock。单次读取上限为 1 MiB。签名绑定对象的 VersionId 和 Range，响应须返回精确的版本、ETag、区间和字节长度。发送前和返回字节前各用一个短事务复核 session fence、ReadView 和持久 pin。Range 请求在全局行锁外执行。
+
+查询在同一个上下文中消费数据并接受最终授权。调用退出前完成在途读取并复核 ReadView，随后以显式 `close_view` 释放持久 pin。该接口提供 Vortex 和 SPFresh 所需的原始范围，内容仍以封存的分块校验清单为准。
 
 ## 显式、受预算的回收
 
@@ -117,3 +123,5 @@ Vane 基础 launcher 在 CPU 6–11、独立非 Ray／Ray 进程通过 **1,222�
 Session 是可信 broker 的对象访问边界，不是针对持有 PG／S3 管理凭证的恶意进程的隔离机制。任意 PG／Vane SQL 事务尚未自动注册成这些 reader；原生事务保护与 native DuckDB／本地 POSIX 限制保持。
 
 下一项推荐 **R6 实际 Vortex／SPFresh 文件与 typed row／ReadView 的编码接线验证**，先证明字段／物理行映射、真实对象闭包与最小查询，再接原生 SQL／普通事务自动登记。真实 AWS／TLS／IAM、HA／掉电、fan-out／读位置等待／分布式 top-k、协议 metadata／STOP 总空间上界及 R7 在线更新仍未完成。
+
+原生 SQL broker 为每次查询创建一个私有 session。正常结束、取消或客户端断开时，broker 等已发出的读请求结束，再原子清除 session、ReadView 和 pin。broker 进程异常退出或关闭事务无法提交时，持久状态由已有的 reader 回收协议处理。
