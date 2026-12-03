@@ -962,26 +962,31 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
             sslmode="disable",
             gssencmode="disable",
         )
+        reader_pid = []
         with sql_client(
             args.driver,
             root / "unused.sock",
             root / f"{fault}-cache",
             args.postgres_extension,
+            interrupt_pid=reader_pid,
         ) as reader:
             reader("LOAD parquet")
+            reader("SET threads=2")
             attach(reader, dsn, fault, directory, schema)
             create_table(reader, fault, data, 128)
             original = set(directory.rglob("*.vortex"))
             assert original
-            with backend.connect() as postgres:
-                postgres.execute(
-                    f"CREATE FUNCTION {schema}.reject_commit() RETURNS trigger LANGUAGE plpgsql "
-                    "AS $$ BEGIN RAISE EXCEPTION 'rollback before PostgreSQL status reply'; END; $$"
-                )
-                postgres.execute(
-                    f"CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON {schema}.ducklake_data_file "
-                    f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.reject_commit()"
-                )
+            committed = fault == "ack_paused"
+            if not committed:
+                with backend.connect() as postgres:
+                    postgres.execute(
+                        f"CREATE FUNCTION {schema}.reject_commit() RETURNS trigger LANGUAGE plpgsql "
+                        "AS $$ BEGIN RAISE EXCEPTION 'rollback before PostgreSQL status reply'; END; $$"
+                    )
+                    postgres.execute(
+                        f"CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON {schema}.ducklake_data_file "
+                        f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.reject_commit()"
+                    )
             reader("BEGIN")
             reader(
                 f"INSERT INTO {fault}.items SELECT 9001,embedding,category,payload "
@@ -997,11 +1002,34 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                 assert "outcome is unknown" not in error, error
                 assert set(directory.rglob("*.vortex")) == original
             else:
+                message = (
+                    "metadata commit succeeded before interruption"
+                    if committed
+                    else "outcome is unknown"
+                )
                 with ThreadPoolExecutor(max_workers=1) as pool:
-                    pending = pool.submit(reader, "COMMIT", "outcome is unknown")
+                    pending = pool.submit(
+                        reader, "COMMIT", message, allow_success=committed
+                    )
                     try:
                         assert proxy.ack_paused.wait(5), proxy.observation
-                        assert proxy.observation["commit_error_forwarded"]
+                        signal_key = (
+                            "server_committed"
+                            if committed
+                            else "commit_error_forwarded"
+                        )
+                        assert proxy.observation[signal_key]
+                        os.kill(reader_pid[0], signal.SIGUSR1)
+                        if committed:
+                            try:
+                                pending.result(timeout=0.15)
+                            except TimeoutError:
+                                pass
+                            else:
+                                raise AssertionError(
+                                    "COMMIT returned before its acknowledgement"
+                                )
+                            proxy.release_ack.set()
                         pending.result(timeout=8)
                     finally:
                         proxy.disconnect()
@@ -1564,7 +1592,7 @@ def exercise(args, services):
                     reader, reader_pid[0], backend, services, data, root
                 )
                 check_postgres_commit_notice(reader, backend, services, data, root)
-                for fault in ("status_ack_lost", "error_ready_paused"):
+                for fault in ("status_ack_lost", "error_ready_paused", "ack_paused"):
                     check_postgres_commit_reply(
                         args, services, backend, data, root, fault
                     )

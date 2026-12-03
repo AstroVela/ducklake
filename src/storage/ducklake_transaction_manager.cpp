@@ -31,6 +31,31 @@ struct SnapshotStart {
 	static thread_local SnapshotStart *active;
 };
 thread_local SnapshotStart *SnapshotStart::active = nullptr;
+
+#ifdef DUCKLAKE_ENABLE_VORTEX
+class PostgresCommitResult final : public ClientContextState {
+public:
+	static constexpr const char *Key() {
+		return "ducklake_postgres_commit_result";
+	}
+
+	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> query_error) override {
+		if (query_error && query_error->Type() == ExceptionType::INTERRUPT) {
+			// The executor has joined the COMMIT task. Its interrupt can precede the commit result.
+			if (!error.HasError()) {
+				*query_error = ErrorData(
+				    TransactionException("DuckLake PostgreSQL metadata commit succeeded before interruption"));
+			} else if (error.Type() != ExceptionType::INTERRUPT && error.Type() != ExceptionType::INTERNAL &&
+			           !Exception::InvalidatesDatabase(error.Type())) {
+				*query_error = std::move(error);
+			}
+		}
+		context.registered_state->Remove(Key());
+	}
+
+	ErrorData error;
+};
+#endif
 } // namespace
 
 DuckLakeTransactionManager::DuckLakeTransactionManager(AttachedDatabase &db_p, DuckLakeCatalog &ducklake_catalog)
@@ -118,6 +143,14 @@ void DuckLakeTransactionManager::RemoveTransaction(Transaction &transaction) {
 
 ErrorData DuckLakeTransactionManager::CommitTransaction(ClientContext &context, Transaction &transaction) {
 	auto &ducklake_transaction = transaction.Cast<DuckLakeTransaction>();
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	// An explicit SQL COMMIT can execute on a worker while the caller records an interrupt.
+	const bool track_postgres_commit = ducklake_catalog.HasPostgresMetadata() &&
+	                                   transaction.active_query != MAXIMUM_QUERY_ID && ducklake_transaction.ChangesMade();
+	auto postgres_result = track_postgres_commit
+	                           ? context.registered_state->GetOrCreate<PostgresCommitResult>(PostgresCommitResult::Key())
+	                           : nullptr;
+#endif
 	ErrorData error;
 	try {
 		ducklake_transaction.Commit();
@@ -129,6 +162,11 @@ ErrorData DuckLakeTransactionManager::CommitTransaction(ClientContext &context, 
 			error.Merge(ErrorData(rollback_error));
 		}
 	}
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	if (postgres_result) {
+		postgres_result->error = error;
+	}
+#endif
 	RemoveTransaction(transaction);
 	return error;
 }
