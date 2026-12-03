@@ -663,19 +663,7 @@ DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnaps
 	auto &ducklake_catalog = transaction.GetCatalog();
 	return BuildCatalogForSnapshot(
 	    snapshot, [this](DuckLakeSnapshot s, string q) { return Query(s, q); }, ducklake_catalog.DataPath(),
-	    ducklake_catalog.Separator());
-}
-
-DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshotWithoutInlineTables(DuckLakeSnapshot snapshot) {
-	auto &catalog = transaction.GetCatalog();
-	return BuildCatalogForSnapshot(snapshot, [this](DuckLakeSnapshot s, string q) { return Query(s, q); },
-	                               catalog.DataPath(), catalog.Separator(), false);
-}
-
-DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(
-    DuckLakeSnapshot snapshot, const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
-    const string &base_data_path, const string &separator) {
-	return BuildCatalogForSnapshot(snapshot, query_executor, base_data_path, separator, true);
+	    ducklake_catalog.Separator(), !ducklake_catalog.HasPostgresMetadata());
 }
 
 DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(

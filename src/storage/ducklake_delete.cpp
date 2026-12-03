@@ -950,7 +950,8 @@ PhysicalOperator &DuckLakeDelete::PlanDeleteInternal(ClientContext &context, Phy
 			auto &transaction = DuckLakeTransaction::Get(context, catalog);
 			auto &scan_files = file_list->GetFiles();
 			source_prepared = !table.IsTransactionLocal() && !transaction.HasAnyLocalChanges(table.GetTableId()) &&
-			                  table.GetInlinedDataTables().empty() && !file_list->HasTransactionLocalData() &&
+			                  table.GetInlinedDataTables(transaction, source_snapshot).empty() &&
+			                  !file_list->HasTransactionLocalData() &&
 			                  scan_files.size() == native_files.size();
 			unordered_set<string> scan_paths;
 			for (const auto &scan_file : scan_files) {

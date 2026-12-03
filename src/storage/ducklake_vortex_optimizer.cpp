@@ -748,7 +748,7 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 	p.dynamic_deletions = false;
 	p.t_rows = p.t_bytes = p.f_rows = p.f_bytes = 0;
 	p.source_rows = p.source_bytes = 0;
-	for (auto &source : table.GetInlinedDataTables()) {
+	for (auto &source : table.GetInlinedDataTables(meta.transaction, snapshot)) {
 		auto columns = InlineSourceColumns(meta, table, source);
 		string eligible = "true";
 		if (changes) {
@@ -1941,7 +1941,7 @@ void PendingInline(Metadata &meta, Policy &p, const vector<FlushedInlinedTableIn
 	auto &table = Table(meta, p);
 	auto snapshot = meta.transaction.GetSnapshot();
 	p.pending_rows = p.pending_bytes = 0;
-	for (auto &source : table.GetInlinedDataTables()) {
+	for (auto &source : table.GetInlinedDataTables(meta.transaction, snapshot)) {
 		auto columns = InlineSourceColumns(meta, table, source);
 		string filter;
 		for (auto &entry : flushed) {
