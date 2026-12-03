@@ -1659,6 +1659,52 @@ def check_literal_inline_tail(reader, backend, table_id, snapshot_id):
                 )
 
 
+def check_tail_capture_budgets(reader, writer, services, store, source_dir):
+    dsn = make_conninfo(services.dsn, options="-c log_statement=all")
+    attach(reader, dsn, "tail_budget", source_dir, "native_meta", read_only=True)
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',2048,table_name=>'items')"
+    )
+    for row_count, category, error, probe in (
+        (
+            65,
+            "repeat('x',65536)",
+            "DuckLake T exceeds its capture byte budget",
+            "octet_length(",
+        ),
+        (
+            1025,
+            "'short'",
+            "DuckLake T exceeds its row or vector byte budget",
+            "LIMIT 1025",
+        ),
+    ):
+        writer(
+            "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"
+            f"{category},'tail budget' FROM range(20000,{20000 + row_count})t(i)"
+        )
+        mark = len(store.ranges)
+        with (services.root / "postgres.log").open() as log:
+            log.seek(0, os.SEEK_END)
+            reader(native_search("tail_budget"), error)
+            copies = [
+                entry
+                for entry in log
+                if "COPY (" in entry
+                and "ducklake_inlined_data_" in entry
+                and "ducklake_inlined_data_tables" not in entry
+            ]
+        assert len(store.ranges) == mark
+        assert not any(" AS col1" in entry for entry in copies), copies
+        assert any(probe in entry and "AS row_bytes" in entry for entry in copies), (
+            copies
+        )
+        writer("DELETE FROM lake.items WHERE id >= 20000")
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'items')"
+    )
+
+
 def check_mixed(
     args, writer, services, backend, store, capture, source_dir, root, socket
 ):
@@ -1753,6 +1799,7 @@ def check_mixed(
         check_literal_inline_tail(
             reader, backend, capture["table"]["table_id"], updated_report["snapshot_id"]
         )
+        check_tail_capture_budgets(reader, writer, services, store, source_dir)
         writer(
             "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],'green','budget' "
             "FROM range(10000,18193)t(i)"

@@ -18,7 +18,7 @@ FROM ducklake_vortex_search('lake', 'main', 'items', 'knn',
 
 - **B.** SPFresh searches the version-pinned base in S3 and Vortex reranks its candidates from the embedding column. The node checks the same snapshot's inlined file-deletion mask and category predicate. One published base file must be present with the same identity in the DuckLake snapshot.
 - **F.** Files in the same snapshot outside B are opened by file descriptor before B issues its first S3 range read. Vortex applies visible row positions and the category predicate, then reads and scores the eligible vectors. The descriptors stay open through result delivery, so removing an already opened path leaves the query's input intact. F uses the same node's local DuckLake data path.
-- **T.** PostgreSQL returns the committed inline row addresses, embeddings, and category values from that snapshot. The ReadView records the count and digest of this input. After ranking, DuckLake queries the same PostgreSQL snapshot for the `id` and `payload` of the selected inline addresses.
+- **T.** PostgreSQL checks the inline row and projected byte budgets before returning the committed row addresses, embeddings, and category values. The ReadView records the count and digest of this input. After ranking, DuckLake queries the same PostgreSQL snapshot for the `id` and `payload` of the selected inline addresses.
 
 A shared squared-L2 scorer and top-k heap merge the candidates. Equal distances use physical file ID and offset, then inline source and row ID. Vortex reads the remaining business columns for the final B and F hits. The diagnostics variant reports eligible and selected rows by route.
 
