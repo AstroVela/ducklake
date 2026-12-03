@@ -346,24 +346,61 @@ idx_t DuckLakeCatalog::GetBeginSnapshotForSchemaVersion(TableIndex table_id, idx
 }
 
 shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeCatalog::GetSchemaCacheEntry(DuckLakeTransaction &transaction,
-                                                                          DuckLakeSnapshot snapshot) {
+                                                                          DuckLakeSnapshot snapshot,
+                                                                          bool include_inline_tables) {
 	auto &cache = GetObjectCacheInstance();
-	auto key = SchemaCacheKey(snapshot.schema_version);
+	if (!include_inline_tables) {
+		// A cached full schema is valid for capture. New capture entries have a separate key.
+		auto full = cache.Get<DuckLakeSchemaCacheEntry>(SchemaCacheKey(snapshot.schema_version));
+		if (full) {
+			return full;
+		}
+	}
+	auto key = SchemaCacheKey(snapshot.schema_version, include_inline_tables);
 	auto cached = cache.Get<DuckLakeSchemaCacheEntry>(key);
 	if (cached) {
 		return cached;
 	}
-	auto schema = LoadSchemaForSnapshot(transaction, snapshot);
+	auto schema = LoadSchemaForSnapshot(transaction, snapshot, include_inline_tables);
 	auto entry = make_shared_ptr<DuckLakeSchemaCacheEntry>(std::move(schema));
 	cache.Put(std::move(key), entry);
 	return entry;
 }
 
 DuckLakeCatalogSet &DuckLakeCatalog::GetSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot) {
-	auto entry = GetSchemaCacheEntry(transaction, snapshot);
+	return GetSchemaForSnapshot(transaction, snapshot, true);
+}
+
+DuckLakeCatalogSet &DuckLakeCatalog::GetSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot,
+                                                        bool include_inline_tables) {
+	auto entry = GetSchemaCacheEntry(transaction, snapshot, include_inline_tables);
 	PinSchemaForQuery(transaction, entry);
 	return entry->catalog_set;
 }
+
+#ifdef DUCKLAKE_ENABLE_VORTEX
+DuckLakeCatalogSet &DuckLakeCatalog::GetSchemaForVortexSnapshot(DuckLakeTransaction &transaction,
+                                                               DuckLakeSnapshot snapshot) {
+	return GetSchemaForSnapshot(transaction, snapshot, false);
+}
+
+DuckLakeTableEntry &DuckLakeCatalog::GetVortexTable(DuckLakeTransaction &transaction, const string &schema_name,
+                                                 const string &table_name) {
+	auto caller = transaction.context.lock();
+	CatalogTransaction catalog_transaction(*this, *caller);
+	auto schema = LookupSchemaInternal(catalog_transaction, schema_name, nullptr, OnEntryNotFound::THROW_EXCEPTION,
+	                                   false);
+	if (!schema) {
+		throw BinderException("Schema \"%s\" not found in DuckLakeCatalog \"%s\"", schema_name, GetName());
+	}
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table_name, QueryErrorContext());
+	auto entry = schema->LookupEntry(catalog_transaction, lookup);
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+		throw InvalidInputException("Vortex attachments require a DuckLake base table");
+	}
+	return entry->Cast<DuckLakeTableEntry>();
+}
+#endif
 
 void DuckLakeCatalog::PinSchemaForQuery(DuckLakeTransaction &transaction, shared_ptr<DuckLakeSchemaCacheEntry> entry) {
 	if (!entry) {
@@ -496,9 +533,11 @@ unique_ptr<CreateMacroInfo> CreateMacroInfoFromDucklake(ClientContext &context, 
 }
 
 unique_ptr<DuckLakeCatalogSet> DuckLakeCatalog::LoadSchemaForSnapshot(DuckLakeTransaction &transaction,
-                                                                      DuckLakeSnapshot snapshot) {
+                                                                      DuckLakeSnapshot snapshot,
+                                                                      bool include_inline_tables) {
 	auto &metadata_manager = transaction.GetMetadataManager();
-	auto catalog = metadata_manager.GetCatalogForSnapshot(snapshot);
+	auto catalog = include_inline_tables ? metadata_manager.GetCatalogForSnapshot(snapshot)
+	                                     : metadata_manager.GetCatalogForSnapshotWithoutInlineTables(snapshot);
 	ducklake_entries_map_t schema_map;
 	for (auto &schema : catalog.schemas) {
 		CreateSchemaInfo schema_info;
@@ -825,7 +864,14 @@ shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransactio
 optional_ptr<SchemaCatalogEntry> DuckLakeCatalog::LookupSchema(CatalogTransaction transaction,
                                                                const EntryLookupInfo &schema_lookup,
                                                                OnEntryNotFound if_not_found) {
-	auto &schema_name = schema_lookup.GetEntryName();
+	return LookupSchemaInternal(transaction, schema_lookup.GetEntryName(), schema_lookup.GetAtClause(), if_not_found, true);
+}
+
+optional_ptr<SchemaCatalogEntry> DuckLakeCatalog::LookupSchemaInternal(CatalogTransaction transaction,
+                                                                       const string &schema_name,
+                                                                       optional_ptr<BoundAtClause> at_clause,
+                                                                       OnEntryNotFound if_not_found,
+                                                                       bool include_inline_tables) {
 	if (!initialized) {
 		if (if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
 			throw BinderException("Failed to look-up \"%s\" - DuckLake %s is not yet initialized", schema_name,
@@ -833,7 +879,6 @@ optional_ptr<SchemaCatalogEntry> DuckLakeCatalog::LookupSchema(CatalogTransactio
 		}
 		return nullptr;
 	}
-	auto at_clause = schema_lookup.GetAtClause();
 	auto &duck_transaction = transaction.transaction->Cast<DuckLakeTransaction>();
 	if (!at_clause) {
 		// if we have an AT clause we can never read transaction-local changes
@@ -847,7 +892,7 @@ optional_ptr<SchemaCatalogEntry> DuckLakeCatalog::LookupSchema(CatalogTransactio
 		}
 	}
 	auto snapshot = duck_transaction.GetSnapshot(at_clause);
-	auto &schemas = GetSchemaForSnapshot(duck_transaction, snapshot);
+	auto &schemas = GetSchemaForSnapshot(duck_transaction, snapshot, include_inline_tables);
 	auto entry = schemas.GetEntry<SchemaCatalogEntry>(schema_name);
 	if (!entry) {
 		if (if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
@@ -1076,8 +1121,9 @@ string DuckLakeCatalog::StatsCacheKey(idx_t next_file_id, TableIndex table_id) c
 	                          next_file_id, table_id.index);
 }
 
-string DuckLakeCatalog::SchemaCacheKey(idx_t schema_version) const {
-	return StringUtil::Format("ducklake:%s:%s:%s:schema:%llu", GetName(), MetadataPath(), instance_id, schema_version);
+string DuckLakeCatalog::SchemaCacheKey(idx_t schema_version, bool include_inline_tables) const {
+	return StringUtil::Format("ducklake:%s:%s:%s:schema:%llu%s", GetName(), MetadataPath(), instance_id,
+	                          schema_version, include_inline_tables ? "" : ":without_inline_tables");
 }
 
 void DuckLakeCatalog::InvalidateTableStatsCache(idx_t next_file_id, TableIndex table_id) {
@@ -1085,7 +1131,9 @@ void DuckLakeCatalog::InvalidateTableStatsCache(idx_t next_file_id, TableIndex t
 }
 
 void DuckLakeCatalog::InvalidateSchemaCache(idx_t schema_version) {
-	GetObjectCacheInstance().Delete(SchemaCacheKey(schema_version));
+	auto &cache = GetObjectCacheInstance();
+	cache.Delete(SchemaCacheKey(schema_version));
+	cache.Delete(SchemaCacheKey(schema_version, false));
 }
 
 string DuckLakeCatalog::SchemaPinStateKey() const {
