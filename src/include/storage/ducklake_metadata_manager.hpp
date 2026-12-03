@@ -98,6 +98,13 @@ struct FilterPushdownQueryComponents {
 	string order_by_clause;
 };
 
+#ifdef DUCKLAKE_ENABLE_VORTEX
+struct DuckLakeVortexInlineStats {
+	idx_t rows;
+	idx_t bytes;
+};
+#endif
+
 //! The DuckLake metadata manger is the communication layer between the system and the metadata catalog
 class DuckLakeMetadataManager {
 public:
@@ -217,8 +224,8 @@ public:
 	vector<DuckLakeVortexSnapshotFile> GetVortexSnapshotFiles(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
 	                                                          idx_t max_files);
 	vector<DuckLakeInlinedTableInfo> ReadVortexInlineTableRegistry(TableIndex table_id);
-	unique_ptr<QueryResult> QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
-	                                                  const string &projection, const string &suffix = "");
+	DuckLakeVortexInlineStats ReadVortexInlineStats(DuckLakeSnapshot snapshot, const string &table, idx_t limit,
+	                                                const string &row_bytes);
 	unique_ptr<QueryResult> ReadVortexInlineProjection(DuckLakeSnapshot snapshot, const string &inlined_table,
 	                                                   const vector<string> &columns, idx_t limit,
 	                                                   const vector<idx_t> &row_ids = {});
@@ -528,7 +535,10 @@ protected:
 private:
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	unique_ptr<QueryResult> QueryPostgresVortexRelation(const string &table, const string &projection,
-	                                                    const string &suffix);
+	                                                    const string &suffix, const string &aggregate = "");
+	unique_ptr<QueryResult> QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
+	                                                  const string &projection, const string &suffix,
+	                                                  const string &aggregate = "");
 #endif
 	mutex delete_inlined_table_cache_lock;
 };

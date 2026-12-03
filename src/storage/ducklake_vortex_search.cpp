@@ -29,6 +29,7 @@ using namespace duckdb_yyjson;
 using vortex_detail::ViewJSON;
 constexpr idx_t MAX_T_ROWS = 1024;
 constexpr idx_t MAX_T_BYTES = 4 * 1024 * 1024;
+constexpr idx_t T_ROW_OVERHEAD_BYTES = 64;
 
 struct AttachedCaptureState final : ClientContextState {
 	DuckLakeVortexCollectionLock captures;
@@ -239,25 +240,33 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 	DuckLakeVortexAttachedQuery query {attached.transaction, attached.snapshot, {}, {}, {}};
 	ViewJSON tail;
 	auto candidates = tail.Array();
+	const auto vector_bytes = dimension * sizeof(float);
 	idx_t expected = 0, count = 0, bytes = 0;
 	for (auto &source : attached.inlined_tables) {
-		auto visibility = metadata.QueryVisibleVortexRelation(attached.snapshot, source.table_name, "COUNT(*)");
-		if (visibility->HasError()) {
-			visibility->GetErrorObject().Throw("Failed to read DuckLake Vortex inline table visibility: ");
-		}
-		auto totals = visibility->Fetch();
-		if (!totals || totals->size() != 1) {
-			throw InternalException("Invalid DuckLake Vortex inline table visibility count");
-		}
-		auto visible = totals->GetValue(0, 0).GetValue<idx_t>();
+		const auto remaining_rows = MAX_T_ROWS - count;
+		const auto remaining_bytes = MAX_T_BYTES - bytes;
+		const auto visible =
+		    metadata.ReadVortexInlineStats(attached.snapshot, source.table_name, remaining_rows + 1, "0").rows;
 		if (visible == 0) {
 			continue;
 		}
-		if (visible > MAX_T_ROWS - count || (count + visible) * dimension * sizeof(float) > MAX_T_BYTES) {
+		if (visible > remaining_rows || visible * (T_ROW_OVERHEAD_BYTES + vector_bytes) > remaining_bytes) {
 			throw InvalidInputException("DuckLake T exceeds its row or vector byte budget");
 		}
-		expected += visible;
 		auto names = InlineColumns(attached, source, fields);
+		// Admit the projected PostgreSQL bytes and the decoded vectors before fetching any candidate values.
+		auto row_bytes = StringUtil::Format("GREATEST(COALESCE(octet_length(%s), 0), %llu)::bigint"
+		                                   " + COALESCE(octet_length(%s), 0) + %llu",
+		                                   names[1], vector_bytes, names[2], T_ROW_OVERHEAD_BYTES);
+		auto stats = metadata.ReadVortexInlineStats(attached.snapshot, source.table_name, visible + 1, row_bytes);
+		if (stats.rows != visible) {
+			throw TransactionException("DuckLake T rows disagree with snapshot visibility");
+		}
+		if (stats.bytes > remaining_bytes) {
+			throw InvalidInputException("DuckLake T exceeds its capture byte budget");
+		}
+		bytes += stats.bytes;
+		expected += visible;
 		query.tail_business_columns.emplace(source.table_name,
 		                                    vector<string> {"row_id", names[0], BoundedText(names[3], 1024 * 1024),
 		                                                    OversizeText(names[3], 1024 * 1024)});
@@ -283,10 +292,6 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 				if (embedding.IsNull() || ListValue::GetChildren(embedding).size() != dimension ||
 				    chunk.GetValue(3, row).GetValue<bool>() || ++count > expected) {
 					throw InvalidInputException("DuckLake T has invalid vectors, category or visibility");
-				}
-				bytes += 64 + dimension * sizeof(float) + (category.IsNull() ? 0 : StringValue::Get(category).size());
-				if (bytes > MAX_T_BYTES) {
-					throw InvalidInputException("DuckLake T exceeds its capture byte budget");
 				}
 				auto candidate = tail.Object();
 				auto components = tail.Array();
