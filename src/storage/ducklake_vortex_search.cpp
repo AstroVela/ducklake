@@ -102,8 +102,14 @@ string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog 
 	if (table.IsTransactionLocal()) {
 		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached table requires committed file-backed rows");
 	}
+	auto check_local_changes = [&] {
+		if (transaction.HasAnyLocalChanges(table.GetTableId())) {
+			throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached table has uncommitted changes");
+		}
+	};
+	check_local_changes();
 	auto &metadata = transaction.GetMetadataManager();
-	for (auto &inlined : metadata.ReadInlinedTableRegistry(table.GetTableId(), snapshot)) {
+	for (auto &inlined : metadata.ReadVortexInlineTableRegistry(table.GetTableId())) {
 		auto result = metadata.QueryVisibleVortexRelation(snapshot, inlined.table_name, "1 AS visible", " LIMIT 1");
 		if (result->HasError()) {
 			result->GetErrorObject().Throw("Failed to read DuckLake static Vortex inline visibility: ");
@@ -114,6 +120,7 @@ string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog 
 		}
 	}
 	auto source = metadata.GetVortexStaticSource(table, snapshot);
+	check_local_changes();
 	vortex_detail::ViewJSON json;
 	auto root = json.Object();
 	auto table_info = json.Object();

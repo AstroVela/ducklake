@@ -215,6 +215,7 @@ public:
 	                         const FilterPushdownInfo *filter_info = nullptr);
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	DuckLakeVortexStaticSource GetVortexStaticSource(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot);
+	vector<DuckLakeInlinedTableInfo> ReadVortexInlineTableRegistry(TableIndex table_id);
 	unique_ptr<QueryResult> QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
 	                                                  const string &projection, const string &suffix = "");
 #endif
