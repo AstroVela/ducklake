@@ -11,10 +11,30 @@ index 26f89fb..60301a8 100644
  
  } // namespace duckdb
 diff --git a/src/include/postgres_connection.hpp b/src/include/postgres_connection.hpp
-index 8d5cc7b..694efc9 100644
+index 8d5cc7b..b00b581 100644
 --- a/src/include/postgres_connection.hpp
 +++ b/src/include/postgres_connection.hpp
-@@ -23,11 +23,14 @@ class PostgresStatement;
+@@ -8,12 +8,19 @@
+ 
+ #pragma once
+ 
++#include "duckdb/common/exception/transaction_exception.hpp"
++
+ #include "postgres_utils.hpp"
+ #include "postgres_parameters.hpp"
+ #include "postgres_result.hpp"
+ #include "duckdb/common/shared_ptr.hpp"
+ 
+ namespace duckdb {
++
++class PostgresCommitAbortedException : public TransactionException {
++public:
++	using TransactionException::TransactionException;
++};
+ class PostgresBinaryWriter;
+ class PostgresTextWriter;
+ struct PostgresBinaryReader;
+@@ -23,11 +30,14 @@ class PostgresStatement;
  class PostgresResult;
  struct IndexInfo;
  
@@ -29,7 +49,7 @@ index 8d5cc7b..694efc9 100644
  
  	PGconn *connection;
  	mutex connection_lock;
-@@ -45,14 +48,17 @@ public:
+@@ -45,14 +55,18 @@ public:
  	PostgresConnection &operator=(PostgresConnection &&) noexcept;
  
  public:
@@ -38,6 +58,7 @@ index 8d5cc7b..694efc9 100644
 +	                               optional_ptr<ClientContext> context = nullptr);
  	void Execute(optional_ptr<ClientContext> context, const string &query,
  	             const PostgresParameters &params = PostgresParameters());
++	void Commit(optional_ptr<ClientContext> context);
  	unique_ptr<PostgresResult> TryQuery(optional_ptr<ClientContext> context, const string &query,
  	                                    optional_ptr<string> error_message = nullptr,
 -	                                    const PostgresParameters &params = PostgresParameters());
@@ -50,7 +71,7 @@ index 8d5cc7b..694efc9 100644
  
  	//! Submits a set of queries to be executed in the connection.
  	vector<unique_ptr<PostgresResult>> ExecuteQueries(ClientContext &context, const string &queries);
-@@ -63,18 +69,23 @@ public:
+@@ -63,18 +77,23 @@ public:
  
  	void BeginCopyTo(ClientContext &context, PostgresCopyState &state, PostgresCopyFormat format,
  	                 const string &schema_name, const string &table_name, const vector<string> &column_names);
@@ -79,7 +100,7 @@ index 8d5cc7b..694efc9 100644
  
  	shared_ptr<OwnedPostgresConnection> GetConnection() {
  		return connection;
-@@ -85,7 +96,7 @@ public:
+@@ -85,7 +104,7 @@ public:
  
  	PGconn *GetConn() {
  		if (!connection || !connection->connection) {
@@ -88,7 +109,7 @@ index 8d5cc7b..694efc9 100644
  		}
  		return connection->connection;
  	}
-@@ -94,8 +105,11 @@ public:
+@@ -94,8 +113,11 @@ public:
  	static bool DebugPrintQueries();
  
  private:
@@ -311,7 +332,7 @@ index 79ee469..664a55c 100644
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index b5a1068..ff6da62 100644
+index b5a1068..5e4cb0a 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
 @@ -6,6 +6,8 @@
@@ -604,7 +625,45 @@ index b5a1068..ff6da62 100644
  	if (!result) {
  		throw std::runtime_error(error_msg);
  	}
-@@ -130,25 +331,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -123,6 +324,37 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
+ 	Query(context, query, params);
+ }
+ 
++void PostgresConnection::Commit(optional_ptr<ClientContext> context) {
++	GetConn();
++	lock_guard<mutex> guard(connection->connection_lock);
++	PostgresResult result(PQExecute(context, "COMMIT", PostgresParameters(), PostgresWaitMode::ACKNOWLEDGE));
++	if (result.res && PQresultStatus(result.res) == PGRES_COMMAND_OK) {
++		const auto tag = PQcmdStatus(result.res);
++		if (strcmp(tag, "COMMIT") == 0) {
++			return;
++		}
++		if (strcmp(tag, "ROLLBACK") == 0) {
++			throw PostgresCommitAbortedException("PostgreSQL rolled back the transaction");
++		}
++		throw IOException("Unexpected PostgreSQL COMMIT response: %s", tag);
++	}
++
++	const auto sqlstate = result.res ? PQresultErrorField(result.res, PG_DIAG_SQLSTATE) : nullptr;
++	const auto message = result.res ? PQresultErrorMessage(result.res) : "no result received";
++	// A transaction-ending constraint or conflict error, followed by an idle session, confirms an abort.
++	const auto session = IsOpen() ? GetConn() : nullptr;
++	if (sqlstate && session && PQstatus(session) == CONNECTION_OK && PQtransactionStatus(session) == PQTRANS_IDLE) {
++		if (strcmp(sqlstate, "40001") == 0 || strcmp(sqlstate, "40P01") == 0) {
++			throw PostgresCommitAbortedException("PostgreSQL commit conflict (SQLSTATE %s): %s", sqlstate, message);
++		}
++		if (strncmp(sqlstate, "23", 2) == 0) {
++			throw PostgresCommitAbortedException("PostgreSQL commit violated a constraint (SQLSTATE %s): %s", sqlstate,
++			                                    message);
++		}
++	}
++	throw IOException("PostgreSQL COMMIT failed: %s", message);
++}
++
+ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientContext &context, const string &queries) {
+ 	if (PostgresConnection::DebugPrintQueries()) {
+ 		Printer::Print(queries + "\n");
+@@ -130,25 +362,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                         .time_since_epoch()
  	                         .count();
@@ -646,7 +705,7 @@ index b5a1068..ff6da62 100644
  	}
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -157,6 +358,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -157,6 +389,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	return results;
  }
  
@@ -726,7 +785,7 @@ index b5a1068..ff6da62 100644
  PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  	auto result = TryQuery(context, "SELECT version(), (SELECT COUNT(*) FROM pg_settings WHERE name LIKE 'rds%')");
  	if (!result) {
-@@ -176,17 +450,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
+@@ -176,17 +481,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  }
  
  bool PostgresConnection::IsOpen() {
@@ -746,7 +805,7 @@ index b5a1068..ff6da62 100644
  	if (!IsOpen()) {
  		return false;
  	}
-@@ -197,32 +468,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
+@@ -197,32 +499,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
  	if (health_check_query.empty()) {
  		return true;
  	}
@@ -1554,7 +1613,7 @@ index d5142bc..b23f111 100644
  
  unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(PostgresTransaction &transaction,
 diff --git a/src/storage/postgres_transaction.cpp b/src/storage/postgres_transaction.cpp
-index 98c39fb..cff6a24 100644
+index 98c39fb..261baf5 100644
 --- a/src/storage/postgres_transaction.cpp
 +++ b/src/storage/postgres_transaction.cpp
 @@ -6,6 +6,7 @@
@@ -1581,7 +1640,7 @@ index 98c39fb..cff6a24 100644
  
  optional_ptr<ClientContext> PostgresTransaction::GetContext() {
  	return context.lock();
-@@ -27,9 +31,16 @@ void PostgresTransaction::Start() {
+@@ -27,9 +31,12 @@ void PostgresTransaction::Start() {
  	transaction_state = PostgresTransactionState::TRANSACTION_NOT_YET_STARTED;
  }
  void PostgresTransaction::Commit() {
@@ -1591,15 +1650,11 @@ index 98c39fb..cff6a24 100644
  	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
  		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
 -		GetConnectionRaw().Execute(GetContext(), "COMMIT");
-+		auto result = GetConnectionRaw().Query(GetContext(), "COMMIT", PostgresParameters(),
-+		                                       PostgresWaitMode::ACKNOWLEDGE);
-+		if (strcmp(PQcmdStatus(result->res), "COMMIT") != 0) {
-+			throw TransactionException("PostgreSQL rolled back the transaction");
-+		}
++		GetConnectionRaw().Commit(GetContext());
  	}
  	vector<pair<reference<PostgresCatalogSet>, string>> to_promote;
  	{
-@@ -41,9 +52,15 @@ void PostgresTransaction::Commit() {
+@@ -41,9 +48,15 @@ void PostgresTransaction::Commit() {
  	}
  }
  void PostgresTransaction::Rollback() {
@@ -1618,7 +1673,7 @@ index 98c39fb..cff6a24 100644
  	}
  	lock_guard<mutex> l(pending_signatures_lock);
  	pending_signatures.clear();
-@@ -121,7 +138,8 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
+@@ -121,7 +134,8 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
  	if (access_mode == AccessMode::READ_ONLY) {
  		throw std::runtime_error("Execution without a Transaction is not possible in Read Only Mode");
  	}
@@ -1629,7 +1684,7 @@ index 98c39fb..cff6a24 100644
  
  vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientContext &context, const string &queries) {
 diff --git a/src/storage/postgres_transaction_manager.cpp b/src/storage/postgres_transaction_manager.cpp
-index b1347ba..331478e 100644
+index b1347ba..5b3126c 100644
 --- a/src/storage/postgres_transaction_manager.cpp
 +++ b/src/storage/postgres_transaction_manager.cpp
 @@ -1,5 +1,6 @@
@@ -1639,7 +1694,7 @@ index b1347ba..331478e 100644
  
  namespace duckdb {
  
-@@ -17,18 +18,30 @@ Transaction &PostgresTransactionManager::StartTransaction(ClientContext &context
+@@ -17,18 +18,34 @@ Transaction &PostgresTransactionManager::StartTransaction(ClientContext &context
  }
  
  ErrorData PostgresTransactionManager::CommitTransaction(ClientContext &context, Transaction &transaction) {
@@ -1650,12 +1705,16 @@ index b1347ba..331478e 100644
 +	auto owned = TakeTransaction(transaction);
 +	try {
 +		owned->Commit();
-+	} catch (const InterruptException &error) {
-+		// COMMIT waits for its result once dispatched, so this interruption happened before dispatch.
-+		return ErrorData(Exception({{VanePostgresInterruptOwner::CommitNotDispatchedKey(), to_string(db.oid)}},
-+		                           ExceptionType::INTERRUPT, ErrorData(error).RawMessage()));
 +	} catch (const std::exception &error) {
-+		return ErrorData(error);
++		ErrorData failure(error);
++		// After dispatch COMMIT waits for its reply, so an InterruptException is a pre-dispatch abort.
++		if (dynamic_cast<const InterruptException *>(&error) ||
++		    dynamic_cast<const PostgresCommitAbortedException *>(&error)) {
++			auto info = failure.ExtraInfo();
++			info[VanePostgresInterruptOwner::CommitAbortedKey()] = to_string(db.oid);
++			return ErrorData(Exception(info, failure.Type(), failure.RawMessage()));
++		}
++		return failure;
 +	}
  	return ErrorData();
  }
