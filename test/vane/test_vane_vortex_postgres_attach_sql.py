@@ -708,7 +708,13 @@ def check_interrupt_before_metadata_commit(reader, services, data, root):
 
 def check_postgres_commit_rejection(reader, backend, services, data, root):
     directory = root / "commit-rejection-data"
-    attach(reader, services.dsn, "commit_rejection", directory, "commit_rejection_meta")
+    with backend.connect() as postgres:
+        postgres.execute("CREATE ROLE r6_commit_writer LOGIN")
+        postgres.execute(
+            "CREATE SCHEMA commit_rejection_meta AUTHORIZATION r6_commit_writer"
+        )
+    writer_dsn = services.dsn.replace("user=r6", "user=r6_commit_writer")
+    attach(reader, writer_dsn, "commit_rejection", directory, "commit_rejection_meta")
     create_table(reader, "commit_rejection", data, 128)
     original = set(directory.rglob("*.vortex"))
     assert original
@@ -719,10 +725,11 @@ def check_postgres_commit_rejection(reader, backend, services, data, root):
         snapshot = postgres.execute(snapshot_query).fetchone()["id"]
         postgres.execute("CREATE SEQUENCE commit_rejection_meta.retry_attempt")
         postgres.execute(
+            "GRANT USAGE ON SEQUENCE commit_rejection_meta.retry_attempt TO r6_commit_writer"
+        )
+        postgres.execute(
             "CREATE FUNCTION commit_rejection_meta.reject_commit() RETURNS trigger LANGUAGE plpgsql "
-            "AS $$ BEGIN IF nextval('commit_rejection_meta.retry_attempt')=1 THEN "
-            "RAISE EXCEPTION 'forced deferred DuckLake write rejection: constraint conflict' "
-            "USING ERRCODE='23514'; END IF; RETURN NULL; END; $$"
+            "AS $$ BEGIN RETURN NULL; END; $$"
         )
         postgres.execute(
             "CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON commit_rejection_meta.ducklake_data_file "
@@ -733,22 +740,35 @@ def check_postgres_commit_rejection(reader, backend, services, data, root):
         "INSERT INTO commit_rejection.items SELECT 9001,embedding,category,payload "
         "FROM commit_rejection.items WHERE id=0"
     )
-    reader("BEGIN")
-    reader(insert)
-    assert set(directory.rglob("*.vortex")) > original
-    error = reader("COMMIT", "forced deferred DuckLake write rejection")
-    assert "outcome is unknown" not in error, error
-    assert set(directory.rglob("*.vortex")) == original
-    assert reader("SELECT count(*) FROM commit_rejection.items") == "128"
+    for error_code in (" USING ERRCODE='23514'", ""):
+        with backend.connect() as postgres:
+            postgres.execute(
+                "ALTER SEQUENCE commit_rejection_meta.retry_attempt RESTART WITH 1"
+            )
+            postgres.execute(
+                "CREATE OR REPLACE FUNCTION commit_rejection_meta.reject_commit() RETURNS trigger LANGUAGE plpgsql "
+                "AS $$ BEGIN IF nextval('commit_rejection_meta.retry_attempt')=1 THEN "
+                f"RAISE EXCEPTION 'forced deferred DuckLake write rejection: constraint conflict'{error_code}; "
+                "END IF; RETURN NULL; END; $$"
+            )
+        reader("BEGIN")
+        reader(insert)
+        assert set(directory.rglob("*.vortex")) > original
+        error = reader("COMMIT", "forced deferred DuckLake write rejection")
+        assert "outcome is unknown" not in error, error
+        assert set(directory.rglob("*.vortex")) == original
+        assert reader("SELECT count(*) FROM commit_rejection.items") == "128"
+
+        with backend.connect() as postgres:
+            assert postgres.execute(snapshot_query).fetchone()["id"] == snapshot
+            assert (
+                postgres.execute(
+                    "SELECT last_value FROM commit_rejection_meta.retry_attempt"
+                ).fetchone()["last_value"]
+                == 1
+            )
 
     with backend.connect() as postgres:
-        assert postgres.execute(snapshot_query).fetchone()["id"] == snapshot
-        assert (
-            postgres.execute(
-                "SELECT last_value FROM commit_rejection_meta.retry_attempt"
-            ).fetchone()["last_value"]
-            == 1
-        )
         postgres.execute(
             "ALTER SEQUENCE commit_rejection_meta.retry_attempt RESTART WITH 1"
         )
