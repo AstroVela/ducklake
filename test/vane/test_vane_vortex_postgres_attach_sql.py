@@ -515,7 +515,15 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     assert original["deleted_offsets"] == []
 
     schema = pg_sql.Identifier(name)
+    decoy = pg_sql.Identifier(
+        name, f"DUCKLAKE_INLINED_DELETE_{original['table']['table_id']}"
+    )
     with backend.connect() as postgres:
+        postgres.execute(
+            pg_sql.SQL(
+                "CREATE TABLE {} (file_id bigint, row_id bigint, begin_snapshot bigint)"
+            ).format(decoy)
+        )
         postgres.execute("CREATE ROLE r6_namespace LOGIN")
         postgres.execute("ALTER ROLE r6_namespace SET standard_conforming_strings=off")
         postgres.execute(
@@ -537,7 +545,7 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     )
     assert describe(reader, "quoted_reader") == original
     writer("DELETE FROM literal_schema.items WHERE id=5")
-    # The reader has already cached the catalog before its first inlined DELETE.
+    # The reader has cached the uppercase sibling before the lowercase deletion table exists.
     with backend.connect() as postgres:
         postgres.execute(
             pg_sql.SQL(
@@ -546,7 +554,11 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         )
     expected = describe(writer, "literal_schema")
     assert expected["deleted_offsets"] == [5]
-    assert describe(reader, "quoted_reader") == expected
+    observed = describe(reader, "quoted_reader")
+    assert observed == expected, (
+        observed["deleted_offsets"],
+        expected["deleted_offsets"],
+    )
 
     with backend.connect() as postgres:
         table = pg_sql.Identifier(name, "ducklake_rls_probe")
