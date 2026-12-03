@@ -1079,8 +1079,13 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
     flush_inlined = fault == "flush_interrupted"
     metadata_only = fault == "metadata_commit_interrupted"
     mixed_attachments = fault == "partial_commit_interrupted"
+    ack_unanswered = fault == "ack_unanswered"
     committed = (
-        fault == "ack_paused" or flush_inlined or metadata_only or mixed_attachments
+        fault == "ack_paused"
+        or ack_unanswered
+        or flush_inlined
+        or metadata_only
+        or mixed_attachments
     )
     data_format = "parquet" if flush_inlined else "vortex"
     proxy_mode = "ack_paused" if committed else fault
@@ -1181,7 +1186,7 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
             else:
                 if mixed_attachments:
                     message = "metadata already committed for"
-                elif committed:
+                elif committed and not ack_unanswered:
                     message = "metadata commit succeeded before interruption"
                 else:
                     message = "outcome is unknown"
@@ -1210,7 +1215,8 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                                 raise AssertionError(
                                     "COMMIT returned before its acknowledgement"
                                 )
-                            proxy.release_ack.set()
+                            if not ack_unanswered:
+                                proxy.release_ack.set()
                         result = pending.result(timeout=8)
                         commit_message = (
                             json.loads(result)["exception_message"] if result else ""
@@ -1259,6 +1265,49 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                     finally:
                         proxy.disconnect()
                 assert set(directory.rglob(f"*.{data_format}")) == staged
+
+
+def check_read_only_commit_interrupt(args, writer, services, data, root):
+    directory = root / "read-only-commit-data"
+    schema = "read_only_commit_meta"
+    attach(writer, services.dsn, "read_source", directory, schema)
+    create_table(writer, "read_source", data, 128)
+    expected = describe(writer, "read_source")
+    connection = conninfo_to_dict(services.dsn)
+    with CommitProxy(
+        connection["host"], int(connection["port"]), "ack_paused"
+    ) as proxy:
+        dsn = make_conninfo(
+            services.dsn,
+            host="127.0.0.1",
+            port=proxy.port,
+            sslmode="disable",
+            gssencmode="disable",
+        )
+        pid = []
+        with sql_client(
+            args.driver,
+            root / "unused.sock",
+            root / "read-only-commit-cache",
+            args.postgres_extension,
+            interrupt_pid=pid,
+        ) as reader:
+            attach(reader, dsn, "read_source", directory, schema, read_only=True)
+            proxy.armed.set()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(
+                    reader,
+                    "SELECT attachment FROM ducklake_vortex_remote_source('read_source','main','items')",
+                    "Interrupted",
+                )
+                try:
+                    assert proxy.ack_paused.wait(5), proxy.observation
+                    assert proxy.observation["server_committed"], proxy.observation
+                    os.kill(pid[0], signal.SIGUSR1)
+                    pending.result(timeout=3)
+                finally:
+                    proxy.release_ack.set()
+            assert describe(reader, "read_source") == expected
 
 
 def check_later_read_commit_error(args, services, backend, data, root):
@@ -1615,6 +1664,52 @@ def check_literal_inline_tail(reader, backend, table_id, snapshot_id):
                 )
 
 
+def check_tail_capture_budgets(reader, writer, services, store, source_dir):
+    dsn = make_conninfo(services.dsn, options="-c log_statement=all")
+    attach(reader, dsn, "tail_budget", source_dir, "native_meta", read_only=True)
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',2048,table_name=>'items')"
+    )
+    for row_count, category, error, probe in (
+        (
+            65,
+            "repeat('x',65536)",
+            "DuckLake T exceeds its capture byte budget",
+            "octet_length(",
+        ),
+        (
+            1025,
+            "'short'",
+            "DuckLake T exceeds its row or vector byte budget",
+            "LIMIT 1025",
+        ),
+    ):
+        writer(
+            "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"
+            f"{category},'tail budget' FROM range(20000,{20000 + row_count})t(i)"
+        )
+        mark = len(store.ranges)
+        with (services.root / "postgres.log").open() as log:
+            log.seek(0, os.SEEK_END)
+            reader(native_search("tail_budget"), error)
+            copies = [
+                entry
+                for entry in log
+                if "COPY (" in entry
+                and "ducklake_inlined_data_" in entry
+                and "ducklake_inlined_data_tables" not in entry
+            ]
+        assert len(store.ranges) == mark
+        assert not any(" AS col1" in entry for entry in copies), copies
+        assert any(probe in entry and "AS row_bytes" in entry for entry in copies), (
+            copies
+        )
+        writer("DELETE FROM lake.items WHERE id >= 20000")
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'items')"
+    )
+
+
 def check_mixed(
     args, writer, services, backend, store, capture, source_dir, root, socket
 ):
@@ -1709,6 +1804,7 @@ def check_mixed(
         check_literal_inline_tail(
             reader, backend, capture["table"]["table_id"], updated_report["snapshot_id"]
         )
+        check_tail_capture_budgets(reader, writer, services, store, source_dir)
         writer(
             "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],'green','budget' "
             "FROM range(10000,18193)t(i)"
@@ -1897,6 +1993,7 @@ def exercise(args, services):
                     "status_ack_lost",
                     "error_ready_paused",
                     "ack_paused",
+                    "ack_unanswered",
                     "flush_interrupted",
                     "metadata_commit_interrupted",
                     "partial_commit_interrupted",
@@ -1904,6 +2001,7 @@ def exercise(args, services):
                     check_postgres_commit_reply(
                         args, services, backend, data, root, fault
                     )
+                check_read_only_commit_interrupt(args, writer, services, data, root)
                 check_later_read_commit_error(args, services, backend, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 check_capture_with_local_flush(writer, services, data, root)

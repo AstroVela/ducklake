@@ -596,12 +596,16 @@ vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadVortexInlineTableR
 }
 
 unique_ptr<QueryResult> DuckLakeMetadataManager::QueryPostgresVortexRelation(const string &table, const string &projection,
-                                                                            const string &suffix) {
+                                                                            const string &suffix,
+                                                                            const string &aggregate) {
 	auto &catalog = transaction.GetCatalog();
 	auto qualified_table = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + "." +
 	                       DuckLakeUtil::SQLIdentifierToString(table);
 	// PostgreSQL resolves this exact name in the pinned transaction, including case and literal braces.
 	auto query = StringUtil::Format("SELECT %s FROM %s%s", projection, qualified_table, suffix);
+	if (!aggregate.empty()) {
+		query = StringUtil::Format("SELECT %s FROM (%s) AS visible", aggregate, query);
+	}
 	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
 	                                                 DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
 	                                                 DuckLakeUtil::SQLLiteralToString(query)));
@@ -609,11 +613,27 @@ unique_ptr<QueryResult> DuckLakeMetadataManager::QueryPostgresVortexRelation(con
 
 unique_ptr<QueryResult> DuckLakeMetadataManager::QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
                                                                            const string &projection,
-                                                                           const string &suffix) {
+                                                                           const string &suffix,
+                                                                           const string &aggregate) {
 	auto predicate = StringUtil::Format(
 	    " WHERE begin_snapshot <= %llu AND (end_snapshot IS NULL OR end_snapshot > %llu)%s", snapshot.snapshot_id,
 	    snapshot.snapshot_id, suffix);
-	return QueryPostgresVortexRelation(table, projection, predicate);
+	return QueryPostgresVortexRelation(table, projection, predicate, aggregate);
+}
+
+DuckLakeVortexInlineStats DuckLakeMetadataManager::ReadVortexInlineStats(DuckLakeSnapshot snapshot, const string &table,
+                                                                       idx_t limit, const string &row_bytes) {
+	auto result = QueryVisibleVortexRelation(snapshot, table, row_bytes + " AS row_bytes",
+	                                         StringUtil::Format(" LIMIT %llu", limit),
+	                                         "count(*), COALESCE(sum(row_bytes), 0)::bigint");
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to read DuckLake Vortex inline table statistics: ");
+	}
+	auto totals = result->Fetch();
+	if (!totals || totals->size() != 1) {
+		throw InternalException("Invalid DuckLake Vortex inline table statistics");
+	}
+	return {totals->GetValue(0, 0).GetValue<idx_t>(), totals->GetValue(1, 0).GetValue<idx_t>()};
 }
 #endif
 
