@@ -705,10 +705,12 @@ def check_postgres_commit_rejection(reader, backend, services, data, root):
     )
     with backend.connect() as postgres:
         snapshot = postgres.execute(snapshot_query).fetchone()["id"]
+        postgres.execute("CREATE SEQUENCE commit_rejection_meta.retry_attempt")
         postgres.execute(
             "CREATE FUNCTION commit_rejection_meta.reject_commit() RETURNS trigger LANGUAGE plpgsql "
-            "AS $$ BEGIN RAISE EXCEPTION 'forced deferred DuckLake write rejection' "
-            "USING ERRCODE='23514'; END; $$"
+            "AS $$ BEGIN IF nextval('commit_rejection_meta.retry_attempt')=1 THEN "
+            "RAISE EXCEPTION 'forced deferred DuckLake write rejection: constraint conflict' "
+            "USING ERRCODE='23514'; END IF; RETURN NULL; END; $$"
         )
         postgres.execute(
             "CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON commit_rejection_meta.ducklake_data_file "
@@ -729,7 +731,15 @@ def check_postgres_commit_rejection(reader, backend, services, data, root):
 
     with backend.connect() as postgres:
         assert postgres.execute(snapshot_query).fetchone()["id"] == snapshot
-        postgres.execute("CREATE SEQUENCE commit_rejection_meta.retry_attempt")
+        assert (
+            postgres.execute(
+                "SELECT last_value FROM commit_rejection_meta.retry_attempt"
+            ).fetchone()["last_value"]
+            == 1
+        )
+        postgres.execute(
+            "ALTER SEQUENCE commit_rejection_meta.retry_attempt RESTART WITH 1"
+        )
         postgres.execute(
             "CREATE OR REPLACE FUNCTION commit_rejection_meta.reject_commit() RETURNS trigger LANGUAGE plpgsql "
             "AS $$ BEGIN IF nextval('commit_rejection_meta.retry_attempt')=1 THEN "
