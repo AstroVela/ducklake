@@ -104,12 +104,7 @@ string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog 
 	}
 	auto &metadata = transaction.GetMetadataManager();
 	for (auto &inlined : metadata.ReadInlinedTableRegistry(table.GetTableId(), snapshot)) {
-		auto result = transaction.Query(
-		    snapshot, StringUtil::Format(R"(
-SELECT 1 FROM {METADATA_CATALOG}.%s
-WHERE begin_snapshot <= {SNAPSHOT_ID} AND (end_snapshot IS NULL OR end_snapshot > {SNAPSHOT_ID}) LIMIT 1
-		    )",
-		                                 DuckLakeUtil::SQLIdentifierToString(inlined.table_name)));
+		auto result = metadata.QueryVortexInlinedTable(snapshot, inlined.table_name, "1 AS visible", " LIMIT 1");
 		if (result->HasError()) {
 			result->GetErrorObject().Throw("Failed to read DuckLake static Vortex inline visibility: ");
 		}

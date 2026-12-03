@@ -577,6 +577,25 @@ vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadInlinedTableRegist
 	return tables;
 }
 
+#ifdef DUCKLAKE_ENABLE_VORTEX
+unique_ptr<QueryResult> DuckLakeMetadataManager::QueryVortexInlinedTable(DuckLakeSnapshot snapshot, const string &table,
+                                                                         const string &projection,
+                                                                         const string &suffix) {
+	auto &catalog = transaction.GetCatalog();
+	auto qualified_table = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + "." +
+	                       DuckLakeUtil::SQLIdentifierToString(table);
+	// Registry identifiers are literal PostgreSQL names and may contain metadata template tokens.
+	auto query = StringUtil::Format(R"(
+SELECT %s FROM %s
+WHERE begin_snapshot <= %llu AND (end_snapshot IS NULL OR end_snapshot > %llu)%s
+	)",
+	                                projection, qualified_table, snapshot.snapshot_id, snapshot.snapshot_id, suffix);
+	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
+	                                                 DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
+	                                                 DuckLakeUtil::SQLLiteralToString(query)));
+}
+#endif
+
 string DuckLakeMetadataManager::GetNetInlinedRowCountSql(const string &inlined_table_name) {
 	return StringUtil::Format(R"(
 SELECT COUNT(*)

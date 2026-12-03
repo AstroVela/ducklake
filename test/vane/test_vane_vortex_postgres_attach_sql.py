@@ -954,6 +954,8 @@ def exercise(args, services):
                 writer("LOAD parquet")
                 attach(writer, services.dsn, "lake", source_dir, "native_meta")
                 create_table(writer, "lake", data, 3072)
+                inline_name = "r6_empty_{SNAPSHOT_ID}"
+                inline_table = pg_sql.Identifier("native_meta", inline_name)
                 with backend.connect() as c:
                     files = c.execute(
                         "SELECT file_format,record_count FROM native_meta.ducklake_data_file"
@@ -963,25 +965,51 @@ def exercise(args, services):
                         "SELECT table_id FROM native_meta.ducklake_table WHERE table_name='items'"
                     ).fetchone()
                     snapshot = c.execute(
-                        "SELECT schema_version FROM native_meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1"
+                        "SELECT snapshot_id,schema_version FROM native_meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1"
                     ).fetchone()
+                    decoy_table = pg_sql.Identifier(
+                        "native_meta", f"r6_empty_{snapshot['snapshot_id']}"
+                    )
                     c.execute(
-                        "CREATE TABLE native_meta.r6_empty_inline(begin_snapshot bigint,end_snapshot bigint)"
+                        pg_sql.SQL(
+                            "CREATE TABLE {}(begin_snapshot bigint,end_snapshot bigint)"
+                        ).format(inline_table)
+                    )
+                    c.execute(
+                        pg_sql.SQL("CREATE TABLE {} (LIKE {})").format(
+                            decoy_table, inline_table
+                        )
                     )
                     c.execute(
                         "INSERT INTO native_meta.ducklake_inlined_data_tables(table_id,table_name,schema_version) "
-                        "VALUES(%s,'r6_empty_inline',%s)",
-                        (table["table_id"], snapshot["schema_version"]),
+                        "VALUES(%s,%s,%s)",
+                        (table["table_id"], inline_name, snapshot["schema_version"]),
                     )
                 attach(reader, services.dsn, "lake", source_dir, "native_meta")
                 capture = describe(reader)
                 assert capture["file"]["rows"] == 3072
                 assert Path(capture["file"]["uri"]).is_absolute()
+                with backend.connect() as c:
+                    c.execute(
+                        pg_sql.SQL("INSERT INTO {} VALUES (%s, NULL)").format(
+                            inline_table
+                        ),
+                        (capture["snapshot_id"],),
+                    )
+                reader(
+                    "SELECT attachment FROM ducklake_vortex_remote_source('lake','main','items')",
+                    "UNCOVERED_STATIC_B_ROWS",
+                )
                 with backend.connect() as c, c.transaction():
                     c.execute(
-                        "DELETE FROM native_meta.ducklake_inlined_data_tables WHERE table_name='r6_empty_inline'"
+                        "DELETE FROM native_meta.ducklake_inlined_data_tables WHERE table_name=%s",
+                        (inline_name,),
                     )
-                    c.execute("DROP TABLE native_meta.r6_empty_inline")
+                    c.execute(
+                        pg_sql.SQL("DROP TABLE {}, {}").format(
+                            inline_table, decoy_table
+                        )
+                    )
                 assert describe(reader) == capture
                 reader("SET threads=2")
                 reader("SET disabled_optimizers='common_subplan'")
