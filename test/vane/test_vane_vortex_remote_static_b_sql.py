@@ -126,13 +126,13 @@ def sql_client(
         if interrupt_pid is not None:
             interrupt_pid.append(child.pid)
 
-        def query(sql, error=None):
+        def query(sql, error=None, *, allow_success=False):
             child.stdin.write(sql + "\n")
             child.stdin.flush()
             assert select.select([child.stdout], [], [], 60)[0], "SQL did not answer"
             line = child.stdout.readline().rstrip("\n")
             status, _, result = line.partition(" ")
-            if error:
+            if error and (status != "OK" or not allow_success):
                 assert status == "ERROR" and error in result, line
             else:
                 assert status == "OK", line
