@@ -230,7 +230,7 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 	auto candidates = tail.Array();
 	idx_t expected = 0, count = 0, bytes = 0;
 	for (auto &source : metadata.ReadInlinedTableRegistry(attached.table.GetTableId(), attached.snapshot)) {
-		auto visibility = metadata.QueryVortexInlinedTable(attached.snapshot, source.table_name, "COUNT(*)");
+		auto visibility = metadata.QueryVisibleVortexRelation(attached.snapshot, source.table_name, "COUNT(*)");
 		if (visibility->HasError()) {
 			visibility->GetErrorObject().Throw("Failed to read DuckLake Vortex inline table visibility: ");
 		}

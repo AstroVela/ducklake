@@ -541,6 +541,7 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         )
         postgres.execute("CREATE ROLE r6_namespace LOGIN")
         postgres.execute("ALTER ROLE r6_namespace SET standard_conforming_strings=off")
+        postgres.execute("ALTER ROLE r6_namespace SET log_statement='all'")
         postgres.execute(
             pg_sql.SQL("GRANT USAGE ON SCHEMA {} TO r6_namespace").format(schema)
         )
@@ -580,7 +581,17 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         )
         == "2"
     )
-    assert describe(reader, "quoted_reader") == original
+    with (services.root / "postgres.log").open() as postgres_log:
+        postgres_log.seek(0, os.SEEK_END)
+        assert describe(reader, "quoted_reader") == original
+        statements = postgres_log.readlines()
+    for relation, limit in (("ducklake_data_file", 2), ("ducklake_delete_file", 1)):
+        inventory = [
+            entry for entry in statements if "COPY (" in entry and relation in entry
+        ]
+        assert len(inventory) == 1, inventory
+        assert "end_snapshot IS NULL" in inventory[0], inventory[0]
+        assert f"LIMIT {limit}" in inventory[0], inventory[0]
     assert reader("SELECT count(*) FROM quoted_reader.items") == "128"
     assert reader("SELECT id FROM quoted_reader.items WHERE id=5") == "5"
     writer("DELETE FROM literal_schema.items WHERE id=5")
@@ -811,10 +822,11 @@ def check_postgres_commit_rejection(reader, reader_pid, backend, services, data,
         "INSERT INTO commit_rejection.items SELECT 9001,embedding,category,payload "
         "FROM commit_rejection.items WHERE id=0"
     )
-    for error_code, interrupt in (
-        (" USING ERRCODE='23514'", False),
-        ("", False),
-        (" USING ERRCODE='23514'", True),
+    for error_code, interrupt, automatic in (
+        (" USING ERRCODE='23514'", False, True),
+        (" USING ERRCODE='23514'", False, False),
+        ("", False, False),
+        (" USING ERRCODE='23514'", True, False),
     ):
         with backend.connect() as postgres:
             postgres.execute(
@@ -827,11 +839,17 @@ def check_postgres_commit_rejection(reader, reader_pid, backend, services, data,
                 f"RAISE EXCEPTION 'forced deferred DuckLake write rejection: constraint conflict'{error_code}; "
                 "END IF; RETURN NULL; END; $$"
             )
-        reader("BEGIN")
-        reader(insert)
-        assert set(directory.rglob("*.vortex")) > original
         rejection = "forced deferred DuckLake write rejection"
-        if interrupt:
+        if not automatic:
+            reader("BEGIN")
+            reader(insert)
+            assert set(directory.rglob("*.vortex")) > original
+        if automatic:
+            reader("SET errors_as_json=true")
+            error = reader(insert, rejection)
+            assert rejection in json.loads(error)["exception_message"]
+            reader("RESET errors_as_json")
+        elif interrupt:
             with (
                 ThreadPoolExecutor(max_workers=1) as pool,
                 backend.connect() as locker,
@@ -879,6 +897,27 @@ def check_postgres_commit_rejection(reader, reader_pid, backend, services, data,
             "AS $$ BEGIN IF nextval('commit_rejection_meta.retry_attempt')=1 THEN "
             "RAISE EXCEPTION 'forced serialization failure' USING ERRCODE='40001'; END IF; RETURN NULL; END; $$"
         )
+    reader("BEGIN")
+    reader(
+        "CALL ducklake_set_option('commit_rejection','data_inlining_row_limit',0,table_name=>'items')"
+    )
+    reader(insert)
+    reader("COMMIT", "forced serialization failure")
+    assert set(directory.rglob("*.vortex")) == original
+    assert reader("SELECT count(*) FROM commit_rejection.items") == "128"
+    with backend.connect() as postgres:
+        assert postgres.execute(snapshot_query).fetchone()["id"] == snapshot
+        assert (
+            postgres.execute(
+                "SELECT count(*) AS options FROM commit_rejection_meta.ducklake_metadata "
+                "WHERE key='data_inlining_row_limit' AND scope='table'"
+            ).fetchone()["options"]
+            == 0
+        )
+        postgres.execute(
+            "ALTER SEQUENCE commit_rejection_meta.retry_attempt RESTART WITH 1"
+        )
+
     reader("BEGIN")
     reader(insert)
     staged = set(directory.rglob("*.vortex"))
@@ -988,9 +1027,12 @@ def check_postgres_commit_notice(reader, backend, services, data, root):
 def check_postgres_commit_reply(args, services, backend, data, root, fault):
     directory = root / f"{fault}-data"
     schema = f"{fault}_meta"
-    flush_inlined = fault == "finalization_interrupted"
+    flush_inlined = fault == "flush_interrupted"
     metadata_only = fault == "metadata_commit_interrupted"
-    committed = fault == "ack_paused" or flush_inlined or metadata_only
+    mixed_attachments = fault == "partial_commit_interrupted"
+    committed = (
+        fault == "ack_paused" or flush_inlined or metadata_only or mixed_attachments
+    )
     proxy_mode = "ack_paused" if committed else fault
     connection = conninfo_to_dict(services.dsn)
     with CommitProxy(connection["host"], int(connection["port"]), proxy_mode) as proxy:
@@ -1015,6 +1057,14 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                 reader("SET errors_as_json=true")
             attach(reader, dsn, fault, directory, schema)
             create_table(reader, fault, data, 128)
+            if mixed_attachments:
+                attach(
+                    reader,
+                    services.dsn,
+                    "other_lake",
+                    root / "other-lake-data",
+                    "other_lake_meta",
+                )
             if flush_inlined:
                 reader(
                     f"CALL ducklake_set_option('{fault}','data_inlining_row_limit',16,table_name=>'items')"
@@ -1023,6 +1073,18 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                     f"INSERT INTO {fault}.items SELECT 9000,embedding,category,payload "
                     f"FROM {fault}.items WHERE id=0"
                 )
+                reader(f"ALTER TABLE {fault}.items ADD COLUMN extra BIGINT")
+                reader(
+                    f"INSERT INTO {fault}.items(id,embedding,category,payload) "
+                    f"SELECT 9002,embedding,category,payload FROM {fault}.items WHERE id=0"
+                )
+                registry_query = (
+                    f"SELECT table_name FROM {schema}.ducklake_inlined_data_tables "
+                    "ORDER BY schema_version"
+                )
+                with backend.connect() as postgres:
+                    registered = postgres.execute(registry_query).fetchall()
+                    assert len(registered) == 2
                 reader(
                     f"CALL ducklake_set_option('{fault}','data_inlining_row_limit',0,table_name=>'items')"
                 )
@@ -1039,6 +1101,10 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                         f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.reject_commit()"
                     )
             reader("BEGIN")
+            if mixed_attachments:
+                reader(
+                    "CALL ducklake_set_option('other_lake','data_inlining_row_limit',16)"
+                )
             if flush_inlined:
                 reader(
                     f"CALL ducklake_flush_inlined_data('{fault}',table_name=>'items')"
@@ -1049,7 +1115,8 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                 )
             else:
                 reader(
-                    f"INSERT INTO {fault}.items SELECT 9001,embedding,category,payload "
+                    f"INSERT INTO {fault}.items(id,embedding,category,payload) "
+                    "SELECT 9001,embedding,category,payload "
                     f"FROM {fault}.items WHERE id=0"
                 )
             staged = set(directory.rglob("*.vortex"))
@@ -1062,8 +1129,8 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                 assert "outcome is unknown" not in error, error
                 assert set(directory.rglob("*.vortex")) == original
             else:
-                if flush_inlined:
-                    message = "metadata commit succeeded but finalization failed"
+                if mixed_attachments:
+                    message = "metadata already committed for"
                 elif committed:
                     message = "metadata commit succeeded before interruption"
                 else:
@@ -1095,8 +1162,14 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                                 )
                             proxy.release_ack.set()
                         result = pending.result(timeout=8)
+                        commit_message = (
+                            json.loads(result)["exception_message"] if result else ""
+                        )
                         if result:
-                            assert message in json.loads(result)["exception_message"]
+                            assert message in commit_message
+                        if mixed_attachments:
+                            assert '"partial_commit_interrupted"' in commit_message
+                            assert 'Commit for "other_lake" failed' in commit_message
                         if metadata_only:
                             with backend.connect() as postgres:
                                 setting = postgres.execute(
@@ -1106,8 +1179,33 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                             assert setting == {"value": "16"}
                         elif committed:
                             assert reader(f"SELECT count(*) FROM {fault}.items") == (
-                                "130" if flush_inlined else "129"
+                                "131" if flush_inlined else "129"
                             )
+                        if mixed_attachments:
+                            with backend.connect() as postgres:
+                                assert (
+                                    postgres.execute(
+                                        "SELECT value FROM other_lake_meta.ducklake_metadata "
+                                        "WHERE key='data_inlining_row_limit' AND value='16'"
+                                    ).fetchone()
+                                    is None
+                                )
+                        if flush_inlined:
+                            with backend.connect() as postgres:
+                                assert (
+                                    postgres.execute(registry_query).fetchall()
+                                    == registered
+                                )
+                                for relation in registered:
+                                    assert postgres.execute(
+                                        pg_sql.SQL(
+                                            "SELECT COUNT(*) AS rows FROM {}"
+                                        ).format(
+                                            pg_sql.Identifier(
+                                                schema, relation["table_name"]
+                                            )
+                                        )
+                                    ).fetchone() == {"rows": 0}
                     finally:
                         proxy.disconnect()
                 assert set(directory.rglob("*.vortex")) == staged
@@ -1679,8 +1777,9 @@ def exercise(args, services):
                     "status_ack_lost",
                     "error_ready_paused",
                     "ack_paused",
-                    "finalization_interrupted",
+                    "flush_interrupted",
                     "metadata_commit_interrupted",
+                    "partial_commit_interrupted",
                 ):
                     check_postgres_commit_reply(
                         args, services, backend, data, root, fault

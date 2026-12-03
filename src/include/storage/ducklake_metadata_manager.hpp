@@ -216,8 +216,8 @@ public:
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	vector<DuckLakeVortexSnapshotFile> GetVortexSnapshotFiles(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
 	                                                          idx_t max_files);
-	unique_ptr<QueryResult> QueryVortexInlinedTable(DuckLakeSnapshot snapshot, const string &table,
-	                                                const string &projection, const string &suffix = "");
+	unique_ptr<QueryResult> QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
+	                                                  const string &projection, const string &suffix = "");
 	unique_ptr<QueryResult> ReadVortexInlineProjection(DuckLakeSnapshot snapshot, const string &inlined_table,
 	                                                   const vector<string> &columns, idx_t limit,
 	                                                   const vector<idx_t> &row_ids = {});
