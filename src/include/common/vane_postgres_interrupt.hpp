@@ -19,8 +19,8 @@ public:
 		return "pg_vane_metadata_interrupt";
 	}
 
-	static constexpr const char *CommitNotDispatchedKey() {
-		return "vane_postgres_commit_not_dispatched";
+	static constexpr const char *CommitAbortedKey() {
+		return "vane_postgres_commit_aborted";
 	}
 
 	bool IsInterrupted() const {
