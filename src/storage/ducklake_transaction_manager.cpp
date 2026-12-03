@@ -2,6 +2,7 @@
 
 #include "duckdb/main/settings.hpp"
 #ifdef DUCKLAKE_ENABLE_VORTEX
+#include "common/ducklake_util.hpp"
 #include "storage/ducklake_transaction_state.hpp"
 #include "storage/ducklake_vortex_source_retention.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
@@ -43,12 +44,40 @@ public:
 		return "ducklake_postgres_commit_result";
 	}
 
+	void QueryBegin(ClientContext &context) override {
+		// Direct transaction APIs can finish without a SQL QueryEnd.
+		context.registered_state->Remove(Key());
+	}
+
+	void Record(const string &catalog, const ErrorData &commit_error, DuckLakeCommitOutcome commit_outcome) {
+		const auto name = DuckLakeUtil::SQLIdentifierToString(catalog);
+		if (commit_outcome == DuckLakeCommitOutcome::COMMITTED) {
+			committed_catalogs.push_back(name);
+		}
+		if (commit_error.HasError()) {
+			error = commit_error;
+			outcome = commit_outcome;
+			failed_catalog = name;
+		}
+	}
+
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> query_error) override {
-		if (query_error && query_error->Type() == ExceptionType::INTERRUPT) {
+		if (query_error && error.HasError() && outcome != DuckLakeCommitOutcome::COMMITTED &&
+		    !committed_catalogs.empty() && error.Type() != ExceptionType::INTERNAL &&
+		    !Exception::InvalidatesDatabase(error.Type())) {
+			*query_error = ErrorData(TransactionException(
+			    "DuckLake PostgreSQL metadata already committed for %s. Commit for %s failed: %s",
+			    StringUtil::Join(committed_catalogs, ", "), failed_catalog, error.RawMessage()));
+			context.ProcessError(*query_error, query);
+		} else if (query_error && query.empty() && error.HasError()) {
+			// Autocommit errors are attached to the result after the usual executor error formatting.
+			context.ProcessError(*query_error, query);
+		} else if (query_error && query_error->Type() == ExceptionType::INTERRUPT) {
 			// The executor has joined the COMMIT task. Its interrupt can precede the commit result.
-			if (!error.HasError() && outcome == DuckLakeCommitOutcome::COMMITTED) {
-				error = ErrorData(
-				    TransactionException("DuckLake PostgreSQL metadata commit succeeded before interruption"));
+			if (!error.HasError() && !committed_catalogs.empty()) {
+				error = ErrorData(TransactionException(
+				    "DuckLake PostgreSQL metadata commit succeeded before interruption for %s",
+				    StringUtil::Join(committed_catalogs, ", ")));
 			}
 			if (error.HasError() && error.Type() != ExceptionType::INTERNAL &&
 			    !Exception::InvalidatesDatabase(error.Type()) &&
@@ -60,11 +89,12 @@ public:
 		context.registered_state->Remove(Key());
 	}
 
-	ErrorData error;
-	DuckLakeCommitOutcome outcome = DuckLakeCommitOutcome::NOT_COMMITTED;
-
 private:
 	const string query;
+	ErrorData error;
+	DuckLakeCommitOutcome outcome = DuckLakeCommitOutcome::NOT_COMMITTED;
+	vector<string> committed_catalogs;
+	string failed_catalog;
 };
 #endif
 } // namespace
@@ -157,10 +187,12 @@ ErrorData DuckLakeTransactionManager::CommitTransaction(ClientContext &context, 
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	// An explicit SQL COMMIT can execute on a worker while the caller records an interrupt.
 	shared_ptr<PostgresCommitResult> postgres_result;
-	if (ducklake_catalog.HasPostgresMetadata() && transaction.active_query != MAXIMUM_QUERY_ID &&
+	const bool explicit_commit = transaction.active_query != MAXIMUM_QUERY_ID;
+	if (ducklake_catalog.HasPostgresMetadata() && (explicit_commit || Settings::Get<ErrorsAsJSONSetting>(context)) &&
 	    (ducklake_transaction.ChangesMade() || ducklake_transaction.HasMetadataChanges())) {
-		postgres_result = context.registered_state->GetOrCreate<PostgresCommitResult>(PostgresCommitResult::Key(),
-		                                                                             context.GetCurrentQuery());
+		auto query = explicit_commit ? context.GetCurrentQuery() : string();
+		postgres_result =
+		    context.registered_state->GetOrCreate<PostgresCommitResult>(PostgresCommitResult::Key(), std::move(query));
 	}
 #endif
 	ErrorData error;
@@ -176,8 +208,7 @@ ErrorData DuckLakeTransactionManager::CommitTransaction(ClientContext &context, 
 	}
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	if (postgres_result) {
-		postgres_result->error = error;
-		postgres_result->outcome = ducklake_transaction.state->commit_outcome;
+		postgres_result->Record(ducklake_catalog.GetName(), error, ducklake_transaction.state->commit_outcome);
 	}
 #endif
 	RemoveTransaction(transaction);
