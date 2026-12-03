@@ -520,11 +520,23 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     decoy = pg_sql.Identifier(
         name, f"DUCKLAKE_INLINED_DELETE_{original['table']['table_id']}"
     )
+    filter_table = pg_sql.Identifier(name, "ducklake_literal_probe")
     with backend.connect() as postgres:
         postgres.execute(
             pg_sql.SQL(
                 "CREATE TABLE {} (file_id bigint, row_id bigint, begin_snapshot bigint)"
             ).format(decoy)
+        )
+        postgres.execute(
+            pg_sql.SQL("CREATE TABLE {} (text_value text, blob_value bytea)").format(
+                filter_table
+            )
+        )
+        postgres.execute(
+            pg_sql.SQL(
+                "INSERT INTO {} VALUES (%s,%s),(%s,%s),(%s,%s),(NULL,NULL)"
+            ).format(filter_table),
+            (r"dir\temp", b"\\t", "other", b"\xff", "skip", b"\xaa"),
         )
         postgres.execute("CREATE ROLE r6_namespace LOGIN")
         postgres.execute("ALTER ROLE r6_namespace SET standard_conforming_strings=off")
@@ -544,6 +556,28 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
             "'SELECT current_setting(''standard_conforming_strings'')')"
         )
         == "off"
+    )
+    filters = f"__ducklake_metadata_quoted_reader.{filter_table.as_string()}"
+    assert (
+        reader(
+            f"SELECT count(*) FROM {filters} WHERE "
+            "text_value IS NOT DISTINCT FROM ('dir' || chr(92) || 'temp') OR text_value='other'"
+        )
+        == "2"
+    )
+    assert (
+        reader(
+            f"SELECT count(*) FROM {filters} WHERE "
+            "text_value IS DISTINCT FROM ('dir' || chr(92) || 'temp') OR text_value='other'"
+        )
+        == "3"
+    )
+    assert (
+        reader(
+            f"SELECT count(*) FROM {filters} WHERE "
+            "blob_value IS NOT DISTINCT FROM from_hex('5C74') OR blob_value=from_hex('FF')"
+        )
+        == "2"
     )
     assert describe(reader, "quoted_reader") == original
     assert reader("SELECT count(*) FROM quoted_reader.items") == "128"
@@ -953,8 +987,11 @@ def check_postgres_commit_notice(reader, backend, services, data, root):
 def check_postgres_commit_reply(args, services, backend, data, root, fault):
     directory = root / f"{fault}-data"
     schema = f"{fault}_meta"
+    flush_inlined = fault == "finalization_interrupted"
+    committed = fault == "ack_paused" or flush_inlined
+    proxy_mode = "ack_paused" if flush_inlined else fault
     connection = conninfo_to_dict(services.dsn)
-    with CommitProxy(connection["host"], int(connection["port"]), fault) as proxy:
+    with CommitProxy(connection["host"], int(connection["port"]), proxy_mode) as proxy:
         dsn = make_conninfo(
             services.dsn,
             host="127.0.0.1",
@@ -972,11 +1009,23 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
         ) as reader:
             reader("LOAD parquet")
             reader("SET threads=2")
+            if fault != "status_ack_lost":
+                reader("SET errors_as_json=true")
             attach(reader, dsn, fault, directory, schema)
             create_table(reader, fault, data, 128)
+            if flush_inlined:
+                reader(
+                    f"CALL ducklake_set_option('{fault}','data_inlining_row_limit',16,table_name=>'items')"
+                )
+                reader(
+                    f"INSERT INTO {fault}.items SELECT 9000,embedding,category,payload "
+                    f"FROM {fault}.items WHERE id=0"
+                )
+                reader(
+                    f"CALL ducklake_set_option('{fault}','data_inlining_row_limit',0,table_name=>'items')"
+                )
             original = set(directory.rglob("*.vortex"))
             assert original
-            committed = fault == "ack_paused"
             if not committed:
                 with backend.connect() as postgres:
                     postgres.execute(
@@ -988,6 +1037,10 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                         f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.reject_commit()"
                     )
             reader("BEGIN")
+            if flush_inlined:
+                reader(
+                    f"CALL ducklake_flush_inlined_data('{fault}',table_name=>'items')"
+                )
             reader(
                 f"INSERT INTO {fault}.items SELECT 9001,embedding,category,payload "
                 f"FROM {fault}.items WHERE id=0"
@@ -1002,14 +1055,18 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                 assert "outcome is unknown" not in error, error
                 assert set(directory.rglob("*.vortex")) == original
             else:
-                message = (
-                    "metadata commit succeeded before interruption"
-                    if committed
-                    else "outcome is unknown"
-                )
+                if flush_inlined:
+                    message = "metadata commit succeeded but finalization failed"
+                elif committed:
+                    message = "metadata commit succeeded before interruption"
+                else:
+                    message = "outcome is unknown"
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     pending = pool.submit(
-                        reader, "COMMIT", message, allow_success=committed
+                        reader,
+                        "WORKER COMMIT",
+                        message,
+                        allow_success=committed and not flush_inlined,
                     )
                     try:
                         assert proxy.ack_paused.wait(5), proxy.observation
@@ -1030,7 +1087,13 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                                     "COMMIT returned before its acknowledgement"
                                 )
                             proxy.release_ack.set()
-                        pending.result(timeout=8)
+                        result = pending.result(timeout=8)
+                        if result:
+                            assert message in json.loads(result)["exception_message"]
+                        if committed:
+                            assert reader(f"SELECT count(*) FROM {fault}.items") == (
+                                "130" if flush_inlined else "129"
+                            )
                     finally:
                         proxy.disconnect()
                 assert set(directory.rglob("*.vortex")) == staged
@@ -1592,7 +1655,12 @@ def exercise(args, services):
                     reader, reader_pid[0], backend, services, data, root
                 )
                 check_postgres_commit_notice(reader, backend, services, data, root)
-                for fault in ("status_ack_lost", "error_ready_paused", "ack_paused"):
+                for fault in (
+                    "status_ack_lost",
+                    "error_ready_paused",
+                    "ack_paused",
+                    "finalization_interrupted",
+                ):
                     check_postgres_commit_reply(
                         args, services, backend, data, root, fault
                     )
