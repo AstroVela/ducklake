@@ -1115,10 +1115,16 @@ index 07119bd..5612b11 100644
  
  	config.AddExtensionOption("pg_use_binary_copy", "Whether or not to use BINARY copy to read data",
 diff --git a/src/postgres_filter_pushdown.cpp b/src/postgres_filter_pushdown.cpp
-index 62cf05b..40add92 100644
+index 62cf05b..5bcf1fe 100644
 --- a/src/postgres_filter_pushdown.cpp
 +++ b/src/postgres_filter_pushdown.cpp
-@@ -28,6 +28,10 @@ string PostgresFilterPushdown::TransformComparison(ExpressionType type) {
+@@ -1,4 +1,5 @@
+ #include "postgres_filter_pushdown.hpp"
++#include "postgres_utils.hpp"
+ #include "duckdb/parser/keyword_helper.hpp"
+ #include "duckdb/planner/filter/in_filter.hpp"
+ #include "duckdb/planner/filter/optional_filter.hpp"
+@@ -28,6 +29,10 @@ string PostgresFilterPushdown::TransformComparison(ExpressionType type) {
  		return "=";
  	case ExpressionType::COMPARE_NOTEQUAL:
  		return "<>";
@@ -1129,6 +1135,32 @@ index 62cf05b..40add92 100644
  	case ExpressionType::COMPARE_LESSTHAN:
  		return "<";
  	case ExpressionType::COMPARE_GREATERTHAN:
+@@ -44,14 +49,13 @@ string PostgresFilterPushdown::TransformComparison(ExpressionType type) {
+ string TransformBlob(const string &val) {
+ 	char const HEX_DIGITS[] = "0123456789ABCDEF";
+ 
+-	string result = "'\\x";
++	string result = "\\x";
+ 	for (idx_t i = 0; i < val.size(); i++) {
+ 		uint8_t byte_val = static_cast<uint8_t>(val[i]);
+ 		result += HEX_DIGITS[(byte_val >> 4) & 0xf];
+ 		result += HEX_DIGITS[byte_val & 0xf];
+ 	}
+-	result += "'::BYTEA";
+-	return result;
++	return PostgresUtils::QuotePostgresLiteral(result) + "::BYTEA";
+ }
+ 
+ string TransformLiteral(const Value &val) {
+@@ -59,7 +63,7 @@ string TransformLiteral(const Value &val) {
+ 	case LogicalTypeId::BLOB:
+ 		return TransformBlob(StringValue::Get(val));
+ 	default:
+-		return KeywordHelper::WriteQuoted(val.ToString());
++		return PostgresUtils::QuotePostgresLiteral(val.ToString());
+ 	}
+ }
+ 
 diff --git a/src/postgres_oauth.cpp b/src/postgres_oauth.cpp
 index 619532a..ac7dc4e 100644
 --- a/src/postgres_oauth.cpp

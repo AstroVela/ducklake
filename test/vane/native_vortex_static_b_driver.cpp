@@ -43,6 +43,22 @@ public:
 private:
 	duckdb::Connection &caller;
 };
+
+duckdb::unique_ptr<duckdb::MaterializedQueryResult> CommitOnWorker(duckdb::Connection &connection) {
+	auto pending = connection.PendingQuery("COMMIT");
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+	// Check the executor without claiming its task so COMMIT runs on the scheduler worker.
+	while (!pending->HasError() && !duckdb::PendingQueryResult::IsResultReady(pending->CheckPulse())) {
+		if (std::chrono::steady_clock::now() >= deadline) {
+			throw duckdb::IOException("Timed out waiting for the PostgreSQL COMMIT worker");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	if (pending->HasError()) {
+		return duckdb::make_uniq<duckdb::MaterializedQueryResult>(pending->GetErrorObject());
+	}
+	return duckdb::unique_ptr_cast<duckdb::QueryResult, duckdb::MaterializedQueryResult>(pending->Execute());
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -105,7 +121,12 @@ int main(int argc, char **argv) {
 			sql = "COMMIT";
 		}
 		const auto use_holder = holder && sql.compare(0, 7, "HOLDER ") == 0;
-		auto result = use_holder ? holder->Query(sql.substr(7)) : connection.Query(sql);
+		duckdb::unique_ptr<duckdb::MaterializedQueryResult> result;
+		if (test_interrupt && sql == "WORKER COMMIT") {
+			result = CommitOnWorker(connection);
+		} else {
+			result = use_holder ? holder->Query(sql.substr(7)) : connection.Query(sql);
+		}
 		if (result->HasError()) {
 			auto error = result->GetError();
 			std::replace(error.begin(), error.end(), '\n', ' ');

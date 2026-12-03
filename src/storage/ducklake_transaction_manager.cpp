@@ -2,6 +2,7 @@
 
 #include "duckdb/main/settings.hpp"
 #ifdef DUCKLAKE_ENABLE_VORTEX
+#include "storage/ducklake_transaction_state.hpp"
 #include "storage/ducklake_vortex_source_retention.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "storage/ducklake_vortex_read_view.hpp"
@@ -45,12 +46,13 @@ public:
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> query_error) override {
 		if (query_error && query_error->Type() == ExceptionType::INTERRUPT) {
 			// The executor has joined the COMMIT task. Its interrupt can precede the commit result.
-			if (!error.HasError()) {
+			if (!error.HasError() && outcome == DuckLakeCommitOutcome::COMMITTED) {
 				error = ErrorData(
 				    TransactionException("DuckLake PostgreSQL metadata commit succeeded before interruption"));
 			}
-			if (error.Type() != ExceptionType::INTERRUPT && error.Type() != ExceptionType::INTERNAL &&
-			    !Exception::InvalidatesDatabase(error.Type())) {
+			if (error.HasError() && error.Type() != ExceptionType::INTERNAL &&
+			    !Exception::InvalidatesDatabase(error.Type()) &&
+			    (error.Type() != ExceptionType::INTERRUPT || outcome != DuckLakeCommitOutcome::NOT_COMMITTED)) {
 				context.ProcessError(error, query);
 				*query_error = std::move(error);
 			}
@@ -59,6 +61,7 @@ public:
 	}
 
 	ErrorData error;
+	DuckLakeCommitOutcome outcome = DuckLakeCommitOutcome::NOT_COMMITTED;
 
 private:
 	const string query;
@@ -174,6 +177,7 @@ ErrorData DuckLakeTransactionManager::CommitTransaction(ClientContext &context, 
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	if (postgres_result) {
 		postgres_result->error = error;
+		postgres_result->outcome = ducklake_transaction.state->commit_outcome;
 	}
 #endif
 	RemoveTransaction(transaction);
