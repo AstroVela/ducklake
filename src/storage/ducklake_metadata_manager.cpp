@@ -577,6 +577,25 @@ vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadInlinedTableRegist
 	return tables;
 }
 
+#ifdef DUCKLAKE_ENABLE_VORTEX
+unique_ptr<QueryResult> DuckLakeMetadataManager::QueryVortexInlinedTable(DuckLakeSnapshot snapshot, const string &table,
+                                                                         const string &projection,
+                                                                         const string &suffix) {
+	auto &catalog = transaction.GetCatalog();
+	auto qualified_table = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + "." +
+	                       DuckLakeUtil::SQLIdentifierToString(table);
+	// Registry identifiers are literal PostgreSQL names and may contain metadata template tokens.
+	auto query = StringUtil::Format(R"(
+SELECT %s FROM %s
+WHERE begin_snapshot <= %llu AND (end_snapshot IS NULL OR end_snapshot > %llu)%s
+	)",
+	                                projection, qualified_table, snapshot.snapshot_id, snapshot.snapshot_id, suffix);
+	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
+	                                                 DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
+	                                                 DuckLakeUtil::SQLLiteralToString(query)));
+}
+#endif
+
 string DuckLakeMetadataManager::GetNetInlinedRowCountSql(const string &inlined_table_name) {
 	return StringUtil::Format(R"(
 SELECT COUNT(*)
@@ -3338,24 +3357,13 @@ unique_ptr<QueryResult> DuckLakeMetadataManager::ReadVortexInlineProjection(Duck
                                                                             const string &inlined_table,
                                                                             const vector<string> &columns, idx_t limit,
                                                                             const vector<idx_t> &row_ids) {
-	auto &catalog = transaction.GetCatalog();
-	auto table = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + "." +
-	             DuckLakeUtil::SQLIdentifierToString(inlined_table);
-	string selection;
+	string suffix;
 	if (!row_ids.empty()) {
-		selection = " AND row_id IN (" +
-		            StringUtil::Join(row_ids, row_ids.size(), ",", [](idx_t row) { return to_string(row); }) + ")";
+		suffix = " AND row_id IN (" +
+		         StringUtil::Join(row_ids, row_ids.size(), ",", [](idx_t row) { return to_string(row); }) + ")";
 	}
-	auto query =
-	    StringUtil::Format(R"(
-SELECT %s FROM %s
-WHERE begin_snapshot<=%d AND (end_snapshot IS NULL OR end_snapshot>%d)%s
-ORDER BY row_id LIMIT %d
-	)",
-	                       GetProjection(columns), table, snapshot.snapshot_id, snapshot.snapshot_id, selection, limit);
-	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
-	                                                 DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
-	                                                 DuckLakeUtil::SQLLiteralToString(query)));
+	suffix += StringUtil::Format(" ORDER BY row_id LIMIT %llu", limit);
+	return QueryVortexInlinedTable(snapshot, inlined_table, GetProjection(columns), suffix);
 }
 #endif
 

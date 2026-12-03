@@ -932,6 +932,52 @@ def append_mixed(writer):
     )
 
 
+def check_literal_inline_tail(reader, backend, table_id, snapshot_id):
+    literal_name = "r6_tail_{SNAPSHOT_ID}"
+    literal_table = pg_sql.Identifier("native_meta", literal_name)
+    decoy = pg_sql.Identifier("native_meta", f"r6_tail_{snapshot_id}")
+    with backend.connect() as postgres:
+        rows = postgres.execute(
+            "SELECT table_name FROM native_meta.ducklake_inlined_data_tables WHERE table_id=%s",
+            (table_id,),
+        ).fetchall()
+        assert len(rows) == 1, rows
+        original_name = rows[0]["table_name"]
+        with postgres.transaction():
+            postgres.execute(
+                pg_sql.SQL("ALTER TABLE {} RENAME TO {}").format(
+                    pg_sql.Identifier("native_meta", original_name),
+                    pg_sql.Identifier(literal_name),
+                )
+            )
+            postgres.execute(
+                pg_sql.SQL("CREATE TABLE {} (LIKE {})").format(decoy, literal_table)
+            )
+            postgres.execute(
+                "UPDATE native_meta.ducklake_inlined_data_tables SET table_name=%s "
+                "WHERE table_id=%s AND table_name=%s",
+                (literal_name, table_id, original_name),
+            )
+        try:
+            result = json.loads(reader(native_search(category="t-only")))
+            assert [(hit["id"], hit["payload"]) for hit in result["hits"]] == [
+                (6099, "published via metadata")
+            ]
+        finally:
+            with postgres.transaction():
+                postgres.execute(pg_sql.SQL("DROP TABLE {}").format(decoy))
+                postgres.execute(
+                    pg_sql.SQL("ALTER TABLE {} RENAME TO {}").format(
+                        literal_table, pg_sql.Identifier(original_name)
+                    )
+                )
+                postgres.execute(
+                    "UPDATE native_meta.ducklake_inlined_data_tables SET table_name=%s "
+                    "WHERE table_id=%s AND table_name=%s",
+                    (original_name, table_id, literal_name),
+                )
+
+
 def check_mixed(
     args, writer, services, backend, store, capture, source_dir, root, socket
 ):
@@ -1023,6 +1069,9 @@ def check_mixed(
         assert json.loads(reader(native_search("mixed_history"))) == held
         t_only = json.loads(reader(native_search(category="t-only")))
         assert [hit["id"] for hit in t_only["hits"]] == [6099]
+        check_literal_inline_tail(
+            reader, backend, capture["table"]["table_id"], updated_report["snapshot_id"]
+        )
         writer(
             "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],'green','budget' "
             "FROM range(10000,18193)t(i)"
