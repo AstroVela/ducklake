@@ -24,6 +24,8 @@ An interrupted caller can stop waiting during DNS resolution or authentication. 
 
 The scanner attempts to record the PostgreSQL transaction ID in a savepoint before sending a DuckLake metadata write commit. This lets a write proceed when the server limits access to transaction IDs. A commit acknowledgement is sufficient to settle the outcome. The first server response starts a bounded wait for the remaining messages. After an error response with the session still available, a bounded status check can confirm the recorded outcome even after the caller has interrupted. DuckLake reclaims staged files when PostgreSQL confirms a rollback or the scanner confirms that the commit never reached dispatch. Confirmed rollback with SQLSTATE `40001` or `40P01` can trigger DuckLake's conflict retry policy. If the commit was dispatched and its outcome is unknown, DuckLake retains the files for reconciliation. [PostgreSQL transaction status functions](https://www.postgresql.org/docs/18/functions-info.html#FUNCTIONS-PG-SNAPSHOT)
 
+When an interruption races with an explicit `COMMIT`, the SQL error preserves PostgreSQL's rejection or DuckLake's unknown-outcome message. If the commit succeeds while SQL is handling the interruption, the message confirms that the metadata committed.
+
 ## Publication
 
 1. From a trusted DuckLake client, call `SELECT attachment FROM ducklake_vortex_remote_source('lake','main','items')`. This reads snapshot metadata and returns the committed source file descriptor, schema and table UUIDs, metadata schema, physical field IDs, and delete offsets.
