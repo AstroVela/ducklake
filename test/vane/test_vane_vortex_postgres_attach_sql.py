@@ -988,8 +988,9 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
     directory = root / f"{fault}-data"
     schema = f"{fault}_meta"
     flush_inlined = fault == "finalization_interrupted"
-    committed = fault == "ack_paused" or flush_inlined
-    proxy_mode = "ack_paused" if flush_inlined else fault
+    metadata_only = fault == "metadata_commit_interrupted"
+    committed = fault == "ack_paused" or flush_inlined or metadata_only
+    proxy_mode = "ack_paused" if committed else fault
     connection = conninfo_to_dict(services.dsn)
     with CommitProxy(connection["host"], int(connection["port"]), proxy_mode) as proxy:
         dsn = make_conninfo(
@@ -1041,12 +1042,17 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                 reader(
                     f"CALL ducklake_flush_inlined_data('{fault}',table_name=>'items')"
                 )
-            reader(
-                f"INSERT INTO {fault}.items SELECT 9001,embedding,category,payload "
-                f"FROM {fault}.items WHERE id=0"
-            )
+            if metadata_only:
+                reader(
+                    f"CALL ducklake_set_option('{fault}','data_inlining_row_limit',16)"
+                )
+            else:
+                reader(
+                    f"INSERT INTO {fault}.items SELECT 9001,embedding,category,payload "
+                    f"FROM {fault}.items WHERE id=0"
+                )
             staged = set(directory.rglob("*.vortex"))
-            assert staged > original
+            assert staged == original if metadata_only else staged > original
             proxy.armed.set()
             if fault == "status_ack_lost":
                 error = reader("COMMIT", "rollback before PostgreSQL status reply")
@@ -1066,7 +1072,7 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                         reader,
                         "WORKER COMMIT",
                         message,
-                        allow_success=committed and not flush_inlined,
+                        allow_success=fault == "ack_paused",
                     )
                     try:
                         assert proxy.ack_paused.wait(5), proxy.observation
@@ -1090,7 +1096,14 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                         result = pending.result(timeout=8)
                         if result:
                             assert message in json.loads(result)["exception_message"]
-                        if committed:
+                        if metadata_only:
+                            with backend.connect() as postgres:
+                                setting = postgres.execute(
+                                    f"SELECT value FROM {schema}.ducklake_metadata "
+                                    "WHERE key='data_inlining_row_limit' AND scope IS NULL"
+                                ).fetchone()
+                            assert setting == {"value": "16"}
+                        elif committed:
                             assert reader(f"SELECT count(*) FROM {fault}.items") == (
                                 "130" if flush_inlined else "129"
                             )
@@ -1660,6 +1673,7 @@ def exercise(args, services):
                     "error_ready_paused",
                     "ack_paused",
                     "finalization_interrupted",
+                    "metadata_commit_interrupted",
                 ):
                     check_postgres_commit_reply(
                         args, services, backend, data, root, fault
