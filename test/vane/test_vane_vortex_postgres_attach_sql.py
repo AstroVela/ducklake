@@ -68,12 +68,12 @@ def attach(
     sql(f"ATTACH {literal('ducklake:' + dsn)} AS {catalog} ({options})")
 
 
-def create_table(sql, catalog, data, count):
+def create_table(sql, catalog, data, count, *, data_format="vortex"):
     sql(
         f"CREATE TABLE {catalog}.items(id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR)"
     )
     sql(
-        f"CALL ducklake_set_option('{catalog}','experimental_data_file_format','vortex',table_name=>'items')"
+        f"CALL ducklake_set_option('{catalog}','experimental_data_file_format','{data_format}',table_name=>'items')"
     )
     sql(
         f"INSERT INTO {catalog}.items SELECT id,embedding,category,payload FROM read_json({literal(data)},"
@@ -1033,6 +1033,7 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
     committed = (
         fault == "ack_paused" or flush_inlined or metadata_only or mixed_attachments
     )
+    data_format = "parquet" if flush_inlined else "vortex"
     proxy_mode = "ack_paused" if committed else fault
     connection = conninfo_to_dict(services.dsn)
     with CommitProxy(connection["host"], int(connection["port"]), proxy_mode) as proxy:
@@ -1056,7 +1057,7 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
             if fault != "status_ack_lost":
                 reader("SET errors_as_json=true")
             attach(reader, dsn, fault, directory, schema)
-            create_table(reader, fault, data, 128)
+            create_table(reader, fault, data, 128, data_format=data_format)
             if mixed_attachments:
                 attach(
                     reader,
@@ -1088,7 +1089,7 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                 reader(
                     f"CALL ducklake_set_option('{fault}','data_inlining_row_limit',0,table_name=>'items')"
                 )
-            original = set(directory.rglob("*.vortex"))
+            original = set(directory.rglob(f"*.{data_format}"))
             assert original
             if not committed:
                 with backend.connect() as postgres:
@@ -1119,7 +1120,7 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                     "SELECT 9001,embedding,category,payload "
                     f"FROM {fault}.items WHERE id=0"
                 )
-            staged = set(directory.rglob("*.vortex"))
+            staged = set(directory.rglob(f"*.{data_format}"))
             assert staged == original if metadata_only else staged > original
             proxy.armed.set()
             if fault == "status_ack_lost":
@@ -1127,7 +1128,7 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                 assert proxy.dropped.wait(2), proxy.observation
                 assert proxy.observation["transaction_status"] == "aborted"
                 assert "outcome is unknown" not in error, error
-                assert set(directory.rglob("*.vortex")) == original
+                assert set(directory.rglob(f"*.{data_format}")) == original
             else:
                 if mixed_attachments:
                     message = "metadata already committed for"
@@ -1208,7 +1209,41 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                                     ).fetchone() == {"rows": 0}
                     finally:
                         proxy.disconnect()
-                assert set(directory.rglob("*.vortex")) == staged
+                assert set(directory.rglob(f"*.{data_format}")) == staged
+
+
+def check_later_read_commit_error(args, services, backend, data, root):
+    directory = root / "partial-read-data"
+    schema = "partial_read_meta"
+    with sql_client(
+        args.driver,
+        root / "unused.sock",
+        root / "partial-read-cache",
+        args.postgres_extension,
+    ) as reader:
+        reader("LOAD parquet")
+        reader("SET errors_as_json=true")
+        attach(reader, services.dsn, "successful_writer", directory, schema)
+        create_table(reader, "successful_writer", data, 128)
+        read_dsn = make_conninfo(services.dsn, application_name="r6_expired_reader")
+        attach(reader, read_dsn, "expired_reader", directory, schema, read_only=True)
+        reader("BEGIN")
+        assert reader("SELECT count(*) FROM expired_reader.items") == "128"
+        reader(
+            "INSERT INTO successful_writer.items SELECT 9001,embedding,category,payload "
+            "FROM successful_writer.items WHERE id=0"
+        )
+        with backend.connect() as postgres:
+            ended = postgres.execute(
+                "SELECT pg_terminate_backend(pid, 2000) AS terminated FROM pg_stat_activity "
+                "WHERE application_name='r6_expired_reader' AND state='idle in transaction'"
+            ).fetchall()
+            assert ended == [{"terminated": True}]
+        result = reader("COMMIT", "metadata already committed for")
+        message = json.loads(result)["exception_message"]
+        assert '"successful_writer"' in message
+        assert 'Commit for "expired_reader" failed' in message
+        assert reader("SELECT count(*) FROM successful_writer.items") == "129"
 
 
 def check_unpublish(reader, writer, server, context):
@@ -1784,6 +1819,7 @@ def exercise(args, services):
                     check_postgres_commit_reply(
                         args, services, backend, data, root, fault
                     )
+                check_later_read_commit_error(args, services, backend, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 return report
         finally:
