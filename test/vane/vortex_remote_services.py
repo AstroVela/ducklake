@@ -80,7 +80,7 @@ class Services:
     def start_pg(self):
         command = [
             self.pg_bin / "postgres", "-D", self.root / "pg", "-p", self.pg_port,
-            "-h", "127.0.0.1", "-k", self.root,
+            "-h", "127.0.0.1", "-k", "",
         ]
         if self.postgres_tls:
             cert, key = self.root / "postgres-test.crt", self.root / "postgres-test.key"
