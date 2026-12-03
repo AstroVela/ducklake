@@ -215,8 +215,8 @@ public:
 	                         const FilterPushdownInfo *filter_info = nullptr);
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	DuckLakeVortexStaticSource GetVortexStaticSource(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot);
-	unique_ptr<QueryResult> QueryVortexInlinedTable(DuckLakeSnapshot snapshot, const string &table,
-	                                                const string &projection, const string &suffix = "");
+	unique_ptr<QueryResult> QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
+	                                                  const string &projection, const string &suffix = "");
 #endif
 	virtual vector<DuckLakeCompactionFileEntry>
 	GetFilesForCompaction(DuckLakeTableEntry &table, CompactionType type, double deletion_threshold,

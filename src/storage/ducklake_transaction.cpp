@@ -1496,6 +1496,10 @@ void DuckLakeTransaction::FlushChanges() {
 	if (DuckLakeVortexRewriteState::Get(*context.lock())) {
 		retry_config.max_retry_count = 0;
 	}
+	if (ducklake_catalog.HasPostgresMetadata() && HasMetadataChanges()) {
+		// File changes can be replayed. Metadata statements already issued by the caller cannot.
+		retry_config.max_retry_count = 0;
+	}
 #endif
 	auto transaction_changes = GetTransactionChanges();
 	if (metadata_manager->CanSkipSnapshotFetch(transaction_changes)) {
@@ -1529,6 +1533,11 @@ void DuckLakeTransaction::MarkCommitAttempted() {
 }
 
 void DuckLakeTransaction::DropEmptySupersededInlinedTablesClientSide() {
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		return;
+	}
+#endif
 	DuckLakeCommitContext context;
 	context.query_metadata = [&](string q) {
 		return metadata_manager->Query(q);
@@ -1555,6 +1564,11 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	    native_retries ? DuckLakeVortexIndex::BoundCatalogIdentity(*this) : DuckLakeVortexCatalogIdentity {};
 #endif
 	DuckLakeCommitContext context;
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	// A PostgreSQL reader can retain an older registry snapshot while relation lookup sees a DROP.
+	// Retain superseded inline relations until snapshot cleanup removes their logical table.
+	context.skip_drop_empty_inlined = ducklake_catalog.HasPostgresMetadata();
+#endif
 	context.conflict_query_executor = [&](string q) -> unique_ptr<QueryResult> {
 		auto result = metadata_manager->Query(transaction_snapshot, q);
 		if (result->HasError()) {

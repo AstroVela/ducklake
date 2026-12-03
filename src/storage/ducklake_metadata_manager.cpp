@@ -590,9 +590,9 @@ unique_ptr<QueryResult> DuckLakeMetadataManager::QueryPostgresVortexRelation(con
 	                                                 DuckLakeUtil::SQLLiteralToString(query)));
 }
 
-unique_ptr<QueryResult> DuckLakeMetadataManager::QueryVortexInlinedTable(DuckLakeSnapshot snapshot, const string &table,
-                                                                         const string &projection,
-                                                                         const string &suffix) {
+unique_ptr<QueryResult> DuckLakeMetadataManager::QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
+                                                                           const string &projection,
+                                                                           const string &suffix) {
 	auto predicate = StringUtil::Format(
 	    " WHERE begin_snapshot <= %llu AND (end_snapshot IS NULL OR end_snapshot > %llu)%s", snapshot.snapshot_id,
 	    snapshot.snapshot_id, suffix);
@@ -2243,14 +2243,10 @@ WHERE data.table_id=%d AND {SNAPSHOT_ID} >= data.begin_snapshot AND ({SNAPSHOT_I
 DuckLakeVortexStaticSource DuckLakeMetadataManager::GetVortexStaticSource(DuckLakeTableEntry &table,
                                                                         DuckLakeSnapshot snapshot) {
 	const auto table_id = table.GetTableId();
-	auto query = StringUtil::Format(R"(
-SELECT data_file_id, record_count, begin_snapshot, partial_max, mapping_id, %s
-FROM {METADATA_CATALOG}.ducklake_data_file data
-WHERE table_id=%d AND begin_snapshot<={SNAPSHOT_ID} AND (end_snapshot IS NULL OR end_snapshot>{SNAPSHOT_ID})
-LIMIT 2
-	)",
-	                                GetFileSelectList("data"), table_id.index);
-	auto result = transaction.Query(snapshot, query);
+	auto projection = "data_file_id, record_count, begin_snapshot, partial_max, mapping_id, " +
+	                  GetFileSelectList("ducklake_data_file");
+	auto data_filter = StringUtil::Format(" AND table_id = %llu LIMIT 2", table_id.index);
+	auto result = QueryVisibleVortexRelation(snapshot, "ducklake_data_file", projection, data_filter);
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to read DuckLake static Vortex inventory: ");
 	}
@@ -2274,14 +2270,9 @@ LIMIT 2
 	    source.file.file_size_bytes > 64 * 1024 * 1024) {
 		throw InvalidInputException("Attached Vortex source exceeds its row or byte budget");
 	}
-	query = StringUtil::Format(R"(
-SELECT 1 FROM {METADATA_CATALOG}.ducklake_delete_file
-WHERE table_id=%d AND data_file_id=%d AND begin_snapshot<={SNAPSHOT_ID}
-  AND (end_snapshot IS NULL OR end_snapshot>{SNAPSHOT_ID})
-LIMIT 1
-	)",
-	                           table_id.index, source.id.index);
-	auto external = transaction.Query(snapshot, query);
+	auto delete_filter =
+	    StringUtil::Format(" AND table_id = %llu AND data_file_id = %llu LIMIT 1", table_id.index, source.id.index);
+	auto external = QueryVisibleVortexRelation(snapshot, "ducklake_delete_file", "1 AS present", delete_filter);
 	if (external->HasError()) {
 		external->GetErrorObject().Throw("Failed to read DuckLake static Vortex deletion inventory: ");
 	}
