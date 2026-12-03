@@ -345,7 +345,7 @@ index 79ee469..664a55c 100644
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index b5a1068..e9e8694 100644
+index b5a1068..5d9f825 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
 @@ -6,6 +6,8 @@
@@ -392,7 +392,7 @@ index b5a1068..e9e8694 100644
  	result.dsn = dsn;
  	return result;
  }
-@@ -61,8 +76,267 @@ static bool ResultHasError(PGresult *result) {
+@@ -61,8 +76,268 @@ static bool ResultHasError(PGresult *result) {
  	}
  }
  
@@ -492,9 +492,10 @@ index b5a1068..e9e8694 100644
 +		try {
 +			while (auto result = NextResult()) {
 +				if (read_outcome) {
++					// Once the server has responded, bound the wait for the remaining protocol messages.
++					LimitWait(POSTGRES_COMMIT_RESOLUTION_TIMEOUT);
 +					if (read_outcome(result->res) != PostgresCommitOutcome::UNKNOWN) {
 +						confirmed = std::move(result);
-+						LimitWait(POSTGRES_COMMIT_RESOLUTION_TIMEOUT);
 +						continue;
 +					}
 +					if (!first_error && PQresultStatus(result->res) == PGRES_FATAL_ERROR) {
@@ -661,7 +662,7 @@ index b5a1068..e9e8694 100644
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(query + "\n");
  	}
-@@ -70,17 +344,18 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -70,17 +345,18 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  	                         .time_since_epoch()
  	                         .count();
  
@@ -688,7 +689,7 @@ index b5a1068..e9e8694 100644
  
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -93,9 +368,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -93,9 +369,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  
  unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientContext> context, const string &query,
                                                          optional_ptr<string> error_message,
@@ -701,7 +702,7 @@ index b5a1068..e9e8694 100644
  
  	if (ResultHasError(result)) {
  		if (error_message) {
-@@ -109,9 +385,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
+@@ -109,9 +386,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
  }
  
  unique_ptr<PostgresResult> PostgresConnection::Query(optional_ptr<ClientContext> context, const string &query,
@@ -713,7 +714,7 @@ index b5a1068..e9e8694 100644
  	if (!result) {
  		throw std::runtime_error(error_msg);
  	}
-@@ -123,6 +399,80 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
+@@ -123,6 +400,80 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
  	Query(context, query, params);
  }
  
@@ -794,7 +795,7 @@ index b5a1068..e9e8694 100644
  vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientContext &context, const string &queries) {
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(queries + "\n");
-@@ -130,25 +480,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -130,25 +481,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                         .time_since_epoch()
  	                         .count();
@@ -836,7 +837,7 @@ index b5a1068..e9e8694 100644
  	}
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -157,6 +507,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -157,6 +508,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	return results;
  }
  
@@ -916,7 +917,7 @@ index b5a1068..e9e8694 100644
  PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  	auto result = TryQuery(context, "SELECT version(), (SELECT COUNT(*) FROM pg_settings WHERE name LIKE 'rds%')");
  	if (!result) {
-@@ -176,17 +599,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
+@@ -176,17 +600,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  }
  
  bool PostgresConnection::IsOpen() {
@@ -936,7 +937,7 @@ index b5a1068..e9e8694 100644
  	if (!IsOpen()) {
  		return false;
  	}
-@@ -197,32 +617,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
+@@ -197,32 +618,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
  	if (health_check_query.empty()) {
  		return true;
  	}

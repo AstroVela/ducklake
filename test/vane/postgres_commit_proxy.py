@@ -31,7 +31,7 @@ def receive_frame(connection: socket.socket) -> tuple[bytes, bytes, bytes]:
 
 class CommitProxy:
     def __init__(self, upstream_host: str, upstream_port: int, mode: str):
-        if mode not in {"before_forward", "ack_lost", "ack_paused", "status_ack_lost"}:
+        if mode not in {"before_forward", "ack_lost", "ack_paused", "status_ack_lost", "error_ready_paused"}:
             raise ValueError("unknown COMMIT fault mode")
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
@@ -152,6 +152,16 @@ class CommitProxy:
             while not self.stopped.is_set():
                 kind, payload, frame = receive_frame(server)
                 if state["withhold"]:
+                    if self.mode == "error_ready_paused":
+                        if kind == b"E":
+                            self.observation["commit_error_forwarded"] = True
+                        if kind == b"Z":
+                            self.ack_paused.set()
+                            if not self.release_ack.wait(30) or self.stopped.is_set():
+                                return
+                            state["withhold"] = False
+                        client.sendall(frame)
+                        continue
                     if self.mode == "status_ack_lost":
                         client.sendall(frame)
                         if not state.get("commit_finished"):
