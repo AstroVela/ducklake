@@ -35,6 +35,9 @@ thread_local SnapshotStart *SnapshotStart::active = nullptr;
 #ifdef DUCKLAKE_ENABLE_VORTEX
 class PostgresCommitResult final : public ClientContextState {
 public:
+	explicit PostgresCommitResult(string query_p) : query(std::move(query_p)) {
+	}
+
 	static constexpr const char *Key() {
 		return "ducklake_postgres_commit_result";
 	}
@@ -43,10 +46,12 @@ public:
 		if (query_error && query_error->Type() == ExceptionType::INTERRUPT) {
 			// The executor has joined the COMMIT task. Its interrupt can precede the commit result.
 			if (!error.HasError()) {
-				*query_error = ErrorData(
+				error = ErrorData(
 				    TransactionException("DuckLake PostgreSQL metadata commit succeeded before interruption"));
-			} else if (error.Type() != ExceptionType::INTERRUPT && error.Type() != ExceptionType::INTERNAL &&
-			           !Exception::InvalidatesDatabase(error.Type())) {
+			}
+			if (error.Type() != ExceptionType::INTERRUPT && error.Type() != ExceptionType::INTERNAL &&
+			    !Exception::InvalidatesDatabase(error.Type())) {
+				context.ProcessError(error, query);
 				*query_error = std::move(error);
 			}
 		}
@@ -54,6 +59,9 @@ public:
 	}
 
 	ErrorData error;
+
+private:
+	const string query;
 };
 #endif
 } // namespace
@@ -145,11 +153,12 @@ ErrorData DuckLakeTransactionManager::CommitTransaction(ClientContext &context, 
 	auto &ducklake_transaction = transaction.Cast<DuckLakeTransaction>();
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	// An explicit SQL COMMIT can execute on a worker while the caller records an interrupt.
-	const bool track_postgres_commit = ducklake_catalog.HasPostgresMetadata() &&
-	                                   transaction.active_query != MAXIMUM_QUERY_ID && ducklake_transaction.ChangesMade();
-	auto postgres_result = track_postgres_commit
-	                           ? context.registered_state->GetOrCreate<PostgresCommitResult>(PostgresCommitResult::Key())
-	                           : nullptr;
+	shared_ptr<PostgresCommitResult> postgres_result;
+	if (ducklake_catalog.HasPostgresMetadata() && transaction.active_query != MAXIMUM_QUERY_ID &&
+	    ducklake_transaction.ChangesMade()) {
+		postgres_result = context.registered_state->GetOrCreate<PostgresCommitResult>(PostgresCommitResult::Key(),
+		                                                                             context.GetCurrentQuery());
+	}
 #endif
 	ErrorData error;
 	try {

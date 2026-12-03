@@ -972,6 +972,8 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
         ) as reader:
             reader("LOAD parquet")
             reader("SET threads=2")
+            if fault != "status_ack_lost":
+                reader("SET errors_as_json=true")
             attach(reader, dsn, fault, directory, schema)
             create_table(reader, fault, data, 128)
             original = set(directory.rglob("*.vortex"))
@@ -1030,7 +1032,9 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                                     "COMMIT returned before its acknowledgement"
                                 )
                             proxy.release_ack.set()
-                        pending.result(timeout=8)
+                        result = pending.result(timeout=8)
+                        if result:
+                            assert message in json.loads(result)["exception_message"]
                     finally:
                         proxy.disconnect()
                 assert set(directory.rglob("*.vortex")) == staged
