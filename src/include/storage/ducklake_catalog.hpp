@@ -172,11 +172,6 @@ public:
 	                                        SchemaIndex schema_id);
 	optional_ptr<CatalogEntry> GetEntryById(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot,
 	                                        TableIndex table_id);
-#ifdef DUCKLAKE_ENABLE_VORTEX
-	DuckLakeTableEntry &GetVortexTable(DuckLakeTransaction &transaction, const string &schema_name,
-	                                  const string &table_name);
-	DuckLakeCatalogSet &GetSchemaForVortexSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
-#endif
 	string GeneratePathFromName(const string &uuid, const string &name);
 
 	bool InMemory() override;
@@ -279,21 +274,15 @@ public:
 
 private:
 	void DropSchema(ClientContext &context, DropInfo &info) override;
-	optional_ptr<SchemaCatalogEntry> LookupSchemaInternal(CatalogTransaction transaction, const string &schema_name,
-	                                                     optional_ptr<BoundAtClause> at_clause,
-	                                                     OnEntryNotFound if_not_found, bool include_inline_tables);
-	DuckLakeCatalogSet &GetSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot,
-	                                        bool include_inline_tables);
-	unique_ptr<DuckLakeCatalogSet> LoadSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot,
-	                                                   bool include_inline_tables);
+	unique_ptr<DuckLakeCatalogSet> LoadSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
 	//! Look up (or load) the ObjectCache entry for a given snapshot.
 	shared_ptr<DuckLakeSchemaCacheEntry> GetSchemaCacheEntry(DuckLakeTransaction &transaction,
-	                                                         DuckLakeSnapshot snapshot, bool include_inline_tables = true);
+	                                                         DuckLakeSnapshot snapshot);
 	//! Pin a schema cache entry for the duration of the current query to ensure safe memory access.
 	void PinSchemaForQuery(DuckLakeTransaction &transaction, shared_ptr<DuckLakeSchemaCacheEntry> entry);
 	void LoadNameMaps(DuckLakeTransaction &transaction);
 	string StatsCacheKey(idx_t next_file_id, TableIndex table_id) const;
-	string SchemaCacheKey(idx_t schema_version, bool include_inline_tables = true) const;
+	string SchemaCacheKey(idx_t schema_version) const;
 	string SchemaPinStateKey() const;
 	ObjectCache &GetObjectCacheInstance();
 

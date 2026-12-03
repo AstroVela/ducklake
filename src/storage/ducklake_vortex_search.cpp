@@ -92,7 +92,12 @@ string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog 
 	auto &transaction = DuckLakeTransaction::Get(context, lake);
 	VerifyAttachedMetadata(transaction);
 	auto snapshot = transaction.GetSnapshot();
-	auto &table = lake.GetVortexTable(transaction, schema_name, table_name);
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table_name, QueryErrorContext());
+	auto entry = lake.GetEntry(context, schema_name, lookup, OnEntryNotFound::THROW_EXCEPTION);
+	if (entry->type != CatalogType::TABLE_ENTRY) {
+		throw InvalidInputException("Vortex attachments require a DuckLake base table");
+	}
+	auto &table = entry->Cast<DuckLakeTableEntry>();
 	auto &schema = table.schema.Cast<DuckLakeSchemaEntry>();
 	if (table.IsTransactionLocal()) {
 		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached table requires committed file-backed rows");
