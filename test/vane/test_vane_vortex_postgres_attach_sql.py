@@ -932,12 +932,11 @@ def check_postgres_commit_notice(reader, backend, services, data, root):
     reader("DETACH commit_notice")
 
 
-def check_postgres_status_reply(args, services, backend, data, root):
-    directory = root / "status-reply-data"
+def check_postgres_commit_reply(args, services, backend, data, root, fault):
+    directory = root / f"{fault}-data"
+    schema = f"{fault}_meta"
     connection = conninfo_to_dict(services.dsn)
-    with CommitProxy(
-        connection["host"], int(connection["port"]), "status_ack_lost"
-    ) as proxy:
+    with CommitProxy(connection["host"], int(connection["port"]), fault) as proxy:
         dsn = make_conninfo(
             services.dsn,
             host="127.0.0.1",
@@ -948,35 +947,47 @@ def check_postgres_status_reply(args, services, backend, data, root):
         with sql_client(
             args.driver,
             root / "unused.sock",
-            root / "status-reply-cache",
+            root / f"{fault}-cache",
             args.postgres_extension,
         ) as reader:
             reader("LOAD parquet")
-            attach(reader, dsn, "status_reply", directory, "status_reply_meta")
-            create_table(reader, "status_reply", data, 128)
+            attach(reader, dsn, fault, directory, schema)
+            create_table(reader, fault, data, 128)
             original = set(directory.rglob("*.vortex"))
             assert original
             with backend.connect() as postgres:
                 postgres.execute(
-                    "CREATE FUNCTION status_reply_meta.reject_commit() RETURNS trigger LANGUAGE plpgsql "
+                    f"CREATE FUNCTION {schema}.reject_commit() RETURNS trigger LANGUAGE plpgsql "
                     "AS $$ BEGIN RAISE EXCEPTION 'rollback before PostgreSQL status reply'; END; $$"
                 )
                 postgres.execute(
-                    "CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON status_reply_meta.ducklake_data_file "
-                    "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION status_reply_meta.reject_commit()"
+                    f"CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON {schema}.ducklake_data_file "
+                    f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.reject_commit()"
                 )
             reader("BEGIN")
             reader(
-                "INSERT INTO status_reply.items SELECT 9001,embedding,category,payload "
-                "FROM status_reply.items WHERE id=0"
+                f"INSERT INTO {fault}.items SELECT 9001,embedding,category,payload "
+                f"FROM {fault}.items WHERE id=0"
             )
-            assert set(directory.rglob("*.vortex")) > original
+            staged = set(directory.rglob("*.vortex"))
+            assert staged > original
             proxy.armed.set()
-            error = reader("COMMIT", "rollback before PostgreSQL status reply")
-            assert proxy.dropped.wait(2), proxy.observation
-            assert proxy.observation["transaction_status"] == "aborted"
-            assert "outcome is unknown" not in error, error
-            assert set(directory.rglob("*.vortex")) == original
+            if fault == "status_ack_lost":
+                error = reader("COMMIT", "rollback before PostgreSQL status reply")
+                assert proxy.dropped.wait(2), proxy.observation
+                assert proxy.observation["transaction_status"] == "aborted"
+                assert "outcome is unknown" not in error, error
+                assert set(directory.rglob("*.vortex")) == original
+            else:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(reader, "COMMIT", "outcome is unknown")
+                    try:
+                        assert proxy.ack_paused.wait(5), proxy.observation
+                        assert proxy.observation["commit_error_forwarded"]
+                        pending.result(timeout=8)
+                    finally:
+                        proxy.disconnect()
+                assert set(directory.rglob("*.vortex")) == staged
 
 
 def check_unpublish(reader, writer, server, context):
@@ -1541,7 +1552,10 @@ def exercise(args, services):
                     reader, reader_pid[0], backend, services, data, root
                 )
                 check_postgres_commit_notice(reader, backend, services, data, root)
-                check_postgres_status_reply(args, services, backend, data, root)
+                for fault in ("status_ack_lost", "error_ready_paused"):
+                    check_postgres_commit_reply(
+                        args, services, backend, data, root, fault
+                    )
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 return report
         finally:
