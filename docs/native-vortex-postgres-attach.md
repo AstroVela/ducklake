@@ -22,7 +22,7 @@ The native Vortex build uses the Vane PostgreSQL scanner built against libpq 18.
 
 An interrupted caller can stop waiting during DNS resolution or authentication. An outstanding libpq connection attempt retains one of eight connection-opening slots until libpq finishes and the scanner disposes of the abandoned session. The scanner lets libpq resolve the connection string, service profile, and environment defaults. Interruptible opens use a five-second per-address handshake timeout when the resolved configuration specifies no positive time limit. The native libpq multi-host behavior applies.
 
-DuckLake reclaims staged files when PostgreSQL confirms a rollback or the scanner confirms that the commit was interrupted before dispatch. PostgreSQL SQLSTATE `40001` or `40P01` can trigger DuckLake's existing conflict retry policy. If the commit was dispatched and its result is unknown, DuckLake retains the files for reconciliation.
+The scanner records the PostgreSQL transaction ID before sending a DuckLake metadata write commit. On a server error with the session still available, it checks the ID's recorded outcome on the same connection. DuckLake reclaims staged files when PostgreSQL confirms a rollback or the scanner confirms that the commit never reached dispatch. Confirmed rollback with SQLSTATE `40001` or `40P01` can trigger DuckLake's conflict retry policy. If the commit was dispatched and its outcome is unknown, DuckLake retains the files for reconciliation. [PostgreSQL transaction status functions](https://www.postgresql.org/docs/18/functions-info.html#FUNCTIONS-PG-SNAPSHOT)
 
 ## Publication
 
