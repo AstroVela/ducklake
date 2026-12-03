@@ -29,10 +29,20 @@ namespace duckdb {
 
 namespace {
 
+class DuckLakePostgresCommitAbortedException final : public Exception {
+public:
+	DuckLakePostgresCommitAbortedException(const ErrorData &error, bool retryable_p)
+	    : Exception(error.ExtraInfo(), error.Type(), error.RawMessage()), retryable(retryable_p) {
+	}
+
+	const bool retryable;
+};
+
 class DuckLakeCommitObserver : public ClientContextState {
 public:
 	optional_idx postgres_catalog;
 	bool rolled_back = false;
+	bool retryable = false;
 
 	void TransactionRollback(MetaTransaction &, ClientContext &, optional_ptr<ErrorData> error) override {
 		if (!error) {
@@ -40,8 +50,11 @@ public:
 		}
 		if (postgres_catalog.IsValid()) {
 			const auto &info = error->ExtraInfo();
-			const auto marker = info.find(VanePostgresInterruptOwner::CommitAbortedKey());
-			rolled_back = marker != info.end() && marker->second == to_string(postgres_catalog.GetIndex());
+			const auto oid = to_string(postgres_catalog.GetIndex());
+			const auto aborted = info.find(VanePostgresInterruptOwner::CommitAbortedKey());
+			const auto conflict = info.find(VanePostgresInterruptOwner::CommitRetryableKey());
+			rolled_back = aborted != info.end() && aborted->second == oid;
+			retryable = rolled_back && conflict != info.end() && conflict->second == oid;
 			return;
 		}
 		// Only native constraint/transaction failures confirm a completed rollback.
@@ -96,13 +109,17 @@ void DuckLakeTransactionState::CommitMetadataConnection(Connection &connection, 
 		observer->postgres_catalog =
 		    catalog_type == "postgres" ? optional_idx(metadata_catalog.GetAttached().oid) : optional_idx();
 		observer->rolled_back = false;
+		observer->retryable = false;
 	}
 	try {
 		connection.Commit();
-	} catch (...) {
+	} catch (const std::exception &ex) {
 		if (observer && observer->rolled_back) {
 			// The metadata transaction confirmed the abort before DuckDB wrapped its typed error.
 			commit_outcome = DuckLakeCommitOutcome::NOT_COMMITTED;
+			if (observer->postgres_catalog.IsValid()) {
+				throw DuckLakePostgresCommitAbortedException(ErrorData(ex), observer->retryable);
+			}
 		}
 		throw;
 	}
@@ -1816,7 +1833,9 @@ void DuckLakeTransactionState::Commit(DuckLakeSnapshot transaction_snapshot,
 			ErrorData error(ex);
 			// rollback if there is an active transaction
 			context.try_rollback();
-			bool retry_on_error = DuckLakeTransaction::RetryOnError(error.Message());
+			const auto postgres_abort = dynamic_cast<const DuckLakePostgresCommitAbortedException *>(&ex);
+			const bool retry_on_error = postgres_abort ? postgres_abort->retryable
+			                                           : DuckLakeTransaction::RetryOnError(error.Message());
 #ifdef DUCKLAKE_VANE_DISTRIBUTED
 			auto database_locked = StringUtil::Contains(StringUtil::Lower(error.Message()), "database is locked");
 			if (can_retry && (retry_on_error || database_locked) && retry_config.fail_on_snapshot_conflict) {

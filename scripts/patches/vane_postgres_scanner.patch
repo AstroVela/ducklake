@@ -332,7 +332,7 @@ index 79ee469..664a55c 100644
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index b5a1068..5e4cb0a 100644
+index b5a1068..f6c6f07 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
 @@ -6,6 +6,8 @@
@@ -625,7 +625,7 @@ index b5a1068..5e4cb0a 100644
  	if (!result) {
  		throw std::runtime_error(error_msg);
  	}
-@@ -123,6 +324,37 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
+@@ -123,6 +324,38 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
  	Query(context, query, params);
  }
  
@@ -650,7 +650,8 @@ index b5a1068..5e4cb0a 100644
 +	const auto session = IsOpen() ? GetConn() : nullptr;
 +	if (sqlstate && session && PQstatus(session) == CONNECTION_OK && PQtransactionStatus(session) == PQTRANS_IDLE) {
 +		if (strcmp(sqlstate, "40001") == 0 || strcmp(sqlstate, "40P01") == 0) {
-+			throw PostgresCommitAbortedException("PostgreSQL commit conflict (SQLSTATE %s): %s", sqlstate, message);
++			throw VanePostgresCommitConflictException("PostgreSQL commit conflict (SQLSTATE %s): %s", sqlstate,
++			                                           message);
 +		}
 +		if (strncmp(sqlstate, "23", 2) == 0) {
 +			throw PostgresCommitAbortedException("PostgreSQL commit violated a constraint (SQLSTATE %s): %s", sqlstate,
@@ -663,7 +664,7 @@ index b5a1068..5e4cb0a 100644
  vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientContext &context, const string &queries) {
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(queries + "\n");
-@@ -130,25 +362,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -130,25 +363,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                         .time_since_epoch()
  	                         .count();
@@ -705,7 +706,7 @@ index b5a1068..5e4cb0a 100644
  	}
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -157,6 +389,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -157,6 +390,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	return results;
  }
  
@@ -785,7 +786,7 @@ index b5a1068..5e4cb0a 100644
  PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  	auto result = TryQuery(context, "SELECT version(), (SELECT COUNT(*) FROM pg_settings WHERE name LIKE 'rds%')");
  	if (!result) {
-@@ -176,17 +481,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
+@@ -176,17 +482,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  }
  
  bool PostgresConnection::IsOpen() {
@@ -805,7 +806,7 @@ index b5a1068..5e4cb0a 100644
  	if (!IsOpen()) {
  		return false;
  	}
-@@ -197,32 +499,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
+@@ -197,32 +500,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
  	if (health_check_query.empty()) {
  		return true;
  	}
@@ -1684,7 +1685,7 @@ index 98c39fb..261baf5 100644
  
  vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientContext &context, const string &queries) {
 diff --git a/src/storage/postgres_transaction_manager.cpp b/src/storage/postgres_transaction_manager.cpp
-index b1347ba..5b3126c 100644
+index b1347ba..b73af92 100644
 --- a/src/storage/postgres_transaction_manager.cpp
 +++ b/src/storage/postgres_transaction_manager.cpp
 @@ -1,5 +1,6 @@
@@ -1694,7 +1695,7 @@ index b1347ba..5b3126c 100644
  
  namespace duckdb {
  
-@@ -17,18 +18,34 @@ Transaction &PostgresTransactionManager::StartTransaction(ClientContext &context
+@@ -17,18 +18,39 @@ Transaction &PostgresTransactionManager::StartTransaction(ClientContext &context
  }
  
  ErrorData PostgresTransactionManager::CommitTransaction(ClientContext &context, Transaction &transaction) {
@@ -1707,11 +1708,16 @@ index b1347ba..5b3126c 100644
 +		owned->Commit();
 +	} catch (const std::exception &error) {
 +		ErrorData failure(error);
++		const auto conflict = dynamic_cast<const VanePostgresCommitConflictException *>(&error);
 +		// After dispatch COMMIT waits for its reply, so an InterruptException is a pre-dispatch abort.
-+		if (dynamic_cast<const InterruptException *>(&error) ||
++		if (conflict || dynamic_cast<const InterruptException *>(&error) ||
 +		    dynamic_cast<const PostgresCommitAbortedException *>(&error)) {
 +			auto info = failure.ExtraInfo();
-+			info[VanePostgresInterruptOwner::CommitAbortedKey()] = to_string(db.oid);
++			const auto oid = to_string(db.oid);
++			info[VanePostgresInterruptOwner::CommitAbortedKey()] = oid;
++			if (conflict) {
++				info[VanePostgresInterruptOwner::CommitRetryableKey()] = oid;
++			}
 +			return ErrorData(Exception(info, failure.Type(), failure.RawMessage()));
 +		}
 +		return failure;
