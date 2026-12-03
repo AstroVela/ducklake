@@ -17,12 +17,14 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from psycopg import sql as pg_sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 
 import vortex_static_b_broker as broker
+from postgres_commit_proxy import CommitProxy
 from test_vane_vortex_remote_static_b_sql import (
     CATEGORY,
     PROJECTION,
@@ -875,7 +877,106 @@ def check_postgres_commit_notice(reader, backend, services, data, root):
     reader("COMMIT")
     assert set(directory.rglob("*.vortex")) == staged
     assert reader("SELECT count(*) FROM commit_notice.items") == "129"
+
+    with backend.connect() as postgres:
+        postgres.execute("CREATE TABLE commit_notice_meta.retry_gate(id bigint)")
+        postgres.execute("CREATE SEQUENCE commit_notice_meta.retry_attempt")
+        postgres.execute(
+            "GRANT SELECT ON commit_notice_meta.retry_gate TO r6_commit_notice"
+        )
+        postgres.execute(
+            "GRANT USAGE ON SEQUENCE commit_notice_meta.retry_attempt TO r6_commit_notice"
+        )
+        postgres.execute(
+            "CREATE OR REPLACE FUNCTION commit_notice_meta.notify_on_commit() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN IF nextval('commit_notice_meta.retry_attempt')=1 THEN "
+            "PERFORM 1 FROM commit_notice_meta.retry_gate; "
+            "RAISE EXCEPTION 'retry after concurrent metadata write' USING ERRCODE='40001'; "
+            "END IF; RETURN NULL; END; $$"
+        )
+    reader(
+        "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_commit_notice', "
+        "acquire_mode='wait', max_connections=1, health_check_query='LISTEN r6_retry; SELECT 1')"
+    )
+    reader("BEGIN")
+    reader(
+        "INSERT INTO commit_notice.items SELECT 9002,embedding,category,payload "
+        "FROM commit_notice.items WHERE id=0"
+    )
+    retry_staged = set(directory.rglob("*.vortex"))
+    assert retry_staged > staged
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        backend.connect() as locker,
+        backend.connect() as observer,
+    ):
+        with locker.transaction():
+            locker.execute(
+                "LOCK TABLE commit_notice_meta.retry_gate IN ACCESS EXCLUSIVE MODE"
+            )
+            pending = pool.submit(reader, "COMMIT")
+            wait_for_postgres(
+                observer, pending, "relation", "COMMIT", "r6_commit_notice"
+            )
+            observer.execute("SELECT pg_notify('r6_retry', chr(128512))")
+        pending.result(timeout=5)
+    assert set(directory.rglob("*.vortex")) == retry_staged
+    assert reader("SELECT count(*) FROM commit_notice.items") == "130"
+    with backend.connect() as postgres:
+        assert (
+            postgres.execute(
+                "SELECT last_value FROM commit_notice_meta.retry_attempt"
+            ).fetchone()["last_value"]
+            == 2
+        )
     reader("DETACH commit_notice")
+
+
+def check_postgres_status_reply(args, services, backend, data, root):
+    directory = root / "status-reply-data"
+    connection = conninfo_to_dict(services.dsn)
+    with CommitProxy(
+        connection["host"], int(connection["port"]), "status_ack_lost"
+    ) as proxy:
+        dsn = make_conninfo(
+            services.dsn,
+            host="127.0.0.1",
+            port=proxy.port,
+            sslmode="disable",
+            gssencmode="disable",
+        )
+        with sql_client(
+            args.driver,
+            root / "unused.sock",
+            root / "status-reply-cache",
+            args.postgres_extension,
+        ) as reader:
+            reader("LOAD parquet")
+            attach(reader, dsn, "status_reply", directory, "status_reply_meta")
+            create_table(reader, "status_reply", data, 128)
+            original = set(directory.rglob("*.vortex"))
+            assert original
+            with backend.connect() as postgres:
+                postgres.execute(
+                    "CREATE FUNCTION status_reply_meta.reject_commit() RETURNS trigger LANGUAGE plpgsql "
+                    "AS $$ BEGIN RAISE EXCEPTION 'rollback before PostgreSQL status reply'; END; $$"
+                )
+                postgres.execute(
+                    "CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON status_reply_meta.ducklake_data_file "
+                    "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION status_reply_meta.reject_commit()"
+                )
+            reader("BEGIN")
+            reader(
+                "INSERT INTO status_reply.items SELECT 9001,embedding,category,payload "
+                "FROM status_reply.items WHERE id=0"
+            )
+            assert set(directory.rglob("*.vortex")) > original
+            proxy.armed.set()
+            error = reader("COMMIT", "rollback before PostgreSQL status reply")
+            assert proxy.dropped.wait(2), proxy.observation
+            assert proxy.observation["transaction_status"] == "aborted"
+            assert "outcome is unknown" not in error, error
+            assert set(directory.rglob("*.vortex")) == original
 
 
 def check_unpublish(reader, writer, server, context):
@@ -1440,6 +1541,7 @@ def exercise(args, services):
                     reader, reader_pid[0], backend, services, data, root
                 )
                 check_postgres_commit_notice(reader, backend, services, data, root)
+                check_postgres_status_reply(args, services, backend, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 return report
         finally:
