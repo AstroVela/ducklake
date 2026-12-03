@@ -111,7 +111,12 @@ AttachedTable ResolveAttachment(ClientContext &context, Catalog &catalog, const 
 	auto &transaction = DuckLakeTransaction::Get(context, lake);
 	VerifyAttachedMetadata(transaction);
 	auto snapshot = transaction.GetSnapshot();
-	auto &table = lake.GetVortexTable(transaction, schema_name, table_name);
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table_name, QueryErrorContext());
+	auto entry = lake.GetEntry(context, schema_name, lookup, OnEntryNotFound::THROW_EXCEPTION);
+	if (entry->type != CatalogType::TABLE_ENTRY) {
+		throw InvalidInputException("Vortex attachments require a DuckLake base table");
+	}
+	auto &table = entry->Cast<DuckLakeTableEntry>();
 	if (table.IsTransactionLocal()) {
 		throw InvalidInputException("Vortex attachments require a committed table");
 	}
@@ -163,8 +168,7 @@ vector<string> InlineColumns(AttachedTable &attached, const DuckLakeInlinedTable
 	DuckLakeSnapshot schema_snapshot(
 	    attached.lake.GetBeginSnapshotForSchemaVersion(table_id, source.schema_version, attached.transaction),
 	    source.schema_version, 0, 0);
-	auto &schemas = attached.lake.GetSchemaForVortexSnapshot(attached.transaction, schema_snapshot);
-	auto entry = schemas.GetEntryById(table_id);
+	auto entry = attached.lake.GetEntryById(attached.transaction, schema_snapshot, table_id);
 	if (!entry) {
 		throw InvalidInputException("Missing DuckLake T source schema");
 	}

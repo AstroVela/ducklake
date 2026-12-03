@@ -670,7 +670,7 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 				continue;
 			}
 			auto &table = table_ref.get();
-			auto &inlined_tables = table.GetInlinedDataTables();
+			auto inlined_tables = table.GetInlinedDataTables(transaction, transaction.GetSnapshot());
 			for (auto &inlined_table : inlined_tables) {
 				DuckLakeDataFlusher compactor(context, ducklake_catalog, transaction, *input.binder, table.GetTableId(),
 				                              inlined_table);

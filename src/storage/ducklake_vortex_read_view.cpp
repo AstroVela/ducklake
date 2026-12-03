@@ -408,7 +408,7 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 		} else {
 			// QueryEnd releases catalog pins, so own the metadata needed after the visibility scan.
 			auto table_id = table.GetTableId();
-			auto inlined_tables = table.GetInlinedDataTables();
+			auto inlined_tables = table.GetInlinedDataTables(transaction, snapshot);
 			auto rows = reader.SendQuery("SELECT filename,file_row_number,rowid FROM " + name + " AT (VERSION => " +
 			                             to_string(snapshot.snapshot_id) + ") LIMIT " + to_string(row_limit + 1));
 			if (rows->HasError()) {

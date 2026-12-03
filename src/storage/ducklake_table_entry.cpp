@@ -484,11 +484,20 @@ optional_idx DuckLakeTableEntry::GetExactDataFileRowCount(DuckLakeTransaction &t
 	return metadata_manager.GetExactDataFileRowCount(GetTableId(), transaction.GetSnapshot());
 }
 
+vector<DuckLakeInlinedTableInfo> DuckLakeTableEntry::GetInlinedDataTables(DuckLakeTransaction &transaction,
+                                                                         DuckLakeSnapshot snapshot) const {
+	auto table_id = GetTableId();
+	if (transaction.GetCatalog().HasPostgresMetadata() && !table_id.IsTransactionLocal()) {
+		return transaction.GetMetadataManager().ReadInlinedTableRegistry(table_id, snapshot);
+	}
+	return inlined_data_tables;
+}
+
 idx_t DuckLakeTableEntry::GetNetInlinedRowCount(DuckLakeTransaction &transaction) {
 	auto &metadata_manager = transaction.GetMetadataManager();
 	auto snapshot = transaction.GetSnapshot();
 	idx_t total = 0;
-	for (auto &inlined_table : inlined_data_tables) {
+	for (auto &inlined_table : GetInlinedDataTables(transaction, snapshot)) {
 		total += metadata_manager.GetNetInlinedRowCount(inlined_table.table_name, snapshot);
 	}
 	return total;

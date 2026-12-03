@@ -34,7 +34,7 @@ The scanner attempts to record the PostgreSQL transaction ID in a savepoint befo
 
 When an interruption races with an explicit `COMMIT`, the SQL error preserves PostgreSQL's rejection or DuckLake's unknown-outcome message. If the commit succeeds while SQL is handling the interruption, the message confirms that the metadata committed. A failed commit spanning PostgreSQL-backed attachments identifies any attachment that committed before the failure.
 
-Automatic conflict retries replay staged file changes. A transaction that already issued metadata writes reports the conflict so the caller can retry the entire transaction. PostgreSQL keeps empty superseded inline tables until snapshot cleanup removes their logical table, so a reader with an older registry snapshot can still resolve those relations. Attached Vortex loads schema definitions without the registry on a cold cache and admits up to 64 registered inline tables per logical table through a bounded PostgreSQL query.
+Automatic conflict retries replay staged file changes. A transaction that already issued metadata writes reports the conflict so the caller can retry the entire transaction. PostgreSQL keeps empty superseded inline tables until snapshot cleanup removes their logical table, so a reader with an older registry snapshot can still resolve those relations. PostgreSQL-backed DuckLake loads inline table metadata only for the table being read or changed. Attached Vortex capture admits up to 64 registered inline tables per logical table through a bounded PostgreSQL query.
 
 ## Publication
 
