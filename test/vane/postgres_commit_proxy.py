@@ -5,6 +5,7 @@ from __future__ import annotations
 import socket
 import struct
 import threading
+import time
 from pathlib import Path
 
 
@@ -30,7 +31,7 @@ def receive_frame(connection: socket.socket) -> tuple[bytes, bytes, bytes]:
 
 class CommitProxy:
     def __init__(self, upstream_host: str, upstream_port: int, mode: str):
-        if mode not in {"before_forward", "ack_lost", "ack_paused"}:
+        if mode not in {"before_forward", "ack_lost", "ack_paused", "status_ack_lost"}:
             raise ValueError("unknown COMMIT fault mode")
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
@@ -151,6 +152,19 @@ class CommitProxy:
             while not self.stopped.is_set():
                 kind, payload, frame = receive_frame(server)
                 if state["withhold"]:
+                    if self.mode == "status_ack_lost":
+                        client.sendall(frame)
+                        if not state.get("commit_finished"):
+                            state["commit_finished"] = kind == b"Z"
+                        elif kind == b"D" and payload.endswith(b"aborted"):
+                            self.observation["transaction_status"] = "aborted"
+                        elif kind == b"C" and payload == b"SELECT 1\0":
+                            # Let libpq read the complete result before withholding ReadyForQuery.
+                            time.sleep(0.1)
+                            self.disconnect()
+                            self.dropped.set()
+                            return
+                        continue
                     if self.mode == "ack_paused":
                         held.extend(frame)
                     if kind == b"C":
