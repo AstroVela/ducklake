@@ -230,7 +230,15 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 	auto candidates = tail.Array();
 	idx_t expected = 0, count = 0, bytes = 0;
 	for (auto &source : metadata.ReadInlinedTableRegistry(attached.table.GetTableId(), attached.snapshot)) {
-		auto visible = metadata.GetNetInlinedRowCount(source.table_name, attached.snapshot);
+		auto visibility = metadata.QueryVortexInlinedTable(attached.snapshot, source.table_name, "COUNT(*)");
+		if (visibility->HasError()) {
+			visibility->GetErrorObject().Throw("Failed to read DuckLake Vortex inline table visibility: ");
+		}
+		auto totals = visibility->Fetch();
+		if (!totals || totals->size() != 1) {
+			throw InternalException("Invalid DuckLake Vortex inline table visibility count");
+		}
+		auto visible = totals->GetValue(0, 0).GetValue<idx_t>();
 		if (visible == 0) {
 			continue;
 		}
