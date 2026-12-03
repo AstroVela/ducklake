@@ -1114,6 +1114,21 @@ index 07119bd..5612b11 100644
  	StorageExtension::Register(config, "postgres_scanner", make_shared_ptr<PostgresStorageExtension>());
  
  	config.AddExtensionOption("pg_use_binary_copy", "Whether or not to use BINARY copy to read data",
+diff --git a/src/postgres_filter_pushdown.cpp b/src/postgres_filter_pushdown.cpp
+index 62cf05b..40add92 100644
+--- a/src/postgres_filter_pushdown.cpp
++++ b/src/postgres_filter_pushdown.cpp
+@@ -28,6 +28,10 @@ string PostgresFilterPushdown::TransformComparison(ExpressionType type) {
+ 		return "=";
+ 	case ExpressionType::COMPARE_NOTEQUAL:
+ 		return "<>";
++	case ExpressionType::COMPARE_DISTINCT_FROM:
++		return "IS DISTINCT FROM";
++	case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
++		return "IS NOT DISTINCT FROM";
+ 	case ExpressionType::COMPARE_LESSTHAN:
+ 		return "<";
+ 	case ExpressionType::COMPARE_GREATERTHAN:
 diff --git a/src/postgres_oauth.cpp b/src/postgres_oauth.cpp
 index 619532a..ac7dc4e 100644
 --- a/src/postgres_oauth.cpp
@@ -1510,10 +1525,39 @@ index 5a197d8..71db59d 100644
  			throw IOException("Error initializing secrets storage table, name: \"%s\" in attached database: \"%s\": %s",
  			                  secret_storage_table.name, attached_database_name, create_table_error);
 diff --git a/src/storage/postgres_catalog_set.cpp b/src/storage/postgres_catalog_set.cpp
-index fdd4d96..c90e2e7 100644
+index fdd4d96..df63a2c 100644
 --- a/src/storage/postgres_catalog_set.cpp
 +++ b/src/storage/postgres_catalog_set.cpp
-@@ -68,7 +68,7 @@ static string ComputeStalenessSignature(PostgresResult &result) {
+@@ -4,6 +4,7 @@
+ #include "storage/postgres_transaction.hpp"
+ #include "duckdb/parser/parsed_data/drop_info.hpp"
+ #include "storage/postgres_schema_entry.hpp"
++#include "vane_postgres_interrupt.hpp"
+ 
+ namespace duckdb {
+ 
+@@ -24,11 +25,15 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context,
+ 		// check the case insensitive map if there are any entries
+ 		auto name_entry = entry_map.find(name);
+ 		if (name_entry != entry_map.end()) {
+-			// try again with the entry we found in the case insensitive map
+-			auto entry = entries.find(name_entry->second);
+-			if (entry != entries.end()) {
+-				// still not found
+-				return transaction.ReferenceEntry(entry->second);
++			// DuckLake resolves metadata table names exactly. On a cache miss, reload the requested
++			// name on its PostgreSQL transaction, even if a differently cased table is cached.
++			const bool ducklake_table = SupportReload() && context.registered_state->Get<VanePostgresInterruptOwner>(
++			                                                  VanePostgresInterruptOwner::Key());
++			if (!ducklake_table) {
++				auto entry = entries.find(name_entry->second);
++				if (entry != entries.end()) {
++					return transaction.ReferenceEntry(entry->second);
++				}
+ 			}
+ 		}
+ 	}
+@@ -68,7 +73,7 @@ static string ComputeStalenessSignature(PostgresResult &result) {
  //! a backend slot) for the round-trip.
  static unique_ptr<PostgresResult> RunStalenessQuery(Catalog &catalog, ClientContext &context,
                                                      const string &staleness_query) {
