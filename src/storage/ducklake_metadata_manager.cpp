@@ -578,21 +578,25 @@ vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadInlinedTableRegist
 }
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
-unique_ptr<QueryResult> DuckLakeMetadataManager::QueryVortexInlinedTable(DuckLakeSnapshot snapshot, const string &table,
-                                                                         const string &projection,
-                                                                         const string &suffix) {
+unique_ptr<QueryResult> DuckLakeMetadataManager::QueryPostgresVortexRelation(const string &table, const string &projection,
+                                                                            const string &suffix) {
 	auto &catalog = transaction.GetCatalog();
 	auto qualified_table = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + "." +
 	                       DuckLakeUtil::SQLIdentifierToString(table);
-	// Registry identifiers are literal PostgreSQL names and may contain metadata template tokens.
-	auto query = StringUtil::Format(R"(
-SELECT %s FROM %s
-WHERE begin_snapshot <= %llu AND (end_snapshot IS NULL OR end_snapshot > %llu)%s
-	)",
-	                                projection, qualified_table, snapshot.snapshot_id, snapshot.snapshot_id, suffix);
+	// PostgreSQL resolves this exact name in the pinned transaction, including case and literal braces.
+	auto query = StringUtil::Format("SELECT %s FROM %s%s", projection, qualified_table, suffix);
 	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
 	                                                 DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
 	                                                 DuckLakeUtil::SQLLiteralToString(query)));
+}
+
+unique_ptr<QueryResult> DuckLakeMetadataManager::QueryVortexInlinedTable(DuckLakeSnapshot snapshot, const string &table,
+                                                                         const string &projection,
+                                                                         const string &suffix) {
+	auto predicate = StringUtil::Format(
+	    " WHERE begin_snapshot <= %llu AND (end_snapshot IS NULL OR end_snapshot > %llu)%s", snapshot.snapshot_id,
+	    snapshot.snapshot_id, suffix);
+	return QueryPostgresVortexRelation(table, projection, predicate);
 }
 #endif
 
@@ -2299,13 +2303,9 @@ LIMIT 1
 	}
 	auto inlined_table = GetInlinedDeletionTableName(table_id, snapshot);
 	if (!inlined_table.empty()) {
-		query = StringUtil::Format(R"(
-SELECT DISTINCT file_id,row_id FROM {METADATA_CATALOG}.%s
-WHERE file_id IN (%s) AND begin_snapshot<={SNAPSHOT_ID}
-LIMIT %d
-		)",
-		                           inlined_table, file_ids, total_rows + 1);
-		auto inlined = transaction.Query(snapshot, query);
+		auto predicate = StringUtil::Format(" WHERE file_id IN (%s) AND begin_snapshot <= %llu LIMIT %llu", file_ids,
+		                                    snapshot.snapshot_id, total_rows + 1);
+		auto inlined = QueryPostgresVortexRelation(inlined_table, "DISTINCT file_id, row_id", predicate);
 		if (inlined->HasError()) {
 			inlined->GetErrorObject().Throw("Failed to read DuckLake Vortex inlined deletes: ");
 		}
