@@ -1628,6 +1628,18 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     )
     assert 1 <= len(option_reads) <= 2, option_reads
     reader("DETACH config_copy")
+    reader("PREPARE config_write AS INSERT INTO config_reader.settings_b VALUES (42)")
+    writer(
+        "CALL ducklake_set_option('config_writer','data_inlining_row_limit',0,table_name=>'settings_b')"
+    )
+    reader("EXECUTE config_write")
+    reader("DEALLOCATE config_write")
+    with backend.connect() as postgres:
+        assert postgres.execute(
+            f"SELECT f.record_count FROM {schema}.ducklake_data_file f "
+            f"JOIN {schema}.ducklake_table t USING (table_id) "
+            "WHERE t.table_name='settings_b' AND t.end_snapshot IS NULL AND f.end_snapshot IS NULL"
+        ).fetchall() == [{"record_count": 1}]
     reader("DETACH config_reader")
 
     attach(reader, services.dsn, "config_reader", directory, schema)
@@ -1650,6 +1662,37 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
             f"SELECT value FROM {schema}.ducklake_metadata WHERE key='parquet_version' AND scope IS NULL"
         ).fetchall() == [{"value": "V1"}]
     reader("DETACH config_reader")
+    with backend.connect() as postgres:
+        postgres.execute("CREATE ROLE r6_limited_options LOGIN")
+        postgres.execute(f"GRANT USAGE ON SCHEMA {schema} TO r6_limited_options")
+        postgres.execute(
+            f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO r6_limited_options"
+        )
+        postgres.execute(
+            f"GRANT INSERT, UPDATE ON {schema}.ducklake_metadata TO r6_limited_options"
+        )
+        postgres.execute(
+            f"ALTER TABLE {schema}.ducklake_metadata ENABLE ROW LEVEL SECURITY"
+        )
+        postgres.execute(
+            f"CREATE POLICY settings_read ON {schema}.ducklake_metadata FOR SELECT "
+            "TO r6_limited_options USING (true)"
+        )
+        postgres.execute(
+            f"CREATE POLICY settings_update ON {schema}.ducklake_metadata FOR UPDATE "
+            "TO r6_limited_options USING (key <> 'version')"
+        )
+    limited = services.dsn.replace("user=r6", "user=r6_limited_options")
+    attach(reader, limited, "config_limited", directory, schema)
+    reader(
+        "CALL ducklake_set_option('config_limited','parquet_version',2)",
+        "Expected 1 affected PostgreSQL rows, received 0",
+    )
+    with backend.connect() as postgres:
+        assert postgres.execute(
+            f"SELECT value FROM {schema}.ducklake_metadata WHERE key='parquet_version' AND scope IS NULL"
+        ).fetchall() == [{"value": "V1"}]
+    reader("DETACH config_limited")
     writer("DETACH config_writer")
 
 
