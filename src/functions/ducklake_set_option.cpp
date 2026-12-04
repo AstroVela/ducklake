@@ -24,8 +24,8 @@ static void ValidateTablesInSchema(ClientContext &context, DuckLakeCatalog &duck
 	schema_entry.Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
 		auto &ducklake_table = entry.Cast<DuckLakeTableEntry>();
 		string override_val;
-		if (duck_catalog.TryGetScopedConfigOption("data_inlining_row_limit", override_val, override_scope_id,
-		                                          ducklake_table.GetTableId()) &&
+		if (duck_catalog.TryGetConfigOption(context, "data_inlining_row_limit", override_val, override_scope_id,
+		                                    ducklake_table.GetTableId(), true) &&
 		    std::stoull(override_val) == 0) {
 			return;
 		}

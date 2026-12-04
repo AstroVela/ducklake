@@ -30,12 +30,14 @@ def receive_frame(connection: socket.socket) -> tuple[bytes, bytes, bytes]:
 
 
 class CommitProxy:
-    def __init__(self, upstream_host: str, upstream_port: int, mode: str):
+    def __init__(self, upstream_host: str, upstream_port: int, mode: str, *, command="COMMIT", after_sql=""):
         if mode not in {"before_forward", "ack_lost", "ack_paused", "status_ack_lost", "error_ready_paused"}:
             raise ValueError("unknown COMMIT fault mode")
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.mode = mode
+        self.command = command.upper().encode("ascii")
+        self.after_sql = after_sql.upper().encode("ascii")
         self.lock = threading.Lock()
         self.armed = threading.Event()
         self.stopped = threading.Event()
@@ -95,7 +97,7 @@ class CommitProxy:
 
     def bridge(self, client: socket.socket) -> None:
         server = None
-        state = {"withhold": False, "commit_tag": False}
+        state = {"withhold": False, "command_tag": False, "matched_sql": not self.after_sql}
         try:
             server = self.upstream()
             with self.lock:
@@ -114,12 +116,14 @@ class CommitProxy:
             while not self.stopped.is_set():
                 kind, payload, frame = receive_frame(client)
                 query = payload.rstrip(b"\0").strip().rstrip(b";").strip().upper() if kind == b"Q" else b""
-                if query == b"COMMIT" and self.armed.is_set():
+                if self.armed.is_set() and self.after_sql and self.after_sql in query:
+                    state["matched_sql"] = True
+                if query == self.command and state["matched_sql"] and self.armed.is_set():
                     with self.lock:
                         chosen = self.observation["injected"] == 0
                         if chosen:
                             self.observation["injected"] = 1
-                            self.observation["frontend_query"] = "COMMIT"
+                            self.observation["frontend_query"] = self.command.decode("ascii")
                             state["withhold"] = True
                     if chosen:
                         if self.mode == "before_forward":
@@ -178,11 +182,11 @@ class CommitProxy:
                     if self.mode == "ack_paused":
                         held.extend(frame)
                     if kind == b"C":
-                        state["commit_tag"] = payload == b"COMMIT\0"
+                        state["command_tag"] = payload == self.command + b"\0"
                         self.observation["command_complete"] = payload.rstrip(b"\0").decode("ascii", errors="replace")
                     if kind == b"Z":
                         self.observation["ready_status"] = payload.decode("ascii", errors="replace")
-                        self.observation["server_committed"] = state["commit_tag"] and payload == b"I"
+                        self.observation["server_committed"] = state["command_tag"] and payload == b"I"
                         if self.mode == "ack_paused" and self.observation["server_committed"]:
                             self.ack_paused.set()
                             if self.release_ack.wait(30) and not self.stopped.is_set():

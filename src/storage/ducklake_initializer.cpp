@@ -232,7 +232,12 @@ void DuckLakeInitializer::LoadExistingDuckLake(DuckLakeTransaction &transaction)
 				throw NotImplementedException("Encrypted should be either true or false");
 			}
 		}
-		options.config_options[tag.key] = tag.value;
+		if (!catalog.HasPostgresMetadata()) {
+			options.config_options[tag.key] = tag.value;
+		}
+	}
+	if (catalog.HasPostgresMetadata()) {
+		return;
 	}
 	for (auto &entry : metadata.schema_settings) {
 		options.schema_options[entry.schema_id][entry.tag.key] = entry.tag.value;
