@@ -826,7 +826,7 @@ unique_ptr<LogicalOperator> BindCompaction(ClientContext &context, TableFunction
 		input.binder->SetAlwaysRequireRebind();
 	}
 	auto &transaction = DuckLakeTransaction::Get(context, ducklake_catalog);
-	transaction.PreparePostgresMaintenance("compact DuckLake files", false);
+	auto maintenance = transaction.PreparePostgresMaintenance("compact DuckLake files", false);
 	string schema, table;
 	vector<unique_ptr<LogicalOperator>> compactions;
 	uint64_t max_files = NumericLimits<uint64_t>::Maximum() - 1;

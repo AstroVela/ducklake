@@ -241,7 +241,7 @@ index 8eda172..104ec1a 100644
  };
  
 diff --git a/src/include/storage/postgres_transaction.hpp b/src/include/storage/postgres_transaction.hpp
-index dfdb78b..9455c2a 100644
+index dfdb78b..2434584 100644
 --- a/src/include/storage/postgres_transaction.hpp
 +++ b/src/include/storage/postgres_transaction.hpp
 @@ -26,7 +26,7 @@ public:
@@ -253,6 +253,24 @@ index dfdb78b..9455c2a 100644
  	void Rollback();
  
  	PostgresConnection &GetConnectionWithoutTransaction();
+@@ -50,7 +50,9 @@ public:
+ 	void StageStalenessSignature(PostgresCatalogSet &catalog_set, string signature);
+ 
+ private:
++	PostgresCatalog &postgres_catalog;
+ 	PostgresPoolConnection connection;
++	mutex connection_lock;
+ 	PostgresTransactionState transaction_state;
+ 	AccessMode access_mode;
+ 	PostgresIsolationLevel isolation_level;
+@@ -61,6 +63,7 @@ private:
+ 	vector<pair<reference<PostgresCatalogSet>, string>> pending_signatures;
+ 
+ private:
++	void AcquireConnection(ClientContext &context);
+ 	//! Retrieves the connection **without** starting a transaction if none is active
+ 	PostgresConnection &GetConnectionRaw();
+ 
 diff --git a/src/include/storage/postgres_transaction_manager.hpp b/src/include/storage/postgres_transaction_manager.hpp
 index 24b82b4..a026583 100644
 --- a/src/include/storage/postgres_transaction_manager.hpp
@@ -1980,20 +1998,33 @@ index d5142bc..b23f111 100644
  
  unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(PostgresTransaction &transaction,
 diff --git a/src/storage/postgres_transaction.cpp b/src/storage/postgres_transaction.cpp
-index 98c39fb..e7f3d77 100644
+index 98c39fb..0bea2ba 100644
 --- a/src/storage/postgres_transaction.cpp
 +++ b/src/storage/postgres_transaction.cpp
-@@ -6,6 +6,7 @@
+@@ -4,20 +4,33 @@
+ #include "duckdb/parser/parsed_data/create_view_info.hpp"
+ #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
  #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
++#include "duckdb/main/attached_database.hpp"
  #include "postgres_oauth.hpp"
  #include "postgres_result.hpp"
 +#include "vane_postgres_interrupt.hpp"
  
  namespace duckdb {
  
-@@ -14,10 +15,13 @@ PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, Tran
-     : Transaction(manager, context), access_mode(postgres_catalog.access_mode),
+ PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, TransactionManager &manager,
+                                          ClientContext &context)
+-    : Transaction(manager, context), access_mode(postgres_catalog.access_mode),
++    : Transaction(manager, context), postgres_catalog(postgres_catalog), access_mode(postgres_catalog.access_mode),
        isolation_level(postgres_catalog.isolation_level) {
++	// An eager BEGIN can start both DuckLake and its hidden metadata database. Only the transaction
++	// that actually uses the hidden database should take a pool slot.
++	if (postgres_catalog.GetAttached().GetVisibility() != AttachVisibility::HIDDEN) {
++		AcquireConnection(context);
++	}
++}
++
++void PostgresTransaction::AcquireConnection(ClientContext &context) {
  	auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
 -	connection = postgres_catalog.GetConnectionPool().GetConnection();
 +	connection = postgres_catalog.GetConnectionPool().GetConnection(context);
@@ -2007,7 +2038,7 @@ index 98c39fb..e7f3d77 100644
  
  optional_ptr<ClientContext> PostgresTransaction::GetContext() {
  	return context.lock();
-@@ -26,10 +30,15 @@ optional_ptr<ClientContext> PostgresTransaction::GetContext() {
+@@ -26,10 +39,15 @@ optional_ptr<ClientContext> PostgresTransaction::GetContext() {
  void PostgresTransaction::Start() {
  	transaction_state = PostgresTransactionState::TRANSACTION_NOT_YET_STARTED;
  }
@@ -2025,7 +2056,7 @@ index 98c39fb..e7f3d77 100644
  	}
  	vector<pair<reference<PostgresCatalogSet>, string>> to_promote;
  	{
-@@ -41,9 +50,15 @@ void PostgresTransaction::Commit() {
+@@ -41,9 +59,15 @@ void PostgresTransaction::Commit() {
  	}
  }
  void PostgresTransaction::Rollback() {
@@ -2044,7 +2075,31 @@ index 98c39fb..e7f3d77 100644
  	}
  	lock_guard<mutex> l(pending_signatures_lock);
  	pending_signatures.clear();
-@@ -121,7 +136,8 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
+@@ -81,7 +105,7 @@ PostgresConnection &PostgresTransaction::GetConnectionWithoutTransaction() {
+ 	if (access_mode == AccessMode::READ_ONLY) {
+ 		throw std::runtime_error("Execution without a Transaction is not possible in Read Only Mode");
+ 	}
+-	return connection.GetConnection();
++	return GetConnectionRaw();
+ }
+ 
+ PostgresConnection &PostgresTransaction::GetConnection() {
+@@ -95,6 +119,14 @@ PostgresConnection &PostgresTransaction::GetConnection() {
+ }
+ 
+ PostgresConnection &PostgresTransaction::GetConnectionRaw() {
++	lock_guard<mutex> lock(connection_lock);
++	if (!connection && postgres_catalog.GetAttached().GetVisibility() == AttachVisibility::HIDDEN) {
++		auto owner = GetContext();
++		if (!owner) {
++			throw InternalException("PostgreSQL transaction context is unavailable");
++		}
++		AcquireConnection(*owner);
++	}
+ 	return connection.GetConnection();
+ }
+ 
+@@ -121,7 +153,8 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
  	if (access_mode == AccessMode::READ_ONLY) {
  		throw std::runtime_error("Execution without a Transaction is not possible in Read Only Mode");
  	}

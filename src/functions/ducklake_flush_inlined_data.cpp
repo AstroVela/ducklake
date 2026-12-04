@@ -614,7 +614,7 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 	auto &catalog = DuckLakeBaseMetadataFunction::GetCatalog(context, input.inputs[0]);
 	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
 	auto &transaction = DuckLakeTransaction::Get(context, ducklake_catalog);
-	transaction.PreparePostgresMaintenance("flush DuckLake inline rows", false);
+	auto maintenance = transaction.PreparePostgresMaintenance("flush DuckLake inline rows", false);
 
 	auto &named_parameters = input.named_parameters;
 

@@ -108,7 +108,7 @@ static unique_ptr<FunctionData> CleanupBind(ClientContext &context, TableFunctio
 	}
 
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
-	transaction.PreparePostgresMaintenance("clean up DuckLake files", result->dry_run);
+	auto maintenance = transaction.PreparePostgresMaintenance("clean up DuckLake files", result->dry_run);
 	if (ducklake_catalog.HasPostgresMetadata() && !result->dry_run && !context.transaction.IsAutoCommit()) {
 		// Rollback can restore a file reference after a filesystem removal.
 		throw TransactionException("PostgreSQL DuckLake file cleanup requires autocommit");
@@ -206,6 +206,8 @@ void DuckLakeCleanupExecute(ClientContext &context, TableFunctionInput &data_p, 
 		}
 #endif
 		if (!data.dry_run && !state.files.empty()) {
+			auto &transaction = DuckLakeTransaction::Get(context, data.catalog);
+			auto maintenance = transaction.PreparePostgresMaintenance("clean up DuckLake files", false);
 			auto &fs = FileSystem::GetFileSystem(context);
 			vector<string> paths;
 			paths.reserve(state.files.size());
@@ -214,7 +216,6 @@ void DuckLakeCleanupExecute(ClientContext &context, TableFunctionInput &data_p, 
 			}
 			fs.RemoveFiles(paths);
 			if (data.type == CleanupType::OLD_FILES) {
-				auto &transaction = DuckLakeTransaction::Get(context, data.catalog);
 				transaction.GetMetadataManager().RemoveFilesScheduledForCleanup(state.files);
 			}
 		}

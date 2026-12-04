@@ -878,11 +878,12 @@ void DuckLakeTransaction::ConfigurePostgresMetadataReads(ClientContext &context)
 	// Bind and scan metadata on the same PostgreSQL connection and snapshot.
 	auto &config = DBConfig::GetConfig(context);
 	auto &client_config = ClientConfig::GetConfig(context);
-	for (auto name : {"pg_use_ctid_scan", "pg_staleness_query_enabled"}) {
-		ExtensionOption setting;
-		if (!config.TryGetExtensionOption(name, setting)) {
-			throw InvalidConfigurationException("PostgreSQL scanner does not expose %s", name);
-		}
+	ExtensionOption setting;
+	if (!config.TryGetExtensionOption("pg_use_ctid_scan", setting)) {
+		throw InvalidConfigurationException("PostgreSQL scanner does not expose pg_use_ctid_scan");
+	}
+	client_config.user_settings.SetUserSetting(setting.setting_index.GetIndex(), Value::BOOLEAN(false));
+	if (config.TryGetExtensionOption("pg_staleness_query_enabled", setting)) {
 		client_config.user_settings.SetUserSetting(setting.setting_index.GetIndex(), Value::BOOLEAN(false));
 	}
 }
@@ -1897,19 +1898,26 @@ void DuckLakeTransaction::RequireWritable(const char *operation) const {
 	}
 }
 
-void DuckLakeTransaction::PreparePostgresMaintenance(const char *operation, bool dry_run) {
+DuckLakeTransaction::PostgresMaintenanceScope::~PostgresMaintenanceScope() {
+	try {
+		transaction.ExecuteRaw(std::move(restore));
+	} catch (...) {
+		// An interrupted or aborted metadata transaction will restore its settings on rollback.
+	}
+}
+
+unique_ptr<DuckLakeTransaction::PostgresMaintenanceScope>
+DuckLakeTransaction::PreparePostgresMaintenance(const char *operation, bool dry_run) {
 	if (!ducklake_catalog.HasPostgresMetadata()) {
-		return;
+		return nullptr;
 	}
 	if (!dry_run) {
 		RequireWritable(operation);
 	}
-	// PostgreSQL raises if an inventory SELECT would hide rows through a row security policy.
-	auto result = ExecuteRaw(StringUtil::Format(
-	    "SELECT * FROM postgres_query(%s, %s)",
-	    DuckLakeUtil::SQLLiteralToString(ducklake_catalog.MetadataDatabaseName()),
-	    DuckLakeUtil::SQLLiteralToString("SELECT pg_catalog.current_setting('transaction_read_only')::boolean, "
-	                                     "pg_catalog.set_config('row_security','off',true)")));
+	auto alias = DuckLakeUtil::SQLLiteralToString(ducklake_catalog.MetadataDatabaseName());
+	auto settings = DuckLakeUtil::SQLLiteralToString("SELECT pg_catalog.current_setting('transaction_read_only')::boolean "
+	                                                  "AS read_only, pg_catalog.current_setting('row_security') AS row_security");
+	auto result = ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, settings));
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to check PostgreSQL DuckLake maintenance access: ");
 	}
@@ -1920,6 +1928,17 @@ void DuckLakeTransaction::PreparePostgresMaintenance(const char *operation, bool
 	if (!dry_run && access->GetValue(0, 0).GetValue<bool>()) {
 		throw TransactionException("Cannot %s through a read-only PostgreSQL transaction", operation);
 	}
+	if (access->GetValue(1, 0).GetValue<string>() == "off") {
+		return nullptr;
+	}
+	auto scope = make_uniq<PostgresMaintenanceScope>(
+	    *this, StringUtil::Format("CALL postgres_execute(%s, 'SET LOCAL row_security = on')", alias));
+	// PostgreSQL raises if an inventory SELECT would hide rows through a row security policy.
+	auto guard = ExecuteRaw(StringUtil::Format("CALL postgres_execute(%s, 'SET LOCAL row_security = off')", alias));
+	if (guard->HasError()) {
+		guard->GetErrorObject().Throw("Failed to require complete PostgreSQL DuckLake metadata: ");
+	}
+	return scope;
 }
 
 unique_ptr<QueryResult> DuckLakeTransaction::Query(string query) {

@@ -1591,6 +1591,15 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     for table in ("settings_a", "settings_b", "settings_c"):
         writer(f"CREATE TABLE config_writer.{table}(id BIGINT)")
     writer("CALL ducklake_set_option('config_writer','auto_compact',false,schema=>'main')")
+    writer(
+        "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_config_writer', "
+        "acquire_mode='wait', max_connections=1, wait_timeout_millis=350)"
+    )
+    writer("SET SESSION immediate_transaction_mode=true")
+    writer("BEGIN")
+    assert writer("SELECT count(*) FROM config_writer.settings_a") == "0"
+    writer("ROLLBACK")
+    writer("RESET SESSION immediate_transaction_mode")
 
     log_dsn = make_conninfo(services.dsn, options="-c log_statement=all")
     attach(
@@ -1854,11 +1863,20 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         )
         postgres.execute(
             f"CREATE POLICY hide_data_files ON {schema}.ducklake_data_file FOR SELECT "
-            "TO r6_limited_options USING (false)"
+            "TO r6_limited_options USING (true)"
         )
         snapshot = postgres.execute(
             f"SELECT max(snapshot_id) AS id FROM {schema}.ducklake_snapshot"
         ).fetchone()["id"]
+    reader("BEGIN")
+    assert reader("SELECT count(*) FROM config_limited.settings_b") == "2"
+    reader("CALL ducklake_expire_snapshots('config_limited',dry_run=>true,versions=>[1])")
+    assert reader("SELECT count(*) FROM config_limited.settings_b") == "2"
+    reader("ROLLBACK")
+    with backend.connect() as postgres:
+        postgres.execute(
+            f"ALTER POLICY hide_data_files ON {schema}.ducklake_data_file USING (false)"
+        )
     reader(
         "SELECT count(*) FROM ducklake_delete_orphaned_files"
         "('config_limited',cleanup_all=>true,dry_run=>true)",
