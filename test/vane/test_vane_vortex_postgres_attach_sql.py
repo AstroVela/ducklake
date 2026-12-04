@@ -68,10 +68,11 @@ def attach(
     sql(f"ATTACH {literal('ducklake:' + dsn)} AS {catalog} ({options})")
 
 
-def create_table(sql, catalog, data, count, *, data_format="vortex"):
-    sql(
-        f"CREATE TABLE {catalog}.items(id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR)"
-    )
+def create_table(sql, catalog, data, count, *, data_format="vortex", mixed_case=False):
+    columns = "id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR"
+    if mixed_case:
+        columns = "Id BIGINT, Embedding FLOAT[], Category VARCHAR, Payload VARCHAR"
+    sql(f"CREATE TABLE {catalog}.items({columns})")
     sql(
         f"CALL ducklake_set_option('{catalog}','experimental_data_file_format','{data_format}',table_name=>'items')"
     )
@@ -129,11 +130,13 @@ def publish(attached, capture, pack, root):
     return context
 
 
-def native_search(catalog="lake", index="knn", category=CATEGORY, table="items"):
+def native_search(
+    catalog="lake", index="knn", category=CATEGORY, table="items", *, k=5
+):
     vector = row(1170)["embedding"]
     return (
         "SELECT to_json(r) FROM ducklake_vortex_search_diagnostics("
-        f"'{catalog}','main','{table}','{index}',{vector}::FLOAT[],5, category:={literal(category)}) r"
+        f"'{catalog}','main','{table}','{index}',{vector}::FLOAT[],{k}, category:={literal(category)}) r"
     )
 
 
@@ -1665,6 +1668,26 @@ def check_tail_capture_budgets(reader, writer, services, store, source_dir):
     writer(
         "CALL ducklake_set_option('lake','data_inlining_row_limit',2048,table_name=>'items')"
     )
+
+    def reject_before_projection(error, probe):
+        mark = len(store.ranges)
+        with (services.root / "postgres.log").open() as log:
+            log.seek(0, os.SEEK_END)
+            reader(native_search("tail_budget"), error)
+            copies = [
+                entry
+                for entry in log
+                if "COPY (" in entry
+                and "ducklake_inlined_data_" in entry
+                and "ducklake_inlined_data_tables" not in entry
+            ]
+        assert len(store.ranges) == mark
+        assert not any(" AS col1" in entry for entry in copies), copies
+        assert any(probe in entry and "AS row_bytes" in entry for entry in copies), (
+            copies
+        )
+        return copies
+
     for row_count, category, error, probe in (
         (
             65,
@@ -1683,26 +1706,45 @@ def check_tail_capture_budgets(reader, writer, services, store, source_dir):
             "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"
             f"{category},'tail budget' FROM range(20000,{20000 + row_count})t(i)"
         )
-        mark = len(store.ranges)
-        with (services.root / "postgres.log").open() as log:
-            log.seek(0, os.SEEK_END)
-            reader(native_search("tail_budget"), error)
-            copies = [
-                entry
-                for entry in log
-                if "COPY (" in entry
-                and "ducklake_inlined_data_" in entry
-                and "ducklake_inlined_data_tables" not in entry
-            ]
-        assert len(store.ranges) == mark
-        assert not any(" AS col1" in entry for entry in copies), copies
-        assert any(probe in entry and "AS row_bytes" in entry for entry in copies), (
-            copies
-        )
+        reject_before_projection(error, probe)
         writer("DELETE FROM lake.items WHERE id >= 20000")
+
+    vector = row(1170)["embedding"]
+    insert = (
+        "INSERT INTO lake.items(id,embedding,category,payload) "
+        f"SELECT i,{vector}::FLOAT[],'short','tail budget' FROM range"
+    )
+    writer(f"{insert}(20000,20600)t(i)")
+    writer("ALTER TABLE lake.items ADD COLUMN tail_budget_marker BIGINT")
+    writer(f"{insert}(20600,21200)t(i)")
+    copies = reject_before_projection(
+        "DuckLake T exceeds its row or vector byte budget", "LIMIT 1025"
+    )
+    assert len(copies) >= 3, copies
+    writer("DELETE FROM lake.items WHERE id >= 20000")
+    writer("ALTER TABLE lake.items DROP COLUMN tail_budget_marker")
     writer(
         "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'items')"
     )
+
+
+def check_f_projection_budgets(reader, writer):
+    vector = row(1170)["embedding"]
+    writer(
+        f"INSERT INTO lake.items SELECT i,{vector}::FLOAT[],'ranked-budget',repeat('payload',90000) "
+        "FROM range(30000,30032)t(i)"
+    )
+    reader(
+        native_search(category="ranked-budget", k=64), "DUCKLAKE_RANKED_BUSINESS_BUDGET"
+    )
+    writer("DELETE FROM lake.items WHERE id >= 30000")
+    writer(
+        "INSERT INTO lake.items SELECT i,CASE WHEN i=30000 THEN "
+        f"list_append({vector}::FLOAT[],1::FLOAT) ELSE {vector}::FLOAT[] END,'vector-width','probe' "
+        "FROM range(30000,30017)t(i)"
+    )
+    reader(native_search(category="vector-width"), "DUCKLAKE_F_VECTOR_DIMENSION")
+    writer("DELETE FROM lake.items WHERE id >= 30000")
 
 
 def check_mixed(
@@ -1800,6 +1842,7 @@ def check_mixed(
             reader, backend, capture["table"]["table_id"], updated_report["snapshot_id"]
         )
         check_tail_capture_budgets(reader, writer, services, store, source_dir)
+        check_f_projection_budgets(reader, writer)
         writer(
             "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],'green','budget' "
             "FROM range(10000,18193)t(i)"
@@ -1855,7 +1898,7 @@ def exercise(args, services):
                 reader("SET GLOBAL pg_staleness_query_enabled=true")
                 writer("LOAD parquet")
                 attach(writer, services.dsn, "lake", source_dir, "native_meta")
-                create_table(writer, "lake", data, 3072)
+                create_table(writer, "lake", data, 3072, mixed_case=True)
                 with backend.connect() as c:
                     files = c.execute(
                         "SELECT file_format,record_count FROM native_meta.ducklake_data_file"

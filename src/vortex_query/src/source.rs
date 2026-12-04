@@ -365,7 +365,8 @@ impl PhysicalSource {
             if taken.rows != selected {
                 vortex_bail!("Business take changed row order");
             }
-            let decoded = decode_business(&taken.data, self.capture.dimension, &self.session)?;
+            let decoded =
+                decode_business(&taken.data, self.capture.dimension, &self.session, None)?;
             for ((rank, _), row) in group.into_iter().zip(decoded) {
                 result[rank] = Some(row);
             }
@@ -392,6 +393,7 @@ pub(crate) fn decode_business(
     data: &ArrayRef,
     dimension: u32,
     session: &VortexSession,
+    mut text_budget: Option<&mut usize>,
 ) -> VortexResult<Vec<BusinessRow>> {
     let vectors = decode_vectors(data, dimension, session)?;
     let mut context = session.create_execution_ctx();
@@ -404,8 +406,16 @@ pub(crate) fn decode_business(
         vortex_bail!("Business id requires BIGINT");
     }
     let validity = ids.validity()?.execute_mask(ids.len(), &mut context)?;
-    let categories = strings(data.unmasked_field(2).clone(), &mut context)?;
-    let payloads = strings(data.unmasked_field(3).clone(), &mut context)?;
+    let categories = strings(
+        data.unmasked_field(2).clone(),
+        &mut context,
+        &mut text_budget,
+    )?;
+    let payloads = strings(
+        data.unmasked_field(3).clone(),
+        &mut context,
+        &mut text_budget,
+    )?;
     Ok(vectors
         .chunks_exact(dimension as usize)
         .zip(categories)
@@ -422,7 +432,11 @@ pub(crate) fn decode_business(
         .collect())
 }
 
-fn strings(array: ArrayRef, context: &mut ExecutionCtx) -> VortexResult<Vec<Option<String>>> {
+fn strings(
+    array: ArrayRef,
+    context: &mut ExecutionCtx,
+    text_budget: &mut Option<&mut usize>,
+) -> VortexResult<Vec<Option<String>>> {
     let values = array.execute::<VarBinViewArray>(context)?;
     let validity = values.validity()?.execute_mask(values.len(), context)?;
     validity
@@ -430,8 +444,16 @@ fn strings(array: ArrayRef, context: &mut ExecutionCtx) -> VortexResult<Vec<Opti
         .enumerate()
         .map(|(index, valid)| {
             if valid {
+                let bytes = values.bytes_at(index);
+                if let Some(remaining) = text_budget.as_deref_mut() {
+                    *remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                        vortex_err!(
+                            "DUCKLAKE_RANKED_BUSINESS_BUDGET: selected text exceeds its byte budget"
+                        )
+                    })?;
+                }
                 Ok(Some(
-                    std::str::from_utf8(&values.bytes_at(index))
+                    std::str::from_utf8(&bytes)
                         .map_err(|error| vortex_err!("Invalid business UTF-8: {error}"))?
                         .to_owned(),
                 ))

@@ -27,7 +27,7 @@ use vortex::array::{ArrayRef, VortexSessionExecute, arrays::PrimitiveArray};
 use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::dtype::FieldNames;
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
-use vortex::expr::{eq, get_item, lit, root, select};
+use vortex::expr::{Expression, eq, get_item, list_length, lit, root, select};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::runtime::{single::block_on, tokio::TokioRuntime};
 use vortex::io::session::RuntimeSessionExt;
@@ -54,6 +54,7 @@ use local::FreshRead;
 
 const SOURCE_FILE_ID: u64 = 1;
 const MAX_SOURCE_ROWS: u64 = 100_000;
+const MAX_RANKED_FILE_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_MARKER: &str = ".ducklake-vortex-cache-v1";
 const WORKSPACE_MARKER: &str = ".ducklake-vortex-workspace-v1";
 const WORKSPACE_PREFIX: &str = "query-";
@@ -613,6 +614,9 @@ pub(crate) fn search(
                 None => visible,
             };
             f_eligible += eligible.len();
+            if !eligible.is_empty() {
+                verify_f_vector_width(&source, &fields[0], &eligible, dimension, &session).await?;
+            }
             for chunk in eligible.chunks(512) {
                 check("remote_f_vectors")?;
                 score_file(
@@ -732,16 +736,22 @@ async fn take_file(
     fields: &[String],
     offsets: &[u64],
 ) -> VortexResult<ArrayRef> {
+    let projection = select(
+        FieldNames::from_iter(fields.iter().map(String::as_str)),
+        root(),
+    );
+    take_file_projection(file, projection, offsets).await
+}
+
+async fn take_file_projection(
+    file: &VortexFile,
+    projection: Expression,
+    offsets: &[u64],
+) -> VortexResult<ArrayRef> {
     let indices = StrictSortedBuffer::try_new(Buffer::copy_from(offsets))?;
     let array = file
         .scan()?
-        .with_projection(
-            select(
-                FieldNames::from_iter(fields.iter().map(String::as_str)),
-                root(),
-            )
-            .bind(file.dtype())?,
-        )
+        .with_projection(projection.bind(file.dtype())?)
         .with_row_indices(indices)
         .with_ordered(true)
         .with_concurrency(1)
@@ -753,6 +763,30 @@ async fn take_file(
         "Vortex projected take returned an unexpected row count"
     );
     Ok(array)
+}
+
+async fn verify_f_vector_width(
+    file: &VortexFile,
+    field: &str,
+    offsets: &[u64],
+    dimension: u32,
+    session: &VortexSession,
+) -> VortexResult<()> {
+    let lengths = take_file_projection(file, list_length(get_item(field, root())), offsets).await?;
+    let mut context = session.create_execution_ctx();
+    let lengths = lengths.execute::<PrimitiveArray>(&mut context)?;
+    vortex_ensure!(
+        lengths
+            .validity()?
+            .execute_mask(lengths.len(), &mut context)?
+            .all_true()
+            && lengths
+                .as_slice::<u64>()
+                .iter()
+                .all(|length| *length == u64::from(dimension)),
+        "DUCKLAKE_F_VECTOR_DIMENSION: invalid vector length or NULL vector"
+    );
+    Ok(())
 }
 
 async fn score_file(
@@ -802,13 +836,14 @@ async fn ranked_take(
         }
     }
     let mut rows = BTreeMap::new();
+    let mut text_budget = MAX_RANKED_FILE_TEXT_BYTES;
     for (file_id, mut offsets) in groups {
         offsets.sort_unstable();
         let file = files
             .get(&file_id)
             .ok_or_else(|| vortex_err!("Ranked Vortex file is outside the ReadView"))?;
         let array = take_file(file, fields, &offsets).await?;
-        let business = decode_business(&array, dimension, session)?;
+        let business = decode_business(&array, dimension, session, Some(&mut text_budget))?;
         for (row_offset, row) in offsets.into_iter().zip(business) {
             rows.insert(
                 RowRef::File {
