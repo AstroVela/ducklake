@@ -1717,21 +1717,32 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     writer("ALTER TABLE config_writer.prepared_option ADD COLUMN row_id BIGINT")
     reader("EXECUTE config_enable", "conflicts with a reserved DuckLake internal column name")
     reader("DEALLOCATE config_enable")
+
+    writer("BEGIN")
+    writer("INSERT INTO config_writer.staged_existing VALUES (3,'staged',43)")
+    writer(
+        "CALL ducklake_set_option('config_writer','data_inlining_row_limit',0,table_name=>'staged_existing')"
+    )
+    writer(
+        "ALTER TABLE config_writer.staged_existing RENAME COLUMN payload TO row_id",
+        "Cannot change to a column layout that cannot store the staged DuckLake inline rows",
+    )
+    writer("ROLLBACK")
+    assert reader("SELECT count(*) FROM config_reader.staged_existing") == "2"
     reader("DETACH config_reader")
 
     attach(reader, services.dsn, "config_reader", directory, schema)
-    reader("BEGIN TRANSACTION READ ONLY")
-    reader(
+    for statement in (
         "CALL ducklake_set_option('config_reader','parquet_version',2)",
-        "Cannot update DuckLake options through a read-only attachment or transaction",
-    )
-    reader("ROLLBACK")
-    reader("BEGIN TRANSACTION READ ONLY")
-    reader(
         "CALL ducklake_delete_orphaned_files('config_reader',cleanup_all=>true)",
-        "Cannot clean up DuckLake files through a read-only attachment or transaction",
-    )
-    reader("ROLLBACK")
+        "CALL ducklake_expire_snapshots('config_reader',versions=>[1])",
+        "CALL ducklake_merge_adjacent_files('config_reader','settings_b')",
+        "CALL ducklake_rewrite_data_files('config_reader','settings_b')",
+        "CALL ducklake_flush_inlined_data('config_reader',table_name=>'staged_existing')",
+    ):
+        reader("BEGIN TRANSACTION READ ONLY")
+        reader(statement, "through a read-only attachment or transaction")
+        reader("ROLLBACK")
     assert orphan.exists()
 
     writer("BEGIN")
@@ -1841,6 +1852,16 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     reader(
         "SELECT count(*) FROM ducklake_delete_orphaned_files"
         "('config_limited',cleanup_all=>true,dry_run=>true)",
+        "row-level security policy",
+    )
+    with backend.connect() as postgres:
+        postgres.execute(f"ALTER TABLE {schema}.ducklake_snapshot ENABLE ROW LEVEL SECURITY")
+        postgres.execute(
+            f"CREATE POLICY hide_snapshot ON {schema}.ducklake_snapshot FOR SELECT "
+            "TO r6_limited_options USING (snapshot_id <> 1)"
+        )
+    reader(
+        "SELECT count(*) FROM ducklake_expire_snapshots('config_limited',dry_run=>true,versions=>[1])",
         "row-level security policy",
     )
     reader("DETACH config_limited")

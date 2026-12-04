@@ -5671,10 +5671,7 @@ SELECT 1 / (COUNT(*) = 1 AND BOOL_AND(applied))::INTEGER FROM written
 	if (postgres) {
 		// postgres_execute sends SQL directly. Register the metadata write before sending it so commit
 		// can track its outcome and cannot replay file changes after losing this option update.
-		auto owner = transaction.context.lock();
-		if (catalog.GetAttached().IsReadOnly() || owner->ActiveTransaction().IsReadOnly()) {
-			throw TransactionException("Cannot update DuckLake options through a read-only attachment or transaction");
-		}
+		transaction.RequireWritable("update DuckLake options");
 		auto &context = *transaction.GetConnection().context;
 		context.RunFunctionInTransaction([&] {
 			auto &metadata_db = Catalog::GetCatalog(context, catalog.MetadataDatabaseName()).GetAttached();
