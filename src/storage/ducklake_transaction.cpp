@@ -941,7 +941,6 @@ bool DuckLakeTransaction::ChangesMade() const {
 	       !new_name_maps.name_maps.empty() || !pending_data_file_formats.empty();
 }
 
-#ifdef DUCKLAKE_ENABLE_VORTEX
 bool DuckLakeTransaction::HasMetadataChanges() const {
 	if (!connection || !connection->context->transaction.HasActiveTransaction()) {
 		return false;
@@ -949,7 +948,6 @@ bool DuckLakeTransaction::HasMetadataChanges() const {
 	auto modified_db = connection->context->ActiveTransaction().ModifiedDatabase();
 	return modified_db && StringUtil::CIEquals(modified_db->GetName(), ducklake_catalog.MetadataDatabaseName());
 }
-#endif
 
 void GetTransactionTableChanges(reference<CatalogEntry> table_entry, TransactionChangeInformation &changes) {
 	while (true) {
@@ -1504,11 +1502,11 @@ void DuckLakeTransaction::FlushChanges() {
 	if (DuckLakeVortexRewriteState::Get(*context.lock())) {
 		retry_config.max_retry_count = 0;
 	}
+#endif
 	if (ducklake_catalog.HasPostgresMetadata() && HasMetadataChanges()) {
 		// File changes can be replayed. Metadata statements already issued by the caller cannot.
 		retry_config.max_retry_count = 0;
 	}
-#endif
 	auto transaction_changes = GetTransactionChanges();
 	if (metadata_manager->CanSkipSnapshotFetch(transaction_changes)) {
 		lock_guard<mutex> guard(snapshot_lock);
