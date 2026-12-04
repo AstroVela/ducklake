@@ -1606,12 +1606,18 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         with (services.root / "postgres.log").open() as log:
             log.seek(0, os.SEEK_END)
             reader(statement)
+            entries = []
+            for line in log:
+                if entries and line.startswith("\t"):
+                    entries[-1] += line
+                else:
+                    entries.append(line)
             return [
-                line
-                for line in log
-                if "COPY (" in line
-                and "ducklake_metadata" in line
-                and "<> 'experimental_data_file_format'" in line
+                entry
+                for entry in entries
+                if "COPY (" in entry
+                and "ducklake_metadata" in entry
+                and "<> 'experimental_data_file_format'" in entry
             ]
 
     option_reads = option_queries(
