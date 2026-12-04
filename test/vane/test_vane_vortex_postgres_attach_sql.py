@@ -1597,9 +1597,7 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     attach(writer, services.dsn, "config_writer", directory, schema)
     for table in ("settings_a", "settings_b", "settings_c"):
         writer(f"CREATE TABLE config_writer.{table}(id BIGINT)")
-        writer(
-            f"CALL ducklake_set_option('config_writer','auto_compact',false,table_name=>'{table}')"
-        )
+    writer("CALL ducklake_set_option('config_writer','auto_compact',false,schema=>'main')")
 
     log_dsn = make_conninfo(services.dsn, options="-c log_statement=all")
     attach(
@@ -1680,13 +1678,12 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     reader("PRAGMA disable_verify_serializer")
 
     writer("INSERT INTO config_writer.settings_b VALUES (43)")
-    reader(
-        "PREPARE config_compact AS SELECT count(*) "
-        "FROM ducklake_merge_adjacent_files('config_reader','settings_b')"
+    compact = (
+        "SELECT count(*) FROM ducklake_merge_adjacent_files('config_reader','settings_b')"
     )
-    writer(
-        "CALL ducklake_set_option('config_writer','auto_compact',true,table_name=>'settings_b')"
-    )
+    assert reader(compact) == "0"
+    reader(f"PREPARE config_compact AS {compact}")
+    writer("CALL ducklake_set_option('config_writer','auto_compact',true,schema=>'main')")
     assert reader("EXECUTE config_compact") == "1"
     reader("DEALLOCATE config_compact")
 
@@ -1700,15 +1697,46 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     writer("COMMIT")
     assert reader("SELECT payload FROM config_reader.staged_existing") == "existing"
 
+    writer("ALTER TABLE config_writer.staged_existing ADD COLUMN extra BIGINT")
+    writer(
+        "CALL ducklake_set_option('config_writer','data_inlining_row_limit',16,table_name=>'staged_existing')"
+    )
+    writer("INSERT INTO config_writer.staged_existing VALUES (2,'resumed',42)")
+    assert (
+        reader("SELECT extra FROM config_reader.staged_existing WHERE id=2") == "42"
+    )
+
     writer("BEGIN")
     writer("CREATE TABLE config_writer.staged_new(id BIGINT, payload VARCHAR)")
     writer("INSERT INTO config_writer.staged_new VALUES (1,'new')")
     writer("CALL ducklake_set_option('config_writer','data_inlining_row_limit',0)")
     writer("COMMIT")
     assert reader("SELECT payload FROM config_reader.staged_new") == "new"
+    writer("CREATE TABLE config_writer.prepared_option(id BIGINT)")
+    reader(
+        "PREPARE config_enable AS SELECT * FROM ducklake_set_option"
+        "('config_reader','data_inlining_row_limit',16,table_name=>'prepared_option')"
+    )
+    writer("ALTER TABLE config_writer.prepared_option ADD COLUMN row_id BIGINT")
+    reader("EXECUTE config_enable", "conflicts with a reserved DuckLake internal column name")
+    reader("DEALLOCATE config_enable")
     reader("DETACH config_reader")
 
     attach(reader, services.dsn, "config_reader", directory, schema)
+    reader("BEGIN TRANSACTION READ ONLY")
+    reader(
+        "CALL ducklake_set_option('config_reader','parquet_version',2)",
+        "Cannot update DuckLake options through a read-only attachment or transaction",
+    )
+    reader("ROLLBACK")
+    reader("BEGIN TRANSACTION READ ONLY")
+    reader(
+        "CALL ducklake_delete_orphaned_files('config_reader',cleanup_all=>true)",
+        "Cannot clean up DuckLake files through a read-only attachment or transaction",
+    )
+    reader("ROLLBACK")
+    assert orphan.exists()
+
     writer("BEGIN")
     writer("CALL ducklake_set_option('config_writer','parquet_version',1)")
     with ThreadPoolExecutor(max_workers=1) as pool, backend.connect() as observer:
@@ -1737,6 +1765,9 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         postgres.execute(
             f"GRANT INSERT, UPDATE ON {schema}.ducklake_metadata TO r6_limited_options"
         )
+    limited = services.dsn.replace("user=r6", "user=r6_limited_options")
+    attach(reader, limited, "config_limited", directory, schema)
+    with backend.connect() as postgres:
         postgres.execute(
             f"ALTER TABLE {schema}.ducklake_metadata ENABLE ROW LEVEL SECURITY"
         )
@@ -1748,8 +1779,6 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
             f"CREATE POLICY settings_update ON {schema}.ducklake_metadata FOR UPDATE "
             "TO r6_limited_options USING (key <> 'version')"
         )
-    limited = services.dsn.replace("user=r6", "user=r6_limited_options")
-    attach(reader, limited, "config_limited", directory, schema)
     reader(
         "CALL ducklake_set_option('config_limited','parquet_version',2)",
         "Failed to update exactly one DuckLake configuration version row",
@@ -1783,13 +1812,63 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         assert postgres.execute(
             f"SELECT value FROM {schema}.ducklake_metadata WHERE key='parquet_version' AND scope IS NULL"
         ).fetchall() == [{"value": "V1"}]
+        postgres.execute(
+            f"ALTER POLICY settings_read ON {schema}.ducklake_metadata "
+            "USING (key <> 'require_commit_message')"
+        )
+        postgres.execute(
+            f"GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO r6_limited_options"
+        )
+    writer("CALL ducklake_set_option('config_writer','require_commit_message',true)")
+    reader(
+        "INSERT INTO config_limited.settings_a VALUES (77)",
+        "PostgreSQL DuckLake options require unfiltered DuckLake metadata",
+    )
+    assert writer("SELECT count(*) FROM config_writer.settings_a") == "0"
+    writer("CALL ducklake_set_option('config_writer','require_commit_message',false)")
+
+    with backend.connect() as postgres:
+        postgres.execute(
+            f"ALTER TABLE {schema}.ducklake_metadata DISABLE ROW LEVEL SECURITY"
+        )
+        postgres.execute(
+            f"ALTER TABLE {schema}.ducklake_data_file ENABLE ROW LEVEL SECURITY"
+        )
+        postgres.execute(
+            f"CREATE POLICY hide_data_files ON {schema}.ducklake_data_file FOR SELECT "
+            "TO r6_limited_options USING (false)"
+        )
+        snapshot = postgres.execute(
+            f"SELECT max(snapshot_id) AS id FROM {schema}.ducklake_snapshot"
+        ).fetchone()["id"]
+    reader(
+        "SELECT count(*) FROM ducklake_delete_orphaned_files"
+        "('config_limited',cleanup_all=>true,dry_run=>true)",
+        "row-level security policy",
+    )
     reader("DETACH config_limited")
 
-    attach(reader, services.dsn, "config_read_only", directory, schema, read_only=True)
+    attach(reader, services.dsn, "config_read_only", directory, schema, snapshot)
+    read_only_setting = literal("SELECT current_setting('transaction_read_only')")
+    assert (
+        reader(
+            f"SELECT * FROM postgres_query('__ducklake_metadata_config_read_only',{read_only_setting})"
+        )
+        == "on"
+    )
     reader(
         "CALL ducklake_set_option('config_read_only','parquet_version',2)",
         "Cannot update DuckLake options through a read-only attachment",
     )
+    reader(
+        "CALL ducklake_delete_orphaned_files('config_read_only',cleanup_all=>true)",
+        "Cannot clean up DuckLake files through a read-only attachment",
+    )
+    reader(
+        "CALL ducklake_expire_snapshots('config_read_only',versions=>[1])",
+        "Cannot expire DuckLake snapshots through a read-only attachment",
+    )
+    assert orphan.exists()
     reader("DETACH config_read_only")
     writer("DETACH config_writer")
 
