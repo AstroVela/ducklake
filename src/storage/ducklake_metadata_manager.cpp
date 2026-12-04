@@ -9,6 +9,7 @@
 #include "common/ducklake_util.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/enums/database_modification_type.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "common/ducklake_types.hpp"
@@ -33,6 +34,7 @@
 #include "storage/ducklake_partition_data.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 namespace duckdb {
 
@@ -5646,6 +5648,17 @@ SELECT 1 / (COUNT(*) = 1 AND BOOL_AND(applied))::INTEGER FROM written
 		                                                  SQLString(catalog.MetadataDatabaseName()), SQLString(checked)));
 	};
 	if (postgres) {
+		// postgres_execute sends SQL directly. Register the metadata write before sending it so commit
+		// can track its outcome and cannot replay file changes after losing this option update.
+		auto &context = *transaction.GetConnection().context;
+		context.RunFunctionInTransaction([&] {
+			auto &metadata_db = Catalog::GetCatalog(context, catalog.MetadataDatabaseName()).GetAttached();
+			if (catalog.GetAttached().IsReadOnly() || metadata_db.IsReadOnly()) {
+				throw TransactionException("Cannot update DuckLake options through a read-only attachment");
+			}
+			context.ActiveTransaction().ModifyDatabase(
+			    metadata_db, DatabaseModificationType::INSERT_DATA | DatabaseModificationType::UPDATE_DATA);
+		});
 		// Write the common version row before resolving the option key. A writer with an older
 		// PostgreSQL snapshot then gets a serialization conflict when two sessions insert a new key.
 		auto write_version =
@@ -5684,9 +5697,14 @@ WHERE key = %s AND %s
 	}
 
 	auto count = result->Fetch()->GetValue(0, 0).GetValue<idx_t>();
+	// A SELECT policy can hide an existing option. Only insert a new key with full row visibility.
+	auto insert_guard = postgres && count == 0
+	                        ? StringUtil::Format(" WHERE NOT pg_catalog.row_security_active(%s::pg_catalog.regclass)",
+	                                             DuckLakeUtil::PostgresStringLiteral(metadata))
+	                        : string();
 	auto write = count == 0
-	                 ? StringUtil::Format("INSERT INTO %s VALUES (%s, %s, %s, %s)", metadata, option_key, option_value,
-	                                      scope, scope_id)
+	                 ? StringUtil::Format("INSERT INTO %s SELECT %s, %s, %s, %s%s", metadata, option_key, option_value,
+	                                      scope, scope_id, insert_guard)
 	                 : StringUtil::Format("UPDATE %s SET value=%s WHERE key=%s AND %s", metadata, option_value,
 	                                      option_key, scope_filter);
 	if (postgres) {

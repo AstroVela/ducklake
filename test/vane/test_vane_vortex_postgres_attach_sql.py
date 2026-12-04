@@ -1734,10 +1734,33 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         "Failed to write DuckLake config option",
     )
     with backend.connect() as postgres:
+        postgres.execute(
+            f"ALTER POLICY settings_read ON {schema}.ducklake_metadata "
+            "USING (key <> 'parquet_version' OR value <> 'V1')"
+        )
+        postgres.execute(
+            f"ALTER POLICY settings_update ON {schema}.ducklake_metadata USING (true)"
+        )
+        postgres.execute(
+            f"CREATE POLICY settings_insert ON {schema}.ducklake_metadata FOR INSERT "
+            "TO r6_limited_options WITH CHECK (key = 'parquet_version' AND value = 'V2')"
+        )
+    reader(
+        "CALL ducklake_set_option('config_limited','parquet_version',2)",
+        "Failed to write DuckLake config option",
+    )
+    with backend.connect() as postgres:
         assert postgres.execute(
             f"SELECT value FROM {schema}.ducklake_metadata WHERE key='parquet_version' AND scope IS NULL"
         ).fetchall() == [{"value": "V1"}]
     reader("DETACH config_limited")
+
+    attach(reader, services.dsn, "config_read_only", directory, schema, read_only=True)
+    reader(
+        "CALL ducklake_set_option('config_read_only','parquet_version',2)",
+        "Cannot update DuckLake options through a read-only attachment",
+    )
+    reader("DETACH config_read_only")
     writer("DETACH config_writer")
 
 
