@@ -1588,6 +1588,10 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		return GetSnapshot();
 	};
 	context.execute_commit_batch = [&](DuckLakeSnapshot snapshot, string &query) {
+		unique_ptr<PostgresMaintenanceScope> maintenance;
+		if (!state->flushed_inlined_tables.empty()) {
+			maintenance = PreparePostgresMaintenance("commit a DuckLake inline flush", false);
+		}
 		auto result = metadata_manager->Execute(snapshot, query);
 #ifdef DUCKLAKE_ENABLE_VORTEX
 		if (!result->HasError() && DuckLakeVortexRewriteState::Get(*this->context.lock())) {
@@ -1899,12 +1903,21 @@ void DuckLakeTransaction::RequireWritable(const char *operation) const {
 }
 
 DuckLakeTransaction::PostgresMaintenanceScope::~PostgresMaintenanceScope() {
+	if (restore.empty()) {
+		return;
+	}
 	try {
 		transaction.ExecuteRaw(std::move(restore));
 	} catch (...) {
 		// An interrupted or aborted metadata transaction will restore its settings on rollback.
 	}
 }
+
+namespace {
+struct PostgresMaintenanceState final : ClientContextState {
+	std::recursive_mutex lock;
+};
+} // namespace
 
 unique_ptr<DuckLakeTransaction::PostgresMaintenanceScope>
 DuckLakeTransaction::PreparePostgresMaintenance(const char *operation, bool dry_run) {
@@ -1914,6 +1927,9 @@ DuckLakeTransaction::PreparePostgresMaintenance(const char *operation, bool dry_
 	if (!dry_run) {
 		RequireWritable(operation);
 	}
+	auto &metadata = *GetConnection().context;
+	auto state = metadata.registered_state->GetOrCreate<PostgresMaintenanceState>("ducklake_postgres_maintenance");
+	auto scope = make_uniq<PostgresMaintenanceScope>(*this, std::unique_lock<std::recursive_mutex>(state->lock));
 	auto alias = DuckLakeUtil::SQLLiteralToString(ducklake_catalog.MetadataDatabaseName());
 	auto settings = DuckLakeUtil::SQLLiteralToString("SELECT pg_catalog.current_setting('transaction_read_only')::boolean "
 	                                                  "AS read_only, pg_catalog.current_setting('row_security') AS row_security");
@@ -1929,10 +1945,9 @@ DuckLakeTransaction::PreparePostgresMaintenance(const char *operation, bool dry_
 		throw TransactionException("Cannot %s through a read-only PostgreSQL transaction", operation);
 	}
 	if (access->GetValue(1, 0).GetValue<string>() == "off") {
-		return nullptr;
+		return scope;
 	}
-	auto scope = make_uniq<PostgresMaintenanceScope>(
-	    *this, StringUtil::Format("CALL postgres_execute(%s, 'SET LOCAL row_security = on')", alias));
+	scope->restore = StringUtil::Format("CALL postgres_execute(%s, 'SET LOCAL row_security = on')", alias);
 	// PostgreSQL raises if an inventory SELECT would hide rows through a row security policy.
 	auto guard = ExecuteRaw(StringUtil::Format("CALL postgres_execute(%s, 'SET LOCAL row_security = off')", alias));
 	if (guard->HasError()) {

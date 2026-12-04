@@ -1998,14 +1998,11 @@ index d5142bc..b23f111 100644
  
  unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(PostgresTransaction &transaction,
 diff --git a/src/storage/postgres_transaction.cpp b/src/storage/postgres_transaction.cpp
-index 98c39fb..0bea2ba 100644
+index 98c39fb..1f99778 100644
 --- a/src/storage/postgres_transaction.cpp
 +++ b/src/storage/postgres_transaction.cpp
-@@ -4,20 +4,33 @@
- #include "duckdb/parser/parsed_data/create_view_info.hpp"
- #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
+@@ -6,18 +6,25 @@
  #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
-+#include "duckdb/main/attached_database.hpp"
  #include "postgres_oauth.hpp"
  #include "postgres_result.hpp"
 +#include "vane_postgres_interrupt.hpp"
@@ -2017,11 +2014,6 @@ index 98c39fb..0bea2ba 100644
 -    : Transaction(manager, context), access_mode(postgres_catalog.access_mode),
 +    : Transaction(manager, context), postgres_catalog(postgres_catalog), access_mode(postgres_catalog.access_mode),
        isolation_level(postgres_catalog.isolation_level) {
-+	// An eager BEGIN can start both DuckLake and its hidden metadata database. Only the transaction
-+	// that actually uses the hidden database should take a pool slot.
-+	if (postgres_catalog.GetAttached().GetVisibility() != AttachVisibility::HIDDEN) {
-+		AcquireConnection(context);
-+	}
 +}
 +
 +void PostgresTransaction::AcquireConnection(ClientContext &context) {
@@ -2038,7 +2030,7 @@ index 98c39fb..0bea2ba 100644
  
  optional_ptr<ClientContext> PostgresTransaction::GetContext() {
  	return context.lock();
-@@ -26,10 +39,15 @@ optional_ptr<ClientContext> PostgresTransaction::GetContext() {
+@@ -26,10 +33,15 @@ optional_ptr<ClientContext> PostgresTransaction::GetContext() {
  void PostgresTransaction::Start() {
  	transaction_state = PostgresTransactionState::TRANSACTION_NOT_YET_STARTED;
  }
@@ -2056,7 +2048,7 @@ index 98c39fb..0bea2ba 100644
  	}
  	vector<pair<reference<PostgresCatalogSet>, string>> to_promote;
  	{
-@@ -41,9 +59,15 @@ void PostgresTransaction::Commit() {
+@@ -41,9 +53,15 @@ void PostgresTransaction::Commit() {
  	}
  }
  void PostgresTransaction::Rollback() {
@@ -2075,7 +2067,7 @@ index 98c39fb..0bea2ba 100644
  	}
  	lock_guard<mutex> l(pending_signatures_lock);
  	pending_signatures.clear();
-@@ -81,7 +105,7 @@ PostgresConnection &PostgresTransaction::GetConnectionWithoutTransaction() {
+@@ -81,7 +99,7 @@ PostgresConnection &PostgresTransaction::GetConnectionWithoutTransaction() {
  	if (access_mode == AccessMode::READ_ONLY) {
  		throw std::runtime_error("Execution without a Transaction is not possible in Read Only Mode");
  	}
@@ -2084,12 +2076,14 @@ index 98c39fb..0bea2ba 100644
  }
  
  PostgresConnection &PostgresTransaction::GetConnection() {
-@@ -95,6 +119,14 @@ PostgresConnection &PostgresTransaction::GetConnection() {
+@@ -95,6 +113,16 @@ PostgresConnection &PostgresTransaction::GetConnection() {
  }
  
  PostgresConnection &PostgresTransaction::GetConnectionRaw() {
 +	lock_guard<mutex> lock(connection_lock);
-+	if (!connection && postgres_catalog.GetAttached().GetVisibility() == AttachVisibility::HIDDEN) {
++	// An eager BEGIN may create transactions for DuckLake and its PostgreSQL metadata. Only an
++	// actual PostgreSQL command needs a lease.
++	if (!connection) {
 +		auto owner = GetContext();
 +		if (!owner) {
 +			throw InternalException("PostgreSQL transaction context is unavailable");
@@ -2099,13 +2093,21 @@ index 98c39fb..0bea2ba 100644
  	return connection.GetConnection();
  }
  
-@@ -121,7 +153,8 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
- 	if (access_mode == AccessMode::READ_ONLY) {
- 		throw std::runtime_error("Execution without a Transaction is not possible in Read Only Mode");
- 	}
+@@ -114,14 +142,9 @@ unique_ptr<PostgresResult> PostgresTransaction::Query(const string &query) {
+ }
+ 
+ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const string &query) {
+-	auto &con = GetConnectionRaw();
+-	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
+-		throw std::runtime_error("Execution without a Transaction is not possible if a Transaction already started");
+-	}
+-	if (access_mode == AccessMode::READ_ONLY) {
+-		throw std::runtime_error("Execution without a Transaction is not possible in Read Only Mode");
+-	}
 -	return con.Query(GetContext(), query);
 +	// Keep waiting for the result of explicit autocommit SQL once dispatched.
-+	return con.Query(GetContext(), query, PostgresParameters(), PostgresWaitMode::ACKNOWLEDGE);
++	return GetConnectionWithoutTransaction().Query(GetContext(), query, PostgresParameters(),
++	                                               PostgresWaitMode::ACKNOWLEDGE);
  }
  
  vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientContext &context, const string &queries) {
