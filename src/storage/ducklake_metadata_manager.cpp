@@ -629,7 +629,8 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
 	                                 table_id.index, field_ids, fields.size() + 1);
 	auto result = QueryPostgresVortexRelation(
 	    "ducklake_column", "col.column_id, col.column_name, col.column_type, "
-	                       "element.column_id, element.column_name, element.column_type",
+	                       "element.column_id AS element_id, element.column_name AS element_name, "
+	                       "element.column_type AS element_type",
 	    filter);
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to resolve DuckLake T source schema: ");
