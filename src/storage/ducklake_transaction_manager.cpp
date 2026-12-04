@@ -125,7 +125,8 @@ Transaction &DuckLakeTransactionManager::StartTransaction(ClientContext &context
 	transaction->vortex_read_capture = DuckLakeVortexReadView::IsCapturing(context);
 #endif
 	transaction->Start();
-	if (Settings::Get<ImmediateTransactionModeSetting>(context) && !SnapshotStart::IsActive(*this)) {
+	if (ducklake_catalog.IsInitialized() && Settings::Get<ImmediateTransactionModeSetting>(context) &&
+	    !SnapshotStart::IsActive(*this)) {
 		SnapshotStart starting(*this);
 		transaction->GetSnapshot();
 	}

@@ -1589,7 +1589,9 @@ def check_postgres_write_retry(reader, writer):
 def check_postgres_config_visibility(reader, writer, services, backend, root):
     directory = root / "config-data"
     schema = "config_meta"
+    writer("SET SESSION immediate_transaction_mode=true")
     attach(writer, services.dsn, "config_writer", directory, schema)
+    writer("RESET SESSION immediate_transaction_mode")
     for table in ("settings_a", "settings_b", "settings_c"):
         writer(f"CREATE TABLE config_writer.{table}(id BIGINT)")
     writer("CALL ducklake_set_option('config_writer','auto_compact',false,schema=>'main')")
@@ -1747,6 +1749,13 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         reader("BEGIN TRANSACTION READ ONLY")
         reader(statement, "through a read-only attachment or transaction")
         reader("ROLLBACK")
+    reader("BEGIN")
+    assert reader("SELECT count(*) FROM config_reader.settings_b") == "2"
+    reader(
+        "CALL ducklake_delete_orphaned_files('config_reader',cleanup_all=>true)",
+        "PostgreSQL DuckLake orphan cleanup requires autocommit",
+    )
+    reader("ROLLBACK")
     assert orphan.exists()
 
     writer("BEGIN")
