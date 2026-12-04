@@ -207,6 +207,7 @@ public:
 	//! Execute SQL on the metadata connection without placeholder substitution or metadata-manager wrapping.
 	unique_ptr<QueryResult> ExecuteRaw(string query);
 	Connection &GetConnection();
+	static void ConfigurePostgresMetadataReads(ClientContext &context);
 	void RequireWritable(const char *operation) const;
 	void PreparePostgresMaintenance(const char *operation, bool dry_run);
 

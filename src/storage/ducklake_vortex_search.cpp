@@ -31,6 +31,8 @@ using namespace duckdb_yyjson;
 using vortex_detail::ViewJSON;
 constexpr idx_t MAX_T_ROWS = 1024;
 constexpr idx_t MAX_T_BYTES = 4 * 1024 * 1024;
+// JSON decimal components and escaped category bytes can be wider than the admitted binary values.
+constexpr idx_t MAX_T_SERIALIZED_BYTES = 8 * MAX_T_BYTES;
 constexpr idx_t T_ROW_OVERHEAD_BYTES = 64;
 
 struct AttachedCaptureState final : ClientContextState {
@@ -329,7 +331,7 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 		}
 	}
 	query.tail = tail.Finish(candidates);
-	if (query.tail.size() > MAX_T_BYTES) {
+	if (query.tail.size() > MAX_T_SERIALIZED_BYTES) {
 		throw InvalidInputException("DuckLake T exceeds its serialized byte budget");
 	}
 	json.Number(inventory, "tail_rows", count);
