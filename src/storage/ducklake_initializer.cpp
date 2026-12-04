@@ -80,6 +80,9 @@ void DuckLakeInitializer::Initialize() {
 		error_obj.Throw("Failed to attach DuckLake MetaData \"" + catalog.MetadataDatabaseName() + "\" at path + \"" +
 		                catalog.MetadataPath() + "\"");
 	}
+	if (catalog.HasPostgresMetadata()) {
+		DuckLakeTransaction::ConfigurePostgresMetadataReads(*transaction.GetConnection().context);
+	}
 	// explicitly load all secrets - work-around to secret initialization bug
 	transaction.Query("FROM duckdb_secrets()");
 

@@ -117,7 +117,8 @@ struct AttachedFile {
     begin_snapshot: u64,
 }
 
-pub(crate) const MAX_TAIL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TAIL_CANDIDATE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_TAIL_SERIALIZED_BYTES: usize = 8 * MAX_TAIL_CANDIDATE_BYTES;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +157,7 @@ impl AttachedCapture {
             "DuckLake T count disagrees with the ReadView"
         );
         let mut addresses = BTreeSet::new();
+        let mut decoded_bytes = 0;
         for row in &rows {
             vortex_ensure!(
                 !row.source.is_empty()
@@ -164,6 +166,13 @@ impl AttachedCapture {
                     && row.embedding.iter().all(|v| v.is_finite())
                     && addresses.insert(row.row_ref()),
                 "DuckLake T contains an invalid or duplicate candidate"
+            );
+            decoded_bytes += 64
+                + row.embedding.len() * std::mem::size_of::<f32>()
+                + row.category.as_ref().map_or(0, String::len);
+            vortex_ensure!(
+                decoded_bytes <= MAX_TAIL_CANDIDATE_BYTES,
+                "DuckLake T exceeds its decoded candidate byte budget"
             );
         }
         Ok(rows)

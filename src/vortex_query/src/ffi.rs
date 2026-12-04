@@ -395,7 +395,11 @@ unsafe fn execute_remote(input: &RemoteInput) -> VortexResult<Output> {
         )?;
         attachment = serde_json::from_str(capture)
             .map_err(|error| vortex_err!("Invalid DuckLake static B capture: {error}"))?;
-        let tail = read_text(input.tail, input.tail_len, remote::MAX_TAIL_BYTES as u64)?;
+        let tail = read_text(
+            input.tail,
+            input.tail_len,
+            remote::MAX_TAIL_SERIALIZED_BYTES as u64,
+        )?;
         let tail = attachment.decode_tail(tail.as_bytes(), input.dimension as usize)?;
         (remote::Target::Attached(&attachment), tail)
     } else {

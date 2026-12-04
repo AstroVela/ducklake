@@ -96,6 +96,9 @@ public:
 	string GetCatalogType() override {
 		return "ducklake";
 	}
+	bool IsInitialized() const {
+		return initialized;
+	}
 	const string &MetadataDatabaseName() const {
 		return options.metadata_database;
 	}

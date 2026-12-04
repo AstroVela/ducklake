@@ -1594,7 +1594,9 @@ def check_postgres_write_retry(reader, writer):
 def check_postgres_config_visibility(reader, writer, services, backend, root):
     directory = root / "config-data"
     schema = "config_meta"
+    writer("SET SESSION immediate_transaction_mode=true")
     attach(writer, services.dsn, "config_writer", directory, schema)
+    writer("RESET SESSION immediate_transaction_mode")
     for table in ("settings_a", "settings_b", "settings_c"):
         writer(f"CREATE TABLE config_writer.{table}(id BIGINT)")
     writer("CALL ducklake_set_option('config_writer','auto_compact',false,schema=>'main')")
@@ -1752,6 +1754,13 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         reader("BEGIN TRANSACTION READ ONLY")
         reader(statement, "through a read-only attachment or transaction")
         reader("ROLLBACK")
+    reader("BEGIN")
+    assert reader("SELECT count(*) FROM config_reader.settings_b") == "2"
+    reader(
+        "CALL ducklake_delete_orphaned_files('config_reader',cleanup_all=>true)",
+        "PostgreSQL DuckLake orphan cleanup requires autocommit",
+    )
+    reader("ROLLBACK")
     assert orphan.exists()
 
     writer("BEGIN")
@@ -2157,6 +2166,15 @@ def check_tail_capture_budgets(reader, writer, services, store, source_dir):
         )
         reject_before_projection(error, probe)
         writer("DELETE FROM lake.items WHERE id >= 20000")
+
+    writer(
+        "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"
+        "repeat(chr(1),65536),'escaped tail category' FROM range(20000,20032)t(i)"
+    )
+    escaped = json.loads(reader(native_search("tail_budget", category="t-only")))
+    assert [hit["id"] for hit in escaped["hits"]] == [6099]
+    assert json.loads(escaped["diagnostics"])["routes"]["t_visible_rows"] >= 32
+    writer("DELETE FROM lake.items WHERE id >= 20000")
 
     writer(
         "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'items')"
