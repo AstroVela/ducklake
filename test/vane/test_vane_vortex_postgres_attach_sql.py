@@ -2048,6 +2048,19 @@ def check_mixed(
         check_literal_inline_tail(
             reader, backend, capture["table"]["table_id"], updated_report["snapshot_id"]
         )
+        vector = [200000.0] * 16
+        writer(
+            f"INSERT INTO lake.items VALUES (6999,{vector},repeat('x',65537),'long category')"
+        )
+        assert json.loads(reader(native_search()))["hits"] == updated["hits"]
+        assert (
+            reader(
+                "SELECT length(category) FROM ducklake_vortex_search("
+                f"'lake','main','items','knn',{vector}::FLOAT[],1)"
+            )
+            == "65537"
+        )
+        writer("DELETE FROM lake.items WHERE id=6999")
         check_tail_capture_budgets(reader, writer, services, store, source_dir)
         check_f_projection_budgets(reader, writer)
         writer(

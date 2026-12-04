@@ -287,14 +287,13 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 		// PostgreSQL metadata stores the non-native FLOAT[] as serialized DuckDB list text.
 		auto result =
 		    metadata.ReadVortexInlineProjection(attached.snapshot, source.table_name,
-		                                        {"row_id", BoundedText(names[1], dimension * 32 + 2),
-		                                         BoundedText(names[2], 64 * 1024), OversizeText(names[2], 64 * 1024)},
+		                                        {"row_id", BoundedText(names[1], dimension * 32 + 2), names[2]},
 		                                        source.rows + 1);
 		if (result->HasError()) {
 			result->ThrowError();
 		}
-		auto data = metadata.TransformInlinedData(
-		    *result, {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN});
+		auto data =
+		    metadata.TransformInlinedData(*result, {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::VARCHAR});
 		for (auto &chunk : data->data->Chunks()) {
 			for (idx_t row = 0; row < chunk.size(); row++) {
 				if (context.IsInterrupted()) {
@@ -303,9 +302,8 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 				auto address = chunk.GetValue(0, row).GetValue<idx_t>();
 				auto embedding = chunk.GetValue(1, row).CastAs(context, LogicalType::LIST(LogicalType::FLOAT));
 				auto category = chunk.GetValue(2, row);
-				if (embedding.IsNull() || ListValue::GetChildren(embedding).size() != dimension ||
-				    chunk.GetValue(3, row).GetValue<bool>() || ++count > expected) {
-					throw InvalidInputException("DuckLake T has invalid vectors, category or visibility");
+				if (embedding.IsNull() || ListValue::GetChildren(embedding).size() != dimension || ++count > expected) {
+					throw InvalidInputException("DuckLake T has invalid vectors or visibility");
 				}
 				auto candidate = tail.Object();
 				auto components = tail.Array();
