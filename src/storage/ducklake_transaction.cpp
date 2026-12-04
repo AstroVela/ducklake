@@ -30,13 +30,13 @@
 #include "storage/ducklake_distributed_write.hpp"
 #endif
 #include "duckdb/main/client_config.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
 #include "common/vane_postgres_interrupt.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "storage/ducklake_vortex_optimizer.hpp"
 #include "storage/ducklake_vortex_write.hpp"
-#include "duckdb/transaction/meta_transaction.hpp"
 #endif
 
 namespace duckdb {
@@ -894,11 +894,12 @@ Connection &DuckLakeTransaction::GetConnection() {
 		// This connection owns the metadata transaction. Start it on the first metadata access.
 		client_config.user_settings.SetUserSetting(ImmediateTransactionModeSetting::SettingIndex,
 		                                           Value::BOOLEAN(false));
-#ifdef DUCKLAKE_ENABLE_VORTEX
 		if (ducklake_catalog.HasPostgresMetadata()) {
 			auto &metadata = *connection->context;
+#ifdef DUCKLAKE_ENABLE_VORTEX
 			metadata.registered_state->Insert(VanePostgresInterruptOwner::Key(),
 			                                 make_shared_ptr<VanePostgresInterruptOwner>(context));
+#endif
 			// Bind and scan metadata on the same PostgreSQL connection and snapshot.
 			auto &config = DBConfig::GetConfig(metadata);
 			for (auto name : {"pg_use_ctid_scan", "pg_staleness_query_enabled"}) {
@@ -909,7 +910,6 @@ Connection &DuckLakeTransaction::GetConnection() {
 				client_config.user_settings.SetUserSetting(setting.setting_index.GetIndex(), Value::BOOLEAN(false));
 			}
 		}
-#endif
 		connection->BeginTransaction();
 	}
 	return *connection;
@@ -1880,6 +1880,40 @@ unique_ptr<QueryResult> DuckLakeTransaction::ExecuteRaw(string query) {
 		cb(query, end - start);
 	}
 	return result;
+}
+
+void DuckLakeTransaction::RequireWritable(const char *operation) const {
+	auto owner = context.lock();
+	const bool owner_read_only =
+	    owner && owner->transaction.HasActiveTransaction() && owner->ActiveTransaction().IsReadOnly();
+	if (ducklake_catalog.GetAttached().IsReadOnly() || owner_read_only) {
+		throw TransactionException("Cannot %s through a read-only attachment or transaction", operation);
+	}
+}
+
+void DuckLakeTransaction::PreparePostgresMaintenance(const char *operation, bool dry_run) {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
+		return;
+	}
+	if (!dry_run) {
+		RequireWritable(operation);
+	}
+	// PostgreSQL raises if an inventory SELECT would hide rows through a row security policy.
+	auto result = ExecuteRaw(StringUtil::Format(
+	    "SELECT * FROM postgres_query(%s, %s)",
+	    DuckLakeUtil::SQLLiteralToString(ducklake_catalog.MetadataDatabaseName()),
+	    DuckLakeUtil::SQLLiteralToString("SELECT pg_catalog.current_setting('transaction_read_only')::boolean, "
+	                                     "pg_catalog.set_config('row_security','off',true)")));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to check PostgreSQL DuckLake maintenance access: ");
+	}
+	auto access = result->Fetch();
+	if (!access || access->size() != 1) {
+		throw InternalException("Invalid PostgreSQL DuckLake maintenance access result");
+	}
+	if (!dry_run && access->GetValue(0, 0).GetValue<bool>()) {
+		throw TransactionException("Cannot %s through a read-only PostgreSQL transaction", operation);
+	}
 }
 
 unique_ptr<QueryResult> DuckLakeTransaction::Query(string query) {
