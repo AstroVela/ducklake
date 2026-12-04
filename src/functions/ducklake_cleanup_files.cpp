@@ -109,6 +109,10 @@ static unique_ptr<FunctionData> CleanupBind(ClientContext &context, TableFunctio
 
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
 	transaction.PreparePostgresMaintenance("clean up DuckLake files", result->dry_run);
+	if (ducklake_catalog.HasPostgresMetadata() && type == CleanupType::ORPHANED && !result->dry_run &&
+	    !context.transaction.IsAutoCommit()) {
+		throw TransactionException("PostgreSQL DuckLake orphan cleanup requires autocommit");
+	}
 	auto &metadata_manager = transaction.GetMetadataManager();
 	result->files = metadata_manager.GetFilesForCleanup(result->GetFilter(), type, ducklake_catalog.Separator());
 #ifdef DUCKLAKE_ENABLE_VORTEX

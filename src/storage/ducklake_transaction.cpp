@@ -914,7 +914,7 @@ Connection &DuckLakeTransaction::GetConnection() {
 			                                 make_shared_ptr<VanePostgresInterruptOwner>(context));
 #endif
 			// The first metadata ATTACH may be what loads the PostgreSQL extension.
-			if (DatabaseManager::Get(metadata).GetDatabase(ducklake_catalog.MetadataDatabaseName())) {
+			if (ducklake_catalog.IsInitialized()) {
 				ConfigurePostgresMetadataReads(metadata);
 			}
 		}
