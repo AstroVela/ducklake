@@ -27,7 +27,7 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 	bool has_timestamp = false;
 	bool has_versions = false;
 	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
-	if (ducklake_catalog.HasPostgresMetadata()) {
+	if (input.binder && ducklake_catalog.HasPostgresMetadata()) {
 		input.binder->SetAlwaysRequireRebind();
 	}
 	DuckLakeSnapshotsFunction::GetSnapshotTypes(return_types, names);
