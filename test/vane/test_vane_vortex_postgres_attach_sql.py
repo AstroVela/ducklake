@@ -1669,6 +1669,10 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     writer("CALL ducklake_set_option('config_writer','delete_older_than','1 year')")
     assert reader("EXECUTE config_cleanup") == "0"
     reader("DEALLOCATE config_cleanup")
+    reader("PRAGMA verify_serializer")
+    assert reader(expire) == "0"
+    assert reader(cleanup) == "0"
+    reader("PRAGMA disable_verify_serializer")
 
     writer("INSERT INTO config_writer.settings_b VALUES (43)")
     reader(
