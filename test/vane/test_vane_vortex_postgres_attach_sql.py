@@ -1991,6 +1991,43 @@ def check_tail_capture_budgets(reader, writer, services, store, source_dir):
     assert len(copies) >= 3, copies
 
 
+def check_renamed_inline_tail(args, writer, services, store, source_dir, root, socket):
+    writer(
+        "CREATE TABLE lake.tail_rename(id BIGINT, old_embedding FLOAT[], category VARCHAR, payload VARCHAR)"
+    )
+    writer("ALTER TABLE lake.tail_rename RENAME COLUMN old_embedding TO embedding")
+    writer(
+        "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'tail_rename')"
+    )
+    vector = row(1170)["embedding"]
+    writer(
+        f"INSERT INTO lake.tail_rename SELECT i,{vector}::FLOAT[],'short','base' FROM range(128)t(i)"
+    )
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'tail_rename')"
+    )
+    writer(f"INSERT INTO lake.tail_rename VALUES (200,{vector},'short','after rename')")
+
+    writer("CREATE TABLE lake.tail_rename_companion(id BIGINT)")
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'tail_rename_companion')"
+    )
+    writer("BEGIN")
+    writer("ALTER TABLE lake.tail_rename RENAME COLUMN embedding TO old_embedding")
+    writer("INSERT INTO lake.tail_rename_companion VALUES (1)")
+    writer(f"INSERT INTO lake.tail_rename VALUES (201,{vector},'short','during rename')")
+    writer("COMMIT")
+    writer("ALTER TABLE lake.tail_rename RENAME COLUMN old_embedding TO embedding")
+
+    with sql_client(
+        args.driver, socket, root / "tail-rename-cache", args.postgres_extension
+    ) as cold:
+        attach(cold, services.dsn, "lake", source_dir, "native_meta")
+        mark = len(store.ranges)
+        cold(native_search(table="tail_rename"), "UNBOUND_DUCKLAKE_INDEX")
+        assert len(store.ranges) == mark
+
+
 def check_f_projection_budgets(reader, writer):
     vector = row(1170)["embedding"]
     writer(
@@ -2131,6 +2168,9 @@ def check_mixed(
             == "65537"
         )
         writer("DELETE FROM lake.items WHERE id=6999")
+        check_renamed_inline_tail(
+            args, writer, services, store, source_dir, root, socket
+        )
         check_tail_capture_budgets(reader, writer, services, store, source_dir)
         check_f_projection_budgets(reader, writer)
         writer(

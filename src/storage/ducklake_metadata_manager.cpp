@@ -595,6 +595,51 @@ vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadVortexInlineTableR
 	return tables;
 }
 
+vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(TableIndex table_id, idx_t schema_version,
+                                                                           DuckLakeSnapshot snapshot,
+                                                                           const vector<FieldIndex> &fields) {
+	auto schema = DuckLakeUtil::SQLIdentifierToString(transaction.GetCatalog().MetadataSchemaName());
+	string field_ids;
+	for (auto field : fields) {
+		if (!field_ids.empty()) {
+			field_ids += ", ";
+		}
+		field_ids += to_string(field.index);
+	}
+	// An inline relation can be created by an INSERT with no table schema change. Find the schema
+	// applicable to that relation's version without loading an earlier catalog into the current schema cache.
+	auto filter = StringUtil::Format(R"(
+ AS col CROSS JOIN (
+    SELECT begin_snapshot FROM %s.ducklake_schema_versions
+    WHERE table_id = %llu AND schema_version <= %llu AND begin_snapshot <= %llu
+    ORDER BY schema_version DESC, begin_snapshot DESC LIMIT 1
+ ) AS version
+ WHERE col.table_id = %llu AND col.parent_column IS NULL AND col.column_id IN (%s)
+   AND col.begin_snapshot <= version.begin_snapshot
+   AND (col.end_snapshot IS NULL OR col.end_snapshot > version.begin_snapshot)
+ LIMIT %llu
+)",
+	                                 schema, table_id.index, schema_version, snapshot.snapshot_id, table_id.index,
+	                                 field_ids, fields.size() + 1);
+	auto result = QueryPostgresVortexRelation("ducklake_column", "col.column_id, col.column_name, col.column_type",
+	                                          filter);
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to resolve DuckLake T source schema: ");
+	}
+	vector<DuckLakeColumnInfo> columns;
+	for (auto &row : *result) {
+		DuckLakeColumnInfo column;
+		column.id = FieldIndex(row.GetValue<idx_t>(0));
+		column.name = row.GetValue<string>(1);
+		column.type = row.GetValue<string>(2);
+		columns.push_back(std::move(column));
+	}
+	if (columns.size() != fields.size()) {
+		throw InvalidInputException("Missing or ambiguous DuckLake T source schema");
+	}
+	return columns;
+}
+
 unique_ptr<QueryResult> DuckLakeMetadataManager::QueryPostgresVortexRelation(const string &table, const string &projection,
                                                                             const string &suffix,
                                                                             const string &aggregate) {
@@ -3012,11 +3057,12 @@ string DuckLakeMetadataManager::WriteNewInlinedData(DuckLakeSnapshot &commit_sna
 
 	auto context_ptr = transaction.context.lock();
 	auto &context = *context_ptr;
+	const auto catalog_schema_version = commit_snapshot.schema_version;
 	for (auto &entry : new_data) {
 		string inlined_table_name;
 		for (auto &inlined_table : new_inlined_data_tables_result) {
 			if (inlined_table.id == entry.table_id) {
-				inlined_table_name = InlinedTableNameFor(inlined_table.id.index, commit_snapshot.schema_version);
+				inlined_table_name = InlinedTableNameFor(inlined_table.id.index, catalog_schema_version);
 			}
 		}
 		if (inlined_table_name.empty()) {

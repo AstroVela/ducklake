@@ -1471,6 +1471,8 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
                                                optional_ptr<vector<DuckLakeGlobalStatsInfo>> stats,
                                                const DuckLakeCommitContext &context) {
 	auto &commit_snapshot = commit_state.commit_snapshot;
+	// The DDL and its inline tables share this version. Lazy inline creation may advance the final snapshot version.
+	const auto catalog_snapshot = commit_snapshot;
 
 	EnsureCommitInfoProvided(commit_info);
 
@@ -1677,7 +1679,7 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 			tables_with_schema_changes.insert(new_table.id);
 		}
 	}
-	batch_queries += DuckLakeMetadataManager::InsertNewSchema(commit_snapshot, tables_with_schema_changes);
+	batch_queries += DuckLakeMetadataManager::InsertNewSchema(catalog_snapshot, tables_with_schema_changes);
 
 	return batch_queries;
 }
