@@ -4,6 +4,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "common/ducklake_types.hpp"
 #include "common/ducklake_util.hpp"
 #include "common/ducklake_vortex_gc_io.hpp"
 #include "common/ducklake_vortex_json.hpp"
@@ -15,6 +16,7 @@
 #include "duckdb/transaction/transaction_context.hpp"
 #include "mbedtls_wrapper.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 
@@ -166,23 +168,19 @@ void AttachmentFileJSON(ClientContext &context, ViewJSON &json, yyjson_mut_val *
 vector<string> InlineColumns(AttachedTable &attached, const DuckLakeInlinedTableInfo &source,
                              const vector<FieldIndex> &fields) {
 	auto table_id = attached.table.GetTableId();
-	DuckLakeSnapshot schema_snapshot(
-	    attached.lake.GetBeginSnapshotForSchemaVersion(table_id, source.schema_version, attached.transaction),
-	    source.schema_version, 0, 0);
-	auto entry = attached.lake.GetEntryById(attached.transaction, schema_snapshot, table_id);
-	if (!entry) {
-		throw InvalidInputException("Missing DuckLake T source schema");
-	}
-	auto &schema = entry->Cast<DuckLakeTableEntry>();
+	auto columns = attached.transaction.GetMetadataManager().ReadVortexInlineColumns(
+	    table_id, source.schema_version, attached.snapshot, fields);
 	vector<string> names;
 	for (auto field : fields) {
-		auto source_field = schema.GetFieldId(field);
+		const auto source_field = std::find_if(columns.begin(), columns.end(),
+		                                       [field](const DuckLakeColumnInfo &column) { return column.id == field; });
 		auto query_field = attached.table.GetFieldId(field);
-		if (!source_field || !query_field || source_field->Type() != query_field->Type()) {
+		if (source_field == columns.end() || !query_field ||
+		    DuckLakeTypes::FromString(source_field->type) != query_field->Type()) {
 			throw InvalidInputException("DuckLake T source field changed: %llu", field.index);
 		}
 		// Use the same identifier spelling as the inline table DDL.
-		names.push_back(StringUtil::Format("%s", SQLIdentifier(source_field->Name())));
+		names.push_back(StringUtil::Format("%s", SQLIdentifier(source_field->name)));
 	}
 	return names;
 }

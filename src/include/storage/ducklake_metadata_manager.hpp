@@ -224,6 +224,8 @@ public:
 	vector<DuckLakeVortexSnapshotFile> GetVortexSnapshotFiles(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
 	                                                          idx_t max_files);
 	vector<DuckLakeInlinedTableInfo> ReadVortexInlineTableRegistry(TableIndex table_id);
+	vector<DuckLakeColumnInfo> ReadVortexInlineColumns(TableIndex table_id, idx_t schema_version,
+	                                                  DuckLakeSnapshot snapshot, const vector<FieldIndex> &fields);
 	DuckLakeVortexInlineStats ReadVortexInlineStats(DuckLakeSnapshot snapshot, const string &table, idx_t limit,
 	                                                const string &row_bytes);
 	unique_ptr<QueryResult> ReadVortexInlineProjection(DuckLakeSnapshot snapshot, const string &inlined_table,
