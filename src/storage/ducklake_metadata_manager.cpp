@@ -5682,12 +5682,16 @@ WHERE key <> 'experimental_data_file_format'
 }
 
 void DuckLakeMetadataManager::SetConfigOption(const DuckLakeConfigOption &option) {
-	if (transaction.GetCatalog().HasPostgresMetadata()) {
+	auto &catalog = transaction.GetCatalog();
+	if (catalog.HasPostgresMetadata()) {
 		// Write the common version row before resolving the option key. A writer with an older
 		// PostgreSQL snapshot then gets a serialization conflict when two sessions insert a new key.
-		string lock_sql = "UPDATE {METADATA_CATALOG}.ducklake_metadata SET value = value "
-		                  "WHERE key = 'version' AND scope IS NULL";
-		auto locked = Execute(transaction.GetSnapshot(), lock_sql);
+		auto write_version = StringUtil::Format(
+		    "UPDATE %s.ducklake_metadata SET value = value WHERE key = 'version' AND scope IS NULL",
+		    DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()));
+		auto locked = transaction.ExecuteRaw(StringUtil::Format(
+		    "CALL postgres_execute(%s, %s, expected_affected_rows := 1)",
+		    SQLString(catalog.MetadataDatabaseName()), SQLString(write_version)));
 		if (locked->HasError()) {
 			locked->GetErrorObject().Throw("Failed to serialize DuckLake option updates: ");
 		}
