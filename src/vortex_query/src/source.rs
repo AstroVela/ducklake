@@ -312,7 +312,7 @@ impl PhysicalSource {
                 vortex_bail!("Category take changed row order");
             }
             let data = taken.data.execute::<StructArray>(&mut context)?;
-            let categories = strings(data.unmasked_field(0).clone(), &mut context)?;
+            let categories = strings(data.unmasked_field(0).clone(), &mut context, None)?;
             for ((rank, _), category) in group.into_iter().zip(categories) {
                 result[rank] = category;
             }
@@ -409,13 +409,9 @@ pub(crate) fn decode_business(
     let categories = strings(
         data.unmasked_field(2).clone(),
         &mut context,
-        &mut text_budget,
+        text_budget.as_deref_mut(),
     )?;
-    let payloads = strings(
-        data.unmasked_field(3).clone(),
-        &mut context,
-        &mut text_budget,
-    )?;
+    let payloads = strings(data.unmasked_field(3).clone(), &mut context, text_budget)?;
     Ok(vectors
         .chunks_exact(dimension as usize)
         .zip(categories)
@@ -435,7 +431,7 @@ pub(crate) fn decode_business(
 fn strings(
     array: ArrayRef,
     context: &mut ExecutionCtx,
-    text_budget: &mut Option<&mut usize>,
+    mut text_budget: Option<&mut usize>,
 ) -> VortexResult<Vec<Option<String>>> {
     let values = array.execute::<VarBinViewArray>(context)?;
     let validity = values.validity()?.execute_mask(values.len(), context)?;
