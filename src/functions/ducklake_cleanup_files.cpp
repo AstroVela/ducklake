@@ -7,6 +7,8 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
+#include "common/ducklake_util.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 #ifdef DUCKLAKE_ENABLE_VORTEX
@@ -108,6 +110,27 @@ static unique_ptr<FunctionData> CleanupBind(ClientContext &context, TableFunctio
 	}
 
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		if (!result->dry_run && (catalog.GetAttached().IsReadOnly() || context.ActiveTransaction().IsReadOnly())) {
+			throw TransactionException("Cannot clean up DuckLake files through a read-only attachment or transaction");
+		}
+		// PostgreSQL raises if an inventory SELECT would hide rows through a row security policy.
+		auto preflight = transaction.ExecuteRaw(StringUtil::Format(
+		    "SELECT * FROM postgres_query(%s, %s)",
+		    DuckLakeUtil::SQLLiteralToString(ducklake_catalog.MetadataDatabaseName()),
+		    DuckLakeUtil::SQLLiteralToString("SELECT pg_catalog.current_setting('transaction_read_only')::boolean, "
+		                                     "pg_catalog.set_config('row_security','off',true)")));
+		if (preflight->HasError()) {
+			preflight->GetErrorObject().Throw("Failed to check PostgreSQL DuckLake cleanup access: ");
+		}
+		auto access = preflight->Fetch();
+		if (!access || access->size() != 1) {
+			throw InternalException("Invalid PostgreSQL DuckLake cleanup access result");
+		}
+		if (!result->dry_run && access->GetValue(0, 0).GetValue<bool>()) {
+			throw TransactionException("Cannot clean up DuckLake files through a read-only PostgreSQL transaction");
+		}
+	}
 	auto &metadata_manager = transaction.GetMetadataManager();
 	result->files = metadata_manager.GetFilesForCleanup(result->GetFilter(), type, ducklake_catalog.Separator());
 #ifdef DUCKLAKE_ENABLE_VORTEX
