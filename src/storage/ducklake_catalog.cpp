@@ -176,6 +176,12 @@ void DuckLakeSchemaPinState::Pin(shared_ptr<DuckLakeSchemaCacheEntry> entry) {
 	pins.emplace(raw, std::move(entry));
 }
 
+bool DuckLakeCatalog::IsCommitInfoRequired() const {
+	lock_guard<mutex> guard(config_lock);
+	auto entry = options.config_options.find("require_commit_message");
+	return entry != options.config_options.end() && entry->second == "true";
+}
+
 void DuckLakeCatalog::EnsureCommitInfoProvided(const DuckLakeSnapshotCommit &commit_info) const {
 	if (!IsCommitInfoRequired() || commit_info.is_commit_info_set) {
 		return;
@@ -945,7 +951,7 @@ void DuckLakeCatalog::SetConfigOption(const DuckLakeConfigOption &option) {
 	options.config_options[key] = value;
 }
 
-bool DuckLakeCatalog::TryGetScopedConfigOption(const string &option, string &result, SchemaIndex schema_id,
+bool DuckLakeCatalog::TryGetCachedScopedOption(const string &option, string &result, SchemaIndex schema_id,
                                                TableIndex table_id) const {
 	lock_guard<mutex> guard(config_lock);
 	// search options in-order
@@ -974,11 +980,15 @@ bool DuckLakeCatalog::TryGetScopedConfigOption(const string &option, string &res
 	return false;
 }
 
-bool DuckLakeCatalog::TryGetConfigOption(const string &option, string &result, SchemaIndex schema_id,
-                                         TableIndex table_id) const {
-	// search options in-order: table scope, schema scope, then global scope
-	if (TryGetScopedConfigOption(option, result, schema_id, table_id)) {
+bool DuckLakeCatalog::TryGetConfigOption(optional_ptr<DuckLakeTransaction> transaction, const string &option,
+                                         string &result, SchemaIndex schema_id, TableIndex table_id,
+                                         bool scoped_only) const {
+	if (transaction ? transaction->TryGetPostgresConfigOption(option, result, schema_id, table_id, scoped_only)
+	                : TryGetCachedScopedOption(option, result, schema_id, table_id)) {
 		return true;
+	}
+	if (scoped_only) {
+		return false;
 	}
 	lock_guard<mutex> guard(config_lock);
 	auto entry = options.config_options.find(option);
@@ -989,21 +999,25 @@ bool DuckLakeCatalog::TryGetConfigOption(const string &option, string &result, S
 	return true;
 }
 
-bool DuckLakeCatalog::TryGetConfigOption(const string &option, string &result, DuckLakeTableEntry &table) const {
-	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-	auto schema_id = schema.GetSchemaId();
-	auto table_id = table.GetTableId();
-	return TryGetConfigOption(option, result, schema_id, table_id);
+bool DuckLakeCatalog::TryGetConfigOption(ClientContext &context, const string &option, string &result,
+                                         SchemaIndex schema_id, TableIndex table_id, bool scoped_only) const {
+	optional_ptr<DuckLakeTransaction> transaction;
+	if (HasPostgresMetadata()) {
+		transaction = &DuckLakeTransaction::Get(context, const_cast<DuckLakeCatalog &>(*this));
+	}
+	return TryGetConfigOption(transaction, option, result, schema_id, table_id, scoped_only);
 }
 
-idx_t DuckLakeCatalog::DataInliningRowLimit(SchemaIndex schema_index, TableIndex table_index) const {
-	return GetConfigOption<idx_t>("data_inlining_row_limit", schema_index, table_index, 10);
+bool DuckLakeCatalog::TryGetConfigOption(DuckLakeTransaction &transaction, const string &option, string &result,
+                                         SchemaIndex schema_id, TableIndex table_id) const {
+	return TryGetConfigOption(HasPostgresMetadata() ? &transaction : nullptr, option, result, schema_id, table_id,
+	                          false);
 }
 
 idx_t DuckLakeCatalog::DataInliningRowLimit(ClientContext &context, SchemaIndex schema_index,
                                             TableIndex table_index) const {
 	string value_str;
-	if (TryGetConfigOption("data_inlining_row_limit", value_str, schema_index, table_index)) {
+	if (TryGetConfigOption(context, "data_inlining_row_limit", value_str, schema_index, table_index)) {
 		return Value(value_str).GetValue<idx_t>();
 	}
 	// No explicit catalog/schema/table option set, we read the global DuckDB setting
@@ -1020,7 +1034,7 @@ idx_t DuckLakeCatalog::GetTargetFileSize(ClientContext &context, SchemaIndex sch
 	    !setting_val.ToString().empty()) {
 		return DBConfig::ParseMemoryLimit(setting_val.ToString());
 	}
-	return GetConfigOption<idx_t>("target_file_size", schema_id, table_id, DEFAULT_TARGET_FILE_SIZE);
+	return GetConfigOption<idx_t>(context, "target_file_size", schema_id, table_id, DEFAULT_TARGET_FILE_SIZE);
 }
 
 idx_t DuckLakeCatalog::GetTargetFileSize(ClientContext &context, DuckLakeTableEntry &table) const {

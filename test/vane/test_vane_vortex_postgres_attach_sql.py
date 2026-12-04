@@ -9,7 +9,7 @@ import socket
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from threading import Event, Thread
@@ -947,9 +947,15 @@ def check_postgres_commit_rejection(reader, reader_pid, backend, services, data,
         )
     reader("BEGIN")
     reader(
-        "CALL ducklake_set_option('commit_rejection','data_inlining_row_limit',0,table_name=>'items')"
+        "CALL ducklake_set_option('commit_rejection','data_inlining_row_limit',16,table_name=>'items')"
     )
     reader(insert)
+    assert set(directory.rglob("*.vortex")) == original
+    reader(
+        "INSERT INTO commit_rejection.items SELECT 9100+i,embedding,category,payload "
+        "FROM commit_rejection.items CROSS JOIN range(17) t(i) WHERE id=0"
+    )
+    assert set(directory.rglob("*.vortex")) > original
     reader("COMMIT", "forced serialization failure")
     assert set(directory.rglob("*.vortex")) == original
     assert reader("SELECT count(*) FROM commit_rejection.items") == "128"
@@ -1307,6 +1313,115 @@ def check_read_only_commit_interrupt(args, writer, services, data, root):
                 finally:
                     proxy.release_ack.set()
             assert describe(reader, "read_source") == expected
+
+
+def check_postgres_catalog_lock_interrupt(args, writer, services, backend, data, root):
+    directory = root / "catalog-lock-data"
+    schema = "catalog_lock_meta"
+    attach(writer, services.dsn, "catalog_lock", directory, schema)
+    create_table(writer, "catalog_lock", data, 128)
+    dsn = make_conninfo(services.dsn, application_name="r6_catalog_wait")
+    probe = (
+        "SELECT 1,'cache_gate',1 FROM catalog_lock_meta.r6_cache_gate "
+        "WHERE ${SCHEMA}='catalog_lock_meta'"
+    )
+    pid = []
+    with (
+        sql_client(
+            args.driver,
+            root / "unused.sock",
+            root / "catalog-lock-cache",
+            args.postgres_extension,
+            interrupt_pid=pid,
+        ) as reader,
+        backend.connect() as locker,
+        backend.connect() as observer,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        locker.execute(f"CREATE TABLE {schema}.r6_cache_gate(id bigint)")
+        attach(reader, dsn, "catalog_lock", directory, schema, read_only=True)
+        assert describe(reader, "catalog_lock")["file"]["rows"] == 128
+        writer("CREATE TABLE catalog_lock.neighbor(id BIGINT)")
+        reader("CALL pg_clear_cache()")
+        reader("HOLDER SET pg_staleness_query_enabled=true")
+        reader(f"HOLDER SET pg_staleness_query={literal(probe)}")
+        with locker.transaction():
+            locker.execute(
+                f"LOCK TABLE {schema}.r6_cache_gate IN ACCESS EXCLUSIVE MODE"
+            )
+            reader(
+                "START HOLDER SELECT count(*) FROM __ducklake_metadata_catalog_lock."
+                f"{schema}.ducklake_table"
+            )
+            wait_for_postgres(observer, Future(), "relation", "r6_cache_gate", "r6")
+            pending = pool.submit(
+                reader,
+                "SELECT attachment FROM ducklake_vortex_remote_source('catalog_lock','main','items')",
+                "Interrupted",
+            )
+            deadline = time.monotonic() + 5
+            while not observer.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE application_name='r6_catalog_wait' "
+                "AND state='idle in transaction' AND query LIKE '%SELECT snapshot_id%'"
+            ).fetchone():
+                assert time.monotonic() < deadline and not pending.done()
+                time.sleep(0.01)
+            time.sleep(0.05)
+            assert not pending.done()
+            os.kill(pid[0], signal.SIGUSR1)
+            pending.result(timeout=3)
+        reader("JOIN HOLDER")
+        assert describe(reader, "catalog_lock")["file"]["rows"] == 128
+
+
+def check_postgres_pool_reset_interrupt(args, services, backend, root):
+    schema = "pool_reset_meta"
+    with backend.connect() as postgres:
+        postgres.execute(f"CREATE SCHEMA {schema}")
+        postgres.execute(f"CREATE TABLE {schema}.items(id bigint)")
+        postgres.execute(f"INSERT INTO {schema}.items VALUES (1)")
+    connection = conninfo_to_dict(services.dsn)
+    with CommitProxy(
+        connection["host"],
+        int(connection["port"]),
+        "ack_paused",
+        command="DISCARD ALL",
+        after_sql="r6_reset_probe",
+    ) as proxy:
+        dsn = make_conninfo(
+            services.dsn,
+            host="127.0.0.1",
+            port=proxy.port,
+            sslmode="disable",
+            gssencmode="disable",
+        )
+        pid = []
+        with sql_client(
+            args.driver,
+            root / "unused.sock",
+            root / "pool-reset-cache",
+            args.postgres_extension,
+            interrupt_pid=pid,
+        ) as reader:
+            reader(f"ATTACH {literal(dsn)} AS reset_scan (TYPE postgres, READ_ONLY)")
+            reader("SET pg_staleness_query_enabled=true")
+            probe = f"SELECT 1,'r6_reset_probe',1 WHERE ${{SCHEMA}}='{schema}'"
+            reader(f"SET pg_staleness_query={literal(probe)}")
+            statement = f"SELECT count(*) FROM reset_scan.{schema}.items"
+            assert reader(statement) == "1"
+            proxy.armed.set()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(
+                    reader, statement, "Interrupted", allow_success=True
+                )
+                try:
+                    assert proxy.ack_paused.wait(5), proxy.observation
+                    assert proxy.observation["command_complete"] == "DISCARD ALL"
+                    os.kill(pid[0], signal.SIGUSR1)
+                    pending.result(timeout=3)
+                finally:
+                    proxy.release_ack.set()
+            assert reader(statement) == "1"
 
 
 def check_later_read_commit_error(args, services, backend, data, root):
@@ -1796,6 +1911,10 @@ def exercise(args, services):
                         args, services, backend, data, root, fault
                     )
                 check_read_only_commit_interrupt(args, writer, services, data, root)
+                check_postgres_catalog_lock_interrupt(
+                    args, writer, services, backend, data, root
+                )
+                check_postgres_pool_reset_interrupt(args, services, backend, root)
                 check_later_read_commit_error(args, services, backend, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 check_capture_with_local_flush(writer, services, data, root)

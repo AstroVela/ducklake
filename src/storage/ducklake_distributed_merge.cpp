@@ -1104,7 +1104,7 @@ idx_t DuckLakeDistributedMergeInto::FinalizeDistributedWrite(ClientContext &cont
 			                                                  action.worker_bind_data, "MERGE",
 			                                                  action.source_is_statically_empty);
 		}
-		auto use_deletion_vectors = catalog.WriteDeletionVectors(schema.GetSchemaId(), table.GetTableId());
+		auto use_deletion_vectors = catalog.WriteDeletionVectors(context, schema.GetSchemaId(), table.GetTableId());
 		auto write_info = distributed::ResolveDistributedExtensionWriteInfo(context, distributed_write_plan);
 		auto decoded = DecodeDistributedMergeResults(context, write_info, results, distributed_data_path,
 		                                             distributed_artifact_path, use_deletion_vectors);

@@ -1625,6 +1625,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	};
 	context.prepare_retry = [&]() {
 		metadata_manager->ClearInlinedTableCaches();
+		postgres_config_options.clear();
 		connection->BeginTransaction();
 #ifdef DUCKLAKE_ENABLE_VORTEX
 		if (native_retries) {
@@ -1731,6 +1732,10 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		ducklake_catalog.SetCommittedSnapshotId(snapshot_id);
 	};
 	context.commit_info = state->commit_info;
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		state->require_commit_message =
+		    ducklake_catalog.GetConfigOption<string>(*this, "require_commit_message", {}, {}, "false") == "true";
+	}
 #ifdef DUCKLAKE_VANE_DISTRIBUTED
 	state->Commit(transaction_snapshot, transaction_changes, effective_retry_config, context);
 #else
@@ -1758,6 +1763,28 @@ DataFileFormat DuckLakeTransaction::GetDataFileFormat(TableIndex table_id) {
 	                                     : DataFileFormat::PARQUET;
 	data_file_formats.emplace(table_id, format);
 	return format;
+}
+
+bool DuckLakeTransaction::TryGetPostgresConfigOption(const string &option, string &result, SchemaIndex schema_id,
+                                                       TableIndex table_id, bool scoped_only) {
+	lock_guard<mutex> guard(config_lock);
+	auto scope = make_pair(schema_id, table_id);
+	auto entry = postgres_config_options.find(scope);
+	if (entry == postgres_config_options.end()) {
+		entry = postgres_config_options.emplace(scope, metadata_manager->ReadConfigOptions(schema_id, table_id)).first;
+	}
+	auto &settings = entry->second;
+	for (auto values : {&settings.table, &settings.schema, scoped_only ? nullptr : &settings.global}) {
+		if (!values) {
+			break;
+		}
+		auto value = values->find(option);
+		if (value != values->end()) {
+			result = value->second;
+			return true;
+		}
+	}
+	return false;
 }
 
 void DuckLakeTransaction::SetConfigOption(const DuckLakeConfigOption &option) {
@@ -1788,8 +1815,12 @@ void DuckLakeTransaction::SetConfigOption(const DuckLakeConfigOption &option) {
 	}
 	// write the config option to the metadata
 	metadata_manager->SetConfigOption(option);
-	// set the option in the catalog
-	ducklake_catalog.SetConfigOption(option);
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		lock_guard<mutex> guard(config_lock);
+		postgres_config_options.clear();
+	} else {
+		ducklake_catalog.SetConfigOption(option);
+	}
 }
 
 DuckLakeSnapshotCommit &DuckLakeTransaction::GetCommitInfo() {

@@ -286,6 +286,8 @@ public:
 		return id >= DuckLakeConstants::TRANSACTION_LOCAL_ID_START;
 	}
 	void SetConfigOption(const DuckLakeConfigOption &option);
+	bool TryGetPostgresConfigOption(const string &option, string &result, SchemaIndex schema_id, TableIndex table_id,
+	                                bool scoped_only);
 	DataFileFormat GetDataFileFormat(TableIndex table_id);
 
 	void SetCommitMessage(const DuckLakeSnapshotCommit &option);
@@ -402,6 +404,9 @@ private:
 #endif
 
 	atomic<idx_t> catalog_version;
+	//! Scoped settings are read from the active PostgreSQL transaction and discarded with it.
+	mutex config_lock;
+	map<pair<SchemaIndex, TableIndex>, DuckLakeScopedConfigOptions> postgres_config_options;
 };
 
 } // namespace duckdb

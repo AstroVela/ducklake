@@ -375,7 +375,7 @@ idx_t DuckLakeDelete::FinalizeDistributedWrite(ClientContext &context,
 		ValidateDistributedSourceBaseline(context, target_table, "DELETE", distributed_write_plan.worker_bind_data);
 		auto &catalog = target_table.catalog.Cast<DuckLakeCatalog>();
 		auto &schema = target_table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-		auto use_deletion_vectors = catalog.WriteDeletionVectors(schema.GetSchemaId(), target_table.GetTableId());
+		auto use_deletion_vectors = catalog.WriteDeletionVectors(context, schema.GetSchemaId(), target_table.GetTableId());
 		auto write_info = distributed::ResolveDistributedExtensionWriteInfo(context, distributed_write_plan);
 		auto decoded = DecodeDuckLakeDistributedRowDeltaResults(
 		    context, distributed_data_path, distributed_artifact_path, write_info, results,
@@ -652,7 +652,7 @@ void DuckLakeDelete::FlushDeleteWithSnapshots(DuckLakeTransaction &transaction, 
                                               const set<idx_t> &sorted_deletes, DuckLakeDeleteFile &delete_file) const {
 	auto &catalog = table.catalog.Cast<DuckLakeCatalog>();
 	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-	if (catalog.WriteDeletionVectors(schema.GetSchemaId(), table.GetTableId())) {
+	if (catalog.WriteDeletionVectors(context, schema.GetSchemaId(), table.GetTableId())) {
 		FlushMergedDeletionVector(transaction, context, global_state, filename, data_file_info, existing_delete_data,
 		                          sorted_deletes, delete_file);
 		return;
@@ -817,7 +817,7 @@ void DuckLakeDelete::FlushDelete(DuckLakeTransaction &transaction, ClientContext
 	auto &fs = FileSystem::GetFileSystem(context);
 	auto &catalog = table.catalog.Cast<DuckLakeCatalog>();
 	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-	bool use_deletion_vectors = catalog.WriteDeletionVectors(schema.GetSchemaId(), table.GetTableId());
+	bool use_deletion_vectors = catalog.WriteDeletionVectors(context, schema.GetSchemaId(), table.GetTableId());
 
 	WriteDeleteFileInput input {context,
 	                            transaction,

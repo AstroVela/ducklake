@@ -2841,7 +2841,8 @@ string DuckLakeMetadataManager::WriteNewInlinedTables(DuckLakeSnapshot commit_sn
 	string inlined_tables;
 	string inlined_table_queries;
 	for (auto &table : new_tables) {
-		if (catalog.DataInliningRowLimit(table.schema_id, table.id) == 0 || table.id.IsTransactionLocal()) {
+		if (table.id.IsTransactionLocal() ||
+		    catalog.GetConfigOption<idx_t>(transaction, "data_inlining_row_limit", table.schema_id, table.id, 10) == 0) {
 			// not inlining for this table or inlining is for a table on this transaction, hence handled there - skip it
 			continue;
 		}
@@ -5595,6 +5596,28 @@ WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_s
 		table_sizes.push_back(std::move(table_size));
 	}
 	return table_sizes;
+}
+
+DuckLakeScopedConfigOptions DuckLakeMetadataManager::ReadConfigOptions(SchemaIndex schema_id, TableIndex table_id) {
+	string scope = "scope IS NULL";
+	if (schema_id.IsValid() && !schema_id.IsTransactionLocal()) {
+		scope += StringUtil::Format(" OR (scope = 'schema' AND scope_id = %llu)", schema_id.index);
+	}
+	if (table_id.IsValid() && !table_id.IsTransactionLocal()) {
+		scope += StringUtil::Format(" OR (scope = 'table' AND scope_id = %llu)", table_id.index);
+	}
+	auto result = transaction.Query(StringUtil::Format(
+	    "SELECT key, value, scope FROM {METADATA_CATALOG}.ducklake_metadata WHERE %s", scope));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to read DuckLake config options: ");
+	}
+	DuckLakeScopedConfigOptions options;
+	for (auto &row : *result) {
+		auto &values = row.IsNull(2) ? options.global
+		             : row.GetValue<string>(2) == "table" ? options.table : options.schema;
+		values[row.GetValue<string>(0)] = row.GetValue<string>(1);
+	}
+	return options;
 }
 
 void DuckLakeMetadataManager::SetConfigOption(const DuckLakeConfigOption &option) {

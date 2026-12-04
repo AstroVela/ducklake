@@ -487,7 +487,7 @@ void FlushConfiguration(ClientContext &context, DuckLakeTableEntry &table) {
 	auto &catalog = table.ParentCatalog().Cast<DuckLakeCatalog>();
 	auto schema = table.schema.Cast<DuckLakeSchemaEntry>().GetSchemaId();
 	if (DuckLakeVortex::GetFormat(context, table) != DataFileFormat::VORTEX ||
-	    catalog.GetConfigOption<string>("auto_compact", schema, table.GetTableId(), "true") != "true") {
+	    catalog.GetConfigOption<string>(context, "auto_compact", schema, table.GetTableId(), "true") != "true") {
 		throw InvalidInputException("Optimizer requires Vortex output and auto_compact=true");
 	}
 }

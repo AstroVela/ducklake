@@ -20,6 +20,12 @@ namespace duckdb {
 
 using option_map_t = unordered_map<string, string>;
 
+struct DuckLakeScopedConfigOptions {
+	option_map_t table;
+	option_map_t schema;
+	option_map_t global;
+};
+
 struct DuckLakeOptions {
 	string metadata_database;
 	string metadata_path;
