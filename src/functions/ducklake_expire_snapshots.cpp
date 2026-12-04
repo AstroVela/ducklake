@@ -2,6 +2,7 @@
 #include "functions/ducklake_table_functions.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 
@@ -25,7 +26,10 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 	string snapshot_list;
 	bool has_timestamp = false;
 	bool has_versions = false;
-	auto &ducklake_catalog = reinterpret_cast<DuckLakeCatalog &>(catalog);
+	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		input.binder->SetAlwaysRequireRebind();
+	}
 	DuckLakeSnapshotsFunction::GetSnapshotTypes(return_types, names);
 
 	const auto older_than_default = ducklake_catalog.GetConfigOption<string>(context, "expire_older_than", {}, {}, "");

@@ -5631,22 +5631,32 @@ WHERE key <> 'experimental_data_file_format'
 
 void DuckLakeMetadataManager::SetConfigOption(const DuckLakeConfigOption &option) {
 	auto &catalog = transaction.GetCatalog();
-	if (catalog.HasPostgresMetadata()) {
+	const auto postgres = catalog.HasPostgresMetadata();
+	const auto metadata = postgres
+	                          ? DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + ".ducklake_metadata"
+	                          : "{METADATA_CATALOG}.ducklake_metadata";
+	auto write_postgres = [&](const string &write, const string &applied) {
+		// Check the actual remote result even when a row policy or trigger suppresses the write.
+		auto checked = StringUtil::Format(R"(
+WITH written AS (%s RETURNING %s AS applied)
+SELECT 1 / (COUNT(*) = 1 AND BOOL_AND(applied))::INTEGER FROM written
+)",
+		                                  write, applied);
+		return transaction.ExecuteRaw(StringUtil::Format("CALL postgres_execute(%s, %s)",
+		                                                  SQLString(catalog.MetadataDatabaseName()), SQLString(checked)));
+	};
+	if (postgres) {
 		// Write the common version row before resolving the option key. A writer with an older
 		// PostgreSQL snapshot then gets a serialization conflict when two sessions insert a new key.
-		auto write_version = StringUtil::Format(
-		    "UPDATE %s.ducklake_metadata SET value = value WHERE key = 'version' AND scope IS NULL",
-		    DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()));
-		auto locked = transaction.ExecuteRaw(StringUtil::Format(
-		    "CALL postgres_execute(%s, %s, expected_affected_rows := 1)",
-		    SQLString(catalog.MetadataDatabaseName()), SQLString(write_version)));
+		auto write_version =
+		    StringUtil::Format("UPDATE %s SET value = value WHERE key = 'version' AND scope IS NULL", metadata);
+		auto locked = write_postgres(write_version, "key IS NOT DISTINCT FROM 'version' AND scope IS NULL");
 		if (locked->HasError()) {
-			locked->GetErrorObject().Throw("Failed to serialize DuckLake option updates: ");
+			locked->GetErrorObject().Throw("Failed to update exactly one DuckLake configuration version row: ");
 		}
 	}
-	// check if the option already exists
-	auto &option_key = option.option.key;
-	auto &option_value = option.option.value;
+	const auto option_key = SQLString(option.option.key);
+	const auto option_value = SQLString(option.option.value);
 	string scope;
 	string scope_id;
 	string scope_filter;
@@ -5668,24 +5678,27 @@ SELECT COUNT(*)
 FROM {METADATA_CATALOG}.ducklake_metadata
 WHERE key = %s AND %s
 )",
-	                                                   SQLString(option_key), scope_filter));
+	                                                   option_key, scope_filter));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to find DuckLake config option: ");
+	}
 
 	auto count = result->Fetch()->GetValue(0, 0).GetValue<idx_t>();
-	if (count == 0) {
-		// option does not yet exist - insert the value
-		result = transaction.Query(StringUtil::Format(R"(
-INSERT INTO {METADATA_CATALOG}.ducklake_metadata VALUES (%s, %s, %s, %s)
-)",
-		                                              SQLString(option_key), SQLString(option_value), scope, scope_id));
+	auto write = count == 0
+	                 ? StringUtil::Format("INSERT INTO %s VALUES (%s, %s, %s, %s)", metadata, option_key, option_value,
+	                                      scope, scope_id)
+	                 : StringUtil::Format("UPDATE %s SET value=%s WHERE key=%s AND %s", metadata, option_value,
+	                                      option_key, scope_filter);
+	if (postgres) {
+		auto applied = StringUtil::Format("key IS NOT DISTINCT FROM %s AND value IS NOT DISTINCT FROM %s "
+		                                  "AND scope IS NOT DISTINCT FROM %s AND scope_id IS NOT DISTINCT FROM %s",
+		                                  option_key, option_value, scope, scope_id);
+		result = write_postgres(write, applied);
 	} else {
-		// option already exists - update it
-		result = transaction.Query(StringUtil::Format(R"(
-UPDATE {METADATA_CATALOG}.ducklake_metadata SET value=%s WHERE key=%s AND %s
-)",
-		                                              SQLString(option_value), SQLString(option_key), scope_filter));
+		result = transaction.Query(std::move(write));
 	}
 	if (result->HasError()) {
-		result->GetErrorObject().Throw("Failed to insert config option in DuckLake: ");
+		result->GetErrorObject().Throw("Failed to write DuckLake config option: ");
 	}
 }
 
