@@ -1689,6 +1689,23 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     )
     assert reader("EXECUTE config_compact") == "1"
     reader("DEALLOCATE config_compact")
+
+    writer("CREATE TABLE config_writer.staged_existing(id BIGINT, old_payload VARCHAR)")
+    writer("BEGIN")
+    writer("ALTER TABLE config_writer.staged_existing RENAME COLUMN old_payload TO payload")
+    writer("INSERT INTO config_writer.staged_existing VALUES (1,'existing')")
+    writer(
+        "CALL ducklake_set_option('config_writer','data_inlining_row_limit',0,table_name=>'staged_existing')"
+    )
+    writer("COMMIT")
+    assert reader("SELECT payload FROM config_reader.staged_existing") == "existing"
+
+    writer("BEGIN")
+    writer("CREATE TABLE config_writer.staged_new(id BIGINT, payload VARCHAR)")
+    writer("INSERT INTO config_writer.staged_new VALUES (1,'new')")
+    writer("CALL ducklake_set_option('config_writer','data_inlining_row_limit',0)")
+    writer("COMMIT")
+    assert reader("SELECT payload FROM config_reader.staged_new") == "new"
     reader("DETACH config_reader")
 
     attach(reader, services.dsn, "config_reader", directory, schema)

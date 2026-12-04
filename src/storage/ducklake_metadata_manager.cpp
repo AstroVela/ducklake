@@ -2933,14 +2933,15 @@ string DuckLakeMetadataManager::GetInlinedTableQueries(DuckLakeSnapshot commit_s
 }
 
 string DuckLakeMetadataManager::WriteNewInlinedTables(DuckLakeSnapshot commit_snapshot,
-                                                      const vector<DuckLakeTableInfo> &new_tables) {
+                                                      const vector<DuckLakeTableInfo> &new_tables,
+                                                      const set<TableIndex> &tables_with_staged_inline_rows) {
 	auto &catalog = transaction.GetCatalog();
 	string inlined_tables;
 	string inlined_table_queries;
 	for (auto &table : new_tables) {
 		if (table.id.IsTransactionLocal() ||
-		    catalog.GetConfigOption<idx_t>(transaction, "data_inlining_row_limit", table.schema_id, table.id, 10) == 0) {
-			// not inlining for this table or inlining is for a table on this transaction, hence handled there - skip it
+		    (tables_with_staged_inline_rows.count(table.id) == 0 &&
+		     catalog.GetConfigOption<idx_t>(transaction, "data_inlining_row_limit", table.schema_id, table.id, 10) == 0)) {
 			continue;
 		}
 		// If columns are empty (e.g., for renamed tables), fetch them from the catalog
