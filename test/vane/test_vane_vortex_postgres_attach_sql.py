@@ -144,7 +144,8 @@ def native_oracle(sql, catalog):
     vector = row(1170)["embedding"]
     return json.loads(
         sql(
-            "SELECT to_json(list(t)) FROM (SELECT id,embedding,category,payload,"
+            "SELECT to_json(list(t)) FROM (SELECT id AS id, embedding AS embedding, "
+            "category AS category, payload AS payload,"
             f"list_sum(list_transform(list_zip(embedding,{vector}::FLOAT[]), "
             f"v -> (v[1]-v[2])^2)) AS distance FROM {catalog}.items "
             f"WHERE category={literal(CATEGORY)} ORDER BY distance,id LIMIT 5) t"
