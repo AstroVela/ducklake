@@ -110,9 +110,33 @@ SinkResultType DuckLakeFlushData::Sink(ExecutionContext &context, DataChunk &chu
 //===--------------------------------------------------------------------===//
 using DeletesPerFile = unordered_map<string, set<PositionWithSnapshot>>;
 
+struct UncommittedFlushFiles {
+	explicit UncommittedFlushFiles(FileSystem &fs) : fs(fs) {
+	}
+	~UncommittedFlushFiles() {
+		for (auto &path : paths) {
+			try {
+				fs.TryRemoveFile(path);
+			} catch (...) {
+				// Keep the error that stopped the flush.
+			}
+		}
+	}
+
+	FileSystem &fs;
+	vector<string> paths;
+};
+
 SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
                                              OperatorSinkFinalizeInput &input) const {
 	auto &global_state = input.global_state.Cast<DuckLakeInsertGlobalState>();
+	auto &fs = FileSystem::GetFileSystem(context);
+	UncommittedFlushFiles cleanup(fs);
+	for (auto &file : global_state.written_files) {
+		if (file.created_by_ducklake) {
+			cleanup.paths.push_back(file.file_name);
+		}
+	}
 	auto &transaction = DuckLakeTransaction::Get(context, global_state.table.catalog);
 	auto maintenance = transaction.PreparePostgresMaintenance("flush DuckLake inline rows", false);
 	auto snapshot = transaction.GetSnapshot();
@@ -170,7 +194,6 @@ SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, C
 		}
 
 		if (!deletes_per_file.empty()) {
-			auto &fs = FileSystem::GetFileSystem(context);
 			vector<DuckLakeDeleteFile> delete_files;
 
 			for (auto &file_entry : deletes_per_file) {
@@ -183,7 +206,9 @@ SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, C
 				                                              file_entry.first,
 				                                              file_entry.second,
 				                                              DeleteFileSource::FLUSH};
-				delete_files.push_back(DuckLakeDeleteFileWriter::WriteDeleteFileWithSnapshots(context, file_input));
+				auto delete_file = DuckLakeDeleteFileWriter::WriteDeleteFileWithSnapshots(context, file_input);
+				cleanup.paths.push_back(delete_file.file_name);
+				delete_files.push_back(std::move(delete_file));
 			}
 			AttachDeleteFilesToWrittenFiles(delete_files, global_state.written_files);
 		}
@@ -195,6 +220,7 @@ SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, C
 	}
 
 	transaction.AppendFiles(global_state.table.GetTableId(), std::move(global_state.written_files));
+	cleanup.paths.clear();
 	transaction.DeleteFlushedInlinedData(inlined_table, snapshot.snapshot_id);
 	transaction.MarkInlinedDataForDeletion(inlined_table, snapshot.snapshot_id);
 	return SinkFinalizeType::READY;
