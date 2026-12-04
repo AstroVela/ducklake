@@ -1981,6 +1981,20 @@ def check_mixed(
             (capture["table"]["table_id"], capture["file"]["id"]),
         ).fetchall()
     assert len(written) == 1 and written[0]["record_count"] == 100, written
+    with sql_client(
+        args.driver, socket, root / "disabled-fs-cache", args.postgres_extension
+    ) as policy:
+        policy(
+            f"ATTACH {literal('ducklake:postgres:' + services.dsn)} AS lake "
+            f"(DATA_PATH {literal(source_dir.resolve())}, METADATA_SCHEMA 'native_meta', OVERRIDE_DATA_PATH true)"
+        )
+        policy("SET disabled_filesystems='LocalFileSystem'")
+        mark = len(store.ranges)
+        policy(
+            native_search(),
+            "File system LocalFileSystem has been disabled by configuration",
+        )
+        assert len(store.ranges) == mark
     fresh = Path(written[0]["path"])
     if written[0]["path_is_relative"]:
         fresh = Path(capture["file"]["uri"]).parent / fresh
