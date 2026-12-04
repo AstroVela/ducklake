@@ -1,5 +1,6 @@
 #include "functions/ducklake_table_functions.hpp"
 #include "common/ducklake_util.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "storage/ducklake_transaction.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -78,6 +79,9 @@ struct DuckLakeSetOptionData : public TableFunctionData {
 static unique_ptr<FunctionData> DuckLakeSetOptionBind(ClientContext &context, TableFunctionBindInput &input,
                                                       vector<LogicalType> &return_types, vector<string> &names) {
 	auto &catalog = DuckLakeBaseMetadataFunction::GetCatalog(context, input.inputs[0]);
+	if (input.binder && catalog.Cast<DuckLakeCatalog>().HasPostgresMetadata()) {
+		input.binder->SetAlwaysRequireRebind();
+	}
 	DuckLakeConfigOption config_option;
 	auto &option = config_option.option.key;
 	auto &value = config_option.option.value;
