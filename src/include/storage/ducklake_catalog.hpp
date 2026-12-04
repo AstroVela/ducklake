@@ -114,6 +114,7 @@ public:
 	bool HasPostgresMetadata() const {
 		return metadata_type == "postgres" || metadata_type == "postgres_scanner";
 	}
+	bool UsesPostgresReadCommitted() const;
 	idx_t DataInliningRowLimit(ClientContext &context, SchemaIndex schema_index, TableIndex table_index) const;
 	//! Returns the inlining limit (0 if the table is not eligible)
 	idx_t GetInliningLimit(ClientContext &context, DuckLakeTableEntry &table);

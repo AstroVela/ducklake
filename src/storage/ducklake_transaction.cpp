@@ -1631,7 +1631,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	};
 	context.prepare_retry = [&]() {
 		metadata_manager->ClearInlinedTableCaches();
-		postgres_config_options.clear();
+		postgres_config_options.reset();
 		connection->BeginTransaction();
 #ifdef DUCKLAKE_ENABLE_VORTEX
 		if (native_retries) {
@@ -1772,15 +1772,21 @@ DataFileFormat DuckLakeTransaction::GetDataFileFormat(TableIndex table_id) {
 bool DuckLakeTransaction::TryGetPostgresConfigOption(const string &option, string &result, SchemaIndex schema_id,
                                                        TableIndex table_id, bool scoped_only) {
 	lock_guard<mutex> guard(config_lock);
-	auto scope = make_pair(schema_id, table_id);
-	auto entry = postgres_config_options.find(scope);
-	if (entry == postgres_config_options.end()) {
-		entry = postgres_config_options.emplace(scope, metadata_manager->ReadConfigOptions(schema_id, table_id)).first;
+	const auto query_id = active_query.load();
+	const bool refresh = ducklake_catalog.UsesPostgresReadCommitted() &&
+	                     (query_id != postgres_config_query_id || query_id == MAXIMUM_QUERY_ID);
+	if (!postgres_config_options || refresh) {
+		postgres_config_options = make_uniq<DuckLakeConfigOptions>(metadata_manager->ReadConfigOptions());
+		postgres_config_query_id = query_id;
 	}
-	auto &settings = entry->second;
-	for (auto values : {&settings.table, &settings.schema, scoped_only ? nullptr : &settings.global}) {
+	const auto &settings = *postgres_config_options;
+	auto table = settings.tables.find(table_id);
+	auto schema = settings.schemas.find(schema_id);
+	for (auto values : {table == settings.tables.end() ? nullptr : &table->second,
+	                    schema == settings.schemas.end() ? nullptr : &schema->second,
+	                    scoped_only ? nullptr : &settings.global}) {
 		if (!values) {
-			break;
+			continue;
 		}
 		auto value = values->find(option);
 		if (value != values->end()) {
@@ -1821,7 +1827,7 @@ void DuckLakeTransaction::SetConfigOption(const DuckLakeConfigOption &option) {
 	metadata_manager->SetConfigOption(option);
 	if (ducklake_catalog.HasPostgresMetadata()) {
 		lock_guard<mutex> guard(config_lock);
-		postgres_config_options.clear();
+		postgres_config_options.reset();
 	} else {
 		ducklake_catalog.SetConfigOption(option);
 	}

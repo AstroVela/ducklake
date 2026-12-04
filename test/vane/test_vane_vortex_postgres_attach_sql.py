@@ -975,6 +975,9 @@ def check_postgres_commit_rejection(reader, reader_pid, backend, services, data,
         postgres.execute(
             "ALTER SEQUENCE commit_rejection_meta.retry_attempt RESTART WITH 1"
         )
+        postgres.execute(
+            "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_xact_status(xid8) FROM PUBLIC"
+        )
 
     reader("BEGIN")
     reader(insert)
@@ -984,6 +987,9 @@ def check_postgres_commit_rejection(reader, reader_pid, backend, services, data,
     assert set(directory.rglob("*.vortex")) == staged
     assert reader("SELECT count(*) FROM commit_rejection.items") == "129"
     with backend.connect() as postgres:
+        postgres.execute(
+            "GRANT EXECUTE ON FUNCTION pg_catalog.pg_xact_status(xid8) TO PUBLIC"
+        )
         assert postgres.execute(snapshot_query).fetchone()["id"] == snapshot + 1
         assert (
             postgres.execute(
@@ -1580,6 +1586,64 @@ def check_postgres_write_retry(reader, writer):
     writer("CALL ducklake_set_option('lake','require_commit_message',false)")
 
 
+def check_postgres_config_visibility(reader, writer, services, backend, root):
+    directory = root / "config-data"
+    schema = "config_meta"
+    attach(writer, services.dsn, "config_writer", directory, schema)
+    for table in ("settings_a", "settings_b", "settings_c"):
+        writer(f"CREATE TABLE config_writer.{table}(id BIGINT)")
+        writer(
+            f"CALL ducklake_set_option('config_writer','auto_compact',false,table_name=>'{table}')"
+        )
+
+    log_dsn = make_conninfo(services.dsn, options="-c log_statement=all")
+    attach(
+        reader, log_dsn, "config_reader", directory, schema, isolation="read committed"
+    )
+    reader("BEGIN")
+    reader("CALL ducklake_expire_snapshots('config_reader', dry_run=>true)")
+    writer("CALL ducklake_set_option('config_writer','require_commit_message',true)")
+    reader("INSERT INTO config_reader.settings_a VALUES (1)")
+    reader("COMMIT", "Commit Information for the snapshot is required")
+    assert reader("SELECT count(*) FROM config_reader.settings_a") == "0"
+    writer("CALL ducklake_set_option('config_writer','require_commit_message',false)")
+
+    with (services.root / "postgres.log").open() as log:
+        log.seek(0, os.SEEK_END)
+        reader("CALL ducklake_set_option('config_reader','data_inlining_row_limit',16)")
+        option_reads = [
+            line
+            for line in log
+            if "COPY (" in line
+            and "ducklake_metadata" in line
+            and '"key","value","scope","scope_id"' in line
+        ]
+    assert len(option_reads) == 1, option_reads
+    reader("DETACH config_reader")
+
+    attach(reader, services.dsn, "config_reader", directory, schema)
+    writer("BEGIN")
+    writer("CALL ducklake_set_option('config_writer','parquet_version',1)")
+    with ThreadPoolExecutor(max_workers=1) as pool, backend.connect() as observer:
+        pending = pool.submit(
+            reader,
+            "CALL ducklake_set_option('config_reader','parquet_version',2)",
+            "could not serialize access",
+        )
+        try:
+            wait_for_postgres(
+                observer, pending, "transactionid", "SET value = value", "r6"
+            )
+        finally:
+            writer("COMMIT")
+        pending.result(timeout=5)
+        assert observer.execute(
+            f"SELECT value FROM {schema}.ducklake_metadata WHERE key='parquet_version' AND scope IS NULL"
+        ).fetchall() == [{"value": "1"}]
+    reader("DETACH config_reader")
+    writer("DETACH config_writer")
+
+
 def search_checks(
     reader, writer, services, server, store, capture, source_dir, root, data
 ):
@@ -2163,6 +2227,9 @@ def exercise(args, services):
                 )
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
+                check_postgres_config_visibility(
+                    reader, writer, services, backend, root
+                )
                 check_interrupt_before_metadata_commit(reader, services, data, root)
                 check_postgres_commit_rejection(
                     reader, reader_pid[0], backend, services, data, root

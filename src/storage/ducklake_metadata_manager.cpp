@@ -5650,29 +5650,48 @@ WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_s
 	return table_sizes;
 }
 
-DuckLakeScopedConfigOptions DuckLakeMetadataManager::ReadConfigOptions(SchemaIndex schema_id, TableIndex table_id) {
-	string scope = "scope IS NULL";
-	if (schema_id.IsValid() && !schema_id.IsTransactionLocal()) {
-		scope += StringUtil::Format(" OR (scope = 'schema' AND scope_id = %llu)", schema_id.index);
-	}
-	if (table_id.IsValid() && !table_id.IsTransactionLocal()) {
-		scope += StringUtil::Format(" OR (scope = 'table' AND scope_id = %llu)", table_id.index);
-	}
-	auto result = transaction.Query(StringUtil::Format(
-	    "SELECT key, value, scope FROM {METADATA_CATALOG}.ducklake_metadata WHERE %s", scope));
+DuckLakeConfigOptions DuckLakeMetadataManager::ReadConfigOptions() {
+	auto result = transaction.Query(R"(
+SELECT key, value, scope, scope_id FROM {METADATA_CATALOG}.ducklake_metadata
+WHERE key <> 'experimental_data_file_format'
+)");
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to read DuckLake config options: ");
 	}
-	DuckLakeScopedConfigOptions options;
+	DuckLakeConfigOptions options;
 	for (auto &row : *result) {
-		auto &values = row.IsNull(2) ? options.global
-		             : row.GetValue<string>(2) == "table" ? options.table : options.schema;
-		values[row.GetValue<string>(0)] = row.GetValue<string>(1);
+		auto values = &options.global;
+		if (!row.IsNull(2)) {
+			auto scope = row.GetValue<string>(2);
+			if (scope == "table") {
+				values = &options.tables[TableIndex(row.GetValue<idx_t>(3))];
+			} else if (scope == "schema") {
+				values = &options.schemas[SchemaIndex(row.GetValue<idx_t>(3))];
+			} else {
+				throw InvalidInputException("Invalid DuckLake config option scope: %s", scope);
+			}
+		}
+		auto key = row.GetValue<string>(0);
+		auto value = row.GetValue<string>(1);
+		auto inserted = values->emplace(key, value);
+		if (!inserted.second && inserted.first->second != value) {
+			throw InvalidInputException("Conflicting DuckLake config option values: %s", key);
+		}
 	}
 	return options;
 }
 
 void DuckLakeMetadataManager::SetConfigOption(const DuckLakeConfigOption &option) {
+	if (transaction.GetCatalog().HasPostgresMetadata()) {
+		// Write the common version row before resolving the option key. A writer with an older
+		// PostgreSQL snapshot then gets a serialization conflict when two sessions insert a new key.
+		string lock_sql = "UPDATE {METADATA_CATALOG}.ducklake_metadata SET value = value "
+		                  "WHERE key = 'version' AND scope IS NULL";
+		auto locked = Execute(transaction.GetSnapshot(), lock_sql);
+		if (locked->HasError()) {
+			locked->GetErrorObject().Throw("Failed to serialize DuckLake option updates: ");
+		}
+	}
 	// check if the option already exists
 	auto &option_key = option.option.key;
 	auto &option_value = option.option.value;
