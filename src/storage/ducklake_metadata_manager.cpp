@@ -2977,11 +2977,12 @@ string DuckLakeMetadataManager::WriteNewInlinedData(DuckLakeSnapshot &commit_sna
 
 	auto context_ptr = transaction.context.lock();
 	auto &context = *context_ptr;
+	const auto catalog_schema_version = commit_snapshot.schema_version;
 	for (auto &entry : new_data) {
 		string inlined_table_name;
 		for (auto &inlined_table : new_inlined_data_tables_result) {
 			if (inlined_table.id == entry.table_id) {
-				inlined_table_name = InlinedTableNameFor(inlined_table.id.index, commit_snapshot.schema_version);
+				inlined_table_name = InlinedTableNameFor(inlined_table.id.index, catalog_schema_version);
 			}
 		}
 		if (inlined_table_name.empty()) {
