@@ -1540,11 +1540,9 @@ void DuckLakeTransaction::MarkCommitAttempted() {
 }
 
 void DuckLakeTransaction::DropEmptySupersededInlinedTablesClientSide() {
-#ifdef DUCKLAKE_ENABLE_VORTEX
 	if (ducklake_catalog.HasPostgresMetadata()) {
 		return;
 	}
-#endif
 	DuckLakeCommitContext context;
 	context.query_metadata = [&](string q) {
 		return metadata_manager->Query(q);
@@ -1571,11 +1569,20 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	    native_retries ? DuckLakeVortexIndex::BoundCatalogIdentity(*this) : DuckLakeVortexCatalogIdentity {};
 #endif
 	DuckLakeCommitContext context;
-#ifdef DUCKLAKE_ENABLE_VORTEX
 	// A PostgreSQL reader can retain an older registry snapshot while relation lookup sees a DROP.
 	// Retain superseded inline relations until snapshot cleanup removes their logical table.
 	context.skip_drop_empty_inlined = ducklake_catalog.HasPostgresMetadata();
-#endif
+	const bool postgres_maintenance =
+	    ducklake_catalog.HasPostgresMetadata() &&
+	    (!state->flushed_inlined_tables.empty() || !transaction_changes.tables_merge_adjacent.empty() ||
+	     !transaction_changes.tables_rewrite_delete.empty());
+	auto require_complete_maintenance_metadata = [&]() {
+		if (postgres_maintenance) {
+			auto maintenance = PreparePostgresMaintenance("commit DuckLake file maintenance", false);
+			// This metadata transaction ends with the commit attempt. Keep the guard active during stats reads.
+			maintenance->restore.clear();
+		}
+	};
 	context.conflict_query_executor = [&](string q) -> unique_ptr<QueryResult> {
 		auto result = metadata_manager->Query(transaction_snapshot, q);
 		if (result->HasError()) {
@@ -1588,10 +1595,6 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		return GetSnapshot();
 	};
 	context.execute_commit_batch = [&](DuckLakeSnapshot snapshot, string &query) {
-		unique_ptr<PostgresMaintenanceScope> maintenance;
-		if (!state->flushed_inlined_tables.empty()) {
-			maintenance = PreparePostgresMaintenance("commit a DuckLake inline flush", false);
-		}
 		auto result = metadata_manager->Execute(snapshot, query);
 #ifdef DUCKLAKE_ENABLE_VORTEX
 		if (!result->HasError() && DuckLakeVortexRewriteState::Get(*this->context.lock())) {
@@ -1644,6 +1647,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		metadata_manager->ClearInlinedTableCaches();
 		postgres_config_options.reset();
 		connection->BeginTransaction();
+		require_complete_maintenance_metadata();
 #ifdef DUCKLAKE_ENABLE_VORTEX
 		if (native_retries) {
 			auto attached = DatabaseManager::Get(*connection->context).GetDatabase(ducklake_catalog.GetName());
@@ -1756,6 +1760,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		lock_guard<mutex> guard(config_lock);
 		postgres_config_options.reset();
 	}
+	require_complete_maintenance_metadata();
 	read_commit_message_requirement();
 #ifdef DUCKLAKE_VANE_DISTRIBUTED
 	state->Commit(transaction_snapshot, transaction_changes, effective_retry_config, context);
@@ -1767,6 +1772,12 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 DataFileFormat DuckLakeTransaction::GetDataFileFormat(TableIndex table_id) {
 	if (!table_id.IsValid() || table_id.IsTransactionLocal()) {
 		return DataFileFormat::PARQUET;
+	}
+	lock_guard<mutex> guard(config_lock);
+	const auto query_id = active_query.load();
+	if (ducklake_catalog.UsesPostgresReadCommitted() && query_id != postgres_format_query_id) {
+		data_file_formats.clear();
+		postgres_format_query_id = query_id;
 	}
 	auto cached = data_file_formats.find(table_id);
 	if (cached != data_file_formats.end()) {
@@ -1835,6 +1846,7 @@ void DuckLakeTransaction::SetConfigOption(const DuckLakeConfigOption &option) {
 			return;
 		}
 		metadata_manager->SetConfigOption(option);
+		lock_guard<mutex> guard(config_lock);
 		data_file_formats[option.table_id] = format;
 		pending_data_file_formats[option.table_id] = format;
 		return;
