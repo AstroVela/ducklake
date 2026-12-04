@@ -2154,6 +2154,15 @@ def check_tail_capture_budgets(reader, writer, services, store, source_dir):
         writer("DELETE FROM lake.items WHERE id >= 20000")
 
     writer(
+        "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"
+        "repeat(chr(1),65536),'escaped tail category' FROM range(20000,20032)t(i)"
+    )
+    escaped = json.loads(reader(native_search("tail_budget", category="t-only")))
+    assert [hit["id"] for hit in escaped["hits"]] == [6099]
+    assert json.loads(escaped["diagnostics"])["routes"]["t_visible_rows"] >= 32
+    writer("DELETE FROM lake.items WHERE id >= 20000")
+
+    writer(
         "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'items')"
     )
 
