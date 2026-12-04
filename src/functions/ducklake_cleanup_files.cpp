@@ -6,6 +6,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 #ifdef DUCKLAKE_ENABLE_VORTEX
@@ -63,7 +64,10 @@ static unique_ptr<FunctionData> CleanupBind(ClientContext &context, TableFunctio
 	auto &catalog = DuckLakeBaseMetadataFunction::GetCatalog(context, input.inputs[0]);
 	auto result = make_uniq<CleanupBindData>(catalog, type);
 
-	auto &ducklake_catalog = reinterpret_cast<DuckLakeCatalog &>(catalog);
+	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		input.binder->SetAlwaysRequireRebind();
+	}
 	const auto older_than_default = ducklake_catalog.GetConfigOption<string>(context, "delete_older_than", {}, {}, "2 days");
 
 	timestamp_tz_t from_timestamp;

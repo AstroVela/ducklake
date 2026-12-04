@@ -1649,6 +1649,42 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
             f"JOIN {schema}.ducklake_table t USING (table_id) "
             "WHERE t.table_name='settings_b' AND t.end_snapshot IS NULL AND f.end_snapshot IS NULL"
         ).fetchall() == [{"record_count": 1}]
+
+    writer("CALL ducklake_set_option('config_writer','expire_older_than','0 seconds')")
+    expire = (
+        "SELECT count(*) FROM ducklake_expire_snapshots('config_reader', dry_run=>true)"
+    )
+    assert int(reader(expire)) > 0
+    reader(f"PREPARE config_expire AS {expire}")
+    writer("CALL ducklake_set_option('config_writer','expire_older_than','1 year')")
+    assert reader("EXECUTE config_expire") == "0"
+    reader("DEALLOCATE config_expire")
+
+    orphan = directory / "settings-retention-orphan.parquet"
+    orphan.touch()
+    modified = time.time() - 60
+    os.utime(orphan, (modified, modified))
+    writer("CALL ducklake_set_option('config_writer','delete_older_than','0 seconds')")
+    cleanup = (
+        "SELECT count(*) FROM ducklake_delete_orphaned_files('config_reader', dry_run=>true) "
+        "WHERE suffix(path, '/settings-retention-orphan.parquet')"
+    )
+    assert reader(cleanup) == "1"
+    reader(f"PREPARE config_cleanup AS {cleanup}")
+    writer("CALL ducklake_set_option('config_writer','delete_older_than','1 year')")
+    assert reader("EXECUTE config_cleanup") == "0"
+    reader("DEALLOCATE config_cleanup")
+
+    writer("INSERT INTO config_writer.settings_b VALUES (43)")
+    reader(
+        "PREPARE config_compact AS SELECT count(*) "
+        "FROM ducklake_merge_adjacent_files('config_reader','settings_b')"
+    )
+    writer(
+        "CALL ducklake_set_option('config_writer','auto_compact',true,table_name=>'settings_b')"
+    )
+    assert reader("EXECUTE config_compact") == "1"
+    reader("DEALLOCATE config_compact")
     reader("DETACH config_reader")
 
     attach(reader, services.dsn, "config_reader", directory, schema)
@@ -1695,13 +1731,45 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     attach(reader, limited, "config_limited", directory, schema)
     reader(
         "CALL ducklake_set_option('config_limited','parquet_version',2)",
-        "Expected 1 affected PostgreSQL rows, received 0",
+        "Failed to update exactly one DuckLake configuration version row",
+    )
+    with backend.connect() as postgres:
+        postgres.execute(
+            f"ALTER POLICY settings_update ON {schema}.ducklake_metadata "
+            "USING (key <> 'parquet_version')"
+        )
+    reader(
+        "CALL ducklake_set_option('config_limited','parquet_version',2)",
+        "Failed to write DuckLake config option",
+    )
+    with backend.connect() as postgres:
+        postgres.execute(
+            f"ALTER POLICY settings_read ON {schema}.ducklake_metadata "
+            "USING (key <> 'parquet_version' OR value <> 'V1')"
+        )
+        postgres.execute(
+            f"ALTER POLICY settings_update ON {schema}.ducklake_metadata USING (true)"
+        )
+        postgres.execute(
+            f"CREATE POLICY settings_insert ON {schema}.ducklake_metadata FOR INSERT "
+            "TO r6_limited_options WITH CHECK (key = 'parquet_version' AND value = 'V2')"
+        )
+    reader(
+        "CALL ducklake_set_option('config_limited','parquet_version',2)",
+        "Failed to write DuckLake config option",
     )
     with backend.connect() as postgres:
         assert postgres.execute(
             f"SELECT value FROM {schema}.ducklake_metadata WHERE key='parquet_version' AND scope IS NULL"
         ).fetchall() == [{"value": "V1"}]
     reader("DETACH config_limited")
+
+    attach(reader, services.dsn, "config_read_only", directory, schema, read_only=True)
+    reader(
+        "CALL ducklake_set_option('config_read_only','parquet_version',2)",
+        "Cannot update DuckLake options through a read-only attachment",
+    )
+    reader("DETACH config_read_only")
     writer("DETACH config_writer")
 
 
@@ -1996,6 +2064,43 @@ def check_tail_capture_budgets(reader, writer, services, store, source_dir):
     assert len(copies) >= 3, copies
 
 
+def check_renamed_inline_tail(args, writer, services, store, source_dir, root, socket):
+    writer(
+        "CREATE TABLE lake.tail_rename(id BIGINT, old_embedding FLOAT[], category VARCHAR, payload VARCHAR)"
+    )
+    writer("ALTER TABLE lake.tail_rename RENAME COLUMN old_embedding TO embedding")
+    writer(
+        "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'tail_rename')"
+    )
+    vector = row(1170)["embedding"]
+    writer(
+        f"INSERT INTO lake.tail_rename SELECT i,{vector}::FLOAT[],'short','base' FROM range(128)t(i)"
+    )
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'tail_rename')"
+    )
+    writer(f"INSERT INTO lake.tail_rename VALUES (200,{vector},'short','after rename')")
+
+    writer("CREATE TABLE lake.tail_rename_companion(id BIGINT)")
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'tail_rename_companion')"
+    )
+    writer("BEGIN")
+    writer("ALTER TABLE lake.tail_rename RENAME COLUMN embedding TO old_embedding")
+    writer("INSERT INTO lake.tail_rename_companion VALUES (1)")
+    writer(f"INSERT INTO lake.tail_rename VALUES (201,{vector},'short','during rename')")
+    writer("COMMIT")
+    writer("ALTER TABLE lake.tail_rename RENAME COLUMN old_embedding TO embedding")
+
+    with sql_client(
+        args.driver, socket, root / "tail-rename-cache", args.postgres_extension
+    ) as cold:
+        attach(cold, services.dsn, "lake", source_dir, "native_meta")
+        mark = len(store.ranges)
+        cold(native_search(table="tail_rename"), "UNBOUND_DUCKLAKE_INDEX")
+        assert len(store.ranges) == mark
+
+
 def check_f_projection_budgets(reader, writer):
     vector = row(1170)["embedding"]
     writer(
@@ -2136,6 +2241,9 @@ def check_mixed(
             == "65537"
         )
         writer("DELETE FROM lake.items WHERE id=6999")
+        check_renamed_inline_tail(
+            args, writer, services, store, source_dir, root, socket
+        )
         check_tail_capture_budgets(reader, writer, services, store, source_dir)
         check_f_projection_budgets(reader, writer)
         writer(

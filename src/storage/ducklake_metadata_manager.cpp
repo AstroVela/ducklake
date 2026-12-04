@@ -9,6 +9,7 @@
 #include "common/ducklake_util.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/enums/database_modification_type.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "common/ducklake_types.hpp"
@@ -33,6 +34,7 @@
 #include "storage/ducklake_partition_data.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 namespace duckdb {
 
@@ -593,6 +595,51 @@ vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadVortexInlineTableR
 		throw InvalidInputException("DuckLake Vortex inline table registry exceeds its relation budget");
 	}
 	return tables;
+}
+
+vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(TableIndex table_id, idx_t schema_version,
+                                                                           DuckLakeSnapshot snapshot,
+                                                                           const vector<FieldIndex> &fields) {
+	auto schema = DuckLakeUtil::SQLIdentifierToString(transaction.GetCatalog().MetadataSchemaName());
+	string field_ids;
+	for (auto field : fields) {
+		if (!field_ids.empty()) {
+			field_ids += ", ";
+		}
+		field_ids += to_string(field.index);
+	}
+	// An inline relation can be created by an INSERT with no table schema change. Find the schema
+	// applicable to that relation's version without loading an earlier catalog into the current schema cache.
+	auto filter = StringUtil::Format(R"(
+ AS col CROSS JOIN (
+    SELECT begin_snapshot FROM %s.ducklake_schema_versions
+    WHERE table_id = %llu AND schema_version <= %llu AND begin_snapshot <= %llu
+    ORDER BY schema_version DESC, begin_snapshot DESC LIMIT 1
+ ) AS version
+ WHERE col.table_id = %llu AND col.parent_column IS NULL AND col.column_id IN (%s)
+   AND col.begin_snapshot <= version.begin_snapshot
+   AND (col.end_snapshot IS NULL OR col.end_snapshot > version.begin_snapshot)
+ LIMIT %llu
+)",
+	                                 schema, table_id.index, schema_version, snapshot.snapshot_id, table_id.index,
+	                                 field_ids, fields.size() + 1);
+	auto result = QueryPostgresVortexRelation("ducklake_column", "col.column_id, col.column_name, col.column_type",
+	                                          filter);
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to resolve DuckLake T source schema: ");
+	}
+	vector<DuckLakeColumnInfo> columns;
+	for (auto &row : *result) {
+		DuckLakeColumnInfo column;
+		column.id = FieldIndex(row.GetValue<idx_t>(0));
+		column.name = row.GetValue<string>(1);
+		column.type = row.GetValue<string>(2);
+		columns.push_back(std::move(column));
+	}
+	if (columns.size() != fields.size()) {
+		throw InvalidInputException("Missing or ambiguous DuckLake T source schema");
+	}
+	return columns;
 }
 
 unique_ptr<QueryResult> DuckLakeMetadataManager::QueryPostgresVortexRelation(const string &table, const string &projection,
@@ -3012,11 +3059,12 @@ string DuckLakeMetadataManager::WriteNewInlinedData(DuckLakeSnapshot &commit_sna
 
 	auto context_ptr = transaction.context.lock();
 	auto &context = *context_ptr;
+	const auto catalog_schema_version = commit_snapshot.schema_version;
 	for (auto &entry : new_data) {
 		string inlined_table_name;
 		for (auto &inlined_table : new_inlined_data_tables_result) {
 			if (inlined_table.id == entry.table_id) {
-				inlined_table_name = InlinedTableNameFor(inlined_table.id.index, commit_snapshot.schema_version);
+				inlined_table_name = InlinedTableNameFor(inlined_table.id.index, catalog_schema_version);
 			}
 		}
 		if (inlined_table_name.empty()) {
@@ -5683,22 +5731,43 @@ WHERE key <> 'experimental_data_file_format'
 
 void DuckLakeMetadataManager::SetConfigOption(const DuckLakeConfigOption &option) {
 	auto &catalog = transaction.GetCatalog();
-	if (catalog.HasPostgresMetadata()) {
+	const auto postgres = catalog.HasPostgresMetadata();
+	const auto metadata = postgres
+	                          ? DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + ".ducklake_metadata"
+	                          : "{METADATA_CATALOG}.ducklake_metadata";
+	auto write_postgres = [&](const string &write, const string &applied) {
+		// Check the actual remote result even when a row policy or trigger suppresses the write.
+		auto checked = StringUtil::Format(R"(
+WITH written AS (%s RETURNING %s AS applied)
+SELECT 1 / (COUNT(*) = 1 AND BOOL_AND(applied))::INTEGER FROM written
+)",
+		                                  write, applied);
+		return transaction.ExecuteRaw(StringUtil::Format("CALL postgres_execute(%s, %s)",
+		                                                  SQLString(catalog.MetadataDatabaseName()), SQLString(checked)));
+	};
+	if (postgres) {
+		// postgres_execute sends SQL directly. Register the metadata write before sending it so commit
+		// can track its outcome and cannot replay file changes after losing this option update.
+		auto &context = *transaction.GetConnection().context;
+		context.RunFunctionInTransaction([&] {
+			auto &metadata_db = Catalog::GetCatalog(context, catalog.MetadataDatabaseName()).GetAttached();
+			if (catalog.GetAttached().IsReadOnly() || metadata_db.IsReadOnly()) {
+				throw TransactionException("Cannot update DuckLake options through a read-only attachment");
+			}
+			context.ActiveTransaction().ModifyDatabase(
+			    metadata_db, DatabaseModificationType::INSERT_DATA | DatabaseModificationType::UPDATE_DATA);
+		});
 		// Write the common version row before resolving the option key. A writer with an older
 		// PostgreSQL snapshot then gets a serialization conflict when two sessions insert a new key.
-		auto write_version = StringUtil::Format(
-		    "UPDATE %s.ducklake_metadata SET value = value WHERE key = 'version' AND scope IS NULL",
-		    DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()));
-		auto locked = transaction.ExecuteRaw(StringUtil::Format(
-		    "CALL postgres_execute(%s, %s, expected_affected_rows := 1)",
-		    SQLString(catalog.MetadataDatabaseName()), SQLString(write_version)));
+		auto write_version =
+		    StringUtil::Format("UPDATE %s SET value = value WHERE key = 'version' AND scope IS NULL", metadata);
+		auto locked = write_postgres(write_version, "key IS NOT DISTINCT FROM 'version' AND scope IS NULL");
 		if (locked->HasError()) {
-			locked->GetErrorObject().Throw("Failed to serialize DuckLake option updates: ");
+			locked->GetErrorObject().Throw("Failed to update exactly one DuckLake configuration version row: ");
 		}
 	}
-	// check if the option already exists
-	auto &option_key = option.option.key;
-	auto &option_value = option.option.value;
+	const auto option_key = SQLString(option.option.key);
+	const auto option_value = SQLString(option.option.value);
 	string scope;
 	string scope_id;
 	string scope_filter;
@@ -5720,24 +5789,32 @@ SELECT COUNT(*)
 FROM {METADATA_CATALOG}.ducklake_metadata
 WHERE key = %s AND %s
 )",
-	                                                   SQLString(option_key), scope_filter));
+	                                                   option_key, scope_filter));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to find DuckLake config option: ");
+	}
 
 	auto count = result->Fetch()->GetValue(0, 0).GetValue<idx_t>();
-	if (count == 0) {
-		// option does not yet exist - insert the value
-		result = transaction.Query(StringUtil::Format(R"(
-INSERT INTO {METADATA_CATALOG}.ducklake_metadata VALUES (%s, %s, %s, %s)
-)",
-		                                              SQLString(option_key), SQLString(option_value), scope, scope_id));
+	// A SELECT policy can hide an existing option. Only insert a new key with full row visibility.
+	auto insert_guard = postgres && count == 0
+	                        ? StringUtil::Format(" WHERE NOT pg_catalog.row_security_active(%s::pg_catalog.regclass)",
+	                                             DuckLakeUtil::PostgresStringLiteral(metadata))
+	                        : string();
+	auto write = count == 0
+	                 ? StringUtil::Format("INSERT INTO %s SELECT %s, %s, %s, %s%s", metadata, option_key, option_value,
+	                                      scope, scope_id, insert_guard)
+	                 : StringUtil::Format("UPDATE %s SET value=%s WHERE key=%s AND %s", metadata, option_value,
+	                                      option_key, scope_filter);
+	if (postgres) {
+		auto applied = StringUtil::Format("key IS NOT DISTINCT FROM %s AND value IS NOT DISTINCT FROM %s "
+		                                  "AND scope IS NOT DISTINCT FROM %s AND scope_id IS NOT DISTINCT FROM %s",
+		                                  option_key, option_value, scope, scope_id);
+		result = write_postgres(write, applied);
 	} else {
-		// option already exists - update it
-		result = transaction.Query(StringUtil::Format(R"(
-UPDATE {METADATA_CATALOG}.ducklake_metadata SET value=%s WHERE key=%s AND %s
-)",
-		                                              SQLString(option_value), SQLString(option_key), scope_filter));
+		result = transaction.Query(std::move(write));
 	}
 	if (result->HasError()) {
-		result->GetErrorObject().Throw("Failed to insert config option in DuckLake: ");
+		result->GetErrorObject().Throw("Failed to write DuckLake config option: ");
 	}
 }
 

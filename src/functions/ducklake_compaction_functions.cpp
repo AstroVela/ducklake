@@ -826,6 +826,9 @@ unique_ptr<LogicalOperator> BindCompaction(ClientContext &context, TableFunction
                                            CompactionType type) {
 	auto &catalog = DuckLakeBaseMetadataFunction::GetCatalog(context, input.inputs[0]);
 	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		input.binder->SetAlwaysRequireRebind();
+	}
 	auto &transaction = DuckLakeTransaction::Get(context, ducklake_catalog);
 	string schema, table;
 	vector<unique_ptr<LogicalOperator>> compactions;
