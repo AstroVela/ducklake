@@ -616,15 +616,21 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
     WHERE table_id = %llu AND schema_version <= %llu AND begin_snapshot <= %llu
     ORDER BY schema_version DESC, begin_snapshot DESC LIMIT 1
  ) AS version
+ LEFT JOIN %s.ducklake_column AS element
+   ON element.table_id = col.table_id AND element.parent_column = col.column_id
+   AND element.begin_snapshot <= version.begin_snapshot
+   AND (element.end_snapshot IS NULL OR element.end_snapshot > version.begin_snapshot)
  WHERE col.table_id = %llu AND col.parent_column IS NULL AND col.column_id IN (%s)
    AND col.begin_snapshot <= version.begin_snapshot
    AND (col.end_snapshot IS NULL OR col.end_snapshot > version.begin_snapshot)
  LIMIT %llu
 )",
-	                                 schema, table_id.index, schema_version, snapshot.snapshot_id, table_id.index,
-	                                 field_ids, fields.size() + 1);
-	auto result = QueryPostgresVortexRelation("ducklake_column", "col.column_id, col.column_name, col.column_type",
-	                                          filter);
+	                                 schema, table_id.index, schema_version, snapshot.snapshot_id, schema,
+	                                 table_id.index, field_ids, fields.size() + 1);
+	auto result = QueryPostgresVortexRelation(
+	    "ducklake_column", "col.column_id, col.column_name, col.column_type, "
+	                       "element.column_id, element.column_name, element.column_type",
+	    filter);
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to resolve DuckLake T source schema: ");
 	}
@@ -634,6 +640,13 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
 		column.id = FieldIndex(row.GetValue<idx_t>(0));
 		column.name = row.GetValue<string>(1);
 		column.type = row.GetValue<string>(2);
+		if (!row.IsNull(3)) {
+			DuckLakeColumnInfo element;
+			element.id = FieldIndex(row.GetValue<idx_t>(3));
+			element.name = row.GetValue<string>(4);
+			element.type = row.GetValue<string>(5);
+			column.children.push_back(std::move(element));
+		}
 		columns.push_back(std::move(column));
 	}
 	if (columns.size() != fields.size()) {
