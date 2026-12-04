@@ -1745,13 +1745,14 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         reader("BEGIN TRANSACTION READ ONLY")
         reader(statement, "through a read-only attachment or transaction")
         reader("ROLLBACK")
-    reader("BEGIN")
-    assert reader("SELECT count(*) FROM config_reader.settings_b") == "2"
-    reader(
-        "CALL ducklake_delete_orphaned_files('config_reader',cleanup_all=>true)",
-        "PostgreSQL DuckLake orphan cleanup requires autocommit",
-    )
-    reader("ROLLBACK")
+    for cleanup_function in ("ducklake_delete_orphaned_files", "ducklake_cleanup_old_files"):
+        reader("BEGIN")
+        assert reader("SELECT count(*) FROM config_reader.settings_b") == "2"
+        reader(
+            f"CALL {cleanup_function}('config_reader',cleanup_all=>true)",
+            "PostgreSQL DuckLake file cleanup requires autocommit",
+        )
+        reader("ROLLBACK")
     assert orphan.exists()
 
     writer("BEGIN")
