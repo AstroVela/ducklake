@@ -390,9 +390,9 @@ private:
 	idx_t local_catalog_id;
 	//! Set when this transaction inlines into a table that does not yet have an inlined-data table
 	atomic<bool> requires_new_inlined_table {false};
+	bool HasMetadataChanges() const;
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	friend class DuckLakeTransactionManager;
-	bool HasMetadataChanges() const;
 	bool vortex_read_capture = false;
 #endif
 	//! Per-transaction mutable change state (new/dropped/renamed entries, local file changes, flushed
