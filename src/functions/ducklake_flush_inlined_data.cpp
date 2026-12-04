@@ -114,6 +114,7 @@ SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, C
                                              OperatorSinkFinalizeInput &input) const {
 	auto &global_state = input.global_state.Cast<DuckLakeInsertGlobalState>();
 	auto &transaction = DuckLakeTransaction::Get(context, global_state.table.catalog);
+	auto maintenance = transaction.PreparePostgresMaintenance("flush DuckLake inline rows", false);
 	auto snapshot = transaction.GetSnapshot();
 
 	if (!global_state.written_files.empty()) {

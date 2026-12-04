@@ -19,6 +19,8 @@
 #include "storage/ducklake_inlined_data.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
 
+#include <mutex>
+
 namespace duckdb {
 struct NewMacroInfo;
 class DuckLakeCatalog;
@@ -210,12 +212,13 @@ public:
 	static void ConfigurePostgresMetadataReads(ClientContext &context);
 	void RequireWritable(const char *operation) const;
 	struct PostgresMaintenanceScope {
-		PostgresMaintenanceScope(DuckLakeTransaction &transaction, string restore)
-		    : transaction(transaction), restore(std::move(restore)) {
+		PostgresMaintenanceScope(DuckLakeTransaction &transaction, std::unique_lock<std::recursive_mutex> lock)
+		    : transaction(transaction), lock(std::move(lock)) {
 		}
 		~PostgresMaintenanceScope();
 
 		DuckLakeTransaction &transaction;
+		std::unique_lock<std::recursive_mutex> lock;
 		string restore;
 	};
 	unique_ptr<PostgresMaintenanceScope> PreparePostgresMaintenance(const char *operation, bool dry_run);
