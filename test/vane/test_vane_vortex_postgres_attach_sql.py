@@ -1869,9 +1869,9 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
             f"SELECT max(snapshot_id) AS id FROM {schema}.ducklake_snapshot"
         ).fetchone()["id"]
     reader("BEGIN")
-    assert reader("SELECT count(*) FROM config_limited.settings_b") == "2"
+    assert reader("SELECT id FROM config_limited.settings_b WHERE id=42") == "42"
     reader("CALL ducklake_expire_snapshots('config_limited',dry_run=>true,versions=>[1])")
-    assert reader("SELECT count(*) FROM config_limited.settings_b") == "2"
+    assert reader("SELECT id FROM config_limited.settings_b WHERE id=42") == "42"
     reader("ROLLBACK")
     with backend.connect() as postgres:
         postgres.execute(

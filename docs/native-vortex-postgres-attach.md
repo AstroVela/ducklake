@@ -28,6 +28,8 @@ When an interruption races with an explicit `COMMIT`, the SQL error preserves Po
 
 Automatic conflict retries replay staged file changes. A transaction that already issued metadata writes reports the conflict so the caller can retry the entire transaction. PostgreSQL loads mutable options together in the metadata snapshot and refreshes them each SQL statement at read committed isolation. Option writers serialize through the catalog version row so a new option has one value per scope. PostgreSQL keeps empty superseded inline tables until snapshot cleanup removes their logical table, so a reader with an older registry snapshot can still resolve those relations. PostgreSQL-backed DuckLake loads inline table metadata only for the table being read or changed. Attached Vortex capture admits up to 64 registered inline tables per logical table through a bounded PostgreSQL query.
 
+PostgreSQL file cleanup requires autocommit when removing files. Maintenance checks its inventory with unfiltered PostgreSQL metadata, including when previewing cleanup or snapshot expiration. Use `cleanup_all` when writes to the data path are stopped.
+
 ## Publication
 
 1. From a trusted DuckLake client, call `SELECT attachment FROM ducklake_vortex_remote_source('lake','main','items')`. This reads snapshot metadata and returns the committed source file descriptor, schema and table UUIDs, metadata schema, physical field IDs, and delete offsets.
