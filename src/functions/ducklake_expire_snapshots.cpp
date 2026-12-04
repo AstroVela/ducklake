@@ -28,7 +28,7 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 	auto &ducklake_catalog = reinterpret_cast<DuckLakeCatalog &>(catalog);
 	DuckLakeSnapshotsFunction::GetSnapshotTypes(return_types, names);
 
-	const auto older_than_default = ducklake_catalog.GetConfigOption<string>("expire_older_than", {}, {}, "");
+	const auto older_than_default = ducklake_catalog.GetConfigOption<string>(context, "expire_older_than", {}, {}, "");
 
 	for (auto &entry : input.named_parameters) {
 		if (StringUtil::CIEquals(entry.first, "dry_run")) {

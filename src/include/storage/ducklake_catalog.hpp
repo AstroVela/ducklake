@@ -114,7 +114,7 @@ public:
 	bool HasPostgresMetadata() const {
 		return metadata_type == "postgres" || metadata_type == "postgres_scanner";
 	}
-	idx_t DataInliningRowLimit(SchemaIndex schema_index, TableIndex table_index) const;
+	bool UsesPostgresReadCommitted() const;
 	idx_t DataInliningRowLimit(ClientContext &context, SchemaIndex schema_index, TableIndex table_index) const;
 	//! Returns the inlining limit (0 if the table is not eligible)
 	idx_t GetInliningLimit(ClientContext &context, DuckLakeTableEntry &table);
@@ -124,19 +124,19 @@ public:
 		return separator;
 	}
 	void SetConfigOption(const DuckLakeConfigOption &option);
-	bool TryGetConfigOption(const string &option, string &result, SchemaIndex schema_id, TableIndex table_id) const;
-	//! Check if a config option has a table-level or schema-level override (excluding global scope)
-	bool TryGetScopedConfigOption(const string &option, string &result, SchemaIndex schema_id,
-	                              TableIndex table_id) const;
-	template <class T>
-	T GetConfigOption(const string &option, SchemaIndex schema_id, TableIndex table_id, T default_value) const {
+	bool TryGetConfigOption(ClientContext &context, const string &option, string &result, SchemaIndex schema_id,
+	                        TableIndex table_id, bool scoped_only = false) const;
+	bool TryGetConfigOption(DuckLakeTransaction &transaction, const string &option, string &result, SchemaIndex schema_id,
+	                        TableIndex table_id) const;
+	template <class T, class Context>
+	T GetConfigOption(Context &context, const string &option, SchemaIndex schema_id, TableIndex table_id,
+	                  T default_value) const {
 		string value_str;
-		if (TryGetConfigOption(option, value_str, schema_id, table_id)) {
+		if (TryGetConfigOption(context, option, value_str, schema_id, table_id)) {
 			return Value(value_str).GetValue<T>();
 		}
 		return default_value;
 	}
-	bool TryGetConfigOption(const string &option, string &result, DuckLakeTableEntry &table) const;
 
 	optional_ptr<BoundAtClause> CatalogSnapshot() const;
 
@@ -191,21 +191,17 @@ public:
 		return Encryption() == DuckLakeEncryption::ENCRYPTED;
 	}
 
-	bool IsCommitInfoRequired() const {
-		auto require = GetConfigOption<string>("require_commit_message", {}, {}, "false");
-		return require == "true";
-	}
-
+	bool IsCommitInfoRequired() const;
 	void EnsureCommitInfoProvided(const DuckLakeSnapshotCommit &commit_info) const;
 
-	bool UseHiveFilePattern(bool default_value, SchemaIndex schema_id, TableIndex table_id) const {
+	bool UseHiveFilePattern(ClientContext &context, bool default_value, SchemaIndex schema_id, TableIndex table_id) const {
 		auto hive_file_pattern =
-		    GetConfigOption<string>("hive_file_pattern", schema_id, table_id, default_value ? "true" : "false");
+		    GetConfigOption<string>(context, "hive_file_pattern", schema_id, table_id, default_value ? "true" : "false");
 		return hive_file_pattern == "true";
 	}
 
-	bool WriteDeletionVectors(SchemaIndex schema_id, TableIndex table_id) const {
-		auto write_dv = GetConfigOption<string>("write_deletion_vectors", schema_id, table_id, "false");
+	bool WriteDeletionVectors(ClientContext &context, SchemaIndex schema_id, TableIndex table_id) const {
+		auto write_dv = GetConfigOption<string>(context, "write_deletion_vectors", schema_id, table_id, "false");
 		return write_dv == "true";
 	}
 
@@ -273,6 +269,9 @@ public:
 	void InvalidateSchemaCache(idx_t schema_version);
 
 private:
+	bool TryGetConfigOption(optional_ptr<DuckLakeTransaction> transaction, const string &option, string &result,
+	                        SchemaIndex schema_id, TableIndex table_id, bool scoped_only) const;
+	bool TryGetCachedScopedOption(const string &option, string &result, SchemaIndex schema_id, TableIndex table_id) const;
 	void DropSchema(ClientContext &context, DropInfo &info) override;
 	unique_ptr<DuckLakeCatalogSet> LoadSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
 	//! Look up (or load) the ObjectCache entry for a given snapshot.

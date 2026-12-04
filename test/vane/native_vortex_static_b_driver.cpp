@@ -107,6 +107,9 @@ int main(int argc, char **argv) {
 		});
 	}
 	const std::string interrupt_commit = "INTERRUPT POSTGRES COMMIT ";
+	const std::string start_holder = "START HOLDER ";
+	std::thread holder_worker;
+	duckdb::unique_ptr<duckdb::MaterializedQueryResult> holder_result;
 	std::string sql;
 	while (std::getline(std::cin, sql)) {
 		release_copy_test.store(false);
@@ -122,7 +125,24 @@ int main(int argc, char **argv) {
 		}
 		const auto use_holder = holder && sql.compare(0, 7, "HOLDER ") == 0;
 		duckdb::unique_ptr<duckdb::MaterializedQueryResult> result;
-		if (test_interrupt && sql == "WORKER COMMIT") {
+		if (holder && sql.compare(0, start_holder.size(), start_holder) == 0) {
+			if (holder_worker.joinable()) {
+				std::cout << "ERROR PostgreSQL holder is already active" << std::endl;
+				continue;
+			}
+			const auto query = sql.substr(start_holder.size());
+			holder_worker = std::thread([&, query] { holder_result = holder->Query(query); });
+			std::cout << "OK" << std::endl;
+			continue;
+		}
+		if (holder && sql == "JOIN HOLDER") {
+			if (!holder_worker.joinable()) {
+				std::cout << "ERROR No PostgreSQL holder is active" << std::endl;
+				continue;
+			}
+			holder_worker.join();
+			result = std::move(holder_result);
+		} else if (test_interrupt && sql == "WORKER COMMIT") {
 			result = CommitOnWorker(connection);
 		} else {
 			result = use_holder ? holder->Query(sql.substr(7)) : connection.Query(sql);
@@ -136,6 +156,10 @@ int main(int argc, char **argv) {
 		} else {
 			std::cout << "OK" << std::endl;
 		}
+	}
+	if (holder_worker.joinable()) {
+		holder->Interrupt();
+		holder_worker.join();
 	}
 	if (watcher.joinable()) {
 		finished.store(true);
