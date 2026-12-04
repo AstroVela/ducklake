@@ -20,10 +20,10 @@ namespace duckdb {
 
 using option_map_t = unordered_map<string, string>;
 
-struct DuckLakeScopedConfigOptions {
-	option_map_t table;
-	option_map_t schema;
+struct DuckLakeConfigOptions {
 	option_map_t global;
+	map<SchemaIndex, option_map_t> schemas;
+	map<TableIndex, option_map_t> tables;
 };
 
 struct DuckLakeOptions {

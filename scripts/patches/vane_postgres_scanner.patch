@@ -367,7 +367,7 @@ index 79ee469..664a55c 100644
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index b5a1068..b03c264 100644
+index b5a1068..7d693f6 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
 @@ -6,6 +6,8 @@
@@ -743,7 +743,7 @@ index b5a1068..b03c264 100644
  	if (!result) {
  		throw std::runtime_error(error_msg);
  	}
-@@ -123,6 +407,80 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
+@@ -123,6 +407,84 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
  	Query(context, query, params);
  }
  
@@ -789,7 +789,8 @@ index b5a1068..b03c264 100644
 +		throw IOException("PostgreSQL COMMIT failed: %s", message);
 +	}
 +	const bool retryable = strcmp(sqlstate, "40001") == 0 || strcmp(sqlstate, "40P01") == 0;
-+	bool aborted = retryable || strncmp(sqlstate, "23", 2) == 0;
++	const bool reported_abort = retryable || strncmp(sqlstate, "23", 2) == 0;
++	bool aborted = reported_abort;
 +	if (!xid.empty()) {
 +		// Finish resolving the dispatched commit even if the original caller was interrupted.
 +		aborted = false;
@@ -806,7 +807,10 @@ index b5a1068..b03c264 100644
 +			if (outcome == PostgresCommitOutcome::COMMITTED) {
 +				return;
 +			}
-+			aborted = outcome == PostgresCommitOutcome::ABORTED;
++			const auto status_error = status.res ? PQresultErrorField(status.res, PG_DIAG_SQLSTATE) : nullptr;
++			// A role can observe a definitive COMMIT rejection without access to transaction status.
++			aborted = outcome == PostgresCommitOutcome::ABORTED ||
++			          (reported_abort && status_error && strcmp(status_error, "42501") == 0);
 +		} catch (const std::exception &) {
 +			// A failed status query provides no evidence about the dispatched commit.
 +		}
@@ -824,7 +828,7 @@ index b5a1068..b03c264 100644
  vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientContext &context, const string &queries) {
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(queries + "\n");
-@@ -130,25 +488,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -130,25 +492,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                         .time_since_epoch()
  	                         .count();
@@ -866,7 +870,7 @@ index b5a1068..b03c264 100644
  	}
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -157,6 +515,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -157,6 +519,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	return results;
  }
  
@@ -946,7 +950,7 @@ index b5a1068..b03c264 100644
  PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  	auto result = TryQuery(context, "SELECT version(), (SELECT COUNT(*) FROM pg_settings WHERE name LIKE 'rds%')");
  	if (!result) {
-@@ -176,17 +607,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
+@@ -176,17 +611,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  }
  
  bool PostgresConnection::IsOpen() {
@@ -966,7 +970,7 @@ index b5a1068..b03c264 100644
  	if (!IsOpen()) {
  		return false;
  	}
-@@ -197,32 +625,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
+@@ -197,32 +629,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
  	if (health_check_query.empty()) {
  		return true;
  	}

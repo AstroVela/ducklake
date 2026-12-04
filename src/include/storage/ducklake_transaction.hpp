@@ -406,7 +406,8 @@ private:
 	atomic<idx_t> catalog_version;
 	//! Scoped settings are read from the active PostgreSQL transaction and discarded with it.
 	mutex config_lock;
-	map<pair<SchemaIndex, TableIndex>, DuckLakeScopedConfigOptions> postgres_config_options;
+	unique_ptr<DuckLakeConfigOptions> postgres_config_options;
+	transaction_t postgres_config_query_id = MAXIMUM_QUERY_ID;
 };
 
 } // namespace duckdb

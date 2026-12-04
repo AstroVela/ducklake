@@ -210,6 +210,12 @@ DuckLakeCatalog::DuckLakeCatalog(AttachedDatabase &db_p, DuckLakeOptions options
 DuckLakeCatalog::~DuckLakeCatalog() {
 }
 
+bool DuckLakeCatalog::UsesPostgresReadCommitted() const {
+	auto isolation = options.metadata_parameters.find("isolation_level");
+	return HasPostgresMetadata() && isolation != options.metadata_parameters.end() &&
+	       StringUtil::CIEquals(isolation->second.ToString(), "read committed");
+}
+
 void DuckLakeCatalog::Initialize(bool load_builtin) {
 	throw InternalException("DuckLakeCatalog cannot be initialized without a client context");
 }
