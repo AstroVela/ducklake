@@ -874,6 +874,19 @@ void DuckLakeTransaction::Rollback() {
 	SetRequiresNewInlinedTable(false);
 }
 
+void DuckLakeTransaction::ConfigurePostgresMetadataReads(ClientContext &context) {
+	// Bind and scan metadata on the same PostgreSQL connection and snapshot.
+	auto &config = DBConfig::GetConfig(context);
+	auto &client_config = ClientConfig::GetConfig(context);
+	for (auto name : {"pg_use_ctid_scan", "pg_staleness_query_enabled"}) {
+		ExtensionOption setting;
+		if (!config.TryGetExtensionOption(name, setting)) {
+			throw InvalidConfigurationException("PostgreSQL scanner does not expose %s", name);
+		}
+		client_config.user_settings.SetUserSetting(setting.setting_index.GetIndex(), Value::BOOLEAN(false));
+	}
+}
+
 Connection &DuckLakeTransaction::GetConnection() {
 	lock_guard<mutex> lock(connection_lock);
 	if (!connection) {
@@ -900,14 +913,9 @@ Connection &DuckLakeTransaction::GetConnection() {
 			metadata.registered_state->Insert(VanePostgresInterruptOwner::Key(),
 			                                 make_shared_ptr<VanePostgresInterruptOwner>(context));
 #endif
-			// Bind and scan metadata on the same PostgreSQL connection and snapshot.
-			auto &config = DBConfig::GetConfig(metadata);
-			for (auto name : {"pg_use_ctid_scan", "pg_staleness_query_enabled"}) {
-				ExtensionOption setting;
-				if (!config.TryGetExtensionOption(name, setting)) {
-					throw InvalidConfigurationException("PostgreSQL scanner does not expose %s", name);
-				}
-				client_config.user_settings.SetUserSetting(setting.setting_index.GetIndex(), Value::BOOLEAN(false));
+			// The first metadata ATTACH may be what loads the PostgreSQL extension.
+			if (DatabaseManager::Get(metadata).GetDatabase(ducklake_catalog.MetadataDatabaseName())) {
+				ConfigurePostgresMetadataReads(metadata);
 			}
 		}
 		connection->BeginTransaction();
