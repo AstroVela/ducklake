@@ -1562,6 +1562,19 @@ def check_postgres_write_retry(reader, writer):
     reader("COMMIT")
     assert reader("SELECT id FROM lake.retry_destination") == "41"
 
+    reader("BEGIN")
+    reader("INSERT INTO lake.retry_destination VALUES (42)")
+    writer("BEGIN")
+    writer("CALL ducklake_set_option('lake','require_commit_message',true)")
+    writer(
+        "CALL ducklake_set_commit_message('lake','writer','Enable snapshot messages')"
+    )
+    writer("INSERT INTO lake.retry_advance VALUES (2)")
+    writer("COMMIT")
+    reader("COMMIT", "Commit Information for the snapshot is required")
+    assert reader("SELECT id FROM lake.retry_destination") == "41"
+    writer("CALL ducklake_set_option('lake','require_commit_message',false)")
+
 
 def search_checks(
     reader, writer, services, server, store, capture, source_dir, root, data

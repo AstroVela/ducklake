@@ -1623,6 +1623,12 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			connection->Rollback();
 		}
 	};
+	auto read_commit_message_requirement = [&]() {
+		if (ducklake_catalog.HasPostgresMetadata()) {
+			state->require_commit_message =
+			    ducklake_catalog.GetConfigOption<string>(*this, "require_commit_message", {}, {}, "false") == "true";
+		}
+	};
 	context.prepare_retry = [&]() {
 		metadata_manager->ClearInlinedTableCaches();
 		postgres_config_options.clear();
@@ -1648,6 +1654,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			option.option.value = DataFileFormatToString(entry.second);
 			SetConfigOption(option);
 		}
+		read_commit_message_requirement();
 	};
 	context.query_metadata = [&](string q) {
 		return metadata_manager->Query(q);
@@ -1732,10 +1739,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		ducklake_catalog.SetCommittedSnapshotId(snapshot_id);
 	};
 	context.commit_info = state->commit_info;
-	if (ducklake_catalog.HasPostgresMetadata()) {
-		state->require_commit_message =
-		    ducklake_catalog.GetConfigOption<string>(*this, "require_commit_message", {}, {}, "false") == "true";
-	}
+	read_commit_message_requirement();
 #ifdef DUCKLAKE_VANE_DISTRIBUTED
 	state->Commit(transaction_snapshot, transaction_changes, effective_retry_config, context);
 #else
