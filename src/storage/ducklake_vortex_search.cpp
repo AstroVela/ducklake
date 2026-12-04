@@ -175,9 +175,15 @@ vector<string> InlineColumns(AttachedTable &attached, const DuckLakeInlinedTable
 		const auto source_field = std::find_if(columns.begin(), columns.end(),
 		                                       [field](const DuckLakeColumnInfo &column) { return column.id == field; });
 		auto query_field = attached.table.GetFieldId(field);
-		if (source_field == columns.end() || !query_field ||
-		    DuckLakeTypes::FromString(source_field->type) != query_field->Type()) {
+		if (source_field == columns.end() || !query_field) {
 			throw InvalidInputException("DuckLake T source field changed: %llu", field.index);
+		}
+		auto type = DuckLakeTypes::FromString(source_field->type);
+		if (type.id() == LogicalTypeId::LIST && !source_field->children.empty()) {
+			type = LogicalType::LIST(DuckLakeTypes::FromString(source_field->children.front().type));
+		}
+		if (type != query_field->Type()) {
+			throw InvalidInputException("DuckLake T source field type changed: %llu", field.index);
 		}
 		// Use the same identifier spelling as the inline table DDL.
 		names.push_back(StringUtil::Format("%s", SQLIdentifier(source_field->name)));
