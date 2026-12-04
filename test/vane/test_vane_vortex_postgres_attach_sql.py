@@ -1798,11 +1798,11 @@ def check_tail_capture_budgets(reader, writer, services, store, source_dir):
         "CALL ducklake_set_option('lake','data_inlining_row_limit',2048,table_name=>'items')"
     )
 
-    def reject_before_projection(error, probe):
+    def reject_before_projection(error, probe, table="items"):
         mark = len(store.ranges)
         with (services.root / "postgres.log").open() as log:
             log.seek(0, os.SEEK_END)
-            reader(native_search("tail_budget"), error)
+            reader(native_search("tail_budget", table=table), error)
             copies = [
                 entry
                 for entry in log
@@ -1838,23 +1838,37 @@ def check_tail_capture_budgets(reader, writer, services, store, source_dir):
         reject_before_projection(error, probe)
         writer("DELETE FROM lake.items WHERE id >= 20000")
 
-    vector = row(1170)["embedding"]
-    insert = (
-        "INSERT INTO lake.items(id,embedding,category,payload) "
-        f"SELECT i,{vector}::FLOAT[],'short','tail budget' FROM range"
-    )
-    writer(f"{insert}(20000,20600)t(i)")
-    writer("ALTER TABLE lake.items ADD COLUMN tail_budget_marker BIGINT")
-    writer(f"{insert}(20600,21200)t(i)")
-    copies = reject_before_projection(
-        "DuckLake T exceeds its row or vector byte budget", "LIMIT 1025"
-    )
-    assert len(copies) >= 3, copies
-    writer("DELETE FROM lake.items WHERE id >= 20000")
-    writer("ALTER TABLE lake.items DROP COLUMN tail_budget_marker")
     writer(
         "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'items')"
     )
+
+    writer(
+        "CREATE TABLE lake.tail_history(id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR)"
+    )
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',2048,table_name=>'tail_history')"
+    )
+    vector = row(1170)["embedding"]
+    insert = (
+        "INSERT INTO lake.tail_history(id,embedding,category,payload) "
+        f"SELECT i,{vector}::FLOAT[],'short','tail budget' FROM range"
+    )
+    writer(f"{insert}(0,600)t(i)")
+    writer("ALTER TABLE lake.tail_history ADD COLUMN marker BIGINT")
+    writer(f"{insert}(600,1200)t(i)")
+    writer(
+        "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'tail_history')"
+    )
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',0,table_name=>'tail_history')"
+    )
+    writer(f"{insert}(1200,1328)t(i)")
+    copies = reject_before_projection(
+        "DuckLake T exceeds its row or vector byte budget",
+        "LIMIT 1025",
+        table="tail_history",
+    )
+    assert len(copies) >= 3, copies
 
 
 def check_f_projection_budgets(reader, writer):

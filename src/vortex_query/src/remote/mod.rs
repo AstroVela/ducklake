@@ -648,6 +648,7 @@ pub(crate) fn search(
             tail,
             dimension,
             &session,
+            matches!(target, Target::Attached(_)).then_some(MAX_RANKED_FILE_TEXT_BYTES),
         )
         .await?;
         let mut diagnostics = serde_json::json!({
@@ -824,6 +825,7 @@ async fn ranked_take(
     tail: &[TailCandidate],
     dimension: u32,
     session: &VortexSession,
+    mut text_budget: Option<usize>,
 ) -> VortexResult<Vec<MixedHit>> {
     let mut groups: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for candidate in &ranked {
@@ -836,14 +838,13 @@ async fn ranked_take(
         }
     }
     let mut rows = BTreeMap::new();
-    let mut text_budget = MAX_RANKED_FILE_TEXT_BYTES;
     for (file_id, mut offsets) in groups {
         offsets.sort_unstable();
         let file = files
             .get(&file_id)
             .ok_or_else(|| vortex_err!("Ranked Vortex file is outside the ReadView"))?;
         let array = take_file(file, fields, &offsets).await?;
-        let business = decode_business(&array, dimension, session, Some(&mut text_budget))?;
+        let business = decode_business(&array, dimension, session, text_budget.as_mut())?;
         for (row_offset, row) in offsets.into_iter().zip(business) {
             rows.insert(
                 RowRef::File {
