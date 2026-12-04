@@ -6,6 +6,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -935,7 +936,39 @@ void DuckLakeCatalog::OnDetach(ClientContext &context) {
 	db_manager.DetachDatabase(context, MetadataDatabaseName(), OnEntryNotFound::RETURN_NULL);
 }
 
+namespace {
+class PostgresPreparedWriteOptions final : public ClientContextState {
+public:
+	RebindQueryInfo OnExecutePrepared(ClientContext &context, PreparedStatementCallbackInfo &info,
+	                                 RebindQueryInfo) override {
+		return RebindWrite(context, info.prepared_statement);
+	}
+
+	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
+	                                         RebindQueryInfo) override {
+		return RebindWrite(context, info.prepared_statement);
+	}
+
+private:
+	static RebindQueryInfo RebindWrite(ClientContext &context, const PreparedStatementData &prepared) {
+		auto &databases = DatabaseManager::Get(context);
+		for (const auto &modification : prepared.properties.modified_databases) {
+			auto database = databases.GetDatabase(context, modification.first);
+			if (database && database->GetCatalog().GetCatalogType() == "ducklake" &&
+			    database->GetCatalog().Cast<DuckLakeCatalog>().HasPostgresMetadata()) {
+				return RebindQueryInfo::ATTEMPT_TO_REBIND;
+			}
+		}
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+};
+} // namespace
+
 optional_idx DuckLakeCatalog::GetCatalogVersion(ClientContext &context) {
+	if (HasPostgresMetadata()) {
+		// PostgreSQL options affect physical write plans independently of the DuckLake schema version.
+		context.registered_state->GetOrCreate<PostgresPreparedWriteOptions>("ducklake_postgres_prepared_options");
+	}
 	return DuckLakeTransaction::Get(context, *this).GetCatalogVersion();
 }
 
