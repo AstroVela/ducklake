@@ -496,6 +496,7 @@ pub(crate) fn search(
             "Static B query dimension mismatch"
         );
         let base_id = descriptor.base_file_id.unwrap_or(SOURCE_FILE_ID);
+        let attached = matches!(target, Target::Attached(_));
         let mut fresh = Vec::new();
         if let Target::Attached(capture) = target {
             let vector_bytes = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
@@ -584,18 +585,20 @@ pub(crate) fn search(
             ann.len() <= k
                 && ann.iter().all(|hit| filter.includes(hit.row)
                     && hit.distance.is_finite()
-                    && hit.distance >= 0.0),
+                    && (!attached || hit.distance >= 0.0)),
             "Static B produced ineligible hits"
         );
-        let mut b_offsets: Vec<_> = ann.iter().map(|hit| hit.row.row_offset).collect();
-        b_offsets.sort_unstable();
         let mut top = TopK::new(k);
         let dimension = descriptor.binding.dimension;
-        check("remote_b_vectors")?;
-        score_file(
-            &base, base_id, &b_offsets, &fields[0], query, &session, &mut top,
-        )
-        .await?;
+        if attached {
+            let mut b_offsets: Vec<_> = ann.iter().map(|hit| hit.row.row_offset).collect();
+            b_offsets.sort_unstable();
+            check("remote_b_vectors")?;
+            score_file(
+                &base, base_id, &b_offsets, &fields[0], query, &session, &mut top,
+            )
+            .await?;
+        }
         let mut sources = BTreeMap::from([(
             base_id,
             RankedFile {
@@ -662,14 +665,27 @@ pub(crate) fn search(
             }
         }
         check("remote_ranked_take")?;
+        let ranked = if attached {
+            top.into_sorted()
+        } else {
+            ann.iter()
+                .map(|hit| Candidate {
+                    row_ref: RowRef::File {
+                        file_id: base_id,
+                        row_offset: hit.row.row_offset,
+                    },
+                    distance: hit.distance,
+                })
+                .collect()
+        };
         let hits = ranked_take(
             &sources,
             &fields,
-            top.into_sorted(),
+            ranked,
             tail,
             dimension,
             &session,
-            matches!(target, Target::Attached(_)).then_some(MAX_RANKED_FILE_TEXT_BYTES),
+            attached.then_some(MAX_RANKED_FILE_TEXT_BYTES),
         )
         .await?;
         let mut diagnostics = serde_json::json!({
