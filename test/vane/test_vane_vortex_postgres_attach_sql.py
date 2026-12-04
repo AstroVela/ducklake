@@ -1612,7 +1612,7 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
             for line in log
             if "COPY (" in line
             and "ducklake_metadata" in line
-            and '"key","value","scope","scope_id"' in line
+            and "<> 'experimental_data_file_format'" in line
         ]
     assert len(option_reads) == 1, option_reads
     reader("DETACH config_reader")
@@ -1635,7 +1635,7 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         pending.result(timeout=5)
         assert observer.execute(
             f"SELECT value FROM {schema}.ducklake_metadata WHERE key='parquet_version' AND scope IS NULL"
-        ).fetchall() == [{"value": "1"}]
+        ).fetchall() == [{"value": "V1"}]
     reader("DETACH config_reader")
     writer("DETACH config_writer")
 
