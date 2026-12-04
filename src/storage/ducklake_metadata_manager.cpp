@@ -2940,10 +2940,17 @@ string DuckLakeMetadataManager::WriteNewInlinedTables(DuckLakeSnapshot commit_sn
 	string inlined_tables;
 	string inlined_table_queries;
 	for (auto &table : new_tables) {
-		if (table.id.IsTransactionLocal() ||
-		    (tables_with_staged_inline_rows.count(table.id) == 0 &&
-		     catalog.GetConfigOption<idx_t>(transaction, "data_inlining_row_limit", table.schema_id, table.id, 10) == 0)) {
+		if (table.id.IsTransactionLocal()) {
 			continue;
+		}
+		if (tables_with_staged_inline_rows.count(table.id) == 0 &&
+		    catalog.GetConfigOption<idx_t>(transaction, "data_inlining_row_limit", table.schema_id, table.id, 10) == 0) {
+			// If older inline data exists, register the new layout so later writes can resume safely.
+			auto snapshot = transaction.GetSnapshot();
+			auto entry = catalog.GetEntryById(transaction, snapshot, table.id);
+			if (!entry || entry->Cast<DuckLakeTableEntry>().GetInlinedDataTables(transaction, snapshot).empty()) {
+				continue;
+			}
 		}
 		// If columns are empty (e.g., for renamed tables), fetch them from the catalog
 		const DuckLakeTableInfo *table_ptr = &table;
@@ -5714,15 +5721,27 @@ WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_s
 }
 
 DuckLakeConfigOptions DuckLakeMetadataManager::ReadConfigOptions() {
-	auto result = transaction.Query(R"(
-SELECT key, value, scope, scope_id FROM {METADATA_CATALOG}.ducklake_metadata
+	auto &catalog = transaction.GetCatalog();
+	auto table = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + ".ducklake_metadata";
+	// A filtered option can turn a required audit message or retention period into an implicit default.
+	auto query = StringUtil::Format(R"(
+SELECT key, value, scope, scope_id FROM %s
 WHERE key <> 'experimental_data_file_format'
-)");
+UNION ALL SELECT NULL, NULL, NULL, NULL
+WHERE pg_catalog.row_security_active(%s::pg_catalog.regclass)
+)",
+	                                table, DuckLakeUtil::PostgresStringLiteral(table));
+	auto result = transaction.ExecuteRaw(
+	    StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", SQLString(catalog.MetadataDatabaseName()),
+	                       SQLString(query)));
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to read DuckLake config options: ");
 	}
 	DuckLakeConfigOptions options;
 	for (auto &row : *result) {
+		if (row.IsNull(0)) {
+			throw InvalidInputException("PostgreSQL DuckLake options require unfiltered DuckLake metadata");
+		}
 		auto values = &options.global;
 		if (!row.IsNull(2)) {
 			auto scope = row.GetValue<string>(2);
@@ -5763,10 +5782,14 @@ SELECT 1 / (COUNT(*) = 1 AND BOOL_AND(applied))::INTEGER FROM written
 	if (postgres) {
 		// postgres_execute sends SQL directly. Register the metadata write before sending it so commit
 		// can track its outcome and cannot replay file changes after losing this option update.
+		auto owner = transaction.context.lock();
+		if (catalog.GetAttached().IsReadOnly() || owner->ActiveTransaction().IsReadOnly()) {
+			throw TransactionException("Cannot update DuckLake options through a read-only attachment or transaction");
+		}
 		auto &context = *transaction.GetConnection().context;
 		context.RunFunctionInTransaction([&] {
 			auto &metadata_db = Catalog::GetCatalog(context, catalog.MetadataDatabaseName()).GetAttached();
-			if (catalog.GetAttached().IsReadOnly() || metadata_db.IsReadOnly()) {
+			if (metadata_db.IsReadOnly()) {
 				throw TransactionException("Cannot update DuckLake options through a read-only attachment");
 			}
 			context.ActiveTransaction().ModifyDatabase(
