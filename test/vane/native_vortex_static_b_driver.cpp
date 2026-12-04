@@ -2,6 +2,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "ducklake_extension.hpp"
+#include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 #include "vortex_extension.hpp"
 
@@ -107,12 +108,29 @@ int main(int argc, char **argv) {
 		});
 	}
 	const std::string interrupt_commit = "INTERRUPT POSTGRES COMMIT ";
+	const std::string fail_flush_finalize = "FAIL FLUSH FINALIZE ";
 	const std::string start_holder = "START HOLDER ";
 	std::thread holder_worker;
 	duckdb::unique_ptr<duckdb::MaterializedQueryResult> holder_result;
 	std::string sql;
 	while (std::getline(std::cin, sql)) {
 		release_copy_test.store(false);
+		if (test_interrupt && sql.compare(0, fail_flush_finalize.size(), fail_flush_finalize) == 0) {
+			auto &context = *connection.context;
+			context.RunFunctionInTransaction([&] {
+				auto &catalog = duckdb::Catalog::GetCatalog(context, sql.substr(fail_flush_finalize.size()));
+				int checks = 0;
+				catalog.Cast<duckdb::DuckLakeCatalog>().SetQueryCallback(
+				    [checks](const std::string &query, std::chrono::steady_clock::duration) mutable {
+					    if (query.find("transaction_read_only") != std::string::npos &&
+					        query.find("row_security") != std::string::npos && ++checks == 2) {
+						    throw duckdb::IOException("Injected PostgreSQL flush finalization failure");
+					    }
+				    });
+			});
+			std::cout << "OK" << std::endl;
+			continue;
+		}
 		if (test_interrupt && sql.compare(0, interrupt_commit.size(), interrupt_commit) == 0) {
 			auto &context = *connection.context;
 			context.RunFunctionInTransaction([&] {
