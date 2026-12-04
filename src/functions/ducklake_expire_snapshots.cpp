@@ -83,7 +83,7 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 		filter += StringUtil::Format("snapshot_id IN (%s)", snapshot_list);
 	}
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
-	transaction.PreparePostgresMaintenance("expire DuckLake snapshots", result->dry_run);
+	auto maintenance = transaction.PreparePostgresMaintenance("expire DuckLake snapshots", result->dry_run);
 	auto &metadata_manager = transaction.GetMetadataManager();
 	result->snapshots = metadata_manager.GetAllSnapshots(filter);
 
@@ -115,6 +115,7 @@ void DuckLakeExpireSnapshotsExecute(ClientContext &context, TableFunctionInput &
 	}
 	if (!state.executed && !data.dry_run) {
 		auto &transaction = DuckLakeTransaction::Get(context, data.catalog);
+		auto maintenance = transaction.PreparePostgresMaintenance("expire DuckLake snapshots", false);
 		transaction.DeleteSnapshots(data.snapshots);
 		auto &ducklake_catalog = data.catalog.Cast<DuckLakeCatalog>();
 		for (auto &snapshot : data.snapshots) {

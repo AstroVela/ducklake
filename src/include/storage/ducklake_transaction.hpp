@@ -209,7 +209,16 @@ public:
 	Connection &GetConnection();
 	static void ConfigurePostgresMetadataReads(ClientContext &context);
 	void RequireWritable(const char *operation) const;
-	void PreparePostgresMaintenance(const char *operation, bool dry_run);
+	struct PostgresMaintenanceScope {
+		PostgresMaintenanceScope(DuckLakeTransaction &transaction, string restore)
+		    : transaction(transaction), restore(std::move(restore)) {
+		}
+		~PostgresMaintenanceScope();
+
+		DuckLakeTransaction &transaction;
+		string restore;
+	};
+	unique_ptr<PostgresMaintenanceScope> PreparePostgresMaintenance(const char *operation, bool dry_run);
 
 	DuckLakeSnapshot GetSnapshot();
 #ifdef DUCKLAKE_ENABLE_VORTEX
@@ -390,9 +399,9 @@ private:
 	idx_t local_catalog_id;
 	//! Set when this transaction inlines into a table that does not yet have an inlined-data table
 	atomic<bool> requires_new_inlined_table {false};
+	bool HasMetadataChanges() const;
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	friend class DuckLakeTransactionManager;
-	bool HasMetadataChanges() const;
 	bool vortex_read_capture = false;
 #endif
 	//! Per-transaction mutable change state (new/dropped/renamed entries, local file changes, flushed
