@@ -9,7 +9,7 @@ import socket
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from threading import Event, Thread
@@ -68,10 +68,11 @@ def attach(
     sql(f"ATTACH {literal('ducklake:' + dsn)} AS {catalog} ({options})")
 
 
-def create_table(sql, catalog, data, count, *, data_format="vortex"):
-    sql(
-        f"CREATE TABLE {catalog}.items(id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR)"
-    )
+def create_table(sql, catalog, data, count, *, data_format="vortex", mixed_case=False):
+    columns = "id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR"
+    if mixed_case:
+        columns = "Id BIGINT, Embedding FLOAT[], Category VARCHAR, Payload VARCHAR"
+    sql(f"CREATE TABLE {catalog}.items({columns})")
     sql(
         f"CALL ducklake_set_option('{catalog}','experimental_data_file_format','{data_format}',table_name=>'items')"
     )
@@ -130,11 +131,13 @@ def stage_base(attached, capture, pack, root, expected):
     return request, unit, bundle
 
 
-def native_search(catalog="lake", index="knn", category=CATEGORY, table="items"):
+def native_search(
+    catalog="lake", index="knn", category=CATEGORY, table="items", *, k=5
+):
     vector = row(1170)["embedding"]
     return (
         "SELECT to_json(r) FROM ducklake_vortex_search_diagnostics("
-        f"'{catalog}','main','{table}','{index}',{vector}::FLOAT[],5, category:={literal(category)}) r"
+        f"'{catalog}','main','{table}','{index}',{vector}::FLOAT[],{k}, category:={literal(category)}) r"
     )
 
 
@@ -142,7 +145,8 @@ def native_oracle(sql, catalog):
     vector = row(1170)["embedding"]
     return json.loads(
         sql(
-            "SELECT to_json(list(t)) FROM (SELECT id,embedding,category,payload,"
+            "SELECT to_json(list(t)) FROM (SELECT id AS id, embedding AS embedding, "
+            "category AS category, payload AS payload,"
             f"list_sum(list_transform(list_zip(embedding,{vector}::FLOAT[]), "
             f"v -> (v[1]-v[2])^2)) AS distance FROM {catalog}.items "
             f"WHERE category={literal(CATEGORY)} ORDER BY distance,id LIMIT 5) t"
@@ -948,9 +952,15 @@ def check_postgres_commit_rejection(reader, reader_pid, backend, services, data,
         )
     reader("BEGIN")
     reader(
-        "CALL ducklake_set_option('commit_rejection','data_inlining_row_limit',0,table_name=>'items')"
+        "CALL ducklake_set_option('commit_rejection','data_inlining_row_limit',16,table_name=>'items')"
     )
     reader(insert)
+    assert set(directory.rglob("*.vortex")) == original
+    reader(
+        "INSERT INTO commit_rejection.items SELECT 9100+i,embedding,category,payload "
+        "FROM commit_rejection.items CROSS JOIN range(17) t(i) WHERE id=0"
+    )
+    assert set(directory.rglob("*.vortex")) > original
     reader("COMMIT", "forced serialization failure")
     assert set(directory.rglob("*.vortex")) == original
     assert reader("SELECT count(*) FROM commit_rejection.items") == "128"
@@ -966,6 +976,9 @@ def check_postgres_commit_rejection(reader, reader_pid, backend, services, data,
         postgres.execute(
             "ALTER SEQUENCE commit_rejection_meta.retry_attempt RESTART WITH 1"
         )
+        postgres.execute(
+            "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_xact_status(xid8) FROM PUBLIC"
+        )
 
     reader("BEGIN")
     reader(insert)
@@ -975,6 +988,9 @@ def check_postgres_commit_rejection(reader, reader_pid, backend, services, data,
     assert set(directory.rglob("*.vortex")) == staged
     assert reader("SELECT count(*) FROM commit_rejection.items") == "129"
     with backend.connect() as postgres:
+        postgres.execute(
+            "GRANT EXECUTE ON FUNCTION pg_catalog.pg_xact_status(xid8) TO PUBLIC"
+        )
         assert postgres.execute(snapshot_query).fetchone()["id"] == snapshot + 1
         assert (
             postgres.execute(
@@ -1310,6 +1326,115 @@ def check_read_only_commit_interrupt(args, writer, services, data, root):
             assert describe(reader, "read_source") == expected
 
 
+def check_postgres_catalog_lock_interrupt(args, writer, services, backend, data, root):
+    directory = root / "catalog-lock-data"
+    schema = "catalog_lock_meta"
+    attach(writer, services.dsn, "catalog_lock", directory, schema)
+    create_table(writer, "catalog_lock", data, 128)
+    dsn = make_conninfo(services.dsn, application_name="r6_catalog_wait")
+    probe = (
+        "SELECT 1,'cache_gate',1 FROM catalog_lock_meta.r6_cache_gate "
+        "WHERE ${SCHEMA}='catalog_lock_meta'"
+    )
+    pid = []
+    with (
+        sql_client(
+            args.driver,
+            root / "unused.sock",
+            root / "catalog-lock-cache",
+            args.postgres_extension,
+            interrupt_pid=pid,
+        ) as reader,
+        backend.connect() as locker,
+        backend.connect() as observer,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        locker.execute(f"CREATE TABLE {schema}.r6_cache_gate(id bigint)")
+        attach(reader, dsn, "catalog_lock", directory, schema, read_only=True)
+        assert describe(reader, "catalog_lock")["file"]["rows"] == 128
+        writer("CREATE TABLE catalog_lock.neighbor(id BIGINT)")
+        reader("CALL pg_clear_cache()")
+        reader("HOLDER SET pg_staleness_query_enabled=true")
+        reader(f"HOLDER SET pg_staleness_query={literal(probe)}")
+        with locker.transaction():
+            locker.execute(
+                f"LOCK TABLE {schema}.r6_cache_gate IN ACCESS EXCLUSIVE MODE"
+            )
+            reader(
+                "START HOLDER SELECT count(*) FROM __ducklake_metadata_catalog_lock."
+                f"{schema}.ducklake_table"
+            )
+            wait_for_postgres(observer, Future(), "relation", "r6_cache_gate", "r6")
+            pending = pool.submit(
+                reader,
+                "SELECT attachment FROM ducklake_vortex_remote_source('catalog_lock','main','items')",
+                "Interrupted",
+            )
+            deadline = time.monotonic() + 5
+            while not observer.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE application_name='r6_catalog_wait' "
+                "AND state='idle in transaction' AND query LIKE '%SELECT snapshot_id%'"
+            ).fetchone():
+                assert time.monotonic() < deadline and not pending.done()
+                time.sleep(0.01)
+            time.sleep(0.05)
+            assert not pending.done()
+            os.kill(pid[0], signal.SIGUSR1)
+            pending.result(timeout=3)
+        reader("JOIN HOLDER")
+        assert describe(reader, "catalog_lock")["file"]["rows"] == 128
+
+
+def check_postgres_pool_reset_interrupt(args, services, backend, root):
+    schema = "pool_reset_meta"
+    with backend.connect() as postgres:
+        postgres.execute(f"CREATE SCHEMA {schema}")
+        postgres.execute(f"CREATE TABLE {schema}.items(id bigint)")
+        postgres.execute(f"INSERT INTO {schema}.items VALUES (1)")
+    connection = conninfo_to_dict(services.dsn)
+    with CommitProxy(
+        connection["host"],
+        int(connection["port"]),
+        "ack_paused",
+        command="DISCARD ALL",
+        after_sql="r6_reset_probe",
+    ) as proxy:
+        dsn = make_conninfo(
+            services.dsn,
+            host="127.0.0.1",
+            port=proxy.port,
+            sslmode="disable",
+            gssencmode="disable",
+        )
+        pid = []
+        with sql_client(
+            args.driver,
+            root / "unused.sock",
+            root / "pool-reset-cache",
+            args.postgres_extension,
+            interrupt_pid=pid,
+        ) as reader:
+            reader(f"ATTACH {literal(dsn)} AS reset_scan (TYPE postgres, READ_ONLY)")
+            reader("SET pg_staleness_query_enabled=true")
+            probe = f"SELECT 1,'r6_reset_probe',1 WHERE ${{SCHEMA}}='{schema}'"
+            reader(f"SET pg_staleness_query={literal(probe)}")
+            statement = f"SELECT count(*) FROM reset_scan.{schema}.items"
+            assert reader(statement) == "1"
+            proxy.armed.set()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(
+                    reader, statement, "Interrupted", allow_success=True
+                )
+                try:
+                    assert proxy.ack_paused.wait(5), proxy.observation
+                    assert proxy.observation["command_complete"] == "DISCARD ALL"
+                    os.kill(pid[0], signal.SIGUSR1)
+                    pending.result(timeout=3)
+                finally:
+                    proxy.release_ack.set()
+            assert reader(statement) == "1"
+
+
 def check_later_read_commit_error(args, services, backend, data, root):
     directory = root / "partial-read-data"
     schema = "partial_read_meta"
@@ -1451,6 +1576,90 @@ def check_postgres_write_retry(reader, writer):
     writer("INSERT INTO lake.retry_advance VALUES (1)")
     reader("COMMIT")
     assert reader("SELECT id FROM lake.retry_destination") == "41"
+
+    reader("BEGIN")
+    reader("INSERT INTO lake.retry_destination VALUES (42)")
+    writer("BEGIN")
+    writer("CALL ducklake_set_option('lake','require_commit_message',true)")
+    writer(
+        "CALL ducklake_set_commit_message('lake','writer','Enable snapshot messages')"
+    )
+    writer("INSERT INTO lake.retry_advance VALUES (2)")
+    writer("COMMIT")
+    reader("COMMIT", "Commit Information for the snapshot is required")
+    assert reader("SELECT id FROM lake.retry_destination") == "41"
+    writer("CALL ducklake_set_option('lake','require_commit_message',false)")
+
+
+def check_postgres_config_visibility(reader, writer, services, backend, root):
+    directory = root / "config-data"
+    schema = "config_meta"
+    attach(writer, services.dsn, "config_writer", directory, schema)
+    for table in ("settings_a", "settings_b", "settings_c"):
+        writer(f"CREATE TABLE config_writer.{table}(id BIGINT)")
+        writer(
+            f"CALL ducklake_set_option('config_writer','auto_compact',false,table_name=>'{table}')"
+        )
+
+    log_dsn = make_conninfo(services.dsn, options="-c log_statement=all")
+    attach(
+        reader, log_dsn, "config_reader", directory, schema, isolation="read committed"
+    )
+    reader("BEGIN")
+    reader("CALL ducklake_expire_snapshots('config_reader', dry_run=>true)")
+    writer("CALL ducklake_set_option('config_writer','require_commit_message',true)")
+    reader("INSERT INTO config_reader.settings_a VALUES (1)")
+    reader("COMMIT", "Commit Information for the snapshot is required")
+    assert reader("SELECT count(*) FROM config_reader.settings_a") == "0"
+    writer("CALL ducklake_set_option('config_writer','require_commit_message',false)")
+
+    def option_queries(statement):
+        with (services.root / "postgres.log").open() as log:
+            log.seek(0, os.SEEK_END)
+            reader(statement)
+            return [
+                line
+                for line in log
+                if "COPY (" in line
+                and "ducklake_metadata" in line
+                and "<> 'experimental_data_file_format'" in line
+            ]
+
+    option_reads = option_queries(
+        "CALL ducklake_set_option('config_reader','data_inlining_row_limit',16)"
+    )
+    assert len(option_reads) == 1, option_reads
+    reader("ATTACH ':memory:' AS config_copy")
+    for n in range(12):
+        reader(f"CREATE TABLE config_copy.settings_copy_{n}(id BIGINT)")
+    option_reads = option_queries(
+        "COPY FROM DATABASE config_copy TO config_reader (SCHEMA)"
+    )
+    assert 1 <= len(option_reads) <= 2, option_reads
+    reader("DETACH config_copy")
+    reader("DETACH config_reader")
+
+    attach(reader, services.dsn, "config_reader", directory, schema)
+    writer("BEGIN")
+    writer("CALL ducklake_set_option('config_writer','parquet_version',1)")
+    with ThreadPoolExecutor(max_workers=1) as pool, backend.connect() as observer:
+        pending = pool.submit(
+            reader,
+            "CALL ducklake_set_option('config_reader','parquet_version',2)",
+            "could not serialize access",
+        )
+        try:
+            wait_for_postgres(
+                observer, pending, "transactionid", "SET value = value", "r6"
+            )
+        finally:
+            writer("COMMIT")
+        pending.result(timeout=5)
+        assert observer.execute(
+            f"SELECT value FROM {schema}.ducklake_metadata WHERE key='parquet_version' AND scope IS NULL"
+        ).fetchall() == [{"value": "V1"}]
+    reader("DETACH config_reader")
+    writer("DETACH config_writer")
 
 
 def search_checks(
@@ -1670,6 +1879,26 @@ def check_tail_capture_budgets(reader, writer, services, store, source_dir):
     writer(
         "CALL ducklake_set_option('lake','data_inlining_row_limit',2048,table_name=>'items')"
     )
+
+    def reject_before_projection(error, probe, table="items"):
+        mark = len(store.ranges)
+        with (services.root / "postgres.log").open() as log:
+            log.seek(0, os.SEEK_END)
+            reader(native_search("tail_budget", table=table), error)
+            copies = [
+                entry
+                for entry in log
+                if "COPY (" in entry
+                and "ducklake_inlined_data_" in entry
+                and "ducklake_inlined_data_tables" not in entry
+            ]
+        assert len(store.ranges) == mark
+        assert not any(" AS col1" in entry for entry in copies), copies
+        assert any(probe in entry and "AS row_bytes" in entry for entry in copies), (
+            copies
+        )
+        return copies
+
     for row_count, category, error, probe in (
         (
             65,
@@ -1688,26 +1917,59 @@ def check_tail_capture_budgets(reader, writer, services, store, source_dir):
             "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"
             f"{category},'tail budget' FROM range(20000,{20000 + row_count})t(i)"
         )
-        mark = len(store.ranges)
-        with (services.root / "postgres.log").open() as log:
-            log.seek(0, os.SEEK_END)
-            reader(native_search("tail_budget"), error)
-            copies = [
-                entry
-                for entry in log
-                if "COPY (" in entry
-                and "ducklake_inlined_data_" in entry
-                and "ducklake_inlined_data_tables" not in entry
-            ]
-        assert len(store.ranges) == mark
-        assert not any(" AS col1" in entry for entry in copies), copies
-        assert any(probe in entry and "AS row_bytes" in entry for entry in copies), (
-            copies
-        )
+        reject_before_projection(error, probe)
         writer("DELETE FROM lake.items WHERE id >= 20000")
+
     writer(
         "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'items')"
     )
+
+    writer(
+        "CREATE TABLE lake.tail_history(id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR)"
+    )
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',2048,table_name=>'tail_history')"
+    )
+    vector = row(1170)["embedding"]
+    insert = (
+        "INSERT INTO lake.tail_history(id,embedding,category,payload) "
+        f"SELECT i,{vector}::FLOAT[],'short','tail budget' FROM range"
+    )
+    writer(f"{insert}(0,600)t(i)")
+    writer("ALTER TABLE lake.tail_history ADD COLUMN marker BIGINT")
+    writer(f"{insert}(600,1200)t(i)")
+    writer(
+        "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'tail_history')"
+    )
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',0,table_name=>'tail_history')"
+    )
+    writer(f"{insert}(1200,1328)t(i)")
+    copies = reject_before_projection(
+        "DuckLake T exceeds its row or vector byte budget",
+        "LIMIT 1025",
+        table="tail_history",
+    )
+    assert len(copies) >= 3, copies
+
+
+def check_f_projection_budgets(reader, writer):
+    vector = row(1170)["embedding"]
+    writer(
+        f"INSERT INTO lake.items SELECT i,{vector}::FLOAT[],'ranked-budget',repeat('payload',90000) "
+        "FROM range(30000,30032)t(i)"
+    )
+    reader(
+        native_search(category="ranked-budget", k=64), "DUCKLAKE_RANKED_BUSINESS_BUDGET"
+    )
+    writer("DELETE FROM lake.items WHERE id >= 30000")
+    writer(
+        "INSERT INTO lake.items SELECT i,CASE WHEN i=30000 THEN "
+        f"list_append({vector}::FLOAT[],1::FLOAT) ELSE {vector}::FLOAT[] END,'vector-width','probe' "
+        "FROM range(30000,30017)t(i)"
+    )
+    reader(native_search(category="vector-width"), "Index vector dimension mismatch")
+    writer("DELETE FROM lake.items WHERE id >= 30000")
 
 
 def check_mixed(
@@ -1804,7 +2066,21 @@ def check_mixed(
         check_literal_inline_tail(
             reader, backend, capture["table"]["table_id"], updated_report["snapshot_id"]
         )
+        vector = [200000.0] * 16
+        writer(
+            f"INSERT INTO lake.items VALUES (6999,{vector},repeat('x',65537),'long category')"
+        )
+        assert json.loads(reader(native_search()))["hits"] == updated["hits"]
+        assert (
+            reader(
+                "SELECT length(category) FROM ducklake_vortex_search("
+                f"'lake','main','items','knn',{vector}::FLOAT[],1)"
+            )
+            == "65537"
+        )
+        writer("DELETE FROM lake.items WHERE id=6999")
         check_tail_capture_budgets(reader, writer, services, store, source_dir)
+        check_f_projection_budgets(reader, writer)
         writer(
             "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],'green','budget' "
             "FROM range(10000,18193)t(i)"
@@ -1860,7 +2136,7 @@ def exercise(args, services):
                 reader("SET GLOBAL pg_staleness_query_enabled=true")
                 writer("LOAD parquet")
                 attach(writer, services.dsn, "lake", source_dir, "native_meta")
-                create_table(writer, "lake", data, 3072)
+                create_table(writer, "lake", data, 3072, mixed_case=True)
                 with backend.connect() as c:
                     files = c.execute(
                         "SELECT file_format,record_count FROM native_meta.ducklake_data_file"
@@ -1984,6 +2260,9 @@ def exercise(args, services):
                 )
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
+                check_postgres_config_visibility(
+                    reader, writer, services, backend, root
+                )
                 check_interrupt_before_metadata_commit(reader, services, data, root)
                 check_postgres_commit_rejection(
                     reader, reader_pid[0], backend, services, data, root
@@ -2002,6 +2281,10 @@ def exercise(args, services):
                         args, services, backend, data, root, fault
                     )
                 check_read_only_commit_interrupt(args, writer, services, data, root)
+                check_postgres_catalog_lock_interrupt(
+                    args, writer, services, backend, data, root
+                )
+                check_postgres_pool_reset_interrupt(args, services, backend, root)
                 check_later_read_commit_error(args, services, backend, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 check_capture_with_local_flush(writer, services, data, root)

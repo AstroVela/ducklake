@@ -1296,7 +1296,7 @@ static DuckLakeDistributedRowDeltaBind BuildDuckLakeDistributedRowDeltaBind(
 	bind.field_identity = GetDuckLakeDistributedFieldIdentity(table.GetFieldData());
 	bind.partition_identity = GetDuckLakeDistributedPartitionIdentity(table.GetPartitionData().get());
 	bind.sort_identity = GetDuckLakeDistributedSortIdentity(table.GetSortData().get());
-	bind.use_deletion_vectors = catalog.WriteDeletionVectors(schema.GetSchemaId(), table.GetTableId());
+	bind.use_deletion_vectors = catalog.WriteDeletionVectors(context, schema.GetSchemaId(), table.GetTableId());
 	auto &transaction = DuckLakeTransaction::Get(context, table.catalog);
 	bind.snapshot = transaction.GetSnapshot();
 	bind.new_delete_snapshot = CheckedAdd(bind.snapshot.snapshot_id, 1, "snapshot id");

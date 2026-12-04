@@ -181,7 +181,8 @@ vector<string> InlineColumns(AttachedTable &attached, const DuckLakeInlinedTable
 		if (!source_field || !query_field || source_field->Type() != query_field->Type()) {
 			throw InvalidInputException("DuckLake T source field changed: %llu", field.index);
 		}
-		names.push_back(DuckLakeUtil::SQLIdentifierToString(source_field->Name()));
+		// Use the same identifier spelling as the inline table DDL.
+		names.push_back(StringUtil::Format("%s", SQLIdentifier(source_field->Name())));
 	}
 	return names;
 }
@@ -238,12 +239,16 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 	}
 
 	DuckLakeVortexAttachedQuery query {attached.transaction, attached.snapshot, {}, {}, {}};
-	ViewJSON tail;
-	auto candidates = tail.Array();
+	struct TailSource {
+		string table_name;
+		vector<string> columns;
+		idx_t rows;
+	};
+	vector<TailSource> admitted;
 	const auto vector_bytes = dimension * sizeof(float);
-	idx_t expected = 0, count = 0, bytes = 0;
+	idx_t admitted_rows = 0, bytes = 0;
 	for (auto &source : attached.inlined_tables) {
-		const auto remaining_rows = MAX_T_ROWS - count;
+		const auto remaining_rows = MAX_T_ROWS - admitted_rows;
 		const auto remaining_bytes = MAX_T_BYTES - bytes;
 		const auto visible =
 		    metadata.ReadVortexInlineStats(attached.snapshot, source.table_name, remaining_rows + 1, "0").rows;
@@ -266,21 +271,29 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 			throw InvalidInputException("DuckLake T exceeds its capture byte budget");
 		}
 		bytes += stats.bytes;
-		expected += visible;
+		admitted_rows += visible;
+		admitted.push_back({source.table_name, std::move(names), visible});
+	}
+
+	ViewJSON tail;
+	auto candidates = tail.Array();
+	idx_t count = 0, expected = 0;
+	for (auto &source : admitted) {
+		auto &names = source.columns;
+		expected += source.rows;
 		query.tail_business_columns.emplace(source.table_name,
 		                                    vector<string> {"row_id", names[0], BoundedText(names[3], 1024 * 1024),
 		                                                    OversizeText(names[3], 1024 * 1024)});
 		// PostgreSQL metadata stores the non-native FLOAT[] as serialized DuckDB list text.
 		auto result =
 		    metadata.ReadVortexInlineProjection(attached.snapshot, source.table_name,
-		                                        {"row_id", BoundedText(names[1], dimension * 32 + 2),
-		                                         BoundedText(names[2], 64 * 1024), OversizeText(names[2], 64 * 1024)},
-		                                        visible + 1);
+		                                        {"row_id", BoundedText(names[1], dimension * 32 + 2), names[2]},
+		                                        source.rows + 1);
 		if (result->HasError()) {
 			result->ThrowError();
 		}
-		auto data = metadata.TransformInlinedData(
-		    *result, {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN});
+		auto data =
+		    metadata.TransformInlinedData(*result, {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::VARCHAR});
 		for (auto &chunk : data->data->Chunks()) {
 			for (idx_t row = 0; row < chunk.size(); row++) {
 				if (context.IsInterrupted()) {
@@ -289,9 +302,8 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 				auto address = chunk.GetValue(0, row).GetValue<idx_t>();
 				auto embedding = chunk.GetValue(1, row).CastAs(context, LogicalType::LIST(LogicalType::FLOAT));
 				auto category = chunk.GetValue(2, row);
-				if (embedding.IsNull() || ListValue::GetChildren(embedding).size() != dimension ||
-				    chunk.GetValue(3, row).GetValue<bool>() || ++count > expected) {
-					throw InvalidInputException("DuckLake T has invalid vectors, category or visibility");
+				if (embedding.IsNull() || ListValue::GetChildren(embedding).size() != dimension || ++count > expected) {
+					throw InvalidInputException("DuckLake T has invalid vectors or visibility");
 				}
 				auto candidate = tail.Object();
 				auto components = tail.Array();

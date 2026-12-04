@@ -387,7 +387,7 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 	copy->expected_types = std::move(copy_options.expected_types);
 
 	copy->hive_file_pattern =
-	    copy_input.catalog.UseHiveFilePattern(!is_encrypted, copy_input.schema_id, copy_input.table_id);
+	    copy_input.catalog.UseHiveFilePattern(context, !is_encrypted, copy_input.schema_id, copy_input.table_id);
 
 	copy->children.push_back(std::move(root));
 
@@ -665,7 +665,7 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 	for (auto &schema_table : schema_table_map) {
 		for (auto &table_ref : schema_table.second) {
 			SchemaIndex schema_index {schema_table.first};
-			if (ducklake_catalog.GetConfigOption<string>("auto_compact", schema_index, table_ref.get().GetTableId(),
+			if (ducklake_catalog.GetConfigOption<string>(context, "auto_compact", schema_index, table_ref.get().GetTableId(),
 			                                             "true") != "true") {
 				continue;
 			}

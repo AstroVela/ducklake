@@ -2878,7 +2878,8 @@ string DuckLakeMetadataManager::WriteNewInlinedTables(DuckLakeSnapshot commit_sn
 	string inlined_tables;
 	string inlined_table_queries;
 	for (auto &table : new_tables) {
-		if (catalog.DataInliningRowLimit(table.schema_id, table.id) == 0 || table.id.IsTransactionLocal()) {
+		if (table.id.IsTransactionLocal() ||
+		    catalog.GetConfigOption<idx_t>(transaction, "data_inlining_row_limit", table.schema_id, table.id, 10) == 0) {
 			// not inlining for this table or inlining is for a table on this transaction, hence handled there - skip it
 			continue;
 		}
@@ -5649,7 +5650,48 @@ WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_s
 	return table_sizes;
 }
 
+DuckLakeConfigOptions DuckLakeMetadataManager::ReadConfigOptions() {
+	auto result = transaction.Query(R"(
+SELECT key, value, scope, scope_id FROM {METADATA_CATALOG}.ducklake_metadata
+WHERE key <> 'experimental_data_file_format'
+)");
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to read DuckLake config options: ");
+	}
+	DuckLakeConfigOptions options;
+	for (auto &row : *result) {
+		auto values = &options.global;
+		if (!row.IsNull(2)) {
+			auto scope = row.GetValue<string>(2);
+			if (scope == "table") {
+				values = &options.tables[TableIndex(row.GetValue<idx_t>(3))];
+			} else if (scope == "schema") {
+				values = &options.schemas[SchemaIndex(row.GetValue<idx_t>(3))];
+			} else {
+				throw InvalidInputException("Invalid DuckLake config option scope: %s", scope);
+			}
+		}
+		auto key = row.GetValue<string>(0);
+		auto value = row.GetValue<string>(1);
+		auto inserted = values->emplace(key, value);
+		if (!inserted.second && inserted.first->second != value) {
+			throw InvalidInputException("Conflicting DuckLake config option values: %s", key);
+		}
+	}
+	return options;
+}
+
 void DuckLakeMetadataManager::SetConfigOption(const DuckLakeConfigOption &option) {
+	if (transaction.GetCatalog().HasPostgresMetadata()) {
+		// Write the common version row before resolving the option key. A writer with an older
+		// PostgreSQL snapshot then gets a serialization conflict when two sessions insert a new key.
+		string lock_sql = "UPDATE {METADATA_CATALOG}.ducklake_metadata SET value = value "
+		                  "WHERE key = 'version' AND scope IS NULL";
+		auto locked = Execute(transaction.GetSnapshot(), lock_sql);
+		if (locked->HasError()) {
+			locked->GetErrorObject().Throw("Failed to serialize DuckLake option updates: ");
+		}
+	}
 	// check if the option already exists
 	auto &option_key = option.option.key;
 	auto &option_value = option.option.value;

@@ -184,6 +184,28 @@ index c54afc2..e9d9aac 100644
  
  	static unique_ptr<SecretEntry> GetSecretEntry(ClientContext &ctx, const std::string &secret_name);
  	static string CreateConnectionString(optional_ptr<SecretEntry> secret_entry, const string &attach_path);
+diff --git a/src/include/storage/postgres_catalog_set.hpp b/src/include/storage/postgres_catalog_set.hpp
+index 518da00..45ec699 100644
+--- a/src/include/storage/postgres_catalog_set.hpp
++++ b/src/include/storage/postgres_catalog_set.hpp
+@@ -50,6 +50,7 @@ protected:
+ 	void RefreshStalenessSignature(PostgresTransaction &transaction, bool use_transaction_connection);
+ 
+ private:
++	unique_lock<std::timed_mutex> LockLoad(ClientContext &context);
+ 	//! Runs LoadEntries + RefreshStalenessSignature, must be called with load_lock held
+ 	void LoadEntriesLocked(ClientContext &context, PostgresTransaction &transaction);
+ 
+@@ -62,7 +63,8 @@ protected:
+ 
+ private:
+ 	mutex entry_lock;
+-	mutex load_lock;
++	std::timed_mutex load_lock;
++	mutex signature_lock;
+ 	unordered_map<string, shared_ptr<CatalogEntry>> entries;
+ 	case_insensitive_map_t<string> entry_map;
+ 	atomic<bool> is_loaded;
 diff --git a/src/include/storage/postgres_connection_pool.hpp b/src/include/storage/postgres_connection_pool.hpp
 index b366423..2ddb188 100644
 --- a/src/include/storage/postgres_connection_pool.hpp
@@ -345,7 +367,7 @@ index 79ee469..664a55c 100644
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index b5a1068..b03c264 100644
+index b5a1068..7d693f6 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
 @@ -6,6 +6,8 @@
@@ -721,7 +743,7 @@ index b5a1068..b03c264 100644
  	if (!result) {
  		throw std::runtime_error(error_msg);
  	}
-@@ -123,6 +407,80 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
+@@ -123,6 +407,84 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
  	Query(context, query, params);
  }
  
@@ -767,7 +789,8 @@ index b5a1068..b03c264 100644
 +		throw IOException("PostgreSQL COMMIT failed: %s", message);
 +	}
 +	const bool retryable = strcmp(sqlstate, "40001") == 0 || strcmp(sqlstate, "40P01") == 0;
-+	bool aborted = retryable || strncmp(sqlstate, "23", 2) == 0;
++	const bool reported_abort = retryable || strncmp(sqlstate, "23", 2) == 0;
++	bool aborted = reported_abort;
 +	if (!xid.empty()) {
 +		// Finish resolving the dispatched commit even if the original caller was interrupted.
 +		aborted = false;
@@ -784,7 +807,10 @@ index b5a1068..b03c264 100644
 +			if (outcome == PostgresCommitOutcome::COMMITTED) {
 +				return;
 +			}
-+			aborted = outcome == PostgresCommitOutcome::ABORTED;
++			const auto status_error = status.res ? PQresultErrorField(status.res, PG_DIAG_SQLSTATE) : nullptr;
++			// A role can observe a definitive COMMIT rejection without access to transaction status.
++			aborted = outcome == PostgresCommitOutcome::ABORTED ||
++			          (reported_abort && status_error && strcmp(status_error, "42501") == 0);
 +		} catch (const std::exception &) {
 +			// A failed status query provides no evidence about the dispatched commit.
 +		}
@@ -802,7 +828,7 @@ index b5a1068..b03c264 100644
  vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientContext &context, const string &queries) {
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(queries + "\n");
-@@ -130,25 +488,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -130,25 +492,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                         .time_since_epoch()
  	                         .count();
@@ -844,7 +870,7 @@ index b5a1068..b03c264 100644
  	}
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -157,6 +515,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -157,6 +519,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	return results;
  }
  
@@ -924,7 +950,7 @@ index b5a1068..b03c264 100644
  PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  	auto result = TryQuery(context, "SELECT version(), (SELECT COUNT(*) FROM pg_settings WHERE name LIKE 'rds%')");
  	if (!result) {
-@@ -176,17 +607,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
+@@ -176,17 +611,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  }
  
  bool PostgresConnection::IsOpen() {
@@ -944,7 +970,7 @@ index b5a1068..b03c264 100644
  	if (!IsOpen()) {
  		return false;
  	}
-@@ -197,32 +625,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
+@@ -197,32 +629,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
  	if (health_check_query.empty()) {
  		return true;
  	}
@@ -1217,10 +1243,41 @@ index f999617..1a85285 100644
  	if (nfields <= 0) {
  		throw BinderException("No fields returned by query \"%s\" - the query must be a SELECT statement that returns "
 diff --git a/src/postgres_scanner.cpp b/src/postgres_scanner.cpp
-index c0ea75e..494b2a9 100644
+index c0ea75e..0838b28 100644
 --- a/src/postgres_scanner.cpp
 +++ b/src/postgres_scanner.cpp
-@@ -192,7 +192,7 @@ static unique_ptr<FunctionData> PostgresBind(ClientContext &context, TableFuncti
+@@ -23,6 +23,13 @@ static constexpr uint32_t POSTGRES_TID_MAX = 4294967295;
+ struct PostgresGlobalState;
+ 
+ struct PostgresLocalState : public LocalTableFunctionState {
++	explicit PostgresLocalState(ClientContext &context) : owner(context.shared_from_this()) {
++	}
++	~PostgresLocalState() override {
++		auto context = owner.lock();
++		ReleaseConnection(context.get());
++	}
++
+ 	bool done = false;
+ 	bool exec = false;
+ 	bool no_connection = false;
+@@ -34,6 +41,16 @@ struct PostgresLocalState : public LocalTableFunctionState {
+ 	idx_t batch_idx = 0;
+ 	PostgresPoolConnection pool_connection;
+ 	unique_ptr<PostgresResultReader> reader;
++	weak_ptr<ClientContext> owner;
++
++	void ReleaseConnection(optional_ptr<ClientContext> context) {
++		reader.reset();
++		connection = PostgresConnection();
++		if (!context) {
++			pool_connection.Invalidate();
++		}
++		PostgresConnectionPool::ReturnConnection(pool_connection, context);
++	}
+ 
+ 	void ScanChunk(ClientContext &context, const PostgresBindData &bind_data, PostgresGlobalState &gstate,
+ 	               DataChunk &output);
+@@ -192,7 +209,7 @@ static unique_ptr<FunctionData> PostgresBind(ClientContext &context, TableFuncti
  	bind_data->table_name = input.inputs[2].GetValue<string>();
  	bind_data->attach_path = bind_data->dsn;
  
@@ -1229,7 +1286,7 @@ index c0ea75e..494b2a9 100644
  	auto version = con.GetPostgresVersion(context);
  	// query the table schema so we can interpret the bits in the pages
  	auto info = PostgresTableSet::GetTableInfo(context, con, bind_data->schema_name, bind_data->table_name);
-@@ -342,7 +342,7 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
+@@ -342,7 +359,7 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
  		    bind_data.use_transaction ? transaction.GetConnection() : transaction.GetConnectionWithoutTransaction();
  		result->SetConnection(con.GetConnection());
  	} else {
@@ -1238,7 +1295,7 @@ index c0ea75e..494b2a9 100644
  		if (bind_data.use_transaction) {
  			PostgresScanConnect(context, con, string(), AccessMode::READ_ONLY, PostgresIsolationLevel::REPEATABLE_READ);
  		}
-@@ -414,7 +414,7 @@ bool PostgresGlobalState::TryOpenNewConnection(ClientContext &context, PostgresL
+@@ -414,7 +431,7 @@ bool PostgresGlobalState::TryOpenNewConnection(ClientContext &context, PostgresL
  				// we HAVE to open a new connection
  				{
  					auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
@@ -1247,7 +1304,7 @@ index c0ea75e..494b2a9 100644
  				}
  				lstate.connection = PostgresConnection(lstate.pool_connection.GetConnection().GetConnection());
  			}
-@@ -426,14 +426,14 @@ bool PostgresGlobalState::TryOpenNewConnection(ClientContext &context, PostgresL
+@@ -426,14 +443,14 @@ bool PostgresGlobalState::TryOpenNewConnection(ClientContext &context, PostgresL
  	if (pg_catalog) {
  		{
  			auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
@@ -1264,6 +1321,26 @@ index c0ea75e..494b2a9 100644
  		PostgresScanConnect(context, lstate.connection, snapshot, AccessMode::READ_ONLY,
  		                    PostgresIsolationLevel::REPEATABLE_READ);
  	}
+@@ -444,7 +461,7 @@ static unique_ptr<LocalTableFunctionState> GetLocalState(ClientContext &context,
+                                                          PostgresGlobalState &gstate) {
+ 	auto &bind_data = (PostgresBindData &)*input.bind_data;
+ 
+-	auto local_state = make_uniq<PostgresLocalState>();
++	auto local_state = make_uniq<PostgresLocalState>(context);
+ 	if (gstate.collection) {
+ 		return std::move(local_state);
+ 	}
+@@ -515,9 +532,7 @@ static void PostgresScan(ClientContext &context, TableFunctionInput &data, DataC
+ 	if (local_state.no_connection) {
+ 		// Release the PostgreSQL connection early so it is not held
+ 		// idle during post-scan processing (joins, aggregations, etc.)
+-		local_state.reader.reset();
+-		local_state.connection = PostgresConnection();
+-		local_state.pool_connection = PostgresPoolConnection();
++		local_state.ReleaseConnection(context);
+ 		return;
+ 	}
+ 	local_state.ScanChunk(context, bind_data, gstate, output);
 diff --git a/src/postgres_text_reader.cpp b/src/postgres_text_reader.cpp
 index 3f41a8f..fceba93 100644
 --- a/src/postgres_text_reader.cpp
@@ -1564,18 +1641,20 @@ index 5a197d8..71db59d 100644
  			throw IOException("Error initializing secrets storage table, name: \"%s\" in attached database: \"%s\": %s",
  			                  secret_storage_table.name, attached_database_name, create_table_error);
 diff --git a/src/storage/postgres_catalog_set.cpp b/src/storage/postgres_catalog_set.cpp
-index fdd4d96..df63a2c 100644
+index fdd4d96..300fc32 100644
 --- a/src/storage/postgres_catalog_set.cpp
 +++ b/src/storage/postgres_catalog_set.cpp
-@@ -4,6 +4,7 @@
+@@ -3,7 +3,9 @@
+ #include "storage/postgres_catalog.hpp"
  #include "storage/postgres_transaction.hpp"
  #include "duckdb/parser/parsed_data/drop_info.hpp"
++#include "dbconnector/defer.hpp"
  #include "storage/postgres_schema_entry.hpp"
 +#include "vane_postgres_interrupt.hpp"
  
  namespace duckdb {
  
-@@ -24,11 +25,15 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context,
+@@ -24,17 +26,21 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context,
  		// check the case insensitive map if there are any entries
  		auto name_entry = entry_map.find(name);
  		if (name_entry != entry_map.end()) {
@@ -1596,15 +1675,88 @@ index fdd4d96..df63a2c 100644
  			}
  		}
  	}
-@@ -68,7 +73,7 @@ static string ComputeStalenessSignature(PostgresResult &result) {
+ 	// entry not found
+ 	if (SupportReload()) {
+-		lock_guard<mutex> lock(load_lock);
++		auto lock = LockLoad(context);
+ 		// try loading entries again - maybe there has been a change remotely
+ 		auto entry = ReloadEntry(transaction, name);
+ 		if (entry) {
+@@ -68,7 +74,8 @@ static string ComputeStalenessSignature(PostgresResult &result) {
  //! a backend slot) for the round-trip.
  static unique_ptr<PostgresResult> RunStalenessQuery(Catalog &catalog, ClientContext &context,
                                                      const string &staleness_query) {
 -	auto connection = catalog.Cast<PostgresCatalog>().GetConnectionPool().GetConnection();
 +	auto connection = catalog.Cast<PostgresCatalog>().GetConnectionPool().GetConnection(context);
++	auto release = dbconnector::Defer([&] { PostgresConnectionPool::ReturnConnection(connection, context); });
  	return connection.GetConnection().Query(context, staleness_query);
  }
  
+@@ -86,24 +93,35 @@ void PostgresCatalogSet::RefreshStalenessSignature(PostgresTransaction &transact
+ 		transaction.StageStalenessSignature(*this, std::move(signature));
+ 		return;
+ 	}
+-	staleness_signature = std::move(signature);
++	PromoteStalenessSignature(std::move(signature));
+ }
+ 
+ void PostgresCatalogSet::PromoteStalenessSignature(string signature) {
+ 	// called from Commit(), possibly a different thread than the one that staged it
+-	lock_guard<mutex> lock(load_lock);
++	lock_guard<mutex> lock(signature_lock);
+ 	staleness_signature = std::move(signature);
+ }
+ 
++unique_lock<std::timed_mutex> PostgresCatalogSet::LockLoad(ClientContext &context) {
++	VanePostgresInterrupt interrupt(context);
++	unique_lock<std::timed_mutex> lock(load_lock, std::defer_lock);
++	while (!lock.try_lock_for(std::chrono::milliseconds(20))) {
++		interrupt.Check();
++	}
++	interrupt.Check();
++	return lock;
++}
++
+ void PostgresCatalogSet::LoadEntriesLocked(ClientContext &context, PostgresTransaction &transaction) {
+ 	loading_thread = ThreadUtil::GetThreadId();
+ 	try {
+ 		LoadEntries(context, transaction);
++		RefreshStalenessSignature(transaction, /*use_transaction_connection=*/false);
+ 	} catch (...) {
++		ClearEntries();
+ 		loading_thread = thread_id();
+ 		throw;
+ 	}
+-	RefreshStalenessSignature(transaction, /*use_transaction_connection=*/false);
+ 	is_loaded = true;
+ 	loading_thread = thread_id();
+ }
+@@ -123,10 +141,13 @@ void PostgresCatalogSet::TryLoadEntries(ClientContext &context, PostgresTransact
+ 		auto result = RunStalenessQuery(catalog, context, staleness_query);
+ 		auto signature = ComputeStalenessSignature(*result);
+ 
+-		lock_guard<mutex> lock(load_lock);
++		auto lock = LockLoad(context);
+ 		if (is_loaded) {
+-			if (signature == staleness_signature) {
+-				return;
++			{
++				lock_guard<mutex> signature_guard(signature_lock);
++				if (signature == staleness_signature) {
++					return;
++				}
+ 			}
+ 			ClearEntries();
+ 		}
+@@ -136,7 +157,7 @@ void PostgresCatalogSet::TryLoadEntries(ClientContext &context, PostgresTransact
+ 		return;
+ 	}
+ 
+-	lock_guard<mutex> lock(load_lock);
++	auto lock = LockLoad(context);
+ 	if (is_loaded) {
+ 		// someone else already loaded while we were waiting for the lock.
+ 		return;
 diff --git a/src/storage/postgres_connection_pool.cpp b/src/storage/postgres_connection_pool.cpp
 index 03518ec..9bf4f39 100644
 --- a/src/storage/postgres_connection_pool.cpp
