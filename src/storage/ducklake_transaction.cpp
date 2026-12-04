@@ -894,11 +894,12 @@ Connection &DuckLakeTransaction::GetConnection() {
 		// This connection owns the metadata transaction. Start it on the first metadata access.
 		client_config.user_settings.SetUserSetting(ImmediateTransactionModeSetting::SettingIndex,
 		                                           Value::BOOLEAN(false));
-#ifdef DUCKLAKE_ENABLE_VORTEX
 		if (ducklake_catalog.HasPostgresMetadata()) {
 			auto &metadata = *connection->context;
+#ifdef DUCKLAKE_ENABLE_VORTEX
 			metadata.registered_state->Insert(VanePostgresInterruptOwner::Key(),
 			                                 make_shared_ptr<VanePostgresInterruptOwner>(context));
+#endif
 			// Bind and scan metadata on the same PostgreSQL connection and snapshot.
 			auto &config = DBConfig::GetConfig(metadata);
 			for (auto name : {"pg_use_ctid_scan", "pg_staleness_query_enabled"}) {
@@ -909,7 +910,6 @@ Connection &DuckLakeTransaction::GetConnection() {
 				client_config.user_settings.SetUserSetting(setting.setting_index.GetIndex(), Value::BOOLEAN(false));
 			}
 		}
-#endif
 		connection->BeginTransaction();
 	}
 	return *connection;
