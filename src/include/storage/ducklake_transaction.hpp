@@ -209,7 +209,16 @@ public:
 	Connection &GetConnection();
 	static void ConfigurePostgresMetadataReads(ClientContext &context);
 	void RequireWritable(const char *operation) const;
-	void PreparePostgresMaintenance(const char *operation, bool dry_run);
+	struct PostgresMaintenanceScope {
+		PostgresMaintenanceScope(DuckLakeTransaction &transaction, string restore)
+		    : transaction(transaction), restore(std::move(restore)) {
+		}
+		~PostgresMaintenanceScope();
+
+		DuckLakeTransaction &transaction;
+		string restore;
+	};
+	unique_ptr<PostgresMaintenanceScope> PreparePostgresMaintenance(const char *operation, bool dry_run);
 
 	DuckLakeSnapshot GetSnapshot();
 #ifdef DUCKLAKE_ENABLE_VORTEX
