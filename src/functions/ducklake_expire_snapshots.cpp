@@ -3,7 +3,6 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "duckdb/transaction/meta_transaction.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 
@@ -58,10 +57,6 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 		    "ducklake_expire_snapshots: cannot specify both 'versions' and 'older_than' parameters at the "
 		    "same time. Please use only one criterion.");
 	}
-	if (ducklake_catalog.HasPostgresMetadata() && !result->dry_run &&
-	    (catalog.GetAttached().IsReadOnly() || context.ActiveTransaction().IsReadOnly())) {
-		throw TransactionException("Cannot expire DuckLake snapshots through a read-only attachment or transaction");
-	}
 	// No criteria given and no global default: silently no-op.
 	if (!has_versions && !has_timestamp && older_than_default.empty()) {
 		result->valid = false;
@@ -88,6 +83,7 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 		filter += StringUtil::Format("snapshot_id IN (%s)", snapshot_list);
 	}
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
+	transaction.PreparePostgresMaintenance("expire DuckLake snapshots", result->dry_run);
 	auto &metadata_manager = transaction.GetMetadataManager();
 	result->snapshots = metadata_manager.GetAllSnapshots(filter);
 
