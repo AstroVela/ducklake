@@ -3,6 +3,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures::{FutureExt, future::BoxFuture};
 use rustix::fs::{Mode, OFlags, open};
@@ -19,10 +20,25 @@ pub(super) struct FreshRead {
     file: Arc<File>,
     size: u64,
     authorize: Arc<ReadAuthorization>,
+    vector_reads: AtomicBool,
+    vector_bytes_remaining: Arc<AtomicUsize>,
+}
+
+pub(super) struct VectorReadGuard<'a>(&'a AtomicBool);
+
+impl Drop for VectorReadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl FreshRead {
-    pub fn open(path: &Path, size: u64, authorize: Arc<ReadAuthorization>) -> VortexResult<Self> {
+    pub fn open(
+        path: &Path,
+        size: u64,
+        authorize: Arc<ReadAuthorization>,
+        vector_bytes_remaining: Arc<AtomicUsize>,
+    ) -> VortexResult<Self> {
         vortex_ensure!(
             path.is_absolute(),
             "DuckLake F requires an absolute local source"
@@ -43,7 +59,14 @@ impl FreshRead {
             file: Arc::new(file),
             size,
             authorize,
+            vector_reads: AtomicBool::new(false),
+            vector_bytes_remaining,
         })
+    }
+
+    pub fn vector_reads(&self) -> VectorReadGuard<'_> {
+        self.vector_reads.store(true, Ordering::Release);
+        VectorReadGuard(&self.vector_reads)
     }
 }
 
@@ -83,6 +106,10 @@ impl VortexReadAt for FreshRead {
         let file = self.file.clone();
         let size = self.size;
         let authorize = self.authorize.clone();
+        let vector_budget = self
+            .vector_reads
+            .load(Ordering::Acquire)
+            .then(|| self.vector_bytes_remaining.clone());
         async move {
             vortex_ensure!(
                 length <= MAX_RANGE
@@ -92,6 +119,17 @@ impl VortexReadAt for FreshRead {
                 "DuckLake F range exceeds the ReadView"
             );
             authorize().await?;
+            if let Some(budget) = vector_budget {
+                budget
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                        remaining.checked_sub(length)
+                    })
+                    .map_err(|_| {
+                        vortex_err!(
+                            "DUCKLAKE_F_VECTOR_BYTES: vector reads exceed their byte budget"
+                        )
+                    })?;
+            }
             let buffer = tokio::task::spawn_blocking(move || {
                 let mut buffer = ByteBufferMut::zeroed_aligned(length, alignment);
                 file.read_exact_at(buffer.as_mut_slice(), offset)?;
@@ -103,5 +141,38 @@ impl VortexReadAt for FreshRead {
             Ok(BufferHandle::new_host(buffer))
         }
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn vector_read_budget_is_shared_across_fresh_files() -> VortexResult<()> {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        std::fs::write(&first, [0; 16])?;
+        std::fs::write(&second, [0; 16])?;
+        let budget = Arc::new(AtomicUsize::new(8));
+        let authorize: Arc<ReadAuthorization> = Arc::new(|| async { Ok(()) }.boxed());
+        let first = FreshRead::open(&first, 16, authorize.clone(), budget.clone())?;
+        let second = FreshRead::open(&second, 16, authorize, budget)?;
+        {
+            let _reads = first.vector_reads();
+            first.read_at(0, 5, Alignment::none()).await?;
+        }
+        {
+            let _reads = second.vector_reads();
+            let error = second
+                .read_at(0, 4, Alignment::none())
+                .await
+                .expect_err("shared byte limit");
+            assert!(error.to_string().contains("DUCKLAKE_F_VECTOR_BYTES"));
+            second.read_at(0, 3, Alignment::none()).await?;
+        }
+        second.read_at(3, 1, Alignment::none()).await?;
+        Ok(())
     }
 }

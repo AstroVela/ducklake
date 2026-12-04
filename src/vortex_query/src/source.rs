@@ -2,6 +2,7 @@
 //! The provider indexes complete physical files. A mandatory query RowFilter
 //! applies DuckLake visibility, which is bound by the immutable capture digest.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
@@ -25,7 +26,7 @@ use vortex::array::arrays::VarBinViewArray;
 use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex::array::arrays::list::ListArrayExt;
 use vortex::array::arrays::list::ListArraySlotsExt;
-use vortex::array::arrays::listview::list_from_list_view;
+use vortex::array::arrays::listview::{ListViewArraySlotsExt, list_from_list_view};
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::validity::Validity;
 use vortex::buffer::Buffer;
@@ -365,8 +366,13 @@ impl PhysicalSource {
             if taken.rows != selected {
                 vortex_bail!("Business take changed row order");
             }
-            let decoded =
-                decode_business(&taken.data, self.capture.dimension, &self.session, None)?;
+            let decoded = decode_business(
+                &taken.data,
+                self.capture.dimension,
+                &self.session,
+                None,
+                None,
+            )?;
             for ((rank, _), row) in group.into_iter().zip(decoded) {
                 result[rank] = Some(row);
             }
@@ -394,12 +400,17 @@ pub(crate) fn decode_business(
     dimension: u32,
     session: &VortexSession,
     mut text_budget: Option<&mut usize>,
+    scored_vectors: Option<&[f32]>,
 ) -> VortexResult<Vec<BusinessRow>> {
-    let vectors = decode_vectors(data, dimension, session)?;
+    let vectors = match scored_vectors {
+        Some(vectors) => Cow::Borrowed(vectors),
+        None => Cow::Owned(decode_vectors(data, dimension, session)?),
+    };
+    let id_field = usize::from(scored_vectors.is_none());
     let mut context = session.create_execution_ctx();
     let data = data.clone().execute::<StructArray>(&mut context)?;
     let ids = data
-        .unmasked_field(1)
+        .unmasked_field(id_field)
         .clone()
         .execute::<PrimitiveArray>(&mut context)?;
     if ids.ptype() != PType::I64 {
@@ -407,11 +418,15 @@ pub(crate) fn decode_business(
     }
     let validity = ids.validity()?.execute_mask(ids.len(), &mut context)?;
     let categories = strings(
-        data.unmasked_field(2).clone(),
+        data.unmasked_field(id_field + 1).clone(),
         &mut context,
         text_budget.as_deref_mut(),
     )?;
-    let payloads = strings(data.unmasked_field(3).clone(), &mut context, text_budget)?;
+    let payloads = strings(
+        data.unmasked_field(id_field + 2).clone(),
+        &mut context,
+        text_budget,
+    )?;
     Ok(vectors
         .chunks_exact(dimension as usize)
         .zip(categories)
@@ -477,28 +492,27 @@ pub(crate) fn decode_vectors(
         .unmasked_field(0)
         .clone()
         .execute::<ListViewArray>(&mut context)?;
-    let lists = list_from_list_view(list_view, &mut context)?;
-    if !lists
+    if !list_view
         .validity()?
-        .execute_mask(lists.len(), &mut context)?
+        .execute_mask(list_view.len(), &mut context)?
         .all_true()
     {
         vortex_bail!("Index vectors cannot contain NULL lists");
     }
-    let lists = lists.reset_offsets(false, &mut context)?;
-    let offsets = lists
-        .offsets()
+    let sizes = list_view
+        .sizes()
         .clone()
         .execute::<PrimitiveArray>(&mut context)?;
-    let valid_sizes = vortex::array::match_each_integer_ptype!(offsets.ptype(), |O| {
-        offsets
+    let valid_sizes = vortex::array::match_each_integer_ptype!(sizes.ptype(), |O| {
+        sizes
             .as_slice::<O>()
-            .windows(2)
-            .all(|pair| i128::from(pair[1]) - i128::from(pair[0]) == i128::from(dimension))
+            .iter()
+            .all(|size| i128::from(*size) == i128::from(dimension))
     });
     if !valid_sizes {
         vortex_bail!("Index vector dimension mismatch");
     }
+    let lists = list_from_list_view(list_view, &mut context)?.reset_offsets(false, &mut context)?;
     let elements = lists
         .elements()
         .clone()

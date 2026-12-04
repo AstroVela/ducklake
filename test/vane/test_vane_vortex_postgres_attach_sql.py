@@ -1886,7 +1886,7 @@ def check_f_projection_budgets(reader, writer):
         f"list_append({vector}::FLOAT[],1::FLOAT) ELSE {vector}::FLOAT[] END,'vector-width','probe' "
         "FROM range(30000,30017)t(i)"
     )
-    reader(native_search(category="vector-width"), "DUCKLAKE_F_VECTOR_DIMENSION")
+    reader(native_search(category="vector-width"), "Index vector dimension mismatch")
     writer("DELETE FROM lake.items WHERE id >= 30000")
 
 
