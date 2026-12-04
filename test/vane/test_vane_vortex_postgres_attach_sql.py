@@ -53,6 +53,7 @@ def attach(
     read_only=False,
     isolation=None,
     metadata_type=None,
+    metadata_catalog=None,
 ):
     options = f"DATA_PATH {literal(directory)}, METADATA_SCHEMA {literal(schema)}, DATA_INLINING_ROW_LIMIT 0"
     if snapshot is not None:
@@ -61,6 +62,8 @@ def attach(
         options += ", READ_ONLY"
     if isolation:
         options += f", META_ISOLATION_LEVEL {literal(isolation)}"
+    if metadata_catalog:
+        options += f", METADATA_CATALOG {literal(metadata_catalog)}"
     if metadata_type:
         options += f", META_TYPE {literal(metadata_type)}"
     else:
@@ -1595,11 +1598,21 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_config_writer', "
         "acquire_mode='wait', max_connections=1, wait_timeout_millis=350)"
     )
+    attach(
+        writer, services.dsn, "config_visible", directory, schema,
+        metadata_catalog="config_visible_meta",
+    )
+    writer(
+        "FROM postgres_configure_pool(catalog_name='config_visible_meta', "
+        "acquire_mode='wait', max_connections=1, wait_timeout_millis=350)"
+    )
     writer("SET SESSION immediate_transaction_mode=true")
     writer("BEGIN")
     assert writer("SELECT count(*) FROM config_writer.settings_a") == "0"
+    assert writer("SELECT count(*) FROM config_visible.settings_a") == "0"
     writer("ROLLBACK")
     writer("RESET SESSION immediate_transaction_mode")
+    writer("DETACH config_visible")
 
     log_dsn = make_conninfo(services.dsn, options="-c log_statement=all")
     attach(
@@ -1882,6 +1895,35 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         "('config_limited',cleanup_all=>true,dry_run=>true)",
         "row-level security policy",
     )
+    with backend.connect() as postgres:
+        postgres.execute(
+            f"ALTER TABLE {schema}.ducklake_data_file DISABLE ROW LEVEL SECURITY"
+        )
+        inline_name = postgres.execute(
+            f"SELECT d.table_name FROM {schema}.ducklake_inlined_data_tables d "
+            f"JOIN {schema}.ducklake_table t USING (table_id) "
+            "WHERE t.table_name='staged_existing' AND t.end_snapshot IS NULL "
+            "ORDER BY d.schema_version DESC LIMIT 1"
+        ).fetchone()["table_name"]
+        inline_table = pg_sql.Identifier(schema, inline_name)
+        postgres.execute(
+            pg_sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(inline_table)
+        )
+        postgres.execute(
+            pg_sql.SQL(
+                "CREATE POLICY flush_select ON {} FOR SELECT TO r6_limited_options USING (true)"
+            ).format(inline_table)
+        )
+        postgres.execute(
+            pg_sql.SQL(
+                "CREATE POLICY flush_delete ON {} FOR DELETE TO r6_limited_options USING (false)"
+            ).format(inline_table)
+        )
+    reader(
+        "CALL ducklake_flush_inlined_data('config_limited',table_name=>'staged_existing')",
+        "row-level security policy",
+    )
+    assert writer("SELECT count(*) FROM config_writer.staged_existing") == "2"
     with backend.connect() as postgres:
         postgres.execute(f"ALTER TABLE {schema}.ducklake_snapshot ENABLE ROW LEVEL SECURITY")
         postgres.execute(
