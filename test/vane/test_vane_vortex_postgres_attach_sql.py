@@ -1618,6 +1618,22 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     attach(
         reader, log_dsn, "config_reader", directory, schema, isolation="read committed"
     )
+    writer(
+        "CREATE TABLE config_writer.format_change(id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR)"
+    )
+    parquet = (
+        "CALL ducklake_set_option('config_reader','experimental_data_file_format','parquet',"
+        "table_name=>'format_change')"
+    )
+    reader("BEGIN")
+    reader(parquet)
+    writer(
+        "CALL ducklake_set_option('config_writer','experimental_data_file_format','vortex',"
+        "table_name=>'format_change')"
+    )
+    reader(parquet, "Experimental Vortex tables cannot change their data file format")
+    reader("ROLLBACK")
+
     reader("BEGIN")
     reader("CALL ducklake_expire_snapshots('config_reader', dry_run=>true)")
     writer("CALL ducklake_set_option('config_writer','require_commit_message',true)")
@@ -1899,6 +1915,40 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         postgres.execute(
             f"ALTER TABLE {schema}.ducklake_data_file DISABLE ROW LEVEL SECURITY"
         )
+
+    writer("CREATE TABLE config_writer.stats_rewrite(id BIGINT)")
+    writer("INSERT INTO config_writer.stats_rewrite SELECT range FROM range(20)")
+    writer("INSERT INTO config_writer.stats_rewrite VALUES (10000)")
+    writer("DELETE FROM config_writer.stats_rewrite WHERE id < 19")
+    with backend.connect() as postgres:
+        postgres.execute(
+            f"ALTER TABLE {schema}.ducklake_file_column_stats ENABLE ROW LEVEL SECURITY"
+        )
+        postgres.execute(
+            f"CREATE POLICY hide_rewrite_stats ON {schema}.ducklake_file_column_stats "
+            "FOR SELECT TO r6_limited_options USING (false)"
+        )
+    files = set(directory.rglob("*.parquet"))
+    reader(
+        "CALL ducklake_rewrite_data_files('config_limited','stats_rewrite',delete_threshold=>0.5)",
+        "Failed to read per-file column stats for rewrite",
+    )
+    assert writer("SELECT max(id) FROM config_writer.stats_rewrite") == "10000"
+    assert set(directory.rglob("*.parquet")) == files
+
+    with backend.connect() as postgres:
+        postgres.execute(
+            f"ALTER TABLE {schema}.ducklake_file_column_stats DISABLE ROW LEVEL SECURITY"
+        )
+    reader("FAIL FLUSH FINALIZE config_limited")
+    reader(
+        "CALL ducklake_flush_inlined_data('config_limited',table_name=>'staged_existing')",
+        "Injected PostgreSQL flush finalization failure",
+    )
+    assert set(directory.rglob("*.parquet")) == files
+    assert writer("SELECT count(*) FROM config_writer.staged_existing") == "2"
+
+    with backend.connect() as postgres:
         inline_name = postgres.execute(
             f"SELECT d.table_name FROM {schema}.ducklake_inlined_data_tables d "
             f"JOIN {schema}.ducklake_table t USING (table_id) "

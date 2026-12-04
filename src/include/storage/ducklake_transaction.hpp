@@ -419,6 +419,7 @@ private:
 #endif
 
 	atomic<idx_t> catalog_version;
+	idx_t postgres_format_query_id = MAXIMUM_QUERY_ID;
 	//! Scoped settings are read from the active PostgreSQL transaction and discarded with it.
 	mutex config_lock;
 	unique_ptr<DuckLakeConfigOptions> postgres_config_options;
