@@ -65,7 +65,7 @@ static unique_ptr<FunctionData> CleanupBind(ClientContext &context, TableFunctio
 	auto result = make_uniq<CleanupBindData>(catalog, type);
 
 	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
-	if (ducklake_catalog.HasPostgresMetadata()) {
+	if (input.binder && ducklake_catalog.HasPostgresMetadata()) {
 		input.binder->SetAlwaysRequireRebind();
 	}
 	const auto older_than_default = ducklake_catalog.GetConfigOption<string>(context, "delete_older_than", {}, {}, "2 days");
