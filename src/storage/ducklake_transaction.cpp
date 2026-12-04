@@ -1739,6 +1739,11 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		ducklake_catalog.SetCommittedSnapshotId(snapshot_id);
 	};
 	context.commit_info = state->commit_info;
+	if (ducklake_catalog.UsesPostgresReadCommitted()) {
+		// The commit uses one current option snapshot even after DuckDB clears the active query ID.
+		lock_guard<mutex> guard(config_lock);
+		postgres_config_options.reset();
+	}
 	read_commit_message_requirement();
 #ifdef DUCKLAKE_VANE_DISTRIBUTED
 	state->Commit(transaction_snapshot, transaction_changes, effective_retry_config, context);
@@ -1773,8 +1778,7 @@ bool DuckLakeTransaction::TryGetPostgresConfigOption(const string &option, strin
                                                        TableIndex table_id, bool scoped_only) {
 	lock_guard<mutex> guard(config_lock);
 	const auto query_id = active_query.load();
-	const bool refresh = ducklake_catalog.UsesPostgresReadCommitted() &&
-	                     (query_id != postgres_config_query_id || query_id == MAXIMUM_QUERY_ID);
+	const bool refresh = ducklake_catalog.UsesPostgresReadCommitted() && query_id != postgres_config_query_id;
 	if (!postgres_config_options || refresh) {
 		postgres_config_options = make_uniq<DuckLakeConfigOptions>(metadata_manager->ReadConfigOptions());
 		postgres_config_query_id = query_id;

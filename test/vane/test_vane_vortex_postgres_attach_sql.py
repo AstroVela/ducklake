@@ -1604,17 +1604,30 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     assert reader("SELECT count(*) FROM config_reader.settings_a") == "0"
     writer("CALL ducklake_set_option('config_writer','require_commit_message',false)")
 
-    with (services.root / "postgres.log").open() as log:
-        log.seek(0, os.SEEK_END)
-        reader("CALL ducklake_set_option('config_reader','data_inlining_row_limit',16)")
-        option_reads = [
-            line
-            for line in log
-            if "COPY (" in line
-            and "ducklake_metadata" in line
-            and "<> 'experimental_data_file_format'" in line
-        ]
+    def option_queries(statement):
+        with (services.root / "postgres.log").open() as log:
+            log.seek(0, os.SEEK_END)
+            reader(statement)
+            return [
+                line
+                for line in log
+                if "COPY (" in line
+                and "ducklake_metadata" in line
+                and "<> 'experimental_data_file_format'" in line
+            ]
+
+    option_reads = option_queries(
+        "CALL ducklake_set_option('config_reader','data_inlining_row_limit',16)"
+    )
     assert len(option_reads) == 1, option_reads
+    reader("ATTACH ':memory:' AS config_copy")
+    for n in range(12):
+        reader(f"CREATE TABLE config_copy.settings_copy_{n}(id BIGINT)")
+    option_reads = option_queries(
+        "COPY FROM DATABASE config_copy TO config_reader (SCHEMA)"
+    )
+    assert 1 <= len(option_reads) <= 2, option_reads
+    reader("DETACH config_copy")
     reader("DETACH config_reader")
 
     attach(reader, services.dsn, "config_reader", directory, schema)
