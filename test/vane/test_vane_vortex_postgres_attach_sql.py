@@ -658,9 +658,7 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     )
 
     with backend.connect() as postgres:
-        table = pg_sql.Identifier(name, "ducklake_rls_probe")
-        postgres.execute(pg_sql.SQL("CREATE TABLE {} (id bigint)").format(table))
-        postgres.execute(pg_sql.SQL("GRANT SELECT ON {} TO r6_namespace").format(table))
+        table = pg_sql.Identifier(name, "ducklake_column")
         postgres.execute(
             pg_sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(table)
         )
@@ -1629,6 +1627,22 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT count(*) FROM rewrite_layout.items") == "3"
     assert writer("SELECT max(cost) FROM rewrite_layout.items") == "9"
     assert writer("SELECT sum(cost) FROM rewrite_layout.items") == "23"
+
+    # PostgreSQL stores UBIGINT in text columns, whose physical order is not numeric order.
+    writer("CREATE TABLE rewrite_layout.amounts(id BIGINT, amount UBIGINT)")
+    writer(
+        "CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'amounts')"
+    )
+    writer("INSERT INTO rewrite_layout.amounts VALUES (10000,5)")
+    writer("INSERT INTO rewrite_layout.amounts SELECT range,5 FROM range(20)")
+    writer("ALTER TABLE rewrite_layout.amounts ADD COLUMN cost BIGINT DEFAULT 7")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'amounts')")
+    writer("INSERT INTO rewrite_layout.amounts VALUES (20000,2,7),(20001,10,7)")
+    writer("DELETE FROM rewrite_layout.amounts WHERE id < 19")
+    writer("CALL ducklake_rewrite_data_files('rewrite_layout','amounts',delete_threshold=>0.5)")
+    assert writer("SELECT min(amount) FROM rewrite_layout.amounts") == "2"
+    assert writer("SELECT max(amount) FROM rewrite_layout.amounts") == "10"
+    assert writer("SELECT sum(amount) FROM rewrite_layout.amounts") == "22"
     writer("DETACH rewrite_layout")
 
 
@@ -1675,6 +1689,54 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     writer(flush)
     assert writer("SELECT count(*) FROM mask_only.items") == "36"
     writer("DETACH mask_only")
+
+
+def check_lazy_inline_schema_history(reader, writer, services, backend, root):
+    directory = root / "lazy-layout-data"
+    schema = "lazy_layout_meta"
+    attach(writer, services.dsn, "lazy_layout", directory, schema)
+    writer("CREATE TABLE lazy_layout.items(id BIGINT)")
+    writer("ALTER TABLE lazy_layout.items ADD COLUMN cost BIGINT DEFAULT 7")
+    writer("CREATE TABLE lazy_layout.neighbor(value BIGINT)")
+    writer("INSERT INTO lazy_layout.neighbor VALUES (88)")
+    writer(
+        "CALL ducklake_set_option('lazy_layout','data_inlining_row_limit',16,table_name=>'items')"
+    )
+    writer("INSERT INTO lazy_layout.items VALUES (1,29)")
+    with backend.connect() as postgres:
+        snapshot = postgres.execute(
+            f"SELECT max(snapshot_id) AS id FROM {schema}.ducklake_snapshot"
+        ).fetchone()["id"]
+        layout = postgres.execute(
+            f"SELECT table_id, schema_version FROM {schema}.ducklake_inlined_data_tables"
+        ).fetchone()
+        assert postgres.execute(
+            f"SELECT begin_snapshot FROM {schema}.ducklake_schema_versions "
+            "WHERE table_id=%s AND schema_version=%s",
+            (layout["table_id"], layout["schema_version"]),
+        ).fetchone() == {"begin_snapshot": snapshot}
+    writer("CREATE TABLE lazy_layout.advance(value BIGINT)")
+
+    attach(reader, services.dsn, "lazy_layout", directory, schema)
+    assert reader("SELECT cost FROM lazy_layout.items WHERE id=1") == "29"
+    reader("DETACH lazy_layout")
+
+    # A registry from before this fix may have only the preceding logical table schema version.
+    with backend.connect() as postgres:
+        postgres.execute(
+            f"DELETE FROM {schema}.ducklake_schema_versions WHERE table_id=%s AND schema_version=%s",
+            (layout["table_id"], layout["schema_version"]),
+        )
+    attach(reader, services.dsn, "lazy_layout", directory, schema)
+    assert reader("SELECT cost FROM lazy_layout.items WHERE id=1") == "29"
+    assert (
+        reader(f"SELECT value FROM lazy_layout.neighbor AT (VERSION => {snapshot})")
+        == "88"
+    )
+    reader("CALL ducklake_flush_inlined_data('lazy_layout',table_name=>'items')")
+    assert reader("SELECT cost FROM lazy_layout.items WHERE id=1") == "29"
+    reader("DETACH lazy_layout")
+    writer("DETACH lazy_layout")
 
 
 def check_postgres_config_visibility(reader, writer, services, backend, root):
@@ -2022,6 +2084,24 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
             f"ALTER TABLE {schema}.ducklake_data_file DISABLE ROW LEVEL SECURITY"
         )
 
+    # Maintenance must verify the catalog under its own metadata settings, even if a regular
+    # query has already populated a schema cache entry for the same version.
+    assert reader("SELECT id FROM config_limited.settings_b WHERE id=42") == "42"
+    with backend.connect() as postgres:
+        postgres.execute(f"ALTER TABLE {schema}.ducklake_column ENABLE ROW LEVEL SECURITY")
+        postgres.execute(
+            f"CREATE POLICY maintenance_columns ON {schema}.ducklake_column FOR SELECT "
+            "TO r6_limited_options USING (true)"
+        )
+    try:
+        reader(
+            "CALL ducklake_merge_adjacent_files('config_limited','settings_b')",
+            "row-level security policy",
+        )
+    finally:
+        with backend.connect() as postgres:
+            postgres.execute(f"ALTER TABLE {schema}.ducklake_column DISABLE ROW LEVEL SECURITY")
+
     writer("CREATE TABLE config_writer.stats_rewrite(id BIGINT)")
     writer("INSERT INTO config_writer.stats_rewrite SELECT range FROM range(20)")
     writer("INSERT INTO config_writer.stats_rewrite VALUES (10000)")
@@ -2217,12 +2297,45 @@ def search_checks(
     assert len(store.ranges) == cold
     with server.bound.backend.connect() as c:
         c.execute(f"GRANT SELECT ON native_meta.{deletion_table} TO no_delete_access")
+        c.execute("CREATE TABLE native_meta.ducklake_jobs(job_id BIGINT)")
+        c.execute("ALTER TABLE native_meta.ducklake_jobs ENABLE ROW LEVEL SECURITY")
+        c.execute("GRANT SELECT ON native_meta.ducklake_jobs TO no_delete_access")
+        c.execute(
+            "CREATE POLICY jobs_reader ON native_meta.ducklake_jobs "
+            "FOR SELECT TO no_delete_access USING (true)"
+        )
+        c.execute("ALTER TABLE native_meta.ducklake_column ENABLE ROW LEVEL SECURITY")
+        c.execute(
+            "CREATE POLICY visible_columns ON native_meta.ducklake_column "
+            "FOR SELECT TO no_delete_access USING (column_name <> 'payload')"
+        )
+    # Ordinary and verified capture schemas must not share an ObjectCache entry.
+    attach(
+        reader,
+        services.dsn.replace("user=r6", "user=no_delete_access"),
+        "metadata_refresh",
+        source_dir,
+        "native_meta",
+        read_only=True,
+    )
+    assert reader("SELECT count(*) FROM metadata_refresh.items") == str(
+        capture["file"]["rows"] - 1
+    )
+    reader(native_search("metadata_refresh"), "require unfiltered DuckLake metadata")
+    with server.bound.backend.connect() as c:
+        c.execute("ALTER TABLE native_meta.ducklake_column DISABLE ROW LEVEL SECURITY")
+    # The same ordinary attachment now has complete metadata; its native read must work
+    # without recreating the connection or being affected by an unrelated business table.
+    assert json.loads(reader(native_search("metadata_refresh")))["hits"] == expected_after
+    assert len(store.ranges) == cold
+    with server.bound.backend.connect() as c:
+        c.execute("DROP TABLE native_meta.ducklake_jobs")
         c.execute(f"ALTER TABLE native_meta.{deletion_table} ENABLE ROW LEVEL SECURITY")
         c.execute(
             f"CREATE POLICY hide_deletions ON native_meta.{deletion_table} "
             "FOR SELECT TO no_delete_access USING (false)"
         )
-    reader(native_search("restricted"), "require unfiltered DuckLake metadata")
+    reader(native_search("restricted"), "row-level security policy")
     assert len(store.ranges) == cold
     reader(native_search(index="unregistered"), "UNBOUND_DUCKLAKE_INDEX")
     require_no_pins(server.bound.backend)
@@ -2315,6 +2428,26 @@ def check_literal_inline_tail(reader, backend, table_id, snapshot_id):
             assert [(hit["id"], hit["payload"]) for hit in result["hits"]] == [
                 (6099, "published via metadata")
             ]
+            # The initial table layout need not have a separate schema-version entry.
+            history = postgres.execute(
+                "SELECT begin_snapshot,schema_version,table_id FROM native_meta.ducklake_schema_versions "
+                "WHERE table_id=%s",
+                (table_id,),
+            ).fetchall()
+            assert history
+            postgres.execute(
+                "DELETE FROM native_meta.ducklake_schema_versions WHERE table_id=%s",
+                (table_id,),
+            )
+            try:
+                initial = json.loads(reader(native_search(category="t-only")))
+                assert initial["hits"] == result["hits"]
+            finally:
+                for entry in history:
+                    postgres.execute(
+                        "INSERT INTO native_meta.ducklake_schema_versions VALUES (%s,%s,%s)",
+                        (entry["begin_snapshot"], entry["schema_version"], entry["table_id"]),
+                    )
         finally:
             with postgres.transaction():
                 postgres.execute(pg_sql.SQL("DROP TABLE {}").format(decoy))
@@ -2443,7 +2576,9 @@ def check_renamed_inline_tail(args, writer, services, store, source_dir, root, s
     writer("BEGIN")
     writer("ALTER TABLE lake.tail_rename RENAME COLUMN embedding TO old_embedding")
     writer("INSERT INTO lake.tail_rename_companion VALUES (1)")
-    writer(f"INSERT INTO lake.tail_rename VALUES (201,{vector},'short','during rename')")
+    writer(
+        f"INSERT INTO lake.tail_rename VALUES (201,{vector},'short','during rename')"
+    )
     writer("COMMIT")
     writer("ALTER TABLE lake.tail_rename RENAME COLUMN old_embedding TO embedding")
 
@@ -2476,7 +2611,7 @@ def check_f_projection_budgets(reader, writer):
 
 
 def check_mixed(
-    args, writer, services, backend, store, capture, source_dir, root, socket
+    args, writer, services, backend, server, store, capture, source_dir, root, socket
 ):
     append_mixed(writer)
     with backend.connect() as c:
@@ -2507,6 +2642,40 @@ def check_mixed(
     if written[0]["path_is_relative"]:
         fresh = Path(capture["file"]["uri"]).parent / fresh
     moved = fresh.with_suffix(".held-fd")
+
+    with sql_client(
+        args.driver, socket, root / "admission-cache", args.postgres_extension
+    ) as admission_reader:
+        attach(admission_reader, services.dsn, "lake", source_dir, "native_meta")
+        oracle = native_oracle(admission_reader, "lake")
+        original_capture = server.attached.capture_attachment
+        admitted = []
+
+        def remove_at_admission(*args):
+            original_capture(*args)
+            fresh.rename(moved)
+            admitted.append(True)
+
+        try:
+            with patch.object(
+                server.attached, "capture_attachment", remove_at_admission
+            ):
+                held = json.loads(admission_reader(native_search()))
+            assert admitted and held["hits"] == oracle, held
+        finally:
+            if moved.exists():
+                moved.rename(fresh)
+        require_no_pins(backend)
+
+        fresh.rename(moved)
+        mark = len(store.ranges)
+        try:
+            admission_reader(native_search(), "DUCKLAKE_F_UNAVAILABLE")
+            assert len(store.ranges) == mark
+            require_no_pins(backend)
+        finally:
+            moved.rename(fresh)
+
     completed = []
 
     def mutate_after_candidate_capture(key, _):
@@ -2772,6 +2941,7 @@ def exercise(args, services):
                     writer,
                     services,
                     backend,
+                    server,
                     store,
                     capture,
                     source_dir,
@@ -2782,6 +2952,9 @@ def exercise(args, services):
                 check_postgres_write_retry(reader, writer)
                 check_retained_inline_rewrite(writer, services, backend, root)
                 check_mask_only_flush(reader, writer, services, backend, root)
+                check_lazy_inline_schema_history(
+                    reader, writer, services, backend, root
+                )
                 check_postgres_config_visibility(
                     reader, writer, services, backend, root
                 )

@@ -1583,11 +1583,14 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			}
 		}
 	}
+	unique_ptr<PostgresMaintenanceScope> commit_maintenance;
 	auto require_complete_maintenance_metadata = [&]() {
 		if (postgres_maintenance) {
-			auto maintenance = PreparePostgresMaintenance("commit DuckLake file maintenance", false);
+			// A retry uses a new metadata transaction and must load a new maintenance schema.
+			commit_maintenance.reset();
+			commit_maintenance = PreparePostgresMaintenance("commit DuckLake file maintenance", false);
 			// This metadata transaction ends with the commit attempt. Keep the guard active during stats reads.
-			maintenance->restore.clear();
+			commit_maintenance->restore.clear();
 		}
 	};
 	context.conflict_query_executor = [&](string q) -> unique_ptr<QueryResult> {
@@ -1735,10 +1738,19 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			if (count == 0) {
 				continue;
 			}
+			if (ducklake_catalog.HasPostgresMetadata()) {
+				// PostgreSQL stores several logical scalars as text or binary data. Aggregating their
+				// physical MIN/MAX and interpreting those values as logical bounds is not order preserving.
+				for (auto &field : table.GetFieldData().GetFieldIds()) {
+					auto physical_type = metadata_manager->GetColumnTypeInternal(field->Type());
+					if (physical_type == "VARCHAR" || physical_type == "BYTEA") {
+						input.comparable = false;
+						return input;
+					}
+				}
+			}
 			if (ducklake_catalog.HasPostgresMetadata() && layout.schema_version != snapshot.schema_version) {
-				auto begin = metadata_manager->GetBeginSnapshotForSchemaVersion(table_id, layout.schema_version);
-				DuckLakeSnapshot layout_snapshot(begin, layout.schema_version, 0, 0);
-				auto layout_entry = ducklake_catalog.GetEntryById(*this, layout_snapshot, table_id);
+				auto layout_entry = ducklake_catalog.GetEntryForSchemaVersion(*this, table_id, layout.schema_version);
 				if (!layout_entry) {
 					input.comparable = false;
 					return input;
@@ -1936,22 +1948,115 @@ void DuckLakeTransaction::RequireWritable(const char *operation) const {
 	}
 }
 
+namespace {
+struct PostgresMaintenanceState final : ClientContextState {
+	static constexpr const char *KEY = "ducklake_postgres_maintenance";
+	std::recursive_mutex lock;
+	mutex schema_lock;
+	idx_t depth = 0;
+	unordered_map<string, shared_ptr<DuckLakeSchemaCacheEntry>> schemas;
+};
+#ifdef DUCKLAKE_ENABLE_VORTEX
+struct PostgresCaptureVerifiedState final : ClientContextState {
+	static constexpr const char *KEY = "ducklake_postgres_capture_verified";
+};
+#endif
+} // namespace
+
+DuckLakeTransaction::PostgresMaintenanceScope::PostgresMaintenanceScope(
+    DuckLakeTransaction &transaction, std::unique_lock<std::recursive_mutex> lock)
+    : transaction(transaction), lock(std::move(lock)) {
+	auto state = transaction.connection->context->registered_state->Get<PostgresMaintenanceState>(
+	    PostgresMaintenanceState::KEY);
+	lock_guard<mutex> guard(state->schema_lock);
+	state->depth++;
+}
+
 DuckLakeTransaction::PostgresMaintenanceScope::~PostgresMaintenanceScope() {
-	if (restore.empty()) {
-		return;
+	if (!restore.empty()) {
+		try {
+			transaction.ExecuteRaw(std::move(restore));
+		} catch (...) {
+			// An interrupted or aborted metadata transaction will restore its settings on rollback.
+		}
 	}
-	try {
-		transaction.ExecuteRaw(std::move(restore));
-	} catch (...) {
-		// An interrupted or aborted metadata transaction will restore its settings on rollback.
+	auto state = transaction.connection->context->registered_state->Get<PostgresMaintenanceState>(
+	    PostgresMaintenanceState::KEY);
+	lock_guard<mutex> guard(state->schema_lock);
+	D_ASSERT(state->depth > 0);
+	if (--state->depth == 0) {
+		state->schemas.clear();
 	}
 }
 
-namespace {
-struct PostgresMaintenanceState final : ClientContextState {
-	std::recursive_mutex lock;
-};
-} // namespace
+shared_ptr<ClientContext> DuckLakeTransaction::ExistingMetadataContext() const {
+	lock_guard<mutex> guard(connection_lock);
+	return connection ? connection->context : nullptr;
+}
+
+#ifdef DUCKLAKE_ENABLE_VORTEX
+void DuckLakeTransaction::MarkPostgresCaptureVerified() {
+	GetConnection().context->registered_state->GetOrCreate<PostgresCaptureVerifiedState>(
+	    PostgresCaptureVerifiedState::KEY);
+}
+
+bool DuckLakeTransaction::IsPostgresCaptureVerified() const {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
+		return false;
+	}
+	auto metadata = ExistingMetadataContext();
+	return metadata && metadata->registered_state->Get<PostgresCaptureVerifiedState>(PostgresCaptureVerifiedState::KEY);
+}
+#endif
+
+bool DuckLakeTransaction::IsPostgresMaintenanceActive() const {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
+		return false;
+	}
+	auto metadata = ExistingMetadataContext();
+	if (!metadata) {
+		return false;
+	}
+	auto state = metadata->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	if (!state) {
+		return false;
+	}
+	lock_guard<mutex> guard(state->schema_lock);
+	return state->depth != 0;
+}
+
+shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeTransaction::GetPostgresMaintenanceSchema(
+    const string &key, const std::function<shared_ptr<DuckLakeSchemaCacheEntry>()> &load) {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
+		return nullptr;
+	}
+	auto metadata = ExistingMetadataContext();
+	if (!metadata) {
+		return nullptr;
+	}
+	auto state = metadata->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	if (!state) {
+		return nullptr;
+	}
+	{
+		lock_guard<mutex> guard(state->schema_lock);
+		if (!state->depth) {
+			return nullptr;
+		}
+		auto entry = state->schemas.find(key);
+		if (entry != state->schemas.end()) {
+			return entry->second;
+		}
+	}
+	// The metadata query is made with row_security=off. If a policy would filter it, PostgreSQL
+	// rejects the operation instead of allowing a cached, potentially incomplete inventory.
+	auto entry = load();
+	lock_guard<mutex> guard(state->schema_lock);
+	if (state->depth) {
+		return state->schemas.emplace(key, std::move(entry)).first->second;
+	}
+	return entry;
+}
 
 unique_ptr<DuckLakeTransaction::PostgresMaintenanceScope>
 DuckLakeTransaction::PreparePostgresMaintenance(const char *operation, bool dry_run) {
@@ -1962,7 +2067,7 @@ DuckLakeTransaction::PreparePostgresMaintenance(const char *operation, bool dry_
 		RequireWritable(operation);
 	}
 	auto &metadata = *GetConnection().context;
-	auto state = metadata.registered_state->GetOrCreate<PostgresMaintenanceState>("ducklake_postgres_maintenance");
+	auto state = metadata.registered_state->GetOrCreate<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
 	auto scope = make_uniq<PostgresMaintenanceScope>(*this, std::unique_lock<std::recursive_mutex>(state->lock));
 	auto alias = DuckLakeUtil::SQLLiteralToString(ducklake_catalog.MetadataDatabaseName());
 	auto settings = DuckLakeUtil::SQLLiteralToString("SELECT pg_catalog.current_setting('transaction_read_only')::boolean "

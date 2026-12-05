@@ -19,6 +19,7 @@
 #include "storage/ducklake_inlined_data.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
 
+#include <functional>
 #include <mutex>
 
 namespace duckdb {
@@ -27,6 +28,7 @@ class DuckLakeCatalog;
 class DuckLakeCatalogSet;
 class DuckLakeMetadataManager;
 class DuckLakeSchemaEntry;
+struct DuckLakeSchemaCacheEntry;
 class DuckLakeTableEntry;
 class DuckLakeViewEntry;
 struct DuckLakeNewGlobalStats;
@@ -212,9 +214,7 @@ public:
 	static void ConfigurePostgresMetadataReads(ClientContext &context);
 	void RequireWritable(const char *operation) const;
 	struct PostgresMaintenanceScope {
-		PostgresMaintenanceScope(DuckLakeTransaction &transaction, std::unique_lock<std::recursive_mutex> lock)
-		    : transaction(transaction), lock(std::move(lock)) {
-		}
+		PostgresMaintenanceScope(DuckLakeTransaction &transaction, std::unique_lock<std::recursive_mutex> lock);
 		~PostgresMaintenanceScope();
 
 		DuckLakeTransaction &transaction;
@@ -222,9 +222,16 @@ public:
 		string restore;
 	};
 	unique_ptr<PostgresMaintenanceScope> PreparePostgresMaintenance(const char *operation, bool dry_run);
+	bool IsPostgresMaintenanceActive() const;
+	//! Load and retain schema within the unfiltered metadata scope, never through the ordinary ObjectCache.
+	shared_ptr<DuckLakeSchemaCacheEntry> GetPostgresMaintenanceSchema(
+	    const string &key, const std::function<shared_ptr<DuckLakeSchemaCacheEntry>()> &load);
 
 	DuckLakeSnapshot GetSnapshot();
 #ifdef DUCKLAKE_ENABLE_VORTEX
+	//! Attached reads share schemas only with other verified, unfiltered captures.
+	void MarkPostgresCaptureVerified();
+	bool IsPostgresCaptureVerified() const;
 	DuckLakeSnapshot RefreshVortexRewriteSnapshot();
 	bool IsVortexReadCapture() const {
 		return vortex_read_capture;
@@ -387,10 +394,11 @@ private:
 	case_insensitive_map_t<unique_ptr<DuckLakeCatalogSet>> &GetNewMacroMap(CatalogType type);
 
 private:
+	shared_ptr<ClientContext> ExistingMetadataContext() const;
 	DuckLakeCatalog &ducklake_catalog;
 	DatabaseInstance &db;
 	unique_ptr<DuckLakeMetadataManager> metadata_manager;
-	mutex connection_lock;
+	mutable mutex connection_lock;
 	unique_ptr<Connection> connection;
 	//! Format options are read and updated in this metadata transaction, never in the shared catalog cache.
 	map<TableIndex, DataFileFormat> data_file_formats;

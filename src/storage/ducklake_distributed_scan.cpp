@@ -1452,10 +1452,7 @@ static void FreezeInlineSplits(const DuckLakeDistributedScanIdentity &identity, 
 	auto &manager = transaction->GetMetadataManager();
 	reference<DuckLakeTableEntry> schema_table = read_info.table;
 	auto schema_version = file.extended_info->options.at("schema_version").GetValue<idx_t>();
-	DuckLakeSnapshot schema_snapshot(
-	    catalog.GetBeginSnapshotForSchemaVersion(read_info.table_id, schema_version, *transaction), schema_version, 0,
-	    0);
-	auto entry = catalog.GetEntryById(*transaction, schema_snapshot, read_info.table_id);
+	auto entry = catalog.GetEntryForSchemaVersion(*transaction, read_info.table_id, schema_version);
 	if (!entry) {
 		throw TransactionException("DuckLake inline schema is unavailable at the scan snapshot");
 	}

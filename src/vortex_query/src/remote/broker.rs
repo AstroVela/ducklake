@@ -149,6 +149,7 @@ enum Request<'a> {
     OpenAttached {
         name: &'a str,
         capture: &'a AttachedCapture,
+        opened_files: &'a [u64],
     },
     Authorize,
     Deliver,
@@ -199,6 +200,7 @@ impl Broker {
         self: &Arc<Self>,
         name: &str,
         target: Target<'_>,
+        opened_files: &[u64],
     ) -> VortexResult<Descriptor> {
         let request = match target {
             Target::Explicit {
@@ -213,7 +215,11 @@ impl Broker {
                     schema_hash,
                 }
             }
-            Target::Attached(capture) => Request::OpenAttached { name, capture },
+            Target::Attached(capture) => Request::OpenAttached {
+                name,
+                capture,
+                opened_files,
+            },
         };
         let budget = if matches!(request, Request::OpenAttached { .. }) {
             MAX_OPEN_REQUEST

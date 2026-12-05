@@ -413,10 +413,7 @@ shared_ptr<BaseFileReader> DuckLakeMultiFileReader::TryCreateInlinedDataReader(c
 		// read the table at the specified version
 		auto transaction = read_info.GetTransaction();
 		auto &catalog = transaction->GetCatalog();
-		DuckLakeSnapshot snapshot(catalog.GetBeginSnapshotForSchemaVersion(read_info.table.GetTableId(),
-		                                                                   schema_version.GetIndex(), *transaction),
-		                          schema_version.GetIndex(), 0, 0);
-		auto entry = catalog.GetEntryById(*transaction, snapshot, read_info.table.GetTableId());
+		auto entry = catalog.GetEntryForSchemaVersion(*transaction, read_info.table.GetTableId(), schema_version.GetIndex());
 		if (!entry) {
 			return nullptr;
 		}

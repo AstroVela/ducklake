@@ -448,10 +448,7 @@ static DuckLakeVortexReadView AcquireView(Connection &reader, const DuckLakeVort
 				if (source_table == inlined_tables.end()) {
 					throw InvalidInputException("Visible inline source is outside the native table inventory");
 				}
-				DuckLakeSnapshot source_snapshot(
-				    catalog.GetBeginSnapshotForSchemaVersion(table_id, source_table->schema_version, transaction),
-				    source_table->schema_version, 0, 0);
-				auto source_entry = catalog.GetEntryById(transaction, source_snapshot, table_id);
+				auto source_entry = catalog.GetEntryForSchemaVersion(transaction, table_id, source_table->schema_version);
 				if (!source_entry) {
 					throw InvalidInputException("Missing native inline source schema");
 				}

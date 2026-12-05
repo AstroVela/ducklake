@@ -272,9 +272,18 @@ class AttachedCatalog(BoundCatalog):
             require(not retained, "DUCKLAKE_NATIVE_SOURCE_RETAINED")
             self.backend.release_native_ref(c, source)
 
-    def capture_attachment(self, session, name, capture, reader):
+    def capture_attachment(self, session, name, capture, reader, opened_files):
         self.index_name(name)
         files = query_inventory(capture)
+        require(
+            type(opened_files) is list
+            and len(opened_files) <= len(files)
+            and all(
+                type(file_id) is int and file_id in files for file_id in opened_files
+            )
+            and all(a < b for a, b in pairwise(opened_files)),
+            "BAD_DUCKLAKE_OPEN_FILES",
+        )
         table = capture["table"]
         table_uuid = table["table_uuid"]
         with session.operation(self.backend, self.metadata) as (c, _):
@@ -307,6 +316,7 @@ class AttachedCatalog(BoundCatalog):
                 and f_rows * source["dimension"] * 4 <= 16 * 1024**2,
                 "DUCKLAKE_F_BUDGET",
             )
+            require(set(files).issubset(opened_files), "DUCKLAKE_F_UNAVAILABLE")
             deleted = set(covered["deleted_offsets"])
             identity = {
                 "query": capture,
