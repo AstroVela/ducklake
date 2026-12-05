@@ -19,6 +19,7 @@
 #include "storage/ducklake_inlined_data.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
 
+#include <functional>
 #include <mutex>
 
 namespace duckdb {
@@ -393,7 +394,7 @@ private:
 	DuckLakeCatalog &ducklake_catalog;
 	DatabaseInstance &db;
 	unique_ptr<DuckLakeMetadataManager> metadata_manager;
-	mutex connection_lock;
+	mutable mutex connection_lock;
 	unique_ptr<Connection> connection;
 	//! Format options are read and updated in this metadata transaction, never in the shared catalog cache.
 	map<TableIndex, DataFileFormat> data_file_formats;
