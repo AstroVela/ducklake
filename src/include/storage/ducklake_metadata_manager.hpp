@@ -529,7 +529,8 @@ protected:
 private:
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	unique_ptr<QueryResult> QueryPostgresVortexRelation(const string &table, const string &projection,
-	                                                    const string &suffix);
+	                                                    const string &suffix,
+	                                                    const vector<string> &joined_relations = {});
 #endif
 	mutex delete_inlined_table_cache_lock;
 };

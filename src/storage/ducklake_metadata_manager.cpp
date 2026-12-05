@@ -618,10 +618,37 @@ vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadVortexInlineTableR
 }
 
 unique_ptr<QueryResult> DuckLakeMetadataManager::QueryPostgresVortexRelation(const string &table, const string &projection,
-                                                                            const string &suffix) {
+                                                                            const string &suffix,
+                                                                            const vector<string> &joined_relations) {
 	auto &catalog = transaction.GetCatalog();
-	auto qualified_table = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + "." +
-	                       DuckLakeUtil::SQLIdentifierToString(table);
+	auto schema = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName());
+	auto qualify = [&](const string &name) { return schema + "." + DuckLakeUtil::SQLIdentifierToString(name); };
+	auto qualified_table = qualify(table);
+	// Lock precisely the relations used by this projection, not unrelated tables in the namespace.
+	// PostgreSQL applies permissions to the zero-row probe and holds the relation locks for the
+	// transaction. An active row policy is rejected without changing the session's row_security.
+	string sources = qualified_table;
+	string policies = "pg_catalog.row_security_active(" + DuckLakeUtil::PostgresStringLiteral(qualified_table) +
+	                  "::regclass)";
+	for (auto &name : joined_relations) {
+		auto relation = qualify(name);
+		sources += ", " + relation;
+		policies += " OR pg_catalog.row_security_active(" + DuckLakeUtil::PostgresStringLiteral(relation) +
+		            "::regclass)";
+	}
+	auto probe = StringUtil::Format("SELECT (%s) AS filtered, "
+	                                "(SELECT count(*) FROM (SELECT 1 FROM %s LIMIT 0) AS relation_probe)",
+	                                policies, sources);
+	auto alias = DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName());
+	auto access = transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias,
+	                                                       DuckLakeUtil::SQLLiteralToString(probe)));
+	if (access->HasError()) {
+		access->GetErrorObject().Throw("Failed to verify DuckLake Vortex relation access: ");
+	}
+	auto access_chunk = access->Fetch();
+	if (!access_chunk || access_chunk->size() != 1 || access_chunk->GetValue(0, 0).GetValue<bool>()) {
+		throw InvalidInputException("Vortex attachments require unfiltered DuckLake metadata");
+	}
 	// PostgreSQL resolves this exact name in the pinned transaction, including case and literal braces.
 	auto query = StringUtil::Format("SELECT %s FROM %s%s", projection, qualified_table, suffix);
 	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",

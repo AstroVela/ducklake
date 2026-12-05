@@ -37,23 +37,31 @@ void VerifyAttachedMetadata(DuckLakeTransaction &transaction) {
 	auto &catalog = transaction.GetCatalog();
 	auto alias = Value(catalog.MetadataDatabaseName()).ToSQLString();
 	auto schema = DuckLakeUtil::PostgresStringLiteral(catalog.MetadataSchemaName());
-	// These are the relations represented by the snapshot and schema caches (see
-	// BuildCatalogForSnapshot). File inventories and dynamic inline relations are instead
-	// queried by their exact names below with row_security=off, which PostgreSQL enforces.
+	auto schema_identifier = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName());
+	// The snapshot and schema-cache relations are the ones read by BuildCatalogForSnapshot.
+	// A zero-row SELECT acquires AccessShareLock on each relation in this PostgreSQL snapshot
+	// before checking its row policies. We never change row_security on the shared session.
+	const char *relations[] = {"ducklake_snapshot", "ducklake_schema", "ducklake_table", "ducklake_column",
+	                           "ducklake_tag", "ducklake_column_tag", "ducklake_view", "ducklake_partition_info",
+	                           "ducklake_partition_column", "ducklake_sort_info", "ducklake_sort_expression",
+	                           "ducklake_macro", "ducklake_macro_impl", "ducklake_macro_parameters"};
+	string names, qualified;
+	for (auto relation : relations) {
+		if (!names.empty()) {
+			names += ", ";
+			qualified += ", ";
+		}
+		names += DuckLakeUtil::PostgresStringLiteral(relation);
+		qualified += schema_identifier + "." + DuckLakeUtil::SQLIdentifierToString(relation);
+	}
 	auto sql = Value(StringUtil::Format(R"(
 WITH cached_relations AS (
     SELECT c.oid, n.oid AS schema_oid, c.relrowsecurity
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-    WHERE n.nspname=%s AND c.relname IN (
-        'ducklake_snapshot', 'ducklake_schema', 'ducklake_table', 'ducklake_column',
-        'ducklake_tag', 'ducklake_column_tag', 'ducklake_view', 'ducklake_partition_info',
-        'ducklake_partition_column', 'ducklake_sort_info', 'ducklake_sort_expression',
-        'ducklake_macro', 'ducklake_macro_impl', 'ducklake_macro_parameters'
-    )
-)
+    WHERE n.nspname=%s AND c.relname IN (%s)
+), lock_probe AS (SELECT 1 FROM %s LIMIT 0)
 SELECT pg_catalog.current_setting('transaction_isolation'),
-       pg_catalog.set_config('row_security','off',true),
        EXISTS (SELECT 1 FROM cached_relations c WHERE c.relrowsecurity AND pg_catalog.row_security_active(c.oid)),
        COALESCE((SELECT pg_catalog.string_agg(
            c.oid::text || ':' || a.attnum::text || ':' ||
@@ -61,8 +69,9 @@ SELECT pg_catalog.current_setting('transaction_isolation'),
            pg_catalog.has_schema_privilege(c.schema_oid,'USAGE')::text,
            ',' ORDER BY c.oid,a.attnum)
            FROM cached_relations c JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
-           WHERE a.attnum > 0 AND NOT a.attisdropped), '-') AS access_signature
-	)", schema)).ToSQLString();
+           WHERE a.attnum > 0 AND NOT a.attisdropped), '-') AS access_signature,
+       (SELECT count(*) FROM lock_probe)
+	)", schema, names, qualified)).ToSQLString();
 	auto result = transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, sql));
 	if (result->HasError()) {
 		result->ThrowError();
@@ -75,13 +84,26 @@ SELECT pg_catalog.current_setting('transaction_isolation'),
 	if (isolation != "repeatable read" && isolation != "serializable") {
 		throw InvalidInputException("Vortex attachments require repeatable read or serializable PostgreSQL metadata");
 	}
-	if (chunk->GetValue(2, 0).GetValue<bool>()) {
+	if (chunk->GetValue(1, 0).GetValue<bool>()) {
 		throw InvalidInputException("Vortex attachments require unfiltered DuckLake metadata");
 	}
 	// A changed grant signature misses the verified schema cache and forces the normal
 	// PostgreSQL projections to be checked again, including column-level grants.
-	transaction.MarkPostgresCaptureVerified(chunk->GetValue(3, 0).GetValue<string>());
+	transaction.MarkPostgresCaptureVerified(chunk->GetValue(2, 0).GetValue<string>());
 }
+
+class AttachedMetadataScope {
+public:
+	explicit AttachedMetadataScope(DuckLakeTransaction &transaction_p) : transaction(transaction_p) {
+		VerifyAttachedMetadata(transaction);
+	}
+	~AttachedMetadataScope() {
+		transaction.ClearPostgresCaptureVerification();
+	}
+
+private:
+	DuckLakeTransaction &transaction;
+};
 
 string AttachmentFilePath(ClientContext &context, const string &path) {
 	auto &fs = FileSystem::GetFileSystem(context);
@@ -109,7 +131,7 @@ string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog 
 	auto &lake = catalog.Cast<DuckLakeCatalog>();
 	auto capture = LockAttachedCapture(context);
 	auto &transaction = DuckLakeTransaction::Get(context, lake);
-	VerifyAttachedMetadata(transaction);
+	AttachedMetadataScope verification(transaction);
 	auto snapshot = transaction.GetSnapshot();
 	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table_name, QueryErrorContext());
 	auto entry = lake.GetEntry(context, schema_name, lookup, OnEntryNotFound::THROW_EXCEPTION);

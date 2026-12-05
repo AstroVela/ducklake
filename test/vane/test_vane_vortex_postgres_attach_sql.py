@@ -2387,6 +2387,27 @@ def search_checks(
         c.execute("GRANT SELECT ON native_meta.ducklake_column TO no_delete_access")
     assert json.loads(reader(native_search("metadata_refresh")))["hits"] == expected_after
     assert len(store.ranges) == cold
+
+    # Capture must not change how an ordinary SQL branch reads its own inline relation.
+    writer("CREATE TABLE lake.inline_policy_probe(id BIGINT)")
+    writer("CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'inline_policy_probe')")
+    writer("INSERT INTO lake.inline_policy_probe VALUES (1),(2)")
+    with server.bound.backend.connect() as c:
+        inline = c.execute(
+            "SELECT d.table_name FROM native_meta.ducklake_inlined_data_tables d "
+            "JOIN native_meta.ducklake_table t USING(table_id) "
+            "WHERE t.table_name='inline_policy_probe' AND t.end_snapshot IS NULL"
+        ).fetchone()["table_name"]
+        physical = pg_sql.Identifier("native_meta", inline)
+        c.execute(pg_sql.SQL("GRANT SELECT ON {} TO no_delete_access").format(physical))
+        c.execute(pg_sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(physical))
+        c.execute(pg_sql.SQL("CREATE POLICY ordinary_inline_read ON {} FOR SELECT TO no_delete_access USING (true)").format(physical))
+    assert reader(
+        "WITH captured AS MATERIALIZED (SELECT attachment FROM "
+        "ducklake_vortex_remote_source('metadata_refresh','main','items')) "
+        "SELECT sum(p.id) FROM captured c CROSS JOIN metadata_refresh.inline_policy_probe p "
+        "WHERE length(c.attachment)>0"
+    ) == "3"
     with server.bound.backend.connect() as c:
         c.execute("DROP TABLE native_meta.ducklake_jobs")
         c.execute(f"ALTER TABLE native_meta.{deletion_table} ENABLE ROW LEVEL SECURITY")
@@ -2394,7 +2415,7 @@ def search_checks(
             f"CREATE POLICY hide_deletions ON native_meta.{deletion_table} "
             "FOR SELECT TO no_delete_access USING (false)"
         )
-    reader(native_search("restricted"), "row-level security policy")
+    reader(native_search("restricted"), "require unfiltered DuckLake metadata")
     assert len(store.ranges) == cold
     reader(native_search(index="unregistered"), "UNBOUND_DUCKLAKE_INDEX")
     require_no_pins(server.bound.backend)

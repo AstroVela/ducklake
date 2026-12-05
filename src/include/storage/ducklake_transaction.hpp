@@ -231,6 +231,7 @@ public:
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	//! Attached reads share schemas only with other verified, unfiltered captures.
 	void MarkPostgresCaptureVerified(string access_signature);
+	void ClearPostgresCaptureVerification();
 	string GetPostgresCaptureAccessSignature() const;
 	DuckLakeSnapshot RefreshVortexRewriteSnapshot();
 	bool IsVortexReadCapture() const {
