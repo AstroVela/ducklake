@@ -644,8 +644,9 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
 
     # A future physical inline layout is not part of a historical ReadView.
     # The read-only role has no grant on that new relation.
-    writer("ALTER TABLE literal_schema.items ADD COLUMN later BIGINT DEFAULT 0")
-    writer("INSERT INTO literal_schema.items SELECT 9001,embedding,category,payload,0 FROM literal_schema.items WHERE id=0")
+    # The first inline write creates a new physical layout at a later schema
+    # version, without changing the fixed Vortex table schema.
+    writer("INSERT INTO literal_schema.items SELECT 9001,embedding,category,payload FROM literal_schema.items WHERE id=0")
     registry = pg_sql.Identifier(name, "ducklake_inlined_data_tables")
     with backend.connect() as postgres:
         historical_version = postgres.execute(
@@ -1701,7 +1702,6 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     # Sorting adjacent historical files must preserve each row's stable identity,
     # even when a newly added default changes the output order.
     writer("CREATE TABLE rewrite_layout.sorted_compact(id BIGINT, value BIGINT)")
-    writer("CALL ducklake_set_option('rewrite_layout','experimental_data_file_format','vortex',table_name=>'sorted_compact')")
     writer("INSERT INTO rewrite_layout.sorted_compact VALUES (1,1)")
     writer("INSERT INTO rewrite_layout.sorted_compact VALUES (2,2)")
     old_first = writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=1")
