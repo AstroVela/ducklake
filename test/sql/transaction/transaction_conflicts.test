@@ -96,6 +96,53 @@ statement error con2
 COMMIT
 ----
 
+# an append committed first is compatible with a row-independent schema change
+statement ok
+CREATE TABLE ducklake.alter_append(i INTEGER)
+
+statement ok
+INSERT INTO ducklake.alter_append VALUES (1)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+ALTER TABLE ducklake.alter_append ALTER COLUMN i SET DEFAULT 7
+
+statement ok con2
+INSERT INTO ducklake.alter_append VALUES (2)
+
+statement ok con1
+COMMIT
+
+statement ok
+INSERT INTO ducklake.alter_append VALUES (DEFAULT)
+
+query I
+SELECT SUM(i) FROM ducklake.alter_append
+----
+10
+
+# but a NOT NULL constraint cannot replay a validation over a later append
+statement ok con1
+BEGIN
+
+statement ok con1
+ALTER TABLE ducklake.alter_append ALTER COLUMN i SET NOT NULL
+
+statement ok con2
+INSERT INTO ducklake.alter_append VALUES (NULL)
+
+statement error con1
+COMMIT
+----
+Transaction conflict
+
+query I
+SELECT COUNT(*) FROM ducklake.alter_append WHERE i IS NULL
+----
+1
+
 
 # two transactions try to create a schema with the same name: conflict
 statement ok con1

@@ -2021,6 +2021,38 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     assert writer("SELECT count(*) FROM mask_only.overlap") == "10"
     with backend.connect() as postgres:
         assert postgres.execute(pg_sql.SQL("SELECT count(*) AS n FROM {}").format(mask_table)).fetchone()["n"] == 0
+
+    # A staged compaction is tied to the source file's admitted masks; a
+    # staged inline file delete is tied to that same physical file identity.
+    # Verify both commit orders for both physical replacement operations.
+    for kind in ("merge", "rewrite"):
+        for first in ("delete", "compact"):
+            table = f"{kind}_{first}_first"
+            writer(f"CREATE TABLE mask_only.{table}(id BIGINT)")
+            writer(f"INSERT INTO mask_only.{table} SELECT range FROM range(20)")
+            if kind == "merge":
+                writer(f"INSERT INTO mask_only.{table} SELECT 20+range FROM range(20)")
+                compact = f"ducklake_merge_adjacent_files('mask_only','{table}')"
+                visible = 40
+            else:
+                writer(f"DELETE FROM mask_only.{table} WHERE id<10")
+                compact = f"ducklake_rewrite_data_files('mask_only','{table}',delete_threshold=>0.5)"
+                visible = 10
+            writer(f"CALL ducklake_set_option('mask_only','data_inlining_row_limit',8,table_name=>'{table}')")
+            reader("BEGIN")
+            assert reader(f"SELECT count(*) FROM {compact}") == "1"
+            writer("BEGIN")
+            writer(f"DELETE FROM mask_only.{table} WHERE id=15")
+            if first == "delete":
+                writer("COMMIT")
+                reader("COMMIT", "Transaction conflict")
+            else:
+                reader("COMMIT")
+                writer("COMMIT", "Transaction conflict")
+                assert writer(f"SELECT count(*) FROM mask_only.{table} WHERE id=15") == "1"
+                writer(f"DELETE FROM mask_only.{table} WHERE id=15")
+            assert writer(f"SELECT count(*) FROM mask_only.{table} WHERE id=15") == "0"
+            assert writer(f"SELECT count(*) FROM mask_only.{table}") == str(visible - 1)
     reader("DETACH mask_only")
     writer("DETACH mask_only")
 
@@ -2162,6 +2194,34 @@ def check_read_committed_inline_snapshot(reader, writer, services, root):
         writer(f"INSERT INTO inline_writer.{table} VALUES (NULL)")
         reader("COMMIT", "Transaction conflict")
         assert writer(f"SELECT count(*) FROM inline_writer.{table} WHERE id IS NULL") == "1"
+    # Row-independent schema changes continue to admit a concurrent append.
+    for suffix, inlining in (("file", 0), ("inline", 16)):
+        for action, ddl in (
+            ("default", "ALTER COLUMN id SET DEFAULT 7"),
+            ("add", "ADD COLUMN label VARCHAR DEFAULT 'new'"),
+            ("rename", "RENAME COLUMN id TO renamed"),
+            ("drop_null", "ALTER COLUMN id DROP NOT NULL"),
+        ):
+            table = f"ddl_{action}_{suffix}"
+            columns = "id BIGINT NOT NULL" if action == "drop_null" else "id BIGINT"
+            writer(f"CREATE TABLE inline_writer.{table}({columns})")
+            writer(f"CALL ducklake_set_option('inline_writer','data_inlining_row_limit',{inlining},table_name=>'{table}')")
+            writer(f"INSERT INTO inline_writer.{table} VALUES (1)")
+            reader("BEGIN")
+            reader(f"ALTER TABLE inline_ddl.{table} {ddl}")
+            writer(f"INSERT INTO inline_writer.{table} VALUES (2)")
+            reader("COMMIT")
+            assert writer(f"SELECT count(*) FROM inline_writer.{table}") == "2"
+            if action == "default":
+                writer(f"INSERT INTO inline_writer.{table} VALUES (DEFAULT)")
+                assert writer(f"SELECT sum(id) FROM inline_writer.{table}") == "10"
+            elif action == "add":
+                assert writer(f"SELECT count(*) FROM inline_writer.{table} WHERE label='new'") == "2"
+            elif action == "rename":
+                assert writer(f"SELECT sum(renamed) FROM inline_writer.{table}") == "3"
+            else:
+                writer(f"INSERT INTO inline_writer.{table} VALUES (NULL)")
+                assert writer(f"SELECT count(*) FROM inline_writer.{table} WHERE id IS NULL") == "1"
     reader("DETACH inline_ddl")
     reader("DETACH inline_reader")
     writer("DETACH inline_writer")
