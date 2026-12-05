@@ -529,6 +529,7 @@ struct FileDeleteInfo {
 	string existing_delete_path;
 	bool existing_delete_path_is_relative = false;
 	idx_t existing_delete_begin_snapshot = 0;
+	optional_idx existing_delete_snapshot_max;
 	string existing_delete_encryption_key;
 	DeleteFileFormat existing_delete_format = DeleteFileFormat::PARQUET;
 };
@@ -567,7 +568,7 @@ OR EXISTS (
 SELECT del.file_id, data.path, data.path_is_relative, del.row_id, del.begin_snapshot,
        existing_del.delete_file_id, existing_del.path as del_path, existing_del.path_is_relative as del_path_is_relative,
        existing_del.begin_snapshot as del_begin_snapshot, existing_del.encryption_key as del_encryption_key,
-       existing_del.format as del_format
+       existing_del.format as del_format, existing_del.partial_max as del_partial_max
 FROM {METADATA_CATALOG}.%s del
 JOIN {METADATA_CATALOG}.ducklake_data_file data ON del.file_id = data.data_file_id
 LEFT JOIN (
@@ -632,6 +633,9 @@ LEFT JOIN (
 						file_info.existing_delete_format =
 						    DeleteFileFormatFromString(chunk->GetValue(10, row_idx).GetValue<string>());
 					}
+				if (!chunk->GetValue(11, row_idx).IsNull()) {
+					file_info.existing_delete_snapshot_max = chunk->GetValue(11, row_idx).GetValue<idx_t>();
+				}
 				}
 			}
 
@@ -677,6 +681,7 @@ LEFT JOIN (
 			                                     : file_info.existing_delete_path;
 			existing_delete_file_data.encryption_key = file_info.existing_delete_encryption_key;
 			existing_delete_file_data.format = file_info.existing_delete_format;
+			existing_delete_file_data.delete_snapshot_max = file_info.existing_delete_snapshot_max;
 
 			auto existing_deletions = DuckLakeDeleteFilter::ScanDeleteFile(context, existing_delete_file_data);
 

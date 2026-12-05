@@ -1272,7 +1272,8 @@ string DuckLakeMetadataManager::GetFileSelectList(const string &prefix, bool dat
 }
 
 string DuckLakeMetadataManager::GetDeleteFileSelectList(const string &prefix) {
-	return GetFileSelectList(prefix, false) + ", " + prefix + ".format AS " + prefix + "_format";
+	return GetFileSelectList(prefix, false) + ", " + prefix + ".format AS " + prefix + "_format, " + prefix +
+	       ".partial_max AS " + prefix + "_partial_max";
 }
 
 template <class T>
@@ -1319,6 +1320,10 @@ DuckLakeFileData DuckLakeMetadataManager::ReadDeleteFile(DuckLakeTableEntry &tab
 	auto data = ReadDataFile(table, row, col_idx, is_encrypted, false);
 	if (!row.IsNull(col_idx)) {
 		data.format = DeleteFileFormatFromString(row.template GetValue<string>(col_idx));
+	}
+	col_idx++;
+	if (!row.IsNull(col_idx)) {
+		data.delete_snapshot_max = row.template GetValue<idx_t>(col_idx);
 	}
 	col_idx++;
 	return data;
@@ -2184,7 +2189,8 @@ main_results AS (
 	// Main query: partial deletes from delete_file table and full file deletes
 	query += StringUtil::Format(R"(
 SELECT %s, current_delete.begin_snapshot, false AS file_dropped FROM (
-	SELECT data_file_id, begin_snapshot, path, path_is_relative, file_size_bytes, footer_size, encryption_key, format
+	SELECT data_file_id, begin_snapshot, path, path_is_relative, file_size_bytes, footer_size, encryption_key, format,
+	       partial_max
 	FROM {METADATA_CATALOG}.ducklake_delete_file
 	WHERE table_id = %d AND begin_snapshot <= {SNAPSHOT_ID}
 ) AS current_delete
@@ -2196,7 +2202,8 @@ LEFT JOIN LATERAL (
 		file_size_bytes,
 		footer_size,
 		encryption_key,
-		format
+		format,
+		partial_max
 	FROM {METADATA_CATALOG}.ducklake_delete_file
 	WHERE table_id = %d AND begin_snapshot < %d
 	ORDER BY data_file_id, begin_snapshot DESC
@@ -2225,13 +2232,15 @@ LEFT JOIN LATERAL (
 		file_size_bytes,
 		footer_size,
 		encryption_key,
-		format
+		format,
+		partial_max
 	FROM {METADATA_CATALOG}.ducklake_delete_file
 	WHERE table_id = %d AND begin_snapshot < data.end_snapshot
 	ORDER BY data_file_id, begin_snapshot DESC
 ) AS previous_delete
 USING (data_file_id), (
-	SELECT NULL path, NULL path_is_relative, NULL file_size_bytes, NULL footer_size, NULL encryption_key, NULL format
+	SELECT NULL path, NULL path_is_relative, NULL file_size_bytes, NULL footer_size, NULL encryption_key, NULL format,
+	       NULL partial_max
 ) current_delete
 )",
 	                            select_list, table_id.index, table_id.index, start_snapshot.snapshot_id, table_id.index,
@@ -2243,7 +2252,7 @@ USING (data_file_id), (
 		if (IsEncrypted()) {
 			null_file_cols += ", NULL encryption_key";
 		}
-		null_file_cols += ", NULL format";
+		null_file_cols += ", NULL format, NULL partial_max";
 		query += StringUtil::Format(R"(
 UNION ALL
 

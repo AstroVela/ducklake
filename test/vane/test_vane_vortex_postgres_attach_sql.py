@@ -1824,6 +1824,29 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("COMMIT")
     assert writer("SELECT sum(id) FROM rewrite_layout.rename_flush_new") == "3"
 
+    # A flush moves committed rows inside the writer transaction. Historical
+    # scans there still have to use each row's original insertion/deletion.
+    for format in ("parquet", "vortex"):
+        table = f"staged_history_{format}"
+        writer(f"CREATE TABLE rewrite_layout.{table}(id BIGINT)")
+        if format == "vortex":
+            writer(f"CALL ducklake_set_option('rewrite_layout','experimental_data_file_format','vortex',table_name=>'{table}')")
+        writer(f"CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'{table}')")
+        writer(f"INSERT INTO rewrite_layout.{table} VALUES (1)")
+        with backend.connect() as postgres:
+            first = postgres.execute(f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot").fetchone()["n"]
+        writer(f"INSERT INTO rewrite_layout.{table} VALUES (2)")
+        with backend.connect() as postgres:
+            both = postgres.execute(f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot").fetchone()["n"]
+        writer(f"DELETE FROM rewrite_layout.{table} WHERE id=1")
+        writer("BEGIN")
+        writer(f"CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'{table}')")
+        assert writer(f"SELECT sum(id) FROM rewrite_layout.{table} AT (VERSION => {first})") == "1"
+        assert writer(f"SELECT sum(id) FROM rewrite_layout.{table} AT (VERSION => {both})") == "3"
+        assert writer(f"SELECT sum(id) FROM rewrite_layout.{table}") == "2"
+        writer("COMMIT")
+        assert writer(f"SELECT sum(id) FROM rewrite_layout.{table} AT (VERSION => {first})") == "1"
+
     # A historical STRUCT member rename preserves its field identity. Sorting
     # must not replace a renamed member with NULL via a name-based STRUCT cast.
     writer("CREATE TABLE rewrite_layout.sorted_struct(id BIGINT, s STRUCT(a INTEGER, keep INTEGER))")
@@ -2096,6 +2119,52 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     assert writer("SELECT max(original_v) FROM mask_only.rewrite_schema_retry") == "1000"
     assert writer("SELECT max(v) FROM mask_only.rewrite_schema_retry") == "3"
     assert writer("SELECT count(*) FROM mask_only.rewrite_schema_retry") == "2"
+
+    # A merged positional mask records the actual publication, even when an
+    # unrelated writer advances the snapshot between staging and commit.
+    writer("CREATE TABLE mask_only.delete_retry_neighbor(id BIGINT)")
+    for format in ("parquet", "vortex"):
+        table = f"delete_retry_{format}"
+        writer(f"CREATE TABLE mask_only.{table}(id BIGINT)")
+        if format == "vortex":
+            writer(f"CALL ducklake_set_option('mask_only','experimental_data_file_format','vortex',table_name=>'{table}')")
+        writer(f"INSERT INTO mask_only.{table} SELECT range FROM range(20)")
+        writer(f"DELETE FROM mask_only.{table} WHERE id=0")
+        reader("BEGIN")
+        reader(f"DELETE FROM mask_only.{table} WHERE id=1")
+        reader(f"DELETE FROM mask_only.{table} WHERE id=2")
+        assert reader(f"SELECT count(*) FROM mask_only.{table}") == "17"
+        writer("INSERT INTO mask_only.delete_retry_neighbor VALUES (1)")
+        with backend.connect() as postgres:
+            intervening = postgres.execute(f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot").fetchone()["n"]
+        reader("COMMIT")
+        with backend.connect() as postgres:
+            publication = postgres.execute(f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot").fetchone()["n"]
+        assert publication > intervening
+        assert writer(f"SELECT count(*) FROM mask_only.{table} AT (VERSION => {intervening})") == "19"
+        assert writer(f"SELECT sum(id) FROM mask_only.{table} AT (VERSION => {intervening}) WHERE id<3") == "3"
+        assert writer(f"SELECT count(*) FROM mask_only.{table}") == "17"
+        assert writer(
+            "SELECT sum(id) FROM ducklake_table_deletions("
+            f"'mask_only','main','{table}',{publication},{publication})"
+        ) == "3"
+        # Physical flush resolves the publication marker before merging the
+        # mask with subsequently committed inline positions.
+        writer(f"CALL ducklake_set_option('mask_only','data_inlining_row_limit',8,table_name=>'{table}')")
+        writer(f"DELETE FROM mask_only.{table} WHERE id=3")
+        writer(f"CALL ducklake_flush_inlined_data('mask_only',table_name=>'{table}')")
+        assert writer(f"SELECT count(*) FROM mask_only.{table} AT (VERSION => {intervening})") == "19"
+        assert writer(f"SELECT count(*) FROM mask_only.{table}") == "16"
+
+    # The row-validation conflict fence survives a table rename overlay.
+    writer("CREATE TABLE mask_only.rename_constraint(id BIGINT)")
+    writer("INSERT INTO mask_only.rename_constraint VALUES (1)")
+    reader("BEGIN")
+    reader("ALTER TABLE mask_only.rename_constraint ALTER COLUMN id SET NOT NULL")
+    reader("ALTER TABLE mask_only.rename_constraint RENAME TO rename_constraint_new")
+    writer("INSERT INTO mask_only.rename_constraint VALUES (NULL)")
+    reader("COMMIT", "Transaction conflict")
+    assert writer("SELECT count(*) FROM mask_only.rename_constraint WHERE id IS NULL") == "1"
     reader("DETACH mask_only")
     writer("DETACH mask_only")
 
@@ -2344,6 +2413,7 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     writer("RESET SESSION immediate_transaction_mode")
     for table in ("settings_a", "settings_b", "settings_c"):
         writer(f"CREATE TABLE config_writer.{table}(id BIGINT)")
+    writer("CREATE VIEW config_writer.settings_view AS SELECT 1 AS id")
     writer(
         "CALL ducklake_set_option('config_writer','auto_compact',false,schema=>'main')"
     )
@@ -2422,6 +2492,12 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     )
     assert len(option_reads) == 1, option_reads
     assert "scope = 'table' AND scope_id IN (" in option_reads[0], option_reads
+    writer("CREATE SCHEMA config_writer.view_scope")
+    writer("CREATE TABLE config_writer.view_scope.items(id BIGINT)")
+    writer("CREATE VIEW config_writer.view_scope.settings_view AS SELECT 1 AS id")
+    reader("CALL ducklake_set_option('config_reader','data_inlining_row_limit',16,schema=>'view_scope')")
+    assert reader("SELECT id FROM config_reader.settings_view") == "1"
+    assert reader("SELECT id FROM config_reader.view_scope.settings_view") == "1"
     global_reads = option_queries(
         "SELECT count(*) FROM ducklake_expire_snapshots('config_reader', dry_run=>true)"
     )
@@ -2843,9 +2919,16 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     reader("ALTER TABLE config_limited.constraint_schema ALTER COLUMN amount SET NOT NULL")
     assert reader("SELECT amount FROM config_limited.constraint_schema") == "29"
     reader("ALTER TABLE config_limited.constraint_schema RENAME COLUMN amount TO total")
+    reader("ALTER TABLE config_limited.constraint_schema RENAME TO constraint_schema_intermediate")
+    reader("ALTER TABLE config_limited.constraint_schema_intermediate RENAME TO constraint_schema_final")
     reader("COMMIT")
-    assert writer("SELECT total FROM config_writer.constraint_schema") == "29"
-    writer("INSERT INTO config_writer.constraint_schema VALUES (2,NULL)", "NOT NULL constraint")
+    assert writer("SELECT total FROM config_writer.constraint_schema_final") == "29"
+    writer("INSERT INTO config_writer.constraint_schema_final VALUES (2,NULL)", "NOT NULL constraint")
+    with backend.connect() as postgres:
+        assert postgres.execute(
+            f"SELECT table_name FROM {schema}.ducklake_table WHERE table_id=%s AND end_snapshot IS NULL",
+            (table_id,),
+        ).fetchall() == [{"table_name": "constraint_schema_final"}]
 
     # A mapping created in this same DuckLake transaction is already owned by
     # the transaction and must not be looked up in the committed metadata.

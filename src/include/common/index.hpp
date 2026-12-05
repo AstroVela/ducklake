@@ -16,6 +16,9 @@ namespace duckdb {
 struct DuckLakeConstants {
 	static constexpr const idx_t TRANSACTION_LOCAL_ID_START = 9223372036854775808ULL;
 	static constexpr const idx_t TRANSACTION_LOCAL_ROW_ID_START = 1000000000000000000ULL;
+	//! In a merged positional delete mask, this value refers to the mask's
+	//! actual publication snapshot (metadata partial_max), not a predicted ID.
+	static constexpr const idx_t PENDING_DELETE_SNAPSHOT = TRANSACTION_LOCAL_ID_START - 1;
 
 	static bool IsTransactionLocalRowId(int64_t rid) {
 		return rid >= 0 && static_cast<idx_t>(rid) >= TRANSACTION_LOCAL_ROW_ID_START;
