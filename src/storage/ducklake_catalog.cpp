@@ -372,12 +372,15 @@ shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeCatalog::GetSchemaCacheEntry(DuckLa
 		// Historical table schemas can start before the global catalog version represented by the layout.
 		key += StringUtil::Format(":layout:%llu", snapshot.snapshot_id);
 	}
+	auto load = [&]() { return make_shared_ptr<DuckLakeSchemaCacheEntry>(LoadSchemaForSnapshot(transaction, snapshot)); };
+	if (auto guarded = transaction.GetPostgresMaintenanceSchema(key, load)) {
+		return guarded;
+	}
 	auto cached = cache.Get<DuckLakeSchemaCacheEntry>(key);
 	if (cached) {
 		return cached;
 	}
-	auto schema = LoadSchemaForSnapshot(transaction, snapshot);
-	auto entry = make_shared_ptr<DuckLakeSchemaCacheEntry>(std::move(schema));
+	auto entry = load();
 	cache.Put(std::move(key), entry);
 	return entry;
 }
@@ -817,10 +820,13 @@ shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransactio
                                                               DuckLakeSnapshot snapshot, TableIndex table_id) {
 	auto &cache = GetObjectCacheInstance();
 	auto key = StatsCacheKey(snapshot.next_file_id, table_id);
-	auto cached = cache.Get<DuckLakeTableStatsCacheEntry>(key);
-	if (cached) {
-		auto *raw = cached.get();
-		return shared_ptr<DuckLakeTableStats>(std::move(cached), &raw->stats);
+	const bool maintenance = transaction.IsPostgresMaintenanceActive();
+	if (!maintenance) {
+		auto cached = cache.Get<DuckLakeTableStatsCacheEntry>(key);
+		if (cached) {
+			auto *raw = cached.get();
+			return shared_ptr<DuckLakeTableStats>(std::move(cached), &raw->stats);
+		}
 	}
 
 	// Load from the metadata manager
@@ -840,7 +846,9 @@ shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransactio
 	}
 
 	auto entry = make_shared_ptr<DuckLakeTableStatsCacheEntry>(std::move(*table_stats));
-	cache.Put(std::move(key), entry);
+	if (!maintenance) {
+		cache.Put(std::move(key), entry);
+	}
 	auto *raw = entry.get();
 	return shared_ptr<DuckLakeTableStats>(std::move(entry), &raw->stats);
 }

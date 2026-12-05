@@ -27,6 +27,7 @@ class DuckLakeCatalog;
 class DuckLakeCatalogSet;
 class DuckLakeMetadataManager;
 class DuckLakeSchemaEntry;
+struct DuckLakeSchemaCacheEntry;
 class DuckLakeTableEntry;
 class DuckLakeViewEntry;
 struct DuckLakeNewGlobalStats;
@@ -212,9 +213,7 @@ public:
 	static void ConfigurePostgresMetadataReads(ClientContext &context);
 	void RequireWritable(const char *operation) const;
 	struct PostgresMaintenanceScope {
-		PostgresMaintenanceScope(DuckLakeTransaction &transaction, std::unique_lock<std::recursive_mutex> lock)
-		    : transaction(transaction), lock(std::move(lock)) {
-		}
+		PostgresMaintenanceScope(DuckLakeTransaction &transaction, std::unique_lock<std::recursive_mutex> lock);
 		~PostgresMaintenanceScope();
 
 		DuckLakeTransaction &transaction;
@@ -222,6 +221,10 @@ public:
 		string restore;
 	};
 	unique_ptr<PostgresMaintenanceScope> PreparePostgresMaintenance(const char *operation, bool dry_run);
+	bool IsPostgresMaintenanceActive() const;
+	//! Load and retain schema within the unfiltered metadata scope, never through the ordinary ObjectCache.
+	shared_ptr<DuckLakeSchemaCacheEntry> GetPostgresMaintenanceSchema(
+	    const string &key, const std::function<shared_ptr<DuckLakeSchemaCacheEntry>()> &load);
 
 	DuckLakeSnapshot GetSnapshot();
 #ifdef DUCKLAKE_ENABLE_VORTEX
