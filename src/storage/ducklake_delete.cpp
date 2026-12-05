@@ -129,7 +129,7 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 	Value filename_val(input.data_file_path);
 	write_chunk.data[0].Reference(filename_val);
 
-	optional_idx begin_snapshot;
+	optional_idx begin_snapshot, max_snapshot;
 	idx_t row_count = 0;
 	auto pos_data = FlatVector::GetData<int64_t>(write_chunk.data[1]);
 	int64_t *snapshot_data = nullptr;
@@ -141,8 +141,12 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 		if (with_snapshots) {
 			// entry is PositionWithSnapshot
 			auto &pos_with_snap = reinterpret_cast<const PositionWithSnapshot &>(entry);
-			if (!begin_snapshot.IsValid() || pos_with_snap.snapshot_id < begin_snapshot.GetIndex()) {
-				begin_snapshot = pos_with_snap.snapshot_id;
+			auto snapshot = NumericCast<idx_t>(pos_with_snap.snapshot_id);
+			if (!begin_snapshot.IsValid() || snapshot < begin_snapshot.GetIndex()) {
+				begin_snapshot = snapshot;
+			}
+			if (!max_snapshot.IsValid() || snapshot > max_snapshot.GetIndex()) {
+				max_snapshot = snapshot;
 			}
 			pos_data[row_count] = NumericCast<int64_t>(pos_with_snap.position);
 			snapshot_data[row_count] = NumericCast<int64_t>(pos_with_snap.snapshot_id);
@@ -179,6 +183,7 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 	delete_file.source = input.source;
 	if (with_snapshots) {
 		delete_file.begin_snapshot = begin_snapshot;
+		delete_file.max_snapshot = max_snapshot;
 	}
 	cleanup.complete = true;
 	return delete_file;
@@ -727,12 +732,6 @@ void DuckLakeDelete::FlushDeleteWithSnapshots(DuckLakeTransaction &transaction, 
 	// track the old delete file for deletion from metadata
 	written_file.overwritten_delete_file.delete_file_id = data_file_info.delete_file_id;
 	written_file.overwritten_delete_file.path = data_file_info.delete_file.path;
-
-	idx_t max_snapshot = 0;
-	for (auto &entry : sorted_deletes_with_snapshots) {
-		max_snapshot = MaxValue(max_snapshot, static_cast<idx_t>(entry.snapshot_id));
-	}
-	written_file.max_snapshot = max_snapshot;
 
 	global_state.written_files.emplace(filename, std::move(written_file));
 }

@@ -24,7 +24,7 @@ struct DuckLakeVortexAttachedQuery {
 	string tail;
 	map<string, vector<string>> tail_business_columns;
 	void FetchTailBusiness(ClientContext &context, const DuckLakeVortexQueryOutput &result,
-	                       vector<vector<Value>> &rows) const;
+	                       vector<vector<Value>> &rows, const std::function<void()> &authorize) const;
 };
 
 class DuckLakeVortexSearch {

@@ -587,7 +587,8 @@ ReaderInitializeType DuckLakeMultiFileReader::CreateMapping(
 			auto transaction = read_info.transaction.lock();
 			shared_ptr<DuckLakeNameMap> prepared;
 			const DuckLakeNameMap *mapping;
-			if (read_info.scan_type == DuckLakeScanType::SCAN_FOR_COMPACTION) {
+			if (read_info.scan_type == DuckLakeScanType::SCAN_FOR_COMPACTION &&
+			    transaction->GetCatalog().HasPostgresMetadata()) {
 				prepared = transaction->GetPreparedPostgresCompactionMapping(mapping_id);
 				mapping = prepared.get();
 			} else {

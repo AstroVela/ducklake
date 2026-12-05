@@ -107,6 +107,10 @@ unique_ptr<BaseStatistics> DuckLakeStatistics(ClientContext &context, const Func
 		return nullptr;
 	}
 	auto &table = file_list.GetTable();
+	auto &transaction = DuckLakeTransaction::Get(context, table.ParentCatalog());
+	if (file_list.GetScanSnapshot().snapshot_id != transaction.GetSnapshot().snapshot_id) {
+		return nullptr;
+	}
 	return table.GetStatistics(context, column_index);
 }
 
