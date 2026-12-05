@@ -1695,7 +1695,9 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     # The typed logical order of FLOAT[] differs from PostgreSQL text storage
     # order. Flush must attach each delete to the correct physical output row.
     writer("CREATE TABLE rewrite_layout.sorted_vectors(id BIGINT, embedding FLOAT[])")
-    writer("ALTER TABLE rewrite_layout.sorted_vectors SET SORTED BY (embedding)")
+    writer(
+        "ALTER TABLE rewrite_layout.sorted_vectors SET SORTED BY (struct_extract(struct_pack(k := embedding),'k'))"
+    )
     writer(
         "CALL ducklake_set_option('rewrite_layout','experimental_data_file_format','vortex',table_name=>'sorted_vectors')"
     )

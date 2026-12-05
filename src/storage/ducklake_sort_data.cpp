@@ -94,6 +94,9 @@ DuckLakeSort DuckLakeSort::ForLayout(const DuckLakeSort &sort_data, const DuckLa
 			if (mapped.size() != 1) {
 				throw InternalException("Invalid DuckLake physical sort expression");
 			}
+			// Named function arguments are stored as aliases on their expression.
+			// Replacing the node must not remove the argument name.
+			mapped[0]->SetAlias(expr->GetAlias());
 			expr = std::move(mapped[0]);
 			return;
 		}
