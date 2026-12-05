@@ -2812,7 +2812,8 @@ def check_f_descriptor_delivery(args, writer, services, server, store, data, roo
     publication = root / "descriptor-join-publication"
     publication.mkdir()
     with patch.object(store, "query_only", False):
-        publish(server.attached, capture, args.pack, publication)
+        request, _, _ = stage_base(server.attached, capture, args.pack, publication, 0)
+        assert server.attached.publish(*request, 1)["revision"] == 1
 
     vector = row(1170)["embedding"]
     for file in range(16):
