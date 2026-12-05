@@ -16,7 +16,7 @@ use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::file::VortexFile;
 use vortex::layout::layouts::flat::{Flat, FlatLayout};
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
-use vortex::session::ReadContext;
+use vortex::session::registry::ReadContext;
 
 // The final ranked text budget is separate. A touched compressed segment may not
 // expand beyond 16 MiB, and repeated reads share the query's 64 MiB decode-work
