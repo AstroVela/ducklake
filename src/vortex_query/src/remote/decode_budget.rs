@@ -13,7 +13,7 @@ use prost::Message;
 use vortex::array::arrays::constant::Constant;
 use vortex::array::serde::SerializedArray;
 use vortex::array::{ArrayRef, VortexSessionExecute, arrays::PrimitiveArray};
-use vortex::dtype::{DType, PType};
+use vortex::dtype::{DType, Nullability, PType};
 use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt};
 use vortex::encodings::pco::PcoMetadata;
 use vortex::encodings::zstd::ZstdMetadata;
@@ -22,7 +22,7 @@ use vortex::file::VortexFile;
 use vortex::layout::layouts::flat::{Flat, FlatLayout};
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex::session::{VortexSession, registry::ReadContext};
-use vortex_onpair::{OnPair, OnPairArraySlotsExt};
+use vortex_onpair::{OnPair, OnPairArraySlotsExt, OnPairMetadata};
 
 use super::local::FreshRead;
 
@@ -63,7 +63,7 @@ impl DecodeBudget {
     }
 }
 
-fn compressed_bytes(encoding: &str, metadata: &[u8]) -> VortexResult<u64> {
+fn compressed_bytes(encoding: &str, metadata: &[u8], dtype: Option<&DType>) -> VortexResult<u64> {
     match encoding {
         "vortex.zstd" => ZstdMetadata::decode(metadata)
             .map_err(|error| vortex_err!("Invalid Vortex Zstd metadata: {error}"))?
@@ -74,22 +74,28 @@ fn compressed_bytes(encoding: &str, metadata: &[u8]) -> VortexResult<u64> {
                     vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed frame sizes overflow")
                 })
             }),
-        // Pco may decode a complete page even for a small slice. Every supported
-        // Pco primitive occupies at most eight bytes; use that conservative width
-        // before the array is deserialized (including Pco-encoded length children).
-        "vortex.pco" => PcoMetadata::decode(metadata)
-            .map_err(|error| vortex_err!("Invalid Vortex Pco metadata: {error}"))?
-            .chunks
-            .into_iter()
-            .flat_map(|chunk| chunk.pages)
-            .try_fold(0_u64, |sum, page| {
-                sum.checked_add(u64::from(page.n_values) * 8)
-                    .ok_or_else(|| {
-                        vortex_err!(
-                            "DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed page sizes overflow"
-                        )
-                    })
-            }),
+        // Pco may decode a complete page even for a small slice. Carry the
+        // logical dtype through container encodings so FLOAT pages are billed
+        // at four bytes, not the worst-case integer width.
+        "vortex.pco" => {
+            let width = match dtype {
+                Some(DType::Primitive(ptype, _)) => ptype.byte_width() as u64,
+                _ => 8,
+            };
+            PcoMetadata::decode(metadata)
+                .map_err(|error| vortex_err!("Invalid Vortex Pco metadata: {error}"))?
+                .chunks
+                .into_iter()
+                .flat_map(|chunk| chunk.pages)
+                .try_fold(0_u64, |sum, page| {
+                    sum.checked_add(u64::from(page.n_values) * width)
+                        .ok_or_else(|| {
+                            vortex_err!(
+                                "DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed page sizes overflow"
+                            )
+                        })
+                })
+        }
         // The pinned production Vortex build does not register this experimental
         // wrapper, and an opaque inner encoding has no bounded-decoding contract.
         "vortex.zstd_buffers" => Err(vortex_err!(
@@ -97,6 +103,47 @@ fn compressed_bytes(encoding: &str, metadata: &[u8]) -> VortexResult<u64> {
         )),
         _ => Ok(0),
     }
+}
+
+fn child_dtype(
+    encoding: &str,
+    dtype: Option<&DType>,
+    array: &SerializedArray,
+    index: usize,
+) -> VortexResult<Option<DType>> {
+    let child = match (encoding, dtype) {
+        ("vortex.list" | "vortex.listview", Some(DType::List(element, _))) if index == 0 => {
+            Some(element.as_ref().clone())
+        }
+        ("vortex.fixed_size_list", Some(DType::FixedSizeList(element, _, _))) if index == 0 => {
+            Some(element.as_ref().clone())
+        }
+        ("vortex.struct", Some(DType::Struct(fields, _))) => {
+            // A serialized validity slot, if present, precedes the fields.
+            let first = array.nchildren().checked_sub(fields.nfields());
+            first
+                .and_then(|first| index.checked_sub(first))
+                .and_then(|field| fields.field_by_index(field))
+        }
+        ("vortex.dict", Some(dtype)) if index == 1 => Some(dtype.clone()),
+        ("vortex.chunked", Some(dtype)) => Some(dtype.clone()),
+        ("vortex.onpair", _) if index < 4 => {
+            let metadata = OnPairMetadata::decode(array.metadata())
+                .map_err(|error| vortex_err!("Invalid Vortex OnPair metadata: {error}"))?;
+            let ptype = PType::try_from(
+                [
+                    metadata.dict_offsets_ptype,
+                    metadata.codes_ptype,
+                    metadata.codes_offsets_ptype,
+                    metadata.uncompressed_lengths_ptype,
+                ][index],
+            )
+            .map_err(|_| vortex_err!("Invalid Vortex OnPair child type"))?;
+            Some(DType::Primitive(ptype, Nullability::NonNullable))
+        }
+        _ => None,
+    };
+    Ok(child)
 }
 
 fn add_decode_bytes(current: u64, additional: u64) -> VortexResult<u64> {
@@ -132,6 +179,38 @@ fn sum_text_lengths(lengths: &ArrayRef, session: &VortexSession) -> VortexResult
     })
 }
 
+// OnPair's compressed-domain filter and canonical decoder widen integer slots
+// before processing the text. Other numeric encodings (e.g. FastLanes) are not
+// accounted for by the frame/page metadata. A directly canonical child of the
+// required width already resides in the segment; a same-width direct Pco child
+// is covered by its page admission. Charge the additional buffers otherwise.
+fn widened_slot_bytes(slot: &ArrayRef, width: usize) -> VortexResult<u64> {
+    let ptype = slot.dtype().as_ptype();
+    if ptype.byte_width() == width
+        && matches!(
+            slot.encoding_id().as_ref(),
+            "vortex.primitive" | "vortex.pco"
+        )
+    {
+        return Ok(0);
+    }
+    (slot.len() as u64)
+        .checked_mul(width as u64)
+        .ok_or_else(|| {
+            vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: text intermediate size overflow")
+        })
+}
+
+fn onpair_work_bytes(array: &ArrayRef) -> VortexResult<u64> {
+    let Some(onpair) = array.as_opt::<OnPair>() else {
+        return Ok(0);
+    };
+    let codes = widened_slot_bytes(onpair.codes(), 2)?;
+    let dictionary = widened_slot_bytes(onpair.dict_offsets(), 4)?;
+    let offsets = widened_slot_bytes(onpair.codes_offsets(), 8)?;
+    add_decode_bytes(add_decode_bytes(codes, dictionary)?, offsets)
+}
+
 fn text_decode_bytes(
     array: ArrayRef,
     session: &VortexSession,
@@ -149,6 +228,7 @@ fn text_decode_bytes(
                 .map(|onpair| onpair.uncompressed_lengths().clone())
         };
         if let Some(lengths) = lengths {
+            bytes = add_decode_bytes(bytes, onpair_work_bytes(&array)?)?;
             bytes = add_decode_bytes(bytes, sum_text_lengths(&lengths, session)?)?;
         }
         stack.extend(array.children_iter().cloned());
@@ -198,19 +278,22 @@ fn declared_decode_bytes(
     inspect_vector: bool,
 ) -> VortexResult<(u64, usize)> {
     let context: &ReadContext = flat.array_ctx();
-    let mut stack = vec![array.clone()];
+    let mut stack = vec![(array.clone(), Some(flat.dtype().clone()))];
     let mut bytes = 0_u64;
     let mut compressed_text = false;
-    while let Some(array) = stack.pop() {
+    while let Some((array, dtype)) = stack.pop() {
         let encoding = context
             .resolve(array.encoding_id())
             .ok_or_else(|| vortex_err!("Unknown Vortex array encoding"))?;
         bytes = add_decode_bytes(
             bytes,
-            compressed_bytes(encoding.as_ref(), array.metadata())?,
+            compressed_bytes(encoding.as_ref(), array.metadata(), dtype.as_ref())?,
         )?;
         compressed_text |= matches!(encoding.as_ref(), "vortex.fsst" | "vortex.onpair");
-        stack.extend((0..array.nchildren()).map(|index| array.child(index)));
+        for index in 0..array.nchildren() {
+            let child = child_dtype(encoding.as_ref(), dtype.as_ref(), &array, index)?;
+            stack.push((array.child(index), child));
+        }
     }
     let mut backing = 0;
     // Deserialization may execute numeric offset children, and text inspection
@@ -463,6 +546,7 @@ mod tests {
         let fsst = fsst_compress(&strings, &compressor, &mut context)?.into_array();
         let onpair = onpair_compress(&strings, DEFAULT_CONFIG, &mut context)?;
         for values in [fsst, onpair] {
+            let work = onpair_work_bytes(&values)?;
             let codes = PrimitiveArray::from_iter([0_u32]).into_array();
             let dictionary = DictArray::try_new(codes, values)?.into_array();
             let array_context = ArrayContext::empty();
@@ -481,7 +565,7 @@ mod tests {
             let array = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
             assert_eq!(
                 declared_decode_bytes(array, &flat, &session, &DecodeBudget::new(), false)?.0,
-                expected
+                expected + work
             );
         }
         Ok(())
@@ -494,7 +578,7 @@ mod tests {
         let session = VortexSession::default();
         let array_context = ArrayContext::empty();
         let elements =
-            PrimitiveArray::from_iter([Some(1_f32), None, None, Some(2_f32)]).into_array();
+            PrimitiveArray::from_option_iter([Some(1_f32), None, None, Some(2_f32)]).into_array();
         let offsets = PrimitiveArray::from_iter([0_u32, 1, 3, 4]).into_array();
         let list = ListArray::new(elements, offsets, Validity::NonNullable).into_array();
         let mut bytes = ByteBufferMut::empty();
@@ -524,15 +608,60 @@ mod tests {
             }],
         };
         assert_eq!(
-            compressed_bytes("vortex.pco", &metadata.encode_to_vec())?,
+            compressed_bytes("vortex.pco", &metadata.encode_to_vec(), None)?,
             240
         );
         Ok(())
     }
 
     #[test]
+    fn pco_list_pages_use_the_actual_float_width() -> VortexResult<()> {
+        use vortex::array::arrays::{ListArray, Primitive};
+        use vortex::array::validity::Validity;
+        use vortex::encodings::pco::Pco;
+        let session = VortexSession::default();
+        let array_context = ArrayContext::empty();
+        let primitive = PrimitiveArray::from_iter((0..64).map(|value| value as f32)).into_array();
+        let pco = Pco::from_primitive(
+            primitive.as_opt::<Primitive>().unwrap(),
+            1,
+            16,
+            &mut session.create_execution_ctx(),
+        )?
+        .into_array();
+        let offsets = PrimitiveArray::from_iter([0_u32, 32, 64]).into_array();
+        let list = ListArray::new(pco, offsets, Validity::NonNullable).into_array();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in list.serialize(&array_context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            2,
+            list.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(array_context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let (compressed, backing) =
+            declared_decode_bytes(serialized, &flat, &session, &DecodeBudget::new(), true)?;
+        assert_eq!(compressed, 64 * 4);
+        assert_eq!(backing, 64 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn onpair_widened_slots_are_admitted() -> VortexResult<()> {
+        let narrow = PrimitiveArray::from_iter([1_u8, 2, 3]).into_array();
+        assert_eq!(widened_slot_bytes(&narrow, 2)?, 6);
+        assert_eq!(widened_slot_bytes(&narrow, 8)?, 24);
+        let canonical = PrimitiveArray::from_iter([1_u16, 2, 3]).into_array();
+        assert_eq!(widened_slot_bytes(&canonical, 2)?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn experimental_compressed_wrapper_is_not_admitted() {
-        assert!(compressed_bytes("vortex.zstd_buffers", &[]).is_err());
+        assert!(compressed_bytes("vortex.zstd_buffers", &[], None).is_err());
     }
 
     #[test]
@@ -551,7 +680,7 @@ mod tests {
             ],
         };
         // Only the small metadata is constructed; no string or decompression buffer is allocated.
-        let bytes = compressed_bytes("vortex.zstd", &metadata.encode_to_vec())?;
+        let bytes = compressed_bytes("vortex.zstd", &metadata.encode_to_vec(), None)?;
         let budget = DecodeBudget::new();
         assert!(budget.charge(bytes).is_err());
         for _ in 0..4 {

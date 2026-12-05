@@ -647,14 +647,38 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         == "5"
     )
 
+    # A future physical inline layout is not part of a historical ReadView.
+    # The read-only role has no grant on that new relation.
+    # The first inline write creates a new physical layout at a later schema
+    # version, without changing the fixed Vortex table schema.
+    writer("INSERT INTO literal_schema.items SELECT 9001,embedding,category,payload FROM literal_schema.items WHERE id=0")
+    registry = pg_sql.Identifier(name, "ducklake_inlined_data_tables")
     with backend.connect() as postgres:
-        registry = pg_sql.Identifier(name, "ducklake_inlined_data_tables")
+        historical_version = postgres.execute(
+            pg_sql.SQL("SELECT schema_version FROM {} WHERE snapshot_id=%s").format(pg_sql.Identifier(name, "ducklake_snapshot")),
+            (before_delete,),
+        ).fetchone()["schema_version"]
+        layouts = postgres.execute(
+            pg_sql.SQL("SELECT table_name FROM {} WHERE table_id=%s AND schema_version>%s").format(registry),
+            (original["table"]["table_id"], historical_version),
+        ).fetchall()
+        assert layouts, layouts
+        for layout in layouts:
+            qualified = pg_sql.Identifier(name, layout["table_name"]).as_string()
+            assert not postgres.execute(
+                "SELECT pg_catalog.has_table_privilege('r6_namespace',%s,'SELECT') AS allowed", (qualified,)
+            ).fetchone()["allowed"]
+    attach(reader, dsn, "quoted_history", source, name, snapshot=before_delete, read_only=True)
+    assert describe(reader, "quoted_history") == original
+    reader("DETACH quoted_history")
+
+    with backend.connect() as postgres:
         postgres.execute(
             pg_sql.SQL(
                 "INSERT INTO {}(table_id,table_name,schema_version) "
-                "SELECT %s, 'r6_over_budget_'||n, n FROM generate_series(100,164) n"
+                "SELECT %s, 'r6_over_budget_'||n, %s FROM generate_series(100,164) n"
             ).format(registry),
-            (original["table"]["table_id"],),
+            (original["table"]["table_id"], historical_version),
         )
     reader(
         "SELECT attachment FROM ducklake_vortex_remote_source('quoted_reader','main','items')",
@@ -1684,10 +1708,42 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT sum(id) FROM rewrite_layout.sorted_evolved") == "5"
     assert writer("SELECT sum(score) FROM rewrite_layout.sorted_evolved") == "8"
 
+    # Sorting adjacent historical files must preserve each row's stable identity,
+    # even when a newly added default changes the output order.
+    writer("CREATE TABLE rewrite_layout.sorted_compact(id BIGINT, value BIGINT)")
+    writer("INSERT INTO rewrite_layout.sorted_compact VALUES (1,1)")
+    writer("INSERT INTO rewrite_layout.sorted_compact VALUES (2,2)")
+    old_first = writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=1")
+    old_second = writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=2")
+    assert old_first != old_second
+    writer("ALTER TABLE rewrite_layout.sorted_compact ADD COLUMN extra BIGINT DEFAULT 0")
+    writer("ALTER TABLE rewrite_layout.sorted_compact ADD COLUMN factor BIGINT DEFAULT -1")
+    writer("ALTER TABLE rewrite_layout.sorted_compact SET SORTED BY (value * factor, id)")
+    writer("CALL ducklake_merge_adjacent_files('rewrite_layout','sorted_compact')")
+    assert writer("SELECT count(DISTINCT filename) FROM rewrite_layout.sorted_compact") == "1"
+    assert writer("SELECT id FROM rewrite_layout.sorted_compact ORDER BY file_row_number LIMIT 1") == "2"
+    assert writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=1") == old_first
+    assert writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=2") == old_second
+
+    # A historical STRUCT member rename preserves its field identity. Sorting
+    # must not replace a renamed member with NULL via a name-based STRUCT cast.
+    writer("CREATE TABLE rewrite_layout.sorted_struct(id BIGINT, s STRUCT(a INTEGER, keep INTEGER))")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_struct')")
+    writer("INSERT INTO rewrite_layout.sorted_struct VALUES (1,{'a':10,'keep':1}),(2,{'a':2,'keep':1}),(3,{'a':5,'keep':1})")
+    writer("ALTER TABLE rewrite_layout.sorted_struct RENAME COLUMN s.a TO z")
+    writer("ALTER TABLE rewrite_layout.sorted_struct SET SORTED BY (struct_extract(s,'z'))")
+    writer("DELETE FROM rewrite_layout.sorted_struct WHERE id=1")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_struct')")
+    assert writer("SELECT sum(id) FROM rewrite_layout.sorted_struct") == "5"
+    assert writer("SELECT sum(struct_extract(s,'z')) FROM rewrite_layout.sorted_struct") == "7"
+    assert writer("SELECT id FROM rewrite_layout.sorted_struct ORDER BY file_row_number LIMIT 1") == "2"
+
     # The typed logical order of FLOAT[] differs from PostgreSQL text storage
     # order. Flush must attach each delete to the correct physical output row.
     writer("CREATE TABLE rewrite_layout.sorted_vectors(id BIGINT, embedding FLOAT[])")
-    writer("ALTER TABLE rewrite_layout.sorted_vectors SET SORTED BY (embedding)")
+    writer(
+        "ALTER TABLE rewrite_layout.sorted_vectors SET SORTED BY (struct_extract(struct_pack(k := embedding),'k'))"
+    )
     writer(
         "CALL ducklake_set_option('rewrite_layout','experimental_data_file_format','vortex',table_name=>'sorted_vectors')"
     )
