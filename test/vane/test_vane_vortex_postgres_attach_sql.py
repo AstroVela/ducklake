@@ -4115,9 +4115,14 @@ def check_historical_inline_defaults(args, writer, services, server, store, data
         category = f"legacy-{mode}"
         if mode == "promoted":
             value = "promoted tail"
+            second_vector = vector.copy()
+            second_vector[1] += 1.0
             writer(f"CREATE TABLE {catalog}.items(id INTEGER, embedding SMALLINT[], category VARCHAR, payload VARCHAR)")
             writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
-            writer(f"INSERT INTO {catalog}.items VALUES (9000,{vector}::SMALLINT[],{literal(category)},{literal(value)})")
+            # Both narrow physical IDs are fetched in the same ranked batch.
+            writer(f"INSERT INTO {catalog}.items VALUES "
+                   f"(9000,{vector}::SMALLINT[],{literal(category)},{literal(value)}),"
+                   f"(-9010,{second_vector}::SMALLINT[],{literal(category)},'second promoted')")
             writer(f"ALTER TABLE {catalog}.items ALTER COLUMN id SET DATA TYPE BIGINT")
             writer(f"ALTER TABLE {catalog}.items ALTER COLUMN embedding SET DATA TYPE FLOAT[]")
         else:
@@ -4161,6 +4166,20 @@ def check_historical_inline_defaults(args, writer, services, server, store, data
         assert len(json.loads(writer(native_search(catalog)))["hits"]) == 5
         if mode == "oversized":
             writer(native_search(catalog, category=category), "exceeds its byte budget")
+        elif mode == "promoted":
+            hits = json.loads(writer(native_search(catalog, category=category)))["hits"]
+            assert [hit["id"] for hit in hits] == [9000, -9010], hits
+            assert [hit["embedding"] for hit in hits] == [vector, second_vector]
+            assert [hit["payload"] for hit in hits] == [value, "second promoted"]
+            assert all(hit["category"] == category for hit in hits)
+            ordinary = json.loads(writer(
+                f"SELECT to_json(list(struct_pack(id:=id,category:=category,payload:=payload) ORDER BY id)) "
+                f"FROM {catalog}.items WHERE category={literal(category)}"
+            ))
+            assert ordinary == [
+                {key: hit[key] for key in ("id", "category", "payload")}
+                for hit in sorted(hits, key=lambda hit: hit["id"])
+            ]
         else:
             if mode == "null":
                 search = (
