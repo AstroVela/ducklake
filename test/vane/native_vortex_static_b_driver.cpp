@@ -123,7 +123,7 @@ int main(int argc, char **argv) {
 				catalog.Cast<duckdb::DuckLakeCatalog>().SetQueryCallback(
 				    [checks](const std::string &query, std::chrono::steady_clock::duration) mutable {
 					    if (query.find("transaction_read_only") != std::string::npos &&
-					        query.find("row_security") != std::string::npos && ++checks == 2) {
+					        query.find("row_security") != std::string::npos && ++checks == 3) {
 						    throw duckdb::IOException("Injected PostgreSQL flush finalization failure");
 					    }
 				    });

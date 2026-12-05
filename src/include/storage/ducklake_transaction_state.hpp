@@ -80,18 +80,20 @@ struct DuckLakeCommitContext {
 	std::function<shared_ptr<DuckLakeTableStats>(TableIndex)> get_table_stats;
 	//! Top-level columns of a table at the commit snapshot — needed by stats-refresh to iterate
 	//! columns and look up types when merging per-file stats.
-	std::function<vector<DuckLakeColumnSchemaEntry>(TableIndex)> get_table_column_schema = [](TableIndex) {
-		return vector<DuckLakeColumnSchemaEntry> {};
-	};
+	std::function<vector<DuckLakeColumnSchemaEntry>(TableIndex, DuckLakeSnapshot)> get_table_column_schema =
+	    [](TableIndex, DuckLakeSnapshot) {
+		    return vector<DuckLakeColumnSchemaEntry> {};
+	    };
 	//! Visible inline layouts and row counts for exact statistics after a rewrite.
 	std::function<DuckLakeInlineStatsInput(TableIndex, DuckLakeSnapshot)> get_inline_stats_input =
 	    [](TableIndex, DuckLakeSnapshot) {
 		    return DuckLakeInlineStatsInput {};
 	};
 	//! Exact visible row count of regular data files, when available from metadata.
-	std::function<optional_idx(TableIndex)> get_exact_data_file_row_count = [](TableIndex) {
-		return optional_idx();
-	};
+	std::function<optional_idx(TableIndex, DuckLakeSnapshot)> get_exact_data_file_row_count =
+	    [](TableIndex, DuckLakeSnapshot) {
+		    return optional_idx();
+	    };
 	//! Builds a DuckLakeStats map from a vector of per-snapshot global stats (retry path).
 	std::function<unique_ptr<DuckLakeStats>(vector<DuckLakeGlobalStatsInfo> &)> build_stats_map;
 	//! Invalidates the cached schema in the catalog for a given schema version.
@@ -130,6 +132,8 @@ public:
 	void CheckForConflicts(const TransactionChangeInformation &changes, const SnapshotChangeInformation &other_changes,
 	                       DuckLakeSnapshot transaction_snapshot,
 	                       const std::function<unique_ptr<QueryResult>(string)> &executor) const;
+	//! Existing tables whose staged DDL validated the admitted row contents.
+	set<TableIndex> GetRowValidatedTables() const;
 
 	static SnapshotDeletedFromFiles
 	GetFilesDeletedOrDroppedAfterSnapshot(const std::function<unique_ptr<QueryResult>(string)> &executor);

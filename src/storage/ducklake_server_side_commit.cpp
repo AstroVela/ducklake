@@ -715,10 +715,14 @@ DuckLakeCommitContext DuckLakeServerSideCommit::BuildContext(idx_t &committed_sn
 	ctx.build_stats_map = [this](vector<DuckLakeGlobalStatsInfo> &stats) {
 		return BuildStatsMap(stats);
 	};
-	ctx.get_table_column_schema = [this](TableIndex table_id) {
+	ctx.get_table_column_schema = [this](TableIndex table_id, DuckLakeSnapshot snapshot) {
 		vector<DuckLakeColumnSchemaEntry> schema;
+		// Staged file statistics were generated against the original schema.
+		if (snapshot.schema_version != transaction_snapshot.schema_version) {
+			return schema;
+		}
 		auto sql =
-		    SubstitutePlaceholders(DuckLakeMetadataManager::GetTableColumnSchemaSql(table_id), transaction_snapshot);
+		    SubstitutePlaceholders(DuckLakeMetadataManager::GetTableColumnSchemaSql(table_id), snapshot);
 		auto result = RunQuery(sql, "read table column schema");
 		for (auto &row : *result) {
 			// parent_column IS NULL => top-level root; otherwise a nested leaf carrying its own leaf type.
@@ -728,20 +732,20 @@ DuckLakeCommitContext DuckLakeServerSideCommit::BuildContext(idx_t &committed_sn
 		}
 		return schema;
 	};
-	ctx.get_exact_data_file_row_count = [this](TableIndex table_id) -> optional_idx {
+	ctx.get_exact_data_file_row_count = [this](TableIndex table_id, DuckLakeSnapshot snapshot) -> optional_idx {
 		// The inlined-file-deletion table is deterministically named but created lazily.
 		// Probe its existence; if absent, the SQL omits the inlined-deletion subterm.
 		auto inlined_deletion_table = DuckLakeMetadataManager::InlinedFileDeletionTableName(table_id);
 		auto probe_sql = SubstitutePlaceholders(
 		    StringUtil::Format("SELECT 1 FROM {METADATA_CATALOG}.%s LIMIT 0", inlined_deletion_table),
-		    transaction_snapshot);
+		    snapshot);
 		auto probe = fresh_conn.Query(probe_sql);
 		if (!probe || probe->HasError()) {
 			inlined_deletion_table.clear();
 		}
 		auto sql = SubstitutePlaceholders(
 		    DuckLakeMetadataManager::GetExactDataFileRowCountSql(table_id, inlined_deletion_table),
-		    transaction_snapshot);
+		    snapshot);
 		auto result = RunQuery(sql, "read exact data file row count");
 		for (auto &row : *result) {
 			if (!row.IsNull(0)) {
