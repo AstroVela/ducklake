@@ -35,6 +35,7 @@ use vortex::encodings::sparse::{Sparse, SparseExt};
 use vortex::encodings::zstd::{Zstd, ZstdMetadata};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::file::VortexFile;
+use vortex::layout::LayoutRef;
 use vortex::layout::layouts::flat::{Flat, FlatLayout};
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex::scalar::{Scalar, ScalarValue};
@@ -222,6 +223,15 @@ fn row_buffer_bytes(rows: u64, width: usize) -> VortexResult<u64> {
 
 fn bitmap_bytes(rows: usize) -> u64 {
     (rows as u64).div_ceil(8)
+}
+
+// Row masks can cache both indices and contiguous ranges; range vectors
+// collected without an exact size hint can reserve up to twice their length.
+fn row_mask_workspace(rows: usize) -> VortexResult<u64> {
+    row_buffer_bytes(
+        rows as u64,
+        size_of::<usize>() + 2 * size_of::<(usize, usize)>(),
+    )
 }
 
 // The Constant plugin decodes a protobuf from buffer zero, then constructs
@@ -456,6 +466,7 @@ fn offset_copy_bytes(array: &ArrayRef, payload: u64, offset_width: usize) -> Vor
         .checked_add(1)
         .ok_or_else(|| vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: text offset count overflow"))?;
     let mut bytes = add_decode_bytes(payload, row_buffer_bytes(offsets, offset_width)?)?;
+    bytes = add_decode_bytes(bytes, row_mask_workspace(array.len())?)?;
     if matches!(array.validity()?, Validity::Array(_)) {
         bytes = add_decode_bytes(bytes, bitmap_bytes(array.len()))?;
     }
@@ -487,17 +498,15 @@ fn text_codec_filter_bytes(array: &ArrayRef) -> VortexResult<u64> {
         );
     }
     if let Some(onpair) = array.as_opt::<OnPair>() {
-        // Its List filter expands the row mask into the code span and
-        // gathers a fresh primitive code array, even at the native width.
+        // OnPair constructs a temporary List over its codes. Use the same
+        // expansion, gather and sparse component-index accounting as vectors.
         let codes = onpair.codes();
-        let code_bytes =
-            row_buffer_bytes(codes.len() as u64, codes.dtype().as_ptype().byte_width())?;
         let mut bytes = offset_copy_bytes(
             array,
-            code_bytes,
+            0,
             onpair.codes_offsets().dtype().as_ptype().byte_width(),
         )?;
-        bytes = add_decode_bytes(bytes, bitmap_bytes(codes.len()))?;
+        bytes = add_decode_bytes(bytes, component_filter_bytes(codes, array.len())?)?;
         return add_decode_bytes(
             bytes,
             row_buffer_bytes(
@@ -1089,9 +1098,135 @@ fn declared_decode_bytes(
     Ok((bytes, backing))
 }
 
+// The layout reader can copy even uncompressed slots and produce expression
+// results outside an array encoding. In particular, byte_length on raw text
+// creates a u64 per row, and a decomposed Dict reconstructs its result from
+// independent values and codes leaves. Bill this work in the same admission
+// as the corresponding flat array, before the reader receives the segment.
+fn layout_projection_slots(dtype: &DType, rows: usize) -> VortexResult<u64> {
+    let mut bytes = leaf_slot_bytes(dtype, rows)?;
+    match dtype {
+        DType::Utf8(_) | DType::Binary(_) => {
+            bytes = add_decode_bytes(bytes, row_buffer_bytes(rows as u64, size_of::<u64>())?)?;
+        }
+        DType::List(..) | DType::Map(..) => {
+            // Filter/take shape slots plus the list-length projection.
+            bytes = add_decode_bytes(bytes, row_buffer_bytes(rows as u64, 3 * size_of::<u64>())?)?;
+        }
+        DType::FixedSizeList(element, size, _) => {
+            let components = rows.checked_mul(*size as usize).ok_or_else(|| {
+                vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: fixed list projection overflow")
+            })?;
+            bytes = add_decode_bytes(bytes, layout_projection_slots(element, components)?)?;
+        }
+        DType::Struct(fields, _) => {
+            for field in fields.fields() {
+                bytes = add_decode_bytes(bytes, layout_projection_slots(&field, rows)?)?;
+            }
+        }
+        DType::Extension(ext) => {
+            bytes = add_decode_bytes(bytes, layout_projection_slots(ext.storage_dtype(), rows)?)?;
+        }
+        DType::Union(..) => {
+            bytes = add_decode_bytes(bytes, row_buffer_bytes(rows as u64, size_of::<u64>() + 1)?)?;
+        }
+        _ => {}
+    }
+    if dtype.is_nullable() && !matches!(dtype, DType::Null) {
+        bytes = add_decode_bytes(bytes, bitmap_bytes(rows))?;
+    }
+    Ok(bytes)
+}
+
+fn layout_projection_bytes(dtype: &DType, rows: usize) -> VortexResult<u64> {
+    let bytes = add_decode_bytes(
+        layout_projection_slots(dtype, rows)?,
+        row_mask_workspace(rows)?,
+    )?;
+    add_decode_bytes(bytes, 3 * bitmap_bytes(rows))
+}
+
+#[derive(Clone)]
+struct FlatAdmission {
+    flat: FlatLayout,
+    projection_bytes: u64,
+}
+
+fn collect_flat_admissions(
+    root: &LayoutRef,
+) -> VortexResult<BTreeMap<SegmentId, Vec<FlatAdmission>>> {
+    // Dictionary result work follows the codes' row-aligned subtree. The
+    // values subtree also has its own complete per-leaf projection budget:
+    // DictReader evaluates pushed-down text expressions on *all* values.
+    let mut stack = vec![(root.clone(), Vec::<DType>::new())];
+    let mut layouts = BTreeMap::<SegmentId, Vec<FlatAdmission>>::new();
+    while let Some((layout, mut dict_outputs)) = stack.pop() {
+        let encoding = layout.encoding_id();
+        if encoding.as_ref() == "vortex.list" {
+            // The experimental decomposed list layout builds an array and
+            // filters components across independent leaves. The supported
+            // bounded format keeps the complete list shape in a flat segment.
+            return Err(vortex_err!(
+                "Unsupported experimental decomposed Vortex list layout for bounded decoding"
+            ));
+        }
+        if let Some(flat) = layout.as_opt::<Flat>() {
+            let rows = usize::try_from(flat.row_count())
+                .map_err(|_| vortex_err!("Invalid Vortex flat segment length"))?;
+            let mut projection_bytes = layout_projection_bytes(flat.dtype(), rows)?;
+            for dtype in dict_outputs {
+                // A codes gather can build the output view/primitive slots
+                // and code-range masks even if dictionary values are cached.
+                projection_bytes =
+                    add_decode_bytes(projection_bytes, layout_projection_bytes(&dtype, rows)?)?;
+            }
+            layouts
+                .entry(flat.segment_id())
+                .or_default()
+                .push(FlatAdmission {
+                    flat: flat.clone(),
+                    projection_bytes,
+                });
+        } else if encoding.as_ref() == "vortex.dict" {
+            let values = layout
+                .slot(0)?
+                .ok_or_else(|| vortex_err!("Missing Vortex dictionary values layout"))?;
+            let codes = layout
+                .slot(1)?
+                .ok_or_else(|| vortex_err!("Missing Vortex dictionary codes layout"))?;
+            // A single pushed expression can run across the assembled values
+            // relation. Bound its row work even if it is split into leaves.
+            let value_rows = usize::try_from(values.row_count())
+                .map_err(|_| vortex_err!("Invalid Vortex dictionary values length"))?;
+            layout_projection_bytes(values.dtype(), value_rows)?;
+            stack.push((values, Vec::new()));
+            dict_outputs.push(layout.dtype().clone());
+            stack.push((codes, dict_outputs));
+        } else {
+            for slot in 0..layout.nslots() {
+                if let Some(child) = layout.slot(slot)? {
+                    let aligned = layout
+                        .slot_type(slot)
+                        .and_then(|ty| ty.row_offset())
+                        .is_some();
+                    stack.push((
+                        child,
+                        if aligned {
+                            dict_outputs.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    Ok(layouts)
+}
+
 struct BoundedSegments {
     inner: Arc<dyn SegmentSource>,
-    layouts: Arc<BTreeMap<SegmentId, Vec<FlatLayout>>>,
+    layouts: Arc<BTreeMap<SegmentId, Vec<FlatAdmission>>>,
     lengths: Arc<BTreeMap<SegmentId, usize>>,
     budget: Arc<DecodeBudget>,
     fresh: Option<Arc<FreshRead>>,
@@ -1140,7 +1275,8 @@ impl SegmentSource for BoundedSegments {
             let segment = segment.await?;
             let mut bytes = 0;
             let mut backing = 0;
-            for flat in layouts {
+            for admission in layouts {
+                let flat = &admission.flat;
                 let array = match flat.array_tree() {
                     Some(tree) => {
                         SerializedArray::from_flatbuffer_and_segment(tree.clone(), segment.clone())?
@@ -1150,8 +1286,9 @@ impl SegmentSource for BoundedSegments {
                 // A segment can appear in multiple layout references. Check every
                 // reference, but charge the maximum expansion of this one read.
                 let (compressed, vector) =
-                    declared_decode_bytes(array, &flat, &session, &budget, inspect_vector)?;
-                bytes = bytes.max(compressed);
+                    declared_decode_bytes(array, flat, &session, &budget, inspect_vector)?;
+                let work = add_decode_bytes(compressed, admission.projection_bytes)?;
+                bytes = bytes.max(work);
                 backing = backing.max(vector);
             }
             budget.charge(bytes)?;
@@ -1168,18 +1305,7 @@ pub(super) fn guard_file(
     budget: Arc<DecodeBudget>,
     fresh: Option<Arc<FreshRead>>,
 ) -> VortexResult<VortexFile> {
-    let mut stack = vec![file.footer().layout().clone()];
-    let mut layouts = BTreeMap::<SegmentId, Vec<FlatLayout>>::new();
-    while let Some(layout) = stack.pop() {
-        if let Some(flat) = layout.as_opt::<Flat>() {
-            layouts
-                .entry(flat.segment_id())
-                .or_default()
-                .push(flat.clone());
-        } else {
-            stack.extend(layout.children()?);
-        }
-    }
+    let layouts = collect_flat_admissions(file.footer().layout())?;
     let lengths = layouts
         .keys()
         .map(|&id| {
@@ -1268,14 +1394,19 @@ mod tests {
             Arc::new(AtomicUsize::new(16)),
         ));
         let calls = Arc::new(AtomicUsize::new(0));
+        let projection_bytes = layout_projection_bytes(flat.dtype(), 4)?;
+        let admission = FlatAdmission {
+            flat,
+            projection_bytes,
+        };
         let source = BoundedSegments {
             inner: Arc::new(CountingSource {
                 buffer: segment.clone(),
                 calls: calls.clone(),
             }),
             layouts: Arc::new(BTreeMap::from([
-                (id, vec![flat.clone()]),
-                (SegmentId::from(2_u32), vec![flat]),
+                (id, vec![admission.clone()]),
+                (SegmentId::from(2_u32), vec![admission]),
             ])),
             lengths: Arc::new(BTreeMap::from([
                 (id, segment.len()),
@@ -1290,6 +1421,10 @@ mod tests {
             source.request(id).await?;
             source.request(id).await?;
             assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                source.budget.remaining.load(Ordering::Relaxed),
+                MAX_QUERY_DECODE_BYTES - 2 * projection_bytes
+            );
             assert_eq!(auths.load(Ordering::Relaxed), 1);
             assert_eq!(cache.load(Ordering::Relaxed), 0);
             // No source request or allocation is permitted for another segment
@@ -1300,6 +1435,109 @@ mod tests {
         assert_eq!(cache.load(Ordering::Relaxed), 0);
         source.request(id).await?;
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn experimental_decomposed_list_is_not_admitted() -> VortexResult<()> {
+        use vortex::dtype::Nullability;
+        use vortex::layout::layouts::list::ListLayout;
+        let context = ArrayContext::empty();
+        let element_dtype = DType::Primitive(PType::F32, Nullability::NonNullable);
+        let elements = FlatLayout::new(
+            6,
+            element_dtype.clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(context.to_ids()),
+        )
+        .into_layout();
+        let offsets = FlatLayout::new(
+            4,
+            DType::Primitive(PType::U32, Nullability::NonNullable),
+            SegmentId::from(1_u32),
+            ReadContext::new(context.to_ids()),
+        )
+        .into_layout();
+        let list = ListLayout::new(
+            DType::List(Arc::new(element_dtype), Nullability::NonNullable),
+            elements,
+            offsets,
+            None,
+        )
+        .into_layout();
+        let error = collect_flat_admissions(&list).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("experimental decomposed Vortex list layout")
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn default_dictionary_layout_admits_values_and_code_projection() -> VortexResult<()> {
+        use vortex::array::arrays::VarBinArray;
+        use vortex::file::WriteOptionsSessionExt;
+        let session = VortexSession::default();
+        let values: Vec<&str> = (0..8192)
+            .map(|i| ["alpha", "beta", "gamma"][i % 3])
+            .collect();
+        let text = VarBinArray::from(values).into_array();
+        let mut buffer = ByteBufferMut::empty();
+        let summary = session
+            .write_options()
+            .write(&mut buffer, text.to_array_stream())
+            .await?;
+        let root = summary.footer().layout();
+        let layouts = collect_flat_admissions(root)?;
+        let mut stack = vec![root.clone()];
+        let dict = loop {
+            let layout = stack
+                .pop()
+                .expect("normal repeated text uses the default dictionary layout");
+            if layout.encoding_id().as_ref() == "vortex.dict" {
+                break layout;
+            }
+            stack.extend(layout.children()?);
+        };
+        for (slot, codes) in [(0, false), (1, true)] {
+            let mut stack = vec![dict.slot(slot)?.unwrap()];
+            let mut count = 0;
+            while let Some(layout) = stack.pop() {
+                if let Some(flat) = layout.as_opt::<Flat>() {
+                    let rows = usize::try_from(flat.row_count()).unwrap();
+                    let work = layouts[&flat.segment_id()]
+                        .iter()
+                        .map(|a| a.projection_bytes)
+                        .max()
+                        .unwrap();
+                    if codes {
+                        assert!(
+                            work >= layout_projection_bytes(flat.dtype(), rows)?
+                                + layout_projection_bytes(dict.dtype(), rows)?
+                        );
+                    } else if matches!(flat.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+                        assert!(work >= rows as u64 * size_of::<u64>() as u64);
+                    }
+                    count += 1;
+                } else {
+                    // Only row-aligned children of a code layout carry its output.
+                    for slot in 0..layout.nslots() {
+                        if let Some(child) = layout.slot(slot)? {
+                            if !codes
+                                || layout
+                                    .slot_type(slot)
+                                    .and_then(|ty| ty.row_offset())
+                                    .is_some()
+                            {
+                                stack.push(child);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(count > 0);
+        }
         Ok(())
     }
 
@@ -1968,7 +2206,10 @@ mod tests {
         let (bytes, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
         // Reserve the text backing and result structures before the same
         // noncontiguous filter used by the ranked length projection.
-        assert_eq!(bytes, 16 + 4 * 8 + 3 * size_of::<BinaryView>() as u64);
+        assert_eq!(
+            bytes,
+            16 + 4 * 8 + 3 * size_of::<BinaryView>() as u64 + row_mask_workspace(3)?
+        );
         budget.charge(bytes)?;
         assert_eq!(
             budget.remaining.load(Ordering::Relaxed),
@@ -1998,6 +2239,15 @@ mod tests {
         for array in [fsst, onpair] {
             let copied = text_codec_filter_bytes(&array)?;
             assert!(copied > 0);
+            if let Some(onpair) = array.as_opt::<OnPair>() {
+                let components = component_filter_bytes(onpair.codes(), array.len())?;
+                let offsets = offset_copy_bytes(
+                    &array,
+                    0,
+                    onpair.codes_offsets().dtype().as_ptype().byte_width(),
+                )?;
+                assert!(copied >= components + offsets);
+            }
             let full_work = typed_decode_bytes(&array, &session)?;
             assert!(full_work >= copied + 3 * size_of::<BinaryView>() as u64);
             let context = ArrayContext::empty();
