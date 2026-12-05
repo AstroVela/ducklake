@@ -513,6 +513,10 @@ pub(crate) fn search(
                         .all(|pair| pair[0].file.id < pair[1].file.id),
                 "Invalid DuckLake F file inventory"
             );
+            // A single-file attachment can only be B; it never needs local filesystem work.
+            if capture.files.len() == 1 {
+                return Ok(local);
+            }
             for entry in &capture.files {
                 check("remote_open_f")?;
                 if let Ok(file) =
