@@ -101,7 +101,8 @@ static string LayoutSortValue(const DuckLakeFieldId &current, optional_ptr<const
 // Follow DuckDB's catalog resolution before treating a dotted function as
 // either a qualified scalar/macro or a method on a column. The latter's
 // receiver lives in FunctionExpression::schema until binding.
-static optional_ptr<CatalogEntry> NormalizeSortFunction(ClientContext &context, FunctionExpression &function) {
+static optional_ptr<CatalogEntry> NormalizeSortFunction(ClientContext &context, const DuckLakeTableEntry &table,
+                                                        FunctionExpression &function) {
 	auto catalog = function.catalog;
 	auto schema = function.schema;
 	Binder::BindSchemaOrCatalog(context, catalog, schema);
@@ -121,8 +122,11 @@ static optional_ptr<CatalogEntry> NormalizeSortFunction(ClientContext &context, 
 	unique_ptr<ParsedExpression> receiver;
 	if (catalog.empty()) {
 		receiver = make_uniq<ColumnRefExpression>(schema);
+	} else if (StringUtil::CIEquals(catalog, table.name) && table.ColumnExists(schema)) {
+		// DuckDB resolves a table-qualified column before a same-named STRUCT
+		// root. Sort keys explicitly disallow that qualification.
+		throw InvalidInputException("Unexpected qualified column reference - only unqualified columns are supported");
 	} else {
-		// Qualified table-column references remain disallowed for sort keys.
 		// A dotted STRUCT field is an extraction from its unqualified root.
 		vector<unique_ptr<ParsedExpression>> args;
 		args.push_back(make_uniq<ColumnRefExpression>(catalog));
@@ -149,7 +153,8 @@ static bool SupportsLambda(optional_ptr<CatalogEntry> entry) {
 	return !functions.empty() && functions.front().GetBindLambdaCallback();
 }
 
-void DuckLakeSort::VisitFreeColumns(ClientContext &context, unique_ptr<ParsedExpression> &expression,
+void DuckLakeSort::VisitFreeColumns(ClientContext &context, const DuckLakeTableEntry &table,
+                                    unique_ptr<ParsedExpression> &expression,
                                     const std::function<void(unique_ptr<ParsedExpression> &)> &visitor,
                                     const vector<string> &avoid_capture) {
 	case_insensitive_set_t forbidden, used;
@@ -229,7 +234,7 @@ void DuckLakeSort::VisitFreeColumns(ClientContext &context, unique_ptr<ParsedExp
 		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
 			auto &function = expr->Cast<FunctionExpression>();
 			if (!function.schema.empty() || HasLegacyLambdaArgument(function)) {
-				auto entry = NormalizeSortFunction(context, function);
+				auto entry = NormalizeSortFunction(context, table, function);
 				// A scalar macro can accept a JSON arrow in its second argument.
 				// Only the actual scalar lambda callback creates a lexical scope.
 				if (HasLegacyLambdaArgument(function) && SupportsLambda(entry)) {
@@ -283,7 +288,7 @@ DuckLakeSort DuckLakeSort::ForLayout(ClientContext &context, const DuckLakeSort 
 		if (expressions.size() != 1) {
 			throw BinderException("Expected one DuckLake sort expression");
 		}
-		VisitFreeColumns(context, expressions[0], rewrite, historical_names);
+		VisitFreeColumns(context, current, expressions[0], rewrite, historical_names);
 		field.expression = expressions[0]->ToString();
 	}
 	return result;

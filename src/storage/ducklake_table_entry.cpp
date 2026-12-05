@@ -176,8 +176,8 @@ DuckLakeTableEntry::DuckLakeTableEntry(DuckLakeTableEntry &parent, CreateTableIn
 	                                           local_change.is_column_new);
 }
 
-static void ReplaceColumnRefName(ClientContext &context, unique_ptr<ParsedExpression> &expr, const string &old_name, const string &new_name) {
-	DuckLakeSort::VisitFreeColumns(context, expr, [&](unique_ptr<ParsedExpression> &reference) {
+static void ReplaceColumnRefName(ClientContext &context, const DuckLakeTableEntry &table, unique_ptr<ParsedExpression> &expr, const string &old_name, const string &new_name) {
+	DuckLakeSort::VisitFreeColumns(context, table, expr, [&](unique_ptr<ParsedExpression> &reference) {
 		auto &colref = reference->Cast<ColumnRefExpression>();
 		if (!colref.IsQualified() && StringUtil::CIEquals(colref.GetColumnName(), old_name)) {
 			colref.column_names.back() = new_name;
@@ -199,7 +199,7 @@ DuckLakeTableEntry::DuckLakeTableEntry(DuckLakeTableEntry &parent, CreateTableIn
 		for (auto &sort_field : sort_data->fields) {
 			auto parsed = Parser::ParseExpressionList(sort_field.expression);
 			if (!parsed.empty()) {
-				ReplaceColumnRefName(context, parsed[0], old_col_name, new_name);
+				ReplaceColumnRefName(context, parent, parsed[0], old_col_name, new_name);
 				sort_field.expression = parsed[0]->ToString();
 			}
 		}
@@ -545,7 +545,7 @@ void DuckLakeTableEntry::ValidateSortExpressionColumns(ClientContext &context, D
                                                        vector<OrderByNode> &orders) {
 	vector<string> missing_columns;
 	for (auto &order : orders) {
-		DuckLakeSort::VisitFreeColumns(context, order.expression, [&](unique_ptr<ParsedExpression> &reference) {
+		DuckLakeSort::VisitFreeColumns(context, table, order.expression, [&](unique_ptr<ParsedExpression> &reference) {
 			    auto &colref = reference->Cast<ColumnRefExpression>();
 			    if (colref.IsQualified()) {
 				    throw InvalidInputException(
@@ -919,7 +919,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	if (sort_data) {
 		auto orders = DuckLakeCompactor::ParseSortOrders(*sort_data);
 		for (auto &order : orders) {
-			DuckLakeSort::VisitFreeColumns(context, order.expression, [&](unique_ptr<ParsedExpression> &reference) {
+			DuckLakeSort::VisitFreeColumns(context, *this, order.expression, [&](unique_ptr<ParsedExpression> &reference) {
 				    auto &colref = reference->Cast<ColumnRefExpression>();
 				    if (StringUtil::CIEquals(colref.GetColumnName(), col.Name())) {
 					    throw CatalogException(

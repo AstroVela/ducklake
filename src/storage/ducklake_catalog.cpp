@@ -834,11 +834,7 @@ shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransactio
 shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransaction &transaction,
                                                               DuckLakeSnapshot snapshot, TableIndex table_id) {
 	auto &cache = GetObjectCacheInstance();
-	auto key = StatsCacheKey(snapshot.next_file_id, table_id);
-	if (HasPostgresMetadata()) {
-		// Inline writes can advance the logical snapshot without allocating a file.
-		key += ":" + to_string(snapshot.snapshot_id);
-	}
+	auto key = StatsCacheKey(snapshot.next_file_id, snapshot.snapshot_id, table_id);
 	const bool cacheable = !transaction.IsPostgresMaintenanceActive() && !UsesPostgresReadCommitted();
 	if (cacheable) {
 		auto cached = cache.Get<DuckLakeTableStatsCacheEntry>(key);
@@ -1161,17 +1157,22 @@ void DuckLakeCatalog::CacheInlinedDeletionTableResult(TableIndex table_id, DuckL
 	}
 }
 
-string DuckLakeCatalog::StatsCacheKey(idx_t next_file_id, TableIndex table_id) const {
-	return StringUtil::Format("ducklake:%s:%s:%s:stats:%llu:table:%llu", GetName(), MetadataPath(), instance_id,
-	                          next_file_id, table_id.index);
+string DuckLakeCatalog::StatsCacheKey(idx_t next_file_id, idx_t snapshot_id, TableIndex table_id) const {
+	auto key = StringUtil::Format("ducklake:%s:%s:%s:stats:%llu:table:%llu", GetName(), MetadataPath(), instance_id,
+	                              next_file_id, table_id.index);
+	if (HasPostgresMetadata()) {
+		// Inline writes can advance the logical snapshot without allocating a file.
+		key += ":" + to_string(snapshot_id);
+	}
+	return key;
 }
 
 string DuckLakeCatalog::SchemaCacheKey(idx_t schema_version) const {
 	return StringUtil::Format("ducklake:%s:%s:%s:schema:%llu", GetName(), MetadataPath(), instance_id, schema_version);
 }
 
-void DuckLakeCatalog::InvalidateTableStatsCache(idx_t next_file_id, TableIndex table_id) {
-	GetObjectCacheInstance().Delete(StatsCacheKey(next_file_id, table_id));
+void DuckLakeCatalog::InvalidateTableStatsCache(idx_t next_file_id, idx_t snapshot_id, TableIndex table_id) {
+	GetObjectCacheInstance().Delete(StatsCacheKey(next_file_id, snapshot_id, table_id));
 }
 
 void DuckLakeCatalog::InvalidateSchemaCache(idx_t schema_version) {

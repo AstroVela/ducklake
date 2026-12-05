@@ -349,7 +349,7 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 			for (auto &candidate_idx : candidate_list) {
 				partition_files.push_back(std::move(files[candidate_idx]));
 			}
-			auto compaction_command = GenerateCompactionCommand(std::move(partition_files));
+			auto compaction_command = GenerateCompactionCommand(table, std::move(partition_files));
 			if (compaction_command) {
 				compactions.push_back(std::move(compaction_command));
 			}
@@ -399,7 +399,7 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 				for (idx_t i = start_idx; i < compaction_idx; i++) {
 					compaction_files.push_back(std::move(files[candidate_list[i]]));
 				}
-				compactions.push_back(GenerateCompactionCommand(std::move(compaction_files)));
+				compactions.push_back(GenerateCompactionCommand(table, std::move(compaction_files)));
 				start_idx += compaction_file_count - 1;
 			}
 			compacted_files++;
@@ -461,7 +461,8 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique
 }
 
 unique_ptr<LogicalOperator>
-DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry> source_files) {
+DuckLakeCompactor::GenerateCompactionCommand(DuckLakeTableEntry &latest_table,
+                                             vector<DuckLakeCompactionFileEntry> source_files) {
 	// The source group's version is table-local. Resolve the canonical physical
 	// layout, and reuse it across all output groups of that same table/version.
 	auto version = source_files[0].schema_version;
@@ -475,11 +476,6 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	}
 	auto &table = layout->second.get();
 
-	auto latest_entry = catalog.GetEntryById(transaction, transaction.GetSnapshot(), table_id);
-	if (!latest_entry) {
-		throw InternalException("DuckLakeCompactor: failed to find current logical table");
-	}
-	auto &latest_table = latest_entry->Cast<DuckLakeTableEntry>();
 	auto table_idx = binder.GenerateTableIndex();
 	unique_ptr<FunctionData> bind_data;
 	auto scan_function = table.GetMaintenanceScanFunction(context, bind_data, transaction, latest_table,

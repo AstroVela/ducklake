@@ -392,7 +392,7 @@ private:
 class DuckLakeDataFlusher {
 public:
 	DuckLakeDataFlusher(ClientContext &context, DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
-	                    Binder &binder, TableIndex table_id, const DuckLakeInlinedTableInfo &inlined_table);
+	                    Binder &binder, DuckLakeTableEntry &latest_table, const DuckLakeInlinedTableInfo &inlined_table);
 
 	unique_ptr<LogicalOperator> GenerateFlushCommand();
 
@@ -401,30 +401,25 @@ private:
 	DuckLakeCatalog &catalog;
 	DuckLakeTransaction &transaction;
 	Binder &binder;
-	TableIndex table_id;
+	DuckLakeTableEntry &latest_table;
 	const DuckLakeInlinedTableInfo &inlined_table;
 };
 
 DuckLakeDataFlusher::DuckLakeDataFlusher(ClientContext &context, DuckLakeCatalog &catalog,
-                                         DuckLakeTransaction &transaction, Binder &binder, TableIndex table_id,
+                                         DuckLakeTransaction &transaction, Binder &binder, DuckLakeTableEntry &latest_table,
                                          const DuckLakeInlinedTableInfo &inlined_table_p)
-    : context(context), catalog(catalog), transaction(transaction), binder(binder), table_id(table_id),
+    : context(context), catalog(catalog), transaction(transaction), binder(binder), latest_table(latest_table),
       inlined_table(inlined_table_p) {
 }
 
 unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 	// get the table entry at the specified snapshot
-	auto entry = catalog.GetEntryForSchemaVersion(transaction, table_id, inlined_table.schema_version);
+	auto entry = catalog.GetEntryForSchemaVersion(transaction, latest_table.GetTableId(), inlined_table.schema_version);
 	if (!entry) {
 		throw InternalException("DuckLakeCompactor: failed to find table entry for given snapshot id");
 	}
 	auto &table = entry->Cast<DuckLakeTableEntry>();
 
-	auto latest_entry = catalog.GetEntryById(transaction, transaction.GetSnapshot(), table_id);
-	if (!latest_entry) {
-		throw InternalException("DuckLakeDataFlusher: failed to find current logical table");
-	}
-	auto &latest_table = latest_entry->Cast<DuckLakeTableEntry>();
 	auto table_idx = binder.GenerateTableIndex();
 	unique_ptr<FunctionData> bind_data;
 	auto scan_function = table.GetMaintenanceScanFunction(context, bind_data, transaction, latest_table,
@@ -551,10 +546,13 @@ static void FlushInlinedFileDeletions(ClientContext &context, DuckLakeCatalog &c
 
 	// Query the inlined deletions with file paths and existing delete file info
 	auto retirement = metadata_manager.VortexFileMarkerPredicate(DuckLakeMetadataManager::VortexRetiredSourceTable());
-	string file_filter;
+	// Only materialize inline records visible at the admitted flush snapshot.
+	// The cleanup cutoff is this snapshot, not the maximum surviving mask
+	// entry (duplicate positions retain their earliest deletion).
+	string file_filter = "WHERE del.begin_snapshot <= {SNAPSHOT_ID}";
 	if (!retirement.empty()) {
 		// Keep historical inline masks for a retired source and for a completed mask version.
-		file_filter = "WHERE NOT (" + retirement + R"(
+		file_filter += " AND NOT (" + retirement + R"(
 OR EXISTS (
     SELECT 1 FROM {METADATA_CATALOG}.ducklake_delete_file previous
     WHERE previous.data_file_id = data.data_file_id AND previous.end_snapshot = existing_del.begin_snapshot
@@ -808,8 +806,7 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 					}
 					continue;
 				}
-				DuckLakeDataFlusher compactor(context, ducklake_catalog, transaction, *input.binder, table.GetTableId(),
-				                              inlined_table);
+				DuckLakeDataFlusher compactor(context, ducklake_catalog, transaction, *input.binder, table, inlined_table);
 				flushes.push_back(compactor.GenerateFlushCommand());
 			}
 			// Also flush inlined file deletions for this table
