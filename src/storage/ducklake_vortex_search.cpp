@@ -211,13 +211,33 @@ void AttachmentFileJSON(ClientContext &context, ViewJSON &json, yyjson_mut_val *
 	}
 }
 
-vector<string> InlineColumns(AttachedTable &attached, const DuckLakeInlinedTableInfo &source,
-                             const vector<FieldIndex> &fields) {
+struct TailColumns {
+	vector<string> names;
+	LogicalType id_type;
+	LogicalType embedding_type;
+};
+
+// Match DuckLake's allowed widening of a primitive field by stable field ID.
+// The current route has only BIGINT business IDs and FLOAT vector components.
+bool CanWidenInlineNumber(const LogicalType &source, const LogicalType &target) {
+	if (source == target) {
+		return true;
+	}
+	if (!source.IsNumeric() && source.id() != LogicalTypeId::BOOLEAN) {
+		return false;
+	}
+	LogicalType common;
+	return LogicalType::TryGetMaxLogicalTypeUnchecked(source, target, common) && common == target;
+}
+
+TailColumns InlineColumns(AttachedTable &attached, const DuckLakeInlinedTableInfo &source,
+                         const vector<FieldIndex> &fields) {
 	auto table_id = attached.table.GetTableId();
 	auto columns = attached.transaction.GetMetadataManager().ReadVortexInlineColumns(
 	    table_id, source.schema_version, attached.snapshot, fields);
-	vector<string> names;
-	for (auto field : fields) {
+	TailColumns projection {{}, LogicalType::BIGINT, LogicalType::LIST(LogicalType::FLOAT)};
+	for (idx_t index = 0; index < fields.size(); index++) {
+		auto field = fields[index];
 		const auto source_field = std::find_if(columns.begin(), columns.end(),
 		                                       [field](const DuckLakeColumnInfo &column) { return column.id == field; });
 		auto query_field = attached.table.GetFieldId(field);
@@ -227,20 +247,31 @@ vector<string> InlineColumns(AttachedTable &attached, const DuckLakeInlinedTable
 		if (source_field == columns.end()) {
 			// An empty identifier denotes a field added after this layout.
 			// Keep its typed initial default separate from PostgreSQL SQL text.
-			names.emplace_back();
+			projection.names.emplace_back();
 			continue;
 		}
 		auto type = DuckLakeTypes::FromString(source_field->type);
 		if (type.id() == LogicalTypeId::LIST && !source_field->children.empty()) {
 			type = LogicalType::LIST(DuckLakeTypes::FromString(source_field->children.front().type));
 		}
-		if (type != query_field->Type()) {
-			throw InvalidInputException("DuckLake T source field type changed: %llu", field.index);
+		const auto &target = query_field->Type();
+		if (type != target) {
+			const bool widen_id = index == 0 && CanWidenInlineNumber(type, target);
+			const bool widen_vector = index == 1 && type.id() == LogicalTypeId::LIST &&
+			                          CanWidenInlineNumber(ListType::GetChildType(type), ListType::GetChildType(target));
+			if (!widen_id && !widen_vector) {
+				throw InvalidInputException("DuckLake T source field type changed: %llu", field.index);
+			}
+		}
+		if (index == 0) {
+			projection.id_type = type;
+		} else if (index == 1) {
+			projection.embedding_type = type;
 		}
 		// Use the same identifier spelling as the inline table DDL.
-		names.push_back(StringUtil::Format("%s", SQLIdentifier(source_field->name)));
+		projection.names.push_back(SQLIdentifier(source_field->name));
 	}
-	return names;
+	return projection;
 }
 
 string BoundedText(const string &column, idx_t bytes) {
@@ -295,7 +326,7 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 	}
 
 	DuckLakeVortexAttachedQuery query {attached.transaction, attached.snapshot, {}, {}, {},
-	                                  Value(LogicalType::BIGINT), Value(LogicalType::VARCHAR)};
+	                                  Value(LogicalType::BIGINT), Value(LogicalType::VARCHAR), false};
 	auto initial_default = [&](idx_t index) -> const Value & {
 		return attached.table.GetFieldId(fields[index])->GetColumnData().initial_default;
 	};
@@ -309,10 +340,11 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 	}
 	struct TailSource {
 		string table_name;
-		vector<string> columns;
+		TailColumns columns;
 		idx_t rows;
 	};
 	vector<TailSource> admitted;
+	const auto embedding_type = LogicalType::LIST(LogicalType::FLOAT);
 	const auto vector_bytes = dimension * sizeof(float);
 	idx_t admitted_rows = 0, bytes = 0;
 	for (auto &source : attached.inlined_tables) {
@@ -326,7 +358,8 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 		if (visible > remaining_rows || visible * (T_ROW_OVERHEAD_BYTES + vector_bytes) > remaining_bytes) {
 			throw InvalidInputException("DuckLake T exceeds its row or vector byte budget");
 		}
-		auto names = InlineColumns(attached, source, fields);
+		auto columns = InlineColumns(attached, source, fields);
+		auto &names = columns.names;
 		// DuckLake does not support LIST initial defaults: a layout without
 		// the vector field would supply NULL, which is not a valid T vector.
 		if (names[1].empty()) {
@@ -345,9 +378,15 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 		} else {
 			category_bytes = StringUtil::Format("COALESCE(octet_length(%s), 0)", names[2]);
 		}
+		// A historical numerical vector is first parsed at its stored type,
+		// then widened exactly as an ordinary DuckLake scan would do.
+		const auto source_vector_bytes = columns.embedding_type == embedding_type
+		                                     ? 0
+		                                     : dimension * GetTypeIdSize(ListType::GetChildType(columns.embedding_type).InternalType());
 		auto row_bytes = StringUtil::Format("GREATEST(COALESCE(octet_length(%s), 0), %llu)::bigint"
-		                                   " + %s + %llu",
-		                                   names[1], vector_bytes, category_bytes, T_ROW_OVERHEAD_BYTES);
+		                                   " + %s + %llu + %llu",
+		                                   names[1], vector_bytes, category_bytes, T_ROW_OVERHEAD_BYTES,
+		                                   source_vector_bytes);
 		auto stats = metadata.ReadVortexInlineStats(attached.snapshot, source.table_name, visible + 1, row_bytes);
 		if (stats.rows != visible) {
 			throw TransactionException("DuckLake T rows disagree with snapshot visibility");
@@ -357,14 +396,14 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 		}
 		bytes += stats.bytes;
 		admitted_rows += visible;
-		admitted.push_back({source.table_name, std::move(names), visible});
+		admitted.push_back({source.table_name, std::move(columns), visible});
 	}
 
 	ViewJSON tail;
 	auto candidates = tail.Array();
 	idx_t count = 0, expected = 0;
 	for (auto &source : admitted) {
-		auto &names = source.columns;
+		auto &names = source.columns.names;
 		expected += source.rows;
 		const bool default_id = names[0].empty();
 		const bool default_payload = names[3].empty();
@@ -373,11 +412,14 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 		    DuckLakeVortexTailBusiness {{"row_id", default_id ? "NULL::bigint" : names[0],
 		                                 default_payload ? "NULL::text" : BoundedText(names[3], MAX_T_PAYLOAD_BYTES),
 		                                 default_payload ? "false" : OversizeText(names[3], MAX_T_PAYLOAD_BYTES)},
-		                                default_id, default_payload});
-		// PostgreSQL metadata stores the non-native FLOAT[] as serialized DuckDB list text.
+		                                source.columns.id_type, default_id, default_payload});
+		// PostgreSQL stores LISTs as serialized DuckDB text. Older numeric
+		// types (e.g. decimals) can use a wider textual value than FLOAT.
+		const auto component_text_bytes = source.columns.embedding_type == embedding_type ? 32 : 64;
 		auto result = metadata.ReadVortexInlineProjection(
 		    attached.snapshot, source.table_name,
-		    {"row_id", BoundedText(names[1], dimension * 32 + 2), names[2].empty() ? "NULL::text" : names[2]},
+		    {"row_id", BoundedText(names[1], dimension * component_text_bytes + 2),
+		     names[2].empty() ? "NULL::text" : names[2]},
 		    source.rows + 1);
 		if (result->HasError()) {
 			result->ThrowError();
@@ -390,7 +432,10 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 					throw InterruptException();
 				}
 				auto address = chunk.GetValue(0, row).GetValue<idx_t>();
-				auto embedding = chunk.GetValue(1, row).CastAs(context, LogicalType::LIST(LogicalType::FLOAT));
+				auto embedding = chunk.GetValue(1, row).CastAs(context, source.columns.embedding_type);
+				if (source.columns.embedding_type != embedding_type) {
+					embedding = embedding.CastAs(context, embedding_type);
+				}
 				auto category = names[2].empty() ? initial_category : chunk.GetValue(2, row);
 				if (embedding.IsNull() || ListValue::GetChildren(embedding).size() != dimension || ++count > expected) {
 					throw InvalidInputException("DuckLake T has invalid vectors or visibility");
@@ -479,7 +524,15 @@ void DuckLakeVortexAttachedQuery::FetchTailBusiness(ClientContext &context, cons
 					throw InvalidInputException(
 					    "DuckLake T ranked row disagrees with the ReadView or exceeds its byte budget");
 				}
-				rows[rank->second][0] = projection.uses_initial_id ? tail_initial_id : chunk.GetValue(1, row);
+				if (projection.uses_initial_id) {
+					rows[rank->second][0] = tail_initial_id;
+				} else {
+					auto id = chunk.GetValue(1, row);
+					if (id.type() != projection.id_source_type) {
+						id = id.CastAs(context, projection.id_source_type);
+					}
+					rows[rank->second][0] = id.type() == LogicalType::BIGINT ? id : id.CastAs(context, LogicalType::BIGINT);
+				}
 				rows[rank->second][3] = projection.uses_initial_payload ? tail_initial_payload : chunk.GetValue(2, row);
 				group.second.erase(rank);
 			}

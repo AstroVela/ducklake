@@ -4107,24 +4107,32 @@ def check_mixed(
 
 def check_historical_inline_defaults(args, writer, services, server, store, data, root):
     vector = row(1170)["embedding"]
-    for mode in ("value", "null", "oversized"):
+    for mode in ("value", "null", "oversized", "promoted"):
         catalog = f"inline_initial_{mode}"
         directory = root / f"{catalog}-data"
         schema = f"{catalog}_meta"
         attach(writer, services.dsn, catalog, directory, schema)
-        writer(f"CREATE TABLE {catalog}.items(embedding FLOAT[])")
-        writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
-        writer(f"INSERT INTO {catalog}.items VALUES ({vector}::FLOAT[])")
-        writer(f"ALTER TABLE {catalog}.items ADD COLUMN id BIGINT DEFAULT 9000")
         category = f"legacy-{mode}"
-        writer(f"ALTER TABLE {catalog}.items ADD COLUMN category VARCHAR DEFAULT {literal(category)}")
-        value = None
-        if mode == "value":
-            value = "original '猫"
-        elif mode == "oversized":
-            value = "x" * (1024 * 1024 + 1)
-        default = "" if value is None else f" DEFAULT {literal(value)}"
-        writer(f"ALTER TABLE {catalog}.items ADD COLUMN payload VARCHAR{default}")
+        if mode == "promoted":
+            value = "promoted tail"
+            writer(f"CREATE TABLE {catalog}.items(id INTEGER, embedding SMALLINT[], category VARCHAR, payload VARCHAR)")
+            writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
+            writer(f"INSERT INTO {catalog}.items VALUES (9000,{vector}::SMALLINT[],{literal(category)},{literal(value)})")
+            writer(f"ALTER TABLE {catalog}.items ALTER COLUMN id SET DATA TYPE BIGINT")
+            writer(f"ALTER TABLE {catalog}.items ALTER COLUMN embedding SET DATA TYPE FLOAT[]")
+        else:
+            writer(f"CREATE TABLE {catalog}.items(embedding FLOAT[])")
+            writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
+            writer(f"INSERT INTO {catalog}.items VALUES ({vector}::FLOAT[])")
+            writer(f"ALTER TABLE {catalog}.items ADD COLUMN id BIGINT DEFAULT 9000")
+            writer(f"ALTER TABLE {catalog}.items ADD COLUMN category VARCHAR DEFAULT {literal(category)}")
+            value = None
+            if mode == "value":
+                value = "original '猫"
+            elif mode == "oversized":
+                value = "x" * (1024 * 1024 + 1)
+            default = "" if value is None else f" DEFAULT {literal(value)}"
+            writer(f"ALTER TABLE {catalog}.items ADD COLUMN payload VARCHAR{default}")
         # The schema's current defaults can differ from the initial defaults
         # which apply to the historical inline layout.
         writer(f"ALTER TABLE {catalog}.items ALTER COLUMN id SET DEFAULT 9001")
@@ -4154,6 +4162,7 @@ def check_historical_inline_defaults(args, writer, services, server, store, data
             hits = result["hits"]
             assert len(hits) == 1 and hits[0]["id"] == 9000
             assert hits[0]["category"] == category and hits[0]["payload"] == value
+            assert hits[0]["embedding"] == vector
             ordinary = json.loads(writer(
                 f"SELECT to_json(struct_pack(id:=id,category:=category,payload:=payload)) "
                 f"FROM {catalog}.items WHERE category={literal(category)}"

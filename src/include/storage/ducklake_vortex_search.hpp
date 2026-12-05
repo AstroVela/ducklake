@@ -19,6 +19,7 @@ struct DuckLakeVortexSearchResult {
 
 struct DuckLakeVortexTailBusiness {
 	vector<string> columns;
+	LogicalType id_source_type;
 	bool uses_initial_id;
 	bool uses_initial_payload;
 };
@@ -31,7 +32,7 @@ struct DuckLakeVortexAttachedQuery {
 	map<string, DuckLakeVortexTailBusiness> tail_business_columns;
 	Value tail_initial_id;
 	Value tail_initial_payload;
-	bool tail_initial_payload_oversized = false;
+	bool tail_initial_payload_oversized;
 	void FetchTailBusiness(ClientContext &context, const DuckLakeVortexQueryOutput &result,
 	                       vector<vector<Value>> &rows, const std::function<void()> &authorize) const;
 };
