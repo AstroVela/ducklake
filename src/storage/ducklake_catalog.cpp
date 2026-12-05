@@ -353,22 +353,40 @@ idx_t DuckLakeCatalog::GetBeginSnapshotForTable(TableIndex table_id, DuckLakeTra
 	return metadata_manager.GetBeginSnapshotForTable(table_id);
 }
 
-idx_t DuckLakeCatalog::GetBeginSnapshotForSchemaVersion(TableIndex table_id, idx_t schema_version,
-                                                        DuckLakeTransaction &transaction) {
+optional_ptr<CatalogEntry> DuckLakeCatalog::GetEntryForSchemaVersion(DuckLakeTransaction &transaction,
+                                                                      TableIndex table_id, idx_t schema_version) {
 	auto &metadata_manager = transaction.GetMetadataManager();
-	return metadata_manager.GetBeginSnapshotForSchemaVersion(table_id, schema_version);
+	auto begin = metadata_manager.GetBeginSnapshotForSchemaVersion(table_id, schema_version);
+	DuckLakeSnapshot snapshot(begin, schema_version, 0, 0);
+	auto entry = GetSchemaCacheEntry(transaction, snapshot, true);
+	PinSchemaForQuery(transaction, entry);
+	return entry->catalog_set.GetEntryById(table_id);
 }
 
 shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeCatalog::GetSchemaCacheEntry(DuckLakeTransaction &transaction,
-                                                                          DuckLakeSnapshot snapshot) {
+                                                                          DuckLakeSnapshot snapshot,
+                                                                          bool physical_layout) {
 	auto &cache = GetObjectCacheInstance();
 	auto key = SchemaCacheKey(snapshot.schema_version);
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	if (transaction.IsPostgresCaptureVerified()) {
+		// Never consume a possibly filtered schema from a previous ordinary SQL statement.
+		key += ":postgres-capture";
+	}
+#endif
+	if (physical_layout) {
+		// Historical table schemas can start before the global catalog version represented by the layout.
+		key += StringUtil::Format(":layout:%llu", snapshot.snapshot_id);
+	}
+	auto load = [&]() { return make_shared_ptr<DuckLakeSchemaCacheEntry>(LoadSchemaForSnapshot(transaction, snapshot)); };
+	if (auto guarded = transaction.GetPostgresMaintenanceSchema(key, load)) {
+		return guarded;
+	}
 	auto cached = cache.Get<DuckLakeSchemaCacheEntry>(key);
 	if (cached) {
 		return cached;
 	}
-	auto schema = LoadSchemaForSnapshot(transaction, snapshot);
-	auto entry = make_shared_ptr<DuckLakeSchemaCacheEntry>(std::move(schema));
+	auto entry = load();
 	cache.Put(std::move(key), entry);
 	return entry;
 }
@@ -808,10 +826,13 @@ shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransactio
                                                               DuckLakeSnapshot snapshot, TableIndex table_id) {
 	auto &cache = GetObjectCacheInstance();
 	auto key = StatsCacheKey(snapshot.next_file_id, table_id);
-	auto cached = cache.Get<DuckLakeTableStatsCacheEntry>(key);
-	if (cached) {
-		auto *raw = cached.get();
-		return shared_ptr<DuckLakeTableStats>(std::move(cached), &raw->stats);
+	const bool maintenance = transaction.IsPostgresMaintenanceActive();
+	if (!maintenance) {
+		auto cached = cache.Get<DuckLakeTableStatsCacheEntry>(key);
+		if (cached) {
+			auto *raw = cached.get();
+			return shared_ptr<DuckLakeTableStats>(std::move(cached), &raw->stats);
+		}
 	}
 
 	// Load from the metadata manager
@@ -831,7 +852,9 @@ shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransactio
 	}
 
 	auto entry = make_shared_ptr<DuckLakeTableStatsCacheEntry>(std::move(*table_stats));
-	cache.Put(std::move(key), entry);
+	if (!maintenance) {
+		cache.Put(std::move(key), entry);
+	}
 	auto *raw = entry.get();
 	return shared_ptr<DuckLakeTableStats>(std::move(entry), &raw->stats);
 }
@@ -1139,7 +1162,13 @@ void DuckLakeCatalog::InvalidateTableStatsCache(idx_t next_file_id, TableIndex t
 }
 
 void DuckLakeCatalog::InvalidateSchemaCache(idx_t schema_version) {
-	GetObjectCacheInstance().Delete(SchemaCacheKey(schema_version));
+	auto key = SchemaCacheKey(schema_version);
+	GetObjectCacheInstance().Delete(key);
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	if (HasPostgresMetadata()) {
+		GetObjectCacheInstance().Delete(key + ":postgres-capture");
+	}
+#endif
 }
 
 string DuckLakeCatalog::SchemaPinStateKey() const {

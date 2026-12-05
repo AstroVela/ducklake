@@ -107,11 +107,15 @@ def lookup(server, peer):
     bound = server.bound
     start = receive(peer, MAX_OPEN_REQUEST)
     if start.get("op") == "open_attached":
-        require(set(start) == {"op", "name", "capture"}, "BAD_BROKER_OPEN")
+        require(
+            set(start) == {"op", "name", "capture", "opened_files"}, "BAD_BROKER_OPEN"
+        )
         bound = server.attached
 
         def capture(session, reader):
-            bound.capture_attachment(session, start["name"], start["capture"], reader)
+            bound.capture_attachment(
+                session, start["name"], start["capture"], reader, start["opened_files"]
+            )
     else:
         require(
             set(start) == {"op", "name", "table_uuid", "schema_hash"}

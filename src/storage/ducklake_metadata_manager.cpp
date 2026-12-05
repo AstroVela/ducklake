@@ -475,7 +475,8 @@ idx_t DuckLakeMetadataManager::GetBeginSnapshotForTable(TableIndex table_id) {
 	string query = R"(
 SELECT begin_snapshot
 FROM {METADATA_CATALOG}.ducklake_table
-WHERE table_id = {TABLE_ID})";
+WHERE table_id = {TABLE_ID}
+ORDER BY begin_snapshot LIMIT 1)";
 	query = StringUtil::Replace(query, "{TABLE_ID}", to_string(table_id.index)).c_str();
 	auto result = transaction.Query(query);
 	for (auto &row : *result) {
@@ -488,14 +489,15 @@ idx_t DuckLakeMetadataManager::GetBeginSnapshotForSchemaVersion(TableIndex table
 	string query = R"(
 SELECT begin_snapshot
 FROM {METADATA_CATALOG}.ducklake_schema_versions
-WHERE table_id = {TABLE_ID} AND schema_version = {SCHEMA_VERSION})";
+WHERE table_id = {TABLE_ID} AND schema_version <= {SCHEMA_VERSION}
+ORDER BY schema_version DESC, begin_snapshot DESC LIMIT 1)";
 	query = StringUtil::Replace(query, "{TABLE_ID}", to_string(table_id.index));
 	query = StringUtil::Replace(query, "{SCHEMA_VERSION}", to_string(schema_version));
 	auto result = transaction.Query(query);
 	for (auto &row : *result) {
 		return row.GetValue<idx_t>(0);
 	}
-	// We need to fallback to GetBeginSnapshotForTable if this table doesnt have an alter yet
+	// Older table histories can begin without an explicit schema-version record.
 	return GetBeginSnapshotForTable(table_id);
 }
 
@@ -610,11 +612,18 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
 	}
 	// An inline relation can be created by an INSERT with no table schema change. Find the schema
 	// applicable to that relation's version without loading an earlier catalog into the current schema cache.
+	// As in GetBeginSnapshotForSchemaVersion, use the table's creation snapshot when its history starts
+	// without an explicit schema-version record.
 	auto filter = StringUtil::Format(R"(
  AS col CROSS JOIN (
-    SELECT begin_snapshot FROM %s.ducklake_schema_versions
-    WHERE table_id = %llu AND schema_version <= %llu AND begin_snapshot <= %llu
-    ORDER BY schema_version DESC, begin_snapshot DESC LIMIT 1
+    SELECT COALESCE(
+        (SELECT begin_snapshot FROM %s.ducklake_schema_versions
+         WHERE table_id = %llu AND schema_version <= %llu AND begin_snapshot <= %llu
+         ORDER BY schema_version DESC, begin_snapshot DESC LIMIT 1),
+        (SELECT begin_snapshot FROM %s.ducklake_table
+         WHERE table_id = %llu AND begin_snapshot <= %llu
+         ORDER BY begin_snapshot LIMIT 1)
+    ) AS begin_snapshot
  ) AS version
  LEFT JOIN %s.ducklake_column AS element
    ON element.table_id = col.table_id AND element.parent_column = col.column_id
@@ -626,7 +635,8 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
  LIMIT %llu
 )",
 	                                 schema, table_id.index, schema_version, snapshot.snapshot_id, schema,
-	                                 table_id.index, field_ids, fields.size() + 1);
+	                                 table_id.index, snapshot.snapshot_id, schema, table_id.index, field_ids,
+	                                 fields.size() + 1);
 	auto result = QueryPostgresVortexRelation(
 	    "ducklake_column", "col.column_id, col.column_name, col.column_type, "
 	                       "element.column_id AS element_id, element.column_name AS element_name, "
@@ -2470,13 +2480,13 @@ WITH snapshot_ranges AS (
   SELECT
     begin_snapshot,
     COALESCE(
-      LEAD(begin_snapshot) OVER (ORDER BY begin_snapshot),
+	      LEAD(begin_snapshot) OVER (ORDER BY begin_snapshot, schema_version),
       9223372036854775807
     ) AS end_snapshot,
 	schema_version
 	FROM {METADATA_CATALOG}.ducklake_schema_versions
 	WHERE table_id=%d
-	ORDER BY begin_snapshot
+	ORDER BY begin_snapshot, schema_version
 )
 SELECT %s
 FROM {METADATA_CATALOG}.ducklake_data_file data
@@ -3136,6 +3146,7 @@ string DuckLakeMetadataManager::WriteNewInlinedData(DuckLakeSnapshot &commit_sna
 			    GetInlinedTableQueries(commit_snapshot, table_info, inlined_tables, inlined_table_queries);
 			batch_query += "INSERT INTO {METADATA_CATALOG}.ducklake_inlined_data_tables VALUES " + inlined_tables + ";";
 			batch_query += inlined_table_queries;
+			batch_query += InsertNewSchema(commit_snapshot, {entry.table_id});
 		}
 
 		// Build one cell list per row, then defer formatting to the shared helper.

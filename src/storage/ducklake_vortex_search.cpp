@@ -52,14 +52,21 @@ void VerifyAttachedMetadata(DuckLakeTransaction &transaction) {
 	auto &catalog = transaction.GetCatalog();
 	auto alias = Value(catalog.MetadataDatabaseName()).ToSQLString();
 	auto schema = DuckLakeUtil::PostgresStringLiteral(catalog.MetadataSchemaName());
+	// These are the relations represented by the snapshot and schema caches (see
+	// BuildCatalogForSnapshot). File inventories and dynamic inline relations are instead
+	// queried by their exact names below with row_security=off, which PostgreSQL enforces.
 	auto sql = Value(StringUtil::Format(R"(
 SELECT pg_catalog.current_setting('transaction_isolation'),
        pg_catalog.set_config('row_security','off',true),
        EXISTS (
            SELECT 1 FROM pg_catalog.pg_class c
            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-           WHERE n.nspname=%s AND pg_catalog.left(c.relname::text,9)='ducklake_'
-                 AND c.relrowsecurity AND pg_catalog.row_security_active(c.oid)
+           WHERE n.nspname=%s AND c.relname IN (
+               'ducklake_snapshot', 'ducklake_schema', 'ducklake_table', 'ducklake_column',
+               'ducklake_tag', 'ducklake_column_tag', 'ducklake_view', 'ducklake_partition_info',
+               'ducklake_partition_column', 'ducklake_sort_info', 'ducklake_sort_expression',
+               'ducklake_macro', 'ducklake_macro_impl', 'ducklake_macro_parameters'
+           ) AND c.relrowsecurity AND pg_catalog.row_security_active(c.oid)
        )
 	)", schema)).ToSQLString();
 	auto result = transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, sql));
@@ -77,6 +84,7 @@ SELECT pg_catalog.current_setting('transaction_isolation'),
 	if (chunk->GetValue(2, 0).GetValue<bool>()) {
 		throw InvalidInputException("Vortex attachments require unfiltered DuckLake metadata");
 	}
+	transaction.MarkPostgresCaptureVerified();
 }
 
 string AttachmentFilePath(ClientContext &context, const string &path) {
