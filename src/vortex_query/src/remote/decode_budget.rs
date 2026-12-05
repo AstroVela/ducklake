@@ -7,11 +7,13 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message;
 use vortex::array::arrays::constant::Constant;
+use vortex::array::arrays::varbinview::BinaryView;
 use vortex::array::serde::{ArrayChildren, SerializedArray};
 use vortex::array::session::ArraySessionExt;
 use vortex::array::validity::Validity;
@@ -66,17 +68,20 @@ impl DecodeBudget {
     }
 }
 
+fn zstd_frame_bytes(metadata: &ZstdMetadata) -> VortexResult<u64> {
+    metadata.frames.iter().try_fold(0_u64, |sum, frame| {
+        sum.checked_add(frame.uncompressed_size).ok_or_else(|| {
+            vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed frame sizes overflow")
+        })
+    })
+}
+
 fn compressed_bytes(encoding: &str, metadata: &[u8], dtype: Option<&DType>) -> VortexResult<u64> {
     match encoding {
-        "vortex.zstd" => ZstdMetadata::decode(metadata)
-            .map_err(|error| vortex_err!("Invalid Vortex Zstd metadata: {error}"))?
-            .frames
-            .into_iter()
-            .try_fold(0_u64, |sum, frame| {
-                sum.checked_add(frame.uncompressed_size).ok_or_else(|| {
-                    vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed frame sizes overflow")
-                })
-            }),
+        "vortex.zstd" => zstd_frame_bytes(
+            &ZstdMetadata::decode(metadata)
+                .map_err(|error| vortex_err!("Invalid Vortex Zstd metadata: {error}"))?,
+        ),
         // Pco may decode a complete page even for a small slice. The
         // metadata-only pass uses a lower bound for unknown child types; the
         // array plugin supplies the exact dtype when requesting each child.
@@ -189,7 +194,7 @@ fn text_decode_bytes(
             bytes = add_decode_bytes(bytes, onpair_work_bytes(&array)?)?;
             // The guard itself performs this operation once. Its complete
             // encoded numeric backing is reserved before the first execute.
-            budget.charge(typed_numeric_bytes(&lengths, session)?)?;
+            budget.charge(typed_decode_bytes(&lengths, session)?)?;
             bytes = add_decode_bytes(bytes, sum_text_lengths(&lengths, session)?)?;
         }
         stack.extend(array.children_iter().cloned());
@@ -197,21 +202,68 @@ fn text_decode_bytes(
     Ok(bytes)
 }
 
-// Numeric encoding children may be materialized in full (e.g. a dictionary's
-// values before take). Account every encoded primitive output, not just Pco
-// and Zstd. Plain primitive buffers already reside in the admitted segment.
-fn typed_numeric_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult<u64> {
+fn row_buffer_bytes(rows: u64, width: usize) -> VortexResult<u64> {
+    rows.checked_mul(width as u64).ok_or_else(|| {
+        vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: decoded row buffer size overflow")
+    })
+}
+
+// Zstd's text frames contain length-prefixed bytes, not canonical views.
+// Reconstructing the complete touched frames creates one view per valid
+// value. Mixed validity also constructs dense views and valid-row indices.
+fn zstd_text_row_bytes(array: &ArrayRef, metadata: &ZstdMetadata) -> VortexResult<u64> {
+    let frame_rows = metadata.frames.iter().try_fold(0_u64, |sum, frame| {
+        // When no count is declared, each stored value occupies at least one
+        // u32 length prefix. Bound the complete frame without decoding it.
+        let rows = if frame.n_values == 0 {
+            frame.uncompressed_size / size_of::<u32>() as u64
+        } else {
+            frame.n_values
+        };
+        sum.checked_add(rows).ok_or_else(|| {
+            vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed text row count overflow")
+        })
+    })?;
+    let mut bytes = row_buffer_bytes(frame_rows, size_of::<BinaryView>())?;
+    let rows = array.len() as u64;
+    let validity = array.validity()?;
+    if matches!(validity, Validity::Array(_) | Validity::AllInvalid) {
+        bytes = add_decode_bytes(bytes, row_buffer_bytes(rows, size_of::<BinaryView>())?)?;
+    }
+    if matches!(validity, Validity::Array(_)) {
+        bytes = add_decode_bytes(
+            bytes,
+            row_buffer_bytes(frame_rows.min(rows), size_of::<usize>())?,
+        )?;
+    }
+    Ok(bytes)
+}
+
+// Encoded children may be materialized in full (e.g. a dictionary's values
+// before take). Admit numeric output and compressed text row buffers as well
+// as the codec payload. Plain primitive/view buffers reside in the segment.
+fn typed_decode_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult<u64> {
     let mut bytes = 0;
+    let encoding = array.encoding_id();
+    let is_text = matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_));
     if let Some(zstd) = array.as_opt::<Zstd>() {
         let metadata = <Zstd as VTable>::serialize(zstd, session)?
             .ok_or_else(|| vortex_err!("Missing Vortex Zstd frame metadata"))?;
+        let metadata = ZstdMetadata::decode(metadata.as_slice())
+            .map_err(|error| vortex_err!("Invalid Vortex Zstd metadata: {error}"))?;
+        bytes = add_decode_bytes(bytes, zstd_frame_bytes(&metadata)?)?;
+        if is_text {
+            bytes = add_decode_bytes(bytes, zstd_text_row_bytes(array, &metadata)?)?;
+        }
+    } else if is_text && !matches!(encoding.as_ref(), "vortex.varbin" | "vortex.varbinview") {
+        // FSST and OnPair canonicalize through build_views; encoded wrappers
+        // such as Dict can also materialize their own result views.
         bytes = add_decode_bytes(
             bytes,
-            compressed_bytes("vortex.zstd", &metadata, Some(array.dtype()))?,
+            row_buffer_bytes(array.len() as u64, size_of::<BinaryView>())?,
         )?;
     }
     if let DType::Primitive(ptype, _) = array.dtype() {
-        let encoding = array.encoding_id();
         let logical = (array.len() as u64)
             .checked_mul(ptype.byte_width() as u64)
             .ok_or_else(|| {
@@ -242,7 +294,7 @@ fn typed_numeric_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResul
         }
     }
     for child in array.children_iter() {
-        bytes = add_decode_bytes(bytes, typed_numeric_bytes(child, session)?)?;
+        bytes = add_decode_bytes(bytes, typed_decode_bytes(child, session)?)?;
     }
     Ok(bytes)
 }
@@ -385,7 +437,7 @@ impl InspectionDecoder<'_> {
     }
 
     fn reserve_validation(&self, array: &ArrayRef) -> VortexResult<u64> {
-        let bytes = typed_numeric_bytes(array, self.session)?;
+        let bytes = typed_decode_bytes(array, self.session)?;
         let total = add_decode_bytes(self.validation_bytes.get(), bytes)?;
         self.budget.charge(bytes)?;
         self.validation_bytes.set(total);
@@ -469,8 +521,9 @@ fn declared_decode_bytes(
         compressed_text |= matches!(encoding.as_ref(), "vortex.fsst" | "vortex.onpair");
         // Plain structural/physical arrays need no additional admission pass
         // unless a descendant has an encoded numeric output or text codec.
-        needs_typed |= encoding.as_ref() == "vortex.zstd"
-            && !matches!(dtype, Some(DType::Utf8(_) | DType::Binary(_)));
+        // Even a top-level Zstd text segment needs its typed row/validity
+        // inventory, in addition to the frame's declared byte size.
+        needs_typed |= encoding.as_ref() == "vortex.zstd";
         needs_typed |= !matches!(
             encoding.as_ref(),
             "vortex.primitive"
@@ -506,7 +559,7 @@ fn declared_decode_bytes(
     // The plugin gave every child its actual dtype/length. All projection
     // payloads are admitted at that width, once, before returning the segment.
     let mut bytes = add_decode_bytes(
-        typed_numeric_bytes(&decoded, session)?,
+        typed_decode_bytes(&decoded, session)?,
         decoder.replaced_bytes.get(),
     )?
     .max(decoder.declared_bytes.get())
@@ -755,7 +808,7 @@ mod tests {
         let fsst = fsst_compress(&strings, &compressor, &mut context)?.into_array();
         let onpair = onpair_compress(&strings, DEFAULT_CONFIG, &mut context)?;
         for values in [fsst, onpair] {
-            let work = onpair_work_bytes(&values)? + typed_numeric_bytes(&values, &session)?;
+            let work = onpair_work_bytes(&values)? + typed_decode_bytes(&values, &session)?;
             let codes = PrimitiveArray::from_iter([0_u32]).into_array();
             let dictionary = DictArray::try_new(codes, values)?.into_array();
             let array_context = ArrayContext::empty();
@@ -774,7 +827,73 @@ mod tests {
             let array = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
             assert_eq!(
                 declared_decode_bytes(array, &flat, &session, &DecodeBudget::new(), false)?.0,
-                expected + work
+                expected + work + size_of::<BinaryView>() as u64
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zstd_text_frame_views_and_valid_indices_are_admitted() -> VortexResult<()> {
+        use vortex::array::arrays::VarBinViewArray;
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let values = ["alpha", "", "omega"];
+        let inputs = [
+            (VarBinViewArray::from_iter_str(values), false),
+            (
+                VarBinViewArray::from_iter_nullable_str([
+                    Some(values[0]),
+                    None,
+                    Some(values[1]),
+                    Some(values[2]),
+                    None,
+                ]),
+                true,
+            ),
+        ];
+        let frame_bytes = values
+            .iter()
+            .map(|value| (value.len() + size_of::<u32>()) as u64)
+            .sum::<u64>();
+        let frame_views = (values.len() * size_of::<BinaryView>()) as u64;
+        for (input, mixed) in inputs {
+            let source = Zstd::from_var_bin_view_without_dict(&input, 1, 2, &mut ctx)?.into_array();
+            let dense_work = if mixed {
+                (input.len() * size_of::<BinaryView>() + values.len() * size_of::<usize>()) as u64
+            } else {
+                0
+            };
+            let expected = frame_bytes + frame_views + dense_work;
+            let array_context = ArrayContext::empty();
+            let mut segment = ByteBufferMut::empty();
+            for buffer in
+                source.serialize(&array_context, &session, &SerializeOptions::default())?
+            {
+                segment.extend_from_slice(buffer.as_ref());
+            }
+            let flat = FlatLayout::new(
+                source.len() as u64,
+                source.dtype().clone(),
+                SegmentId::from(0_u32),
+                ReadContext::new(array_context.to_ids()),
+            );
+            let serialized = SerializedArray::try_from(BufferHandle::new_host(segment.freeze()))?;
+            let budget = DecodeBudget::new();
+            let (bytes, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
+            assert_eq!(bytes, expected);
+            assert_eq!(
+                budget.remaining.load(Ordering::Relaxed),
+                MAX_QUERY_DECODE_BYTES
+            );
+            let narrow = DecodeBudget {
+                remaining: AtomicU64::new(expected - 1),
+            };
+            assert!(narrow.charge(bytes).is_err());
+            budget.charge(bytes)?;
+            assert_eq!(
+                budget.remaining.load(Ordering::Relaxed),
+                MAX_QUERY_DECODE_BYTES - expected
             );
         }
         Ok(())
@@ -832,7 +951,7 @@ mod tests {
         let codes = PrimitiveArray::from_iter([0_u32, 63]).into_array();
         let dictionary = DictArray::try_new(codes, values)?.into_array();
         // Two selected values and the complete encoded dictionary are admitted.
-        assert_eq!(typed_numeric_bytes(&dictionary, &session)?, (64 + 2) * 4);
+        assert_eq!(typed_decode_bytes(&dictionary, &session)?, (64 + 2) * 4);
         Ok(())
     }
 
@@ -976,7 +1095,7 @@ mod tests {
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)?;
         let pco = Pco::from_primitive(offsets.as_view(), 1, 16, &mut ctx)?.into_array();
-        let work = typed_numeric_bytes(&pco, &session)?;
+        let work = typed_decode_bytes(&pco, &session)?;
         assert!(work > 0);
         let codes = VarBinArray::try_new(
             pco,
@@ -1022,7 +1141,7 @@ mod tests {
         assert_eq!(decoder.replaced_bytes.get(), work);
         assert_eq!(decoder.validation_bytes.get(), work);
         assert_eq!(decoder.reader_validation_bytes.get(), work * 2);
-        let expected = typed_numeric_bytes(&source, &session)? + work * 2 + 14;
+        let expected = typed_decode_bytes(&source, &session)? + work * 2 + 14;
         assert_eq!(
             declared_decode_bytes(serialized, &flat, &session, &DecodeBudget::new(), false)?.0,
             expected
