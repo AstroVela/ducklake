@@ -2114,6 +2114,49 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         with backend.connect() as postgres:
             postgres.execute(f"ALTER TABLE {schema}.ducklake_column DISABLE ROW LEVEL SECURITY")
 
+    writer("CREATE TABLE config_writer.mapped_merge(id BIGINT, amount BIGINT)")
+    for start in (0, 10):
+        path = root / f"mapped-input-{start}.parquet"
+        writer(
+            f"COPY (SELECT range AS id,100+range AS amount FROM range({start},{start+10})) "
+            f"TO {literal(path)} (FORMAT PARQUET)"
+        )
+        writer(
+            f"CALL ducklake_add_data_files('config_writer','mapped_merge',{literal(path)})"
+        )
+    with backend.connect() as postgres:
+        assert postgres.execute(
+            f"SELECT count(*) AS n FROM {schema}.ducklake_data_file d "
+            f"JOIN {schema}.ducklake_table t USING (table_id) "
+            "WHERE t.table_name='mapped_merge' AND d.end_snapshot IS NULL AND d.mapping_id IS NOT NULL"
+        ).fetchone()["n"] == 2
+    # A normal scan warms the name mapping. Compaction nevertheless verifies the mapping
+    # in its own unfiltered metadata scope before any file is written.
+    assert reader("SELECT sum(amount) FROM config_limited.mapped_merge") == "2190"
+    with backend.connect() as postgres:
+        postgres.execute(f"ALTER TABLE {schema}.ducklake_name_mapping ENABLE ROW LEVEL SECURITY")
+        postgres.execute(
+            f"CREATE POLICY maintenance_mapping ON {schema}.ducklake_name_mapping FOR SELECT "
+            "TO r6_limited_options USING (true)"
+        )
+    try:
+        reader(
+            "CALL ducklake_merge_adjacent_files('config_limited','mapped_merge')",
+            "row-level security policy",
+        )
+        assert writer("SELECT sum(amount) FROM config_writer.mapped_merge") == "2190"
+    finally:
+        with backend.connect() as postgres:
+            postgres.execute(f"ALTER TABLE {schema}.ducklake_name_mapping DISABLE ROW LEVEL SECURITY")
+    reader("CALL ducklake_merge_adjacent_files('config_limited','mapped_merge')")
+    assert writer("SELECT sum(amount) FROM config_writer.mapped_merge") == "2190"
+    with backend.connect() as postgres:
+        assert postgres.execute(
+            f"SELECT count(*) AS n FROM {schema}.ducklake_data_file d "
+            f"JOIN {schema}.ducklake_table t USING (table_id) "
+            "WHERE t.table_name='mapped_merge' AND d.end_snapshot IS NULL"
+        ).fetchone()["n"] == 1
+
     writer("CREATE TABLE config_writer.stats_rewrite(id BIGINT)")
     writer("INSERT INTO config_writer.stats_rewrite SELECT range FROM range(20)")
     writer("INSERT INTO config_writer.stats_rewrite VALUES (10000)")
@@ -2338,6 +2381,14 @@ def search_checks(
         c.execute("ALTER TABLE native_meta.ducklake_column DISABLE ROW LEVEL SECURITY")
     # The same ordinary attachment now has complete metadata; its native read must work
     # without recreating the connection or being affected by an unrelated business table.
+    assert json.loads(reader(native_search("metadata_refresh")))["hits"] == expected_after
+    assert len(store.ranges) == cold
+    # A verified cache entry must not outlive a change to its effective PostgreSQL grants.
+    with server.bound.backend.connect() as c:
+        c.execute("REVOKE SELECT ON native_meta.ducklake_column FROM no_delete_access")
+    reader(native_search("metadata_refresh"), "permission denied")
+    with server.bound.backend.connect() as c:
+        c.execute("GRANT SELECT ON native_meta.ducklake_column TO no_delete_access")
     assert json.loads(reader(native_search("metadata_refresh")))["hits"] == expected_after
     assert len(store.ranges) == cold
     with server.bound.backend.connect() as c:

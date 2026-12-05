@@ -56,18 +56,27 @@ void VerifyAttachedMetadata(DuckLakeTransaction &transaction) {
 	// BuildCatalogForSnapshot). File inventories and dynamic inline relations are instead
 	// queried by their exact names below with row_security=off, which PostgreSQL enforces.
 	auto sql = Value(StringUtil::Format(R"(
+WITH cached_relations AS (
+    SELECT c.oid, n.oid AS schema_oid, c.relrowsecurity
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname=%s AND c.relname IN (
+        'ducklake_snapshot', 'ducklake_schema', 'ducklake_table', 'ducklake_column',
+        'ducklake_tag', 'ducklake_column_tag', 'ducklake_view', 'ducklake_partition_info',
+        'ducklake_partition_column', 'ducklake_sort_info', 'ducklake_sort_expression',
+        'ducklake_macro', 'ducklake_macro_impl', 'ducklake_macro_parameters'
+    )
+)
 SELECT pg_catalog.current_setting('transaction_isolation'),
        pg_catalog.set_config('row_security','off',true),
-       EXISTS (
-           SELECT 1 FROM pg_catalog.pg_class c
-           JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-           WHERE n.nspname=%s AND c.relname IN (
-               'ducklake_snapshot', 'ducklake_schema', 'ducklake_table', 'ducklake_column',
-               'ducklake_tag', 'ducklake_column_tag', 'ducklake_view', 'ducklake_partition_info',
-               'ducklake_partition_column', 'ducklake_sort_info', 'ducklake_sort_expression',
-               'ducklake_macro', 'ducklake_macro_impl', 'ducklake_macro_parameters'
-           ) AND c.relrowsecurity AND pg_catalog.row_security_active(c.oid)
-       )
+       EXISTS (SELECT 1 FROM cached_relations c WHERE c.relrowsecurity AND pg_catalog.row_security_active(c.oid)),
+       COALESCE((SELECT pg_catalog.string_agg(
+           c.oid::text || ':' || a.attnum::text || ':' ||
+           pg_catalog.has_column_privilege(c.oid,a.attnum,'SELECT')::text || ':' ||
+           pg_catalog.has_schema_privilege(c.schema_oid,'USAGE')::text,
+           ',' ORDER BY c.oid,a.attnum)
+           FROM cached_relations c JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+           WHERE a.attnum > 0 AND NOT a.attisdropped), '-') AS access_signature
 	)", schema)).ToSQLString();
 	auto result = transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, sql));
 	if (result->HasError()) {
@@ -84,7 +93,9 @@ SELECT pg_catalog.current_setting('transaction_isolation'),
 	if (chunk->GetValue(2, 0).GetValue<bool>()) {
 		throw InvalidInputException("Vortex attachments require unfiltered DuckLake metadata");
 	}
-	transaction.MarkPostgresCaptureVerified();
+	// A changed grant signature misses the verified schema cache and forces the normal
+	// PostgreSQL projections to be checked again, including column-level grants.
+	transaction.MarkPostgresCaptureVerified(chunk->GetValue(3, 0).GetValue<string>());
 }
 
 string AttachmentFilePath(ClientContext &context, const string &path) {

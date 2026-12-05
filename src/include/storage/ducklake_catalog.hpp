@@ -51,11 +51,12 @@ struct DuckLakeTableStatsCacheEntry : public ObjectCacheEntry {
 
 //! Cache entry for a DuckLake schema version
 struct DuckLakeSchemaCacheEntry : public ObjectCacheEntry {
-	explicit DuckLakeSchemaCacheEntry(unique_ptr<DuckLakeCatalogSet> catalog_set_p)
-	    : catalog_set(std::move(*catalog_set_p)) {
+	explicit DuckLakeSchemaCacheEntry(unique_ptr<DuckLakeCatalogSet> catalog_set_p, string access_signature_p = {})
+	    : catalog_set(std::move(*catalog_set_p)), postgres_access_signature(std::move(access_signature_p)) {
 	}
 
 	DuckLakeCatalogSet catalog_set;
+	string postgres_access_signature;
 
 	static string ObjectType() {
 		return "ducklake_schema";
@@ -242,6 +243,7 @@ public:
 	}
 
 	optional_ptr<const DuckLakeNameMap> TryGetMappingById(DuckLakeTransaction &transaction, MappingIndex mapping_id);
+	unique_ptr<DuckLakeNameMap> ReadNameMapForMaintenance(DuckLakeTransaction &transaction, MappingIndex mapping_id);
 	MappingIndex TryGetCompatibleNameMap(DuckLakeTransaction &transaction, const DuckLakeNameMap &name_map);
 	idx_t GetBeginSnapshotForTable(TableIndex table_id, DuckLakeTransaction &transaction);
 	optional_ptr<CatalogEntry> GetEntryForSchemaVersion(DuckLakeTransaction &transaction, TableIndex table_id,

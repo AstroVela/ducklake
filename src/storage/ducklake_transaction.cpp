@@ -1956,21 +1956,32 @@ struct PostgresMaintenanceState final : ClientContextState {
 	idx_t depth = 0;
 	unordered_map<string, shared_ptr<DuckLakeSchemaCacheEntry>> schemas;
 };
+struct PostgresCompactionMappingsState final : ClientContextState {
+	static constexpr const char *KEY = "ducklake_postgres_compaction_mappings";
+	mutex lock;
+	transaction_t query_id = MAXIMUM_QUERY_ID;
+	map<MappingIndex, shared_ptr<DuckLakeNameMap>> mappings;
+};
 #ifdef DUCKLAKE_ENABLE_VORTEX
 struct PostgresCaptureVerifiedState final : ClientContextState {
 	static constexpr const char *KEY = "ducklake_postgres_capture_verified";
-	atomic<bool> verified {false};
+	mutex lock;
+	string access_signature;
 
 	// The metadata connection can be reused by a commit retry, but SET LOCAL row_security
 	// is scoped to the previous PostgreSQL transaction. Verification cannot survive it.
+	void Reset() {
+		lock_guard<mutex> guard(lock);
+		access_signature.clear();
+	}
 	void TransactionBegin(MetaTransaction &, ClientContext &) override {
-		verified = false;
+		Reset();
 	}
 	void TransactionCommit(MetaTransaction &, ClientContext &) override {
-		verified = false;
+		Reset();
 	}
 	void TransactionRollback(MetaTransaction &, ClientContext &) override {
-		verified = false;
+		Reset();
 	}
 };
 #endif
@@ -2008,22 +2019,30 @@ shared_ptr<ClientContext> DuckLakeTransaction::ExistingMetadataContext() const {
 }
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
-void DuckLakeTransaction::MarkPostgresCaptureVerified() {
+void DuckLakeTransaction::MarkPostgresCaptureVerified(string access_signature) {
+	if (access_signature.empty()) {
+		throw InternalException("Missing PostgreSQL capture access signature");
+	}
 	auto state = GetConnection().context->registered_state->GetOrCreate<PostgresCaptureVerifiedState>(
 	    PostgresCaptureVerifiedState::KEY);
-	state->verified = true;
+	lock_guard<mutex> guard(state->lock);
+	state->access_signature = std::move(access_signature);
 }
 
-bool DuckLakeTransaction::IsPostgresCaptureVerified() const {
+string DuckLakeTransaction::GetPostgresCaptureAccessSignature() const {
 	if (!ducklake_catalog.HasPostgresMetadata()) {
-		return false;
+		return {};
 	}
 	auto metadata = ExistingMetadataContext();
 	if (!metadata) {
-		return false;
+		return {};
 	}
 	auto state = metadata->registered_state->Get<PostgresCaptureVerifiedState>(PostgresCaptureVerifiedState::KEY);
-	return state && state->verified.load();
+	if (!state) {
+		return {};
+	}
+	lock_guard<mutex> guard(state->lock);
+	return state->access_signature;
 }
 #endif
 
@@ -2724,6 +2743,42 @@ MappingIndex DuckLakeTransaction::AddNameMap(unique_ptr<DuckLakeNameMap> name_ma
 	name_map->id = new_index;
 	new_name_maps.Add(std::move(name_map));
 	return new_index;
+}
+
+void DuckLakeTransaction::PreparePostgresCompactionMapping(MappingIndex mapping_id, TableIndex table_id) {
+	if (!IsPostgresMaintenanceActive()) {
+		throw InternalException("PostgreSQL compaction mapping requires an unfiltered maintenance scope");
+	}
+	// Do not reuse any ordinary name-map cache. The actual query must succeed under the
+	// guarded PostgreSQL snapshot, including if a regular query previously cached this mapping.
+	auto mapping = ducklake_catalog.ReadNameMapForMaintenance(*this, mapping_id);
+	if (mapping->table_id != table_id) {
+		throw InvalidInputException("DuckLake compaction mapping does not belong to its table");
+	}
+	auto state = GetConnection().context->registered_state->GetOrCreate<PostgresCompactionMappingsState>(
+	    PostgresCompactionMappingsState::KEY);
+	lock_guard<mutex> guard(state->lock);
+	auto query_id = active_query.load();
+	if (state->query_id != query_id) {
+		state->mappings.clear();
+		state->query_id = query_id;
+	}
+	state->mappings[mapping_id] = make_shared_ptr<DuckLakeNameMap>(std::move(*mapping));
+}
+
+shared_ptr<DuckLakeNameMap> DuckLakeTransaction::GetPreparedPostgresCompactionMapping(MappingIndex mapping_id) const {
+	auto metadata = ExistingMetadataContext();
+	if (metadata) {
+		auto state = metadata->registered_state->Get<PostgresCompactionMappingsState>(PostgresCompactionMappingsState::KEY);
+		if (state) {
+			lock_guard<mutex> guard(state->lock);
+			auto mapping = state->mappings.find(mapping_id);
+			if (mapping != state->mappings.end()) {
+				return mapping->second;
+			}
+		}
+	}
+	throw InternalException("DuckLake compaction mapping %llu was not prepared", mapping_id.index);
 }
 
 const DuckLakeNameMap &DuckLakeTransaction::GetMappingById(MappingIndex mapping_id) {
