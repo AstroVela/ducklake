@@ -689,16 +689,16 @@ void DuckLakeDelete::FlushDeleteWithSnapshots(DuckLakeTransaction &transaction, 
 	}
 
 	auto existing_snapshot = data_file_info.delete_file_begin_snapshot;
-
-	// the commit snapshot for new deletes is current_snapshot + 1
-	const auto current_snapshot = transaction.GetSnapshot();
-	const idx_t new_delete_snapshot = current_snapshot.snapshot_id + 1;
+	const auto new_delete_snapshot = DuckLakeConstants::PENDING_DELETE_SNAPSHOT;
 
 	set<PositionWithSnapshot> sorted_deletes_with_snapshots;
 	// add existing deletes with their snapshot IDs
-	MergeDeletesWithSnapshots(existing_delete_data, existing_snapshot.GetIndex(), sorted_deletes_with_snapshots);
+	MergeDeletesWithSnapshots(existing_delete_data,
+	                          existing_snapshot.IsValid() ? existing_snapshot.GetIndex() : new_delete_snapshot,
+	                          sorted_deletes_with_snapshots);
 
-	// add new deletes with the commit snapshot
+	// New positions refer to the actual metadata publication snapshot. A
+	// retry changes only that metadata, never an immutable mask's contents.
 	for (auto &pos : sorted_deletes) {
 		PositionWithSnapshot pos_with_snap;
 		pos_with_snap.position = static_cast<int64_t>(pos);

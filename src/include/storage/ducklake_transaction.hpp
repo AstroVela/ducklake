@@ -85,6 +85,7 @@ public:
 	void CleanupFiles(ClientContext &context, TableIndex table_id);
 	bool HasTransactionLocalInserts(TableIndex table_id) const;
 	bool HasTransactionInlinedData(TableIndex table_id) const;
+	//! Files visible in SQL scans, excluding unpublished physical flush outputs.
 	vector<DuckLakeDataFile> GetTransactionLocalFiles(TableIndex table_id) const;
 	bool HasFlushedDataFile(TableIndex table_id, const string &path = string()) const;
 	shared_ptr<DuckLakeInlinedData> GetTransactionLocalInlinedData(ClientContext &context, TableIndex table_id) const;
@@ -308,10 +309,9 @@ public:
 
 	void DeleteSnapshots(const vector<DuckLakeSnapshotInfo> &snapshots);
 	void DeleteInlinedData(const DuckLakeInlinedTableInfo &inlined_table);
-	//! Delete inlined data rows with begin_snapshot <= flush_snapshot_id
-	void DeleteFlushedInlinedData(const DuckLakeInlinedTableInfo &inlined_table, idx_t flush_snapshot_id);
-	//! Marks that inlined data have been deleted in a flush if retries are necessary
-	void MarkInlinedDataForDeletion(DuckLakeInlinedTableInfo inlined_table, idx_t flush_snapshot_id);
+	//! Physical relocation becomes visible atomically at metadata commit.
+	void StageInlinedDataFlush(DuckLakeInlinedTableInfo inlined_table, idx_t flush_snapshot_id);
+	bool HasStagedInlineFlush(const string &table_name) const;
 
 	bool ChangesMade() const;
 	idx_t GetLocalCatalogId();

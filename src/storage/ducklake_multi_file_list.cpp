@@ -274,6 +274,7 @@ DuckLakeFileData GetDeleteData(const DuckLakeDataFile &file) {
 	result.file_size_bytes = delete_file.file_size_bytes;
 	result.footer_size = delete_file.footer_size;
 	result.format = delete_file.format;
+	result.delete_snapshot_max = delete_file.max_snapshot;
 	return result;
 }
 
