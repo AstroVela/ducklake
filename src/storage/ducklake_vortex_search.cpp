@@ -151,7 +151,7 @@ string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog 
 	};
 	check_local_changes();
 	auto &metadata = transaction.GetMetadataManager();
-	for (auto &inlined : metadata.ReadVortexInlineTableRegistry(table.GetTableId())) {
+	for (auto &inlined : metadata.ReadVortexInlineTableRegistry(table.GetTableId(), snapshot)) {
 		auto result = metadata.QueryVisibleVortexRelation(snapshot, inlined.table_name, "1 AS visible", " LIMIT 1");
 		if (result->HasError()) {
 			result->GetErrorObject().Throw("Failed to read DuckLake static Vortex inline visibility: ");

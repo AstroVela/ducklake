@@ -604,10 +604,14 @@ bool DuckLakeMetadataManager::HasPostgresInlineRowsForFlush(const string &table_
 }
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
-vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadVortexInlineTableRegistry(TableIndex table_id) {
+vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadVortexInlineTableRegistry(TableIndex table_id,
+                                                                                        DuckLakeSnapshot snapshot) {
 	constexpr idx_t MAX_INLINE_TABLES = 64;
-	auto filter = StringUtil::Format(" WHERE table_id = %llu ORDER BY schema_version, table_name LIMIT %llu",
-	                                 table_id.index, MAX_INLINE_TABLES + 1);
+	// Later physical layouts cannot contain rows visible at this historical snapshot.
+	// Exclude them before applying the relation budget or probing their permissions.
+	auto filter = StringUtil::Format(" WHERE table_id = %llu AND schema_version <= %llu "
+	                                 "ORDER BY schema_version, table_name LIMIT %llu",
+	                                 table_id.index, snapshot.schema_version, MAX_INLINE_TABLES + 1);
 	auto result =
 	    QueryPostgresVortexRelation("ducklake_inlined_data_tables", "table_name, schema_version", filter);
 	auto tables = ParseInlinedTableRegistry(*result);
