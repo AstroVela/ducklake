@@ -509,6 +509,9 @@ string DuckLakeMetadataManager::GetExactDataFileRowCountSql(TableIndex table_id,
 	// Count visible data rows when the delete masks cannot overlap.
 	// Delete files are only counted if their corresponding data file is still visible.
 	// (When a data file's end_snapshot is set — e.g. TRUNCATE — associated deletes don't count.)
+	// A flushed or merged file may have been published after a logical snapshot
+	// was pinned at READ COMMITTED. The scan can filter its embedded snapshot IDs;
+	// the metadata-only count cannot.
 	string inlined_deletion_subquery = "0";
 	if (!inlined_deletion_table.empty()) {
 		inlined_deletion_subquery = StringUtil::Format(R"(
@@ -521,21 +524,21 @@ COALESCE((SELECT COUNT(*) FROM {METADATA_CATALOG}.%s del
 		                                               inlined_deletion_table);
 	}
 	string query = StringUtil::Format(R"(
-SELECT
-  COALESCE((SELECT SUM(record_count) FROM {METADATA_CATALOG}.ducklake_data_file
-            WHERE table_id = {TABLE_ID}
-              AND {SNAPSHOT_ID} >= begin_snapshot
-              AND ({SNAPSHOT_ID} < end_snapshot OR end_snapshot IS NULL)), 0)
-  -
-  COALESCE((SELECT SUM(del.delete_count) FROM {METADATA_CATALOG}.ducklake_delete_file del
+SELECT CASE WHEN data_counts.partial_max > {SNAPSHOT_ID} OR delete_counts.partial_max > {SNAPSHOT_ID}
+       THEN NULL ELSE data_counts.record_count - delete_counts.delete_count - %s END
+FROM (SELECT COALESCE(SUM(record_count), 0) AS record_count, MAX(partial_max) AS partial_max
+      FROM {METADATA_CATALOG}.ducklake_data_file
+      WHERE table_id = {TABLE_ID}
+        AND {SNAPSHOT_ID} >= begin_snapshot
+        AND ({SNAPSHOT_ID} < end_snapshot OR end_snapshot IS NULL)) data_counts
+CROSS JOIN (SELECT COALESCE(SUM(del.delete_count), 0) AS delete_count, MAX(del.partial_max) AS partial_max
+            FROM {METADATA_CATALOG}.ducklake_delete_file del
             JOIN {METADATA_CATALOG}.ducklake_data_file data ON del.data_file_id = data.data_file_id
             WHERE del.table_id = {TABLE_ID}
               AND {SNAPSHOT_ID} >= del.begin_snapshot
               AND ({SNAPSHOT_ID} < del.end_snapshot OR del.end_snapshot IS NULL)
               AND {SNAPSHOT_ID} >= data.begin_snapshot
-              AND ({SNAPSHOT_ID} < data.end_snapshot OR data.end_snapshot IS NULL)), 0)
-  -
-  %s)",
+              AND ({SNAPSHOT_ID} < data.end_snapshot OR data.end_snapshot IS NULL)) delete_counts",
 	                                  inlined_deletion_subquery);
 	if (!inlined_deletion_table.empty()) {
 		query = StringUtil::Format(R"(
@@ -3005,6 +3008,17 @@ string DuckLakeMetadataManager::WriteNewInlinedTables(DuckLakeSnapshot commit_sn
                                                       const vector<DuckLakeTableInfo> &new_tables,
                                                       const set<TableIndex> &tables_with_staged_inline_rows) {
 	auto &catalog = transaction.GetCatalog();
+	if (catalog.HasPostgresMetadata()) {
+		vector<SchemaIndex> schemas;
+		vector<TableIndex> tables;
+		for (auto &table : new_tables) {
+			if (!table.id.IsTransactionLocal() && !tables_with_staged_inline_rows.count(table.id)) {
+				schemas.push_back(table.schema_id);
+				tables.push_back(table.id);
+			}
+		}
+		transaction.PrefetchPostgresConfigOptions(schemas, tables);
+	}
 	string inlined_tables;
 	string inlined_table_queries;
 	for (auto &table : new_tables) {
@@ -5759,6 +5773,32 @@ void DuckLakeMetadataManager::DeleteFlushedInlinedData(const DuckLakeInlinedTabl
 		result->GetErrorObject().Throw("Failed to delete flushed inlined data in DuckLake from table " +
 		                               inlined_table.table_name + ": ");
 	}
+}
+
+bool DuckLakeMetadataManager::MayRetirePostgresInlinedTables(const vector<FlushedInlinedTableInfo> &flushed_tables) {
+	if (flushed_tables.empty()) {
+		return false;
+	}
+	auto &catalog = transaction.GetCatalog();
+	auto registry = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + ".ducklake_inlined_data_tables";
+	vector<string> names;
+	for (auto &flushed : flushed_tables) {
+		names.push_back(DuckLakeUtil::PostgresStringLiteral(flushed.inlined_table.table_name));
+	}
+	auto query = StringUtil::Format(R"(
+SELECT EXISTS (SELECT 1 FROM %s old JOIN %s newer ON newer.table_id = old.table_id
+               AND newer.schema_version > old.schema_version WHERE old.table_name IN (%s)) AS superseded
+)", registry, registry, StringUtil::Join(names, ","));
+	auto result = transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
+	                                                        SQLString(catalog.MetadataDatabaseName()), SQLString(query)));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to check DuckLake inline retirement candidates: ");
+	}
+	auto chunk = result->Fetch();
+	if (!chunk || chunk->size() != 1) {
+		throw InternalException("Invalid PostgreSQL DuckLake inline retirement candidate result");
+	}
+	return chunk->GetValue(0, 0).GetValue<bool>();
 }
 
 string

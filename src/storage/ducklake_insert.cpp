@@ -1302,7 +1302,7 @@ static optional_ptr<PhysicalOperator> PlanInsertSort(ClientContext &context, Phy
 	}
 
 	// Validate all column references in sort expressions exist in the table
-	DuckLakeTableEntry::ValidateSortExpressionColumns(table, pre_bound_orders);
+	DuckLakeTableEntry::ValidateSortExpressionColumns(context, table, pre_bound_orders);
 
 	// Bind the ORDER BY expressions
 	auto binder = Binder::CreateBinder(context);

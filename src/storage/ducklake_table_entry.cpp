@@ -176,8 +176,8 @@ DuckLakeTableEntry::DuckLakeTableEntry(DuckLakeTableEntry &parent, CreateTableIn
 	                                           local_change.is_column_new);
 }
 
-static void ReplaceColumnRefName(unique_ptr<ParsedExpression> &expr, const string &old_name, const string &new_name) {
-	DuckLakeSort::VisitFreeColumns(expr, [&](unique_ptr<ParsedExpression> &reference) {
+static void ReplaceColumnRefName(ClientContext &context, unique_ptr<ParsedExpression> &expr, const string &old_name, const string &new_name) {
+	DuckLakeSort::VisitFreeColumns(context, expr, [&](unique_ptr<ParsedExpression> &reference) {
 		auto &colref = reference->Cast<ColumnRefExpression>();
 		if (!colref.IsQualified() && StringUtil::CIEquals(colref.GetColumnName(), old_name)) {
 			colref.column_names.back() = new_name;
@@ -187,7 +187,7 @@ static void ReplaceColumnRefName(unique_ptr<ParsedExpression> &expr, const strin
 
 // ALTER TABLE RENAME COLUMN
 DuckLakeTableEntry::DuckLakeTableEntry(DuckLakeTableEntry &parent, CreateTableInfo &info, LocalChange local_change,
-                                       const string &new_name)
+                                       const string &new_name, ClientContext &context)
     : DuckLakeTableEntry(parent, info, local_change) {
 	D_ASSERT(local_change.type == LocalChangeType::RENAME_COLUMN);
 	field_data = DuckLakeFieldData::RenameColumn(*field_data, local_change.field_index, new_name);
@@ -199,7 +199,7 @@ DuckLakeTableEntry::DuckLakeTableEntry(DuckLakeTableEntry &parent, CreateTableIn
 		for (auto &sort_field : sort_data->fields) {
 			auto parsed = Parser::ParseExpressionList(sort_field.expression);
 			if (!parsed.empty()) {
-				ReplaceColumnRefName(parsed[0], old_col_name, new_name);
+				ReplaceColumnRefName(context, parsed[0], old_col_name, new_name);
 				sort_field.expression = parsed[0]->ToString();
 			}
 		}
@@ -515,11 +515,12 @@ string GetPartitionColumnName(ColumnRefExpression &colref) {
 	return colref.GetColumnName();
 }
 
-void DuckLakeTableEntry::ValidateSortExpressionColumns(DuckLakeTableEntry &table, const vector<OrderByNode> &orders) {
+void DuckLakeTableEntry::ValidateSortExpressionColumns(ClientContext &context, DuckLakeTableEntry &table,
+                                                       const vector<OrderByNode> &orders) {
 	vector<string> missing_columns;
 	for (auto &order : orders) {
 		auto expression = order.expression->Copy();
-		DuckLakeSort::VisitFreeColumns(expression, [&](unique_ptr<ParsedExpression> &reference) {
+		DuckLakeSort::VisitFreeColumns(context, expression, [&](unique_ptr<ParsedExpression> &reference) {
 			    auto &colref = reference->Cast<ColumnRefExpression>();
 			    if (colref.IsQualified()) {
 				    throw InvalidInputException(
@@ -793,7 +794,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	table_info.columns = std::move(new_columns);
 
 	auto new_entry = make_uniq<DuckLakeTableEntry>(*this, table_info,
-	                                               LocalChange::RenameColumn(field_id.GetFieldIndex()), info.new_name);
+	                                               LocalChange::RenameColumn(field_id.GetFieldIndex()), info.new_name, context);
 	return std::move(new_entry);
 }
 
@@ -862,7 +863,8 @@ void ColumnChangeInfo::DropField(const DuckLakeFieldId &field_id) {
 	}
 }
 
-unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(DuckLakeTransaction &transaction, RemoveColumnInfo &info) {
+unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
+                                                        RemoveColumnInfo &info) {
 	auto create_info = GetInfo();
 	auto &table_info = create_info->Cast<CreateTableInfo>();
 	if (!ColumnExists(info.removed_column)) {
@@ -891,7 +893,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(DuckLakeTransaction &tra
 	if (sort_data) {
 		auto orders = DuckLakeCompactor::ParseSortOrders(*sort_data);
 		for (auto &order : orders) {
-			DuckLakeSort::VisitFreeColumns(order.expression, [&](unique_ptr<ParsedExpression> &reference) {
+			DuckLakeSort::VisitFreeColumns(context, order.expression, [&](unique_ptr<ParsedExpression> &reference) {
 				    auto &colref = reference->Cast<ColumnRefExpression>();
 				    if (StringUtil::CIEquals(colref.GetColumnName(), col.Name())) {
 					    throw CatalogException(
@@ -1350,7 +1352,8 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(DuckLakeTransaction &tra
 	return std::move(new_entry);
 }
 
-unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(DuckLakeTransaction &transaction, SetSortedByInfo &info) {
+unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
+                                                        SetSortedByInfo &info) {
 	auto create_info = GetInfo();
 	auto &table_info = create_info->Cast<CreateTableInfo>();
 
@@ -1361,7 +1364,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(DuckLakeTransaction &tra
 	}
 
 	// Validate all column references in all sort expressions
-	ValidateSortExpressionColumns(*this, info.orders);
+	ValidateSortExpressionColumns(context, *this, info.orders);
 
 	auto sort_data = make_uniq<DuckLakeSort>();
 	sort_data->sort_id = transaction.GetLocalCatalogId();
@@ -1416,7 +1419,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::Alter(ClientContext &context, DuckL
 	case AlterTableType::ADD_COLUMN:
 		return AlterTable(context, transaction, info.Cast<AddColumnInfo>());
 	case AlterTableType::REMOVE_COLUMN:
-		return AlterTable(transaction, info.Cast<RemoveColumnInfo>());
+		return AlterTable(context, transaction, info.Cast<RemoveColumnInfo>());
 	case AlterTableType::ALTER_COLUMN_TYPE:
 		return AlterTable(transaction, info.Cast<ChangeColumnTypeInfo>());
 	case AlterTableType::ADD_FIELD:
@@ -1428,7 +1431,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::Alter(ClientContext &context, DuckL
 	case AlterTableType::SET_DEFAULT:
 		return AlterTable(transaction, info.Cast<SetDefaultInfo>());
 	case AlterTableType::SET_SORTED_BY:
-		return AlterTable(transaction, info.Cast<SetSortedByInfo>());
+		return AlterTable(context, transaction, info.Cast<SetSortedByInfo>());
 	default:
 		throw BinderException("Unsupported ALTER TABLE type in DuckLake");
 	}
