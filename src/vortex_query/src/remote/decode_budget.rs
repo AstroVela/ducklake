@@ -12,10 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message;
-use vortex::array::arrays::BoolArray;
 use vortex::array::arrays::constant::Constant;
+use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+use vortex::array::arrays::list::ListArraySlotsExt;
+use vortex::array::arrays::listview::ListViewArraySlotsExt;
 use vortex::array::arrays::varbin::VarBin;
 use vortex::array::arrays::varbinview::BinaryView;
+use vortex::array::arrays::{BoolArray, FixedSizeList, List, ListView};
 use vortex::array::serde::{ArrayChildren, SerializedArray};
 use vortex::array::session::ArraySessionExt;
 use vortex::array::validity::Validity;
@@ -34,6 +37,7 @@ use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::file::VortexFile;
 use vortex::layout::layouts::flat::{Flat, FlatLayout};
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+use vortex::scalar::{Scalar, ScalarValue};
 use vortex::session::{VortexSession, registry::ReadContext};
 use vortex_onpair::{OnPair, OnPairArraySlotsExt};
 
@@ -220,6 +224,229 @@ fn bitmap_bytes(rows: usize) -> u64 {
     (rows as u64).div_ceil(8)
 }
 
+// The Constant plugin decodes a protobuf from buffer zero, then constructs
+// the typed scalar. Text has two owned copies; tuple-backed values also own
+// protobuf and typed element slots. Reserve these before running the plugin,
+// including when it is nested underneath a structural array.
+fn constant_deserialize_bytes(dtype: &DType, serialized_len: usize) -> VortexResult<u64> {
+    let width = match dtype {
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_) => 2,
+        _ => {
+            // Each serialized byte can conservatively contribute one nested
+            // scalar slot. Include protobuf Vec growth and the typed tuple.
+            2 + 2
+                * (size_of::<vortex::proto::scalar::ScalarValue>()
+                    + size_of::<Option<ScalarValue>>())
+        }
+    };
+    row_buffer_bytes(serialized_len as u64, width)
+}
+
+fn leaf_slot_bytes(dtype: &DType, rows: usize) -> VortexResult<u64> {
+    match dtype {
+        DType::Primitive(ptype, _) => row_buffer_bytes(rows as u64, ptype.byte_width()),
+        DType::Decimal(..) => row_buffer_bytes(rows as u64, 32),
+        DType::Bool(_) => Ok(bitmap_bytes(rows)),
+        DType::Utf8(_) | DType::Binary(_) => row_buffer_bytes(rows as u64, size_of::<BinaryView>()),
+        _ => Ok(0),
+    }
+}
+
+fn scalar_tuple(value: Option<&ScalarValue>) -> &[Option<ScalarValue>] {
+    match value {
+        Some(ScalarValue::Tuple(values)) => values,
+        _ => &[],
+    }
+}
+
+// A Constant has no array children for the ordinary tree walk, but its
+// canonical implementation can still build child slots. ListView shares one
+// scalar's components; FixedSizeList replicates them for every logical row.
+fn constant_array_bytes(
+    dtype: &DType,
+    value: Option<&ScalarValue>,
+    rows: usize,
+) -> VortexResult<u64> {
+    let mut bytes = leaf_slot_bytes(dtype, rows)?;
+    match dtype {
+        DType::Utf8(_) | DType::Binary(_) => {
+            let len = match value {
+                Some(ScalarValue::Utf8(s)) => s.len(),
+                Some(ScalarValue::Binary(b)) => b.len(),
+                _ => 0,
+            };
+            if len >= BinaryView::MAX_INLINED_SIZE {
+                bytes = add_decode_bytes(bytes, len as u64)?;
+            }
+        }
+        DType::List(element, _) => {
+            let values = scalar_tuple(value);
+            bytes = add_decode_bytes(
+                bytes,
+                row_buffer_bytes(rows as u64, 2 * size_of::<u64>() + 3 * size_of::<usize>())?,
+            )?;
+            bytes = add_decode_bytes(
+                bytes,
+                row_buffer_bytes(values.len() as u64, size_of::<Scalar>())?,
+            )?;
+            for value in values {
+                bytes = add_decode_bytes(bytes, constant_array_bytes(element, value.as_ref(), 1)?)?;
+            }
+        }
+        DType::FixedSizeList(element, size, _) => {
+            let values = scalar_tuple(value);
+            bytes = add_decode_bytes(
+                bytes,
+                row_buffer_bytes(values.len() as u64, size_of::<Scalar>())?,
+            )?;
+            let mut one = 0;
+            if values.is_empty() {
+                one = constant_array_bytes(element, None, *size as usize)?;
+            } else {
+                for value in values {
+                    one = add_decode_bytes(one, constant_array_bytes(element, value.as_ref(), 1)?)?;
+                }
+            }
+            let repeated = one.checked_mul(rows as u64).ok_or_else(|| {
+                vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: constant list size overflow")
+            })?;
+            bytes = add_decode_bytes(bytes, repeated)?;
+        }
+        DType::Struct(fields, _) => {
+            let values = scalar_tuple(value);
+            for (index, field) in fields.fields().enumerate() {
+                let child = values.get(index).and_then(Option::as_ref);
+                bytes = add_decode_bytes(bytes, constant_array_bytes(&field, child, rows)?)?;
+            }
+        }
+        DType::Map(map, nullability) => {
+            let dtype = DType::List(Arc::new(map.entries_dtype()), *nullability);
+            bytes = add_decode_bytes(bytes, constant_array_bytes(&dtype, value, rows)?)?;
+        }
+        DType::Extension(ext) => {
+            bytes = add_decode_bytes(
+                bytes,
+                constant_array_bytes(ext.storage_dtype(), value, rows)?,
+            )?;
+        }
+        DType::Union(variants, _) => {
+            // Union canonicalization creates tags/offsets and the selected
+            // child values. Charge a conservative full-size selected child.
+            bytes = add_decode_bytes(bytes, row_buffer_bytes(rows as u64, size_of::<u64>() + 1)?)?;
+            if let Some(ScalarValue::Union(union)) = value {
+                let field = variants
+                    .tag_to_child_index(union.type_id())
+                    .and_then(|index| variants.variant_by_index(index))
+                    .ok_or_else(|| vortex_err!("Invalid constant union type ID"))?;
+                bytes = add_decode_bytes(
+                    bytes,
+                    constant_array_bytes(&field, union.child_value(), rows)?,
+                )?;
+            }
+        }
+        DType::Variant(_) => {
+            if let Some(ScalarValue::Variant(scalar)) = value {
+                bytes = add_decode_bytes(
+                    bytes,
+                    constant_array_bytes(scalar.dtype(), scalar.value(), rows)?,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    // When a tuple-backed constant is reconstructed by an element builder,
+    // nullable component slots can allocate a bitmap before normalization.
+    if dtype.is_nullable() && !matches!(dtype, DType::Null) {
+        bytes = add_decode_bytes(bytes, bitmap_bytes(rows))?;
+    }
+    Ok(bytes)
+}
+
+// A copying List or FixedSizeList filter expands the row mask across the
+// *original* element backing before Vortex gathers the selected components.
+// Reserve both the expanded bitmap and the possible gather. The pinned
+// fixed-width filter may also cache selected indices in its sparse branch.
+fn component_filter_bytes(elements: &ArrayRef, list_rows: usize) -> VortexResult<u64> {
+    let rows = elements.len();
+    let mut bytes = bitmap_bytes(rows);
+    let gathered = leaf_slot_bytes(elements.dtype(), rows)?;
+    let mut selection = 0;
+    if let DType::Primitive(ptype, _) = elements.dtype() {
+        let width = ptype.byte_width();
+        // 2/4-byte records use byte-compress at density >= 1/2. Larger
+        // records use the generic indices branch below 4/5 density.
+        let sparse = match width {
+            0 | 1 => 0,
+            2 | 4 => rows.div_ceil(2),
+            _ => rows - rows / 5,
+        };
+        selection = row_buffer_bytes(sparse as u64, width + size_of::<usize>())?;
+    }
+    // Dense masks gather at most the full element slots. Sparse masks can
+    // allocate an index for every selected slot as well as its copied value.
+    bytes = add_decode_bytes(bytes, gathered.max(selection))?;
+    bytes = add_decode_bytes(
+        bytes,
+        row_buffer_bytes(list_rows as u64, 2 * size_of::<(usize, usize)>())?,
+    )?;
+    if matches!(elements.validity()?, Validity::Array(_)) {
+        bytes = add_decode_bytes(bytes, bitmap_bytes(rows))?;
+        // Nullable component filtering can also request the mask's indices.
+        bytes = add_decode_bytes(
+            bytes,
+            row_buffer_bytes(rows.div_ceil(20) as u64, size_of::<usize>())?,
+        )?;
+    }
+    Ok(bytes)
+}
+
+fn list_projection_bytes(array: &ArrayRef) -> VortexResult<u64> {
+    let rows = array.len();
+    let rows_u64 = rows as u64;
+    let row_indices = size_of::<usize>() + 2 * size_of::<(usize, usize)>();
+    let mut bytes = if let Some(list) = array.as_opt::<List>() {
+        // Filter allocates new offsets; converting the result to a ListView
+        // can reset offsets and construct the sizes separately. The selected
+        // vector decoder also collects usize offsets and ordered ranges.
+        let width = list.offsets().dtype().as_ptype().byte_width();
+        let offsets = rows_u64
+            .checked_add(1)
+            .ok_or_else(|| vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: list offsets overflow"))?;
+        let mut bytes = row_buffer_bytes(offsets, 2 * width)?;
+        bytes = add_decode_bytes(
+            bytes,
+            row_buffer_bytes(rows_u64, width + row_indices + 3 * size_of::<usize>())?,
+        )?;
+        add_decode_bytes(bytes, component_filter_bytes(list.elements(), rows)?)?
+    } else if let Some(view) = array.as_opt::<ListView>() {
+        // A ListView filter shares elements, but it copies the filtered
+        // offset and size slots. The same direct selected decoder consumes them.
+        row_buffer_bytes(
+            rows_u64,
+            view.offsets().dtype().as_ptype().byte_width()
+                + view.sizes().dtype().as_ptype().byte_width()
+                + row_indices
+                + 3 * size_of::<usize>(),
+        )?
+    } else if let Some(list) = array.as_opt::<FixedSizeList>() {
+        add_decode_bytes(
+            row_buffer_bytes(rows_u64, row_indices)?,
+            component_filter_bytes(list.elements(), rows)?,
+        )?
+    } else {
+        return Ok(0);
+    };
+    if matches!(array.validity()?, Validity::Array(_)) {
+        bytes = add_decode_bytes(bytes, bitmap_bytes(rows))?;
+    }
+    Ok(bytes)
+}
+
 // Offset-backed filters may run before the ranked byte_length projection.
 // They copy the selected values, offsets and validity rather than sharing
 // views of their backing. Admit those buffers for raw text and codec slots.
@@ -360,6 +587,10 @@ fn zstd_text_row_bytes(array: &ArrayRef, metadata: &ZstdMetadata) -> VortexResul
 // before take). Admit numeric output and compressed text row buffers as well
 // as the codec payload. Plain primitive/view buffers reside in the segment.
 fn typed_decode_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult<u64> {
+    if let Some(constant) = array.as_opt::<Constant>() {
+        let scalar = constant.scalar();
+        return constant_array_bytes(scalar.dtype(), scalar.value(), array.len());
+    }
     let mut bytes = 0;
     let encoding = array.encoding_id();
     let is_text = matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_));
@@ -399,6 +630,7 @@ fn typed_decode_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult
     bytes = add_decode_bytes(bytes, varbin_projection_bytes(array)?)?;
     bytes = add_decode_bytes(bytes, text_codec_filter_bytes(array)?)?;
     bytes = add_decode_bytes(bytes, patch_filter_work_bytes(array)?)?;
+    bytes = add_decode_bytes(bytes, list_projection_bytes(array)?)?;
     if let DType::Primitive(ptype, _) = array.dtype() {
         let logical = (array.len() as u64)
             .checked_mul(ptype.byte_width() as u64)
@@ -565,8 +797,8 @@ fn reader_projection_passes(
         // the original List shape for filtering, range slicing and decoding.
         // Allow the complete original shape on each such operation.
         "vortex.list" if index == 1 => 9,
-        // B validates sizes, finds referenced element bounds, and rebuilds
-        // the exact list offsets, with room for a selected range's shape.
+        // B/F validate sizes and referenced bounds, then decode selected
+        // ranges directly using the retained ListView shape.
         "vortex.listview" if index == 1 || index == 2 => 4,
         // Both endpoints of the codes' sliced_bytes are independent reads.
         "vortex.fsst" if (buffers == 3 && index == 1) || (buffers == 2 && index == 0) => 2,
@@ -625,6 +857,16 @@ impl InspectionDecoder<'_> {
         let declared = compressed_bytes(encoding.as_ref(), array.metadata(), Some(dtype))?;
         self.declared_bytes
             .set(add_decode_bytes(self.declared_bytes.get(), declared)?);
+        if encoding.as_ref() == "vortex.constant" {
+            vortex_ensure!(
+                array.nbuffers() == 1,
+                "Invalid Vortex constant scalar buffer"
+            );
+            let bytes = constant_deserialize_bytes(dtype, array.buffer(0)?.len())?;
+            self.reserve_validation_bytes(bytes)?;
+            self.reader_validation_bytes
+                .set(add_decode_bytes(self.reader_validation_bytes.get(), bytes)?);
+        }
         if encoding.as_ref() == "vortex.chunked" {
             // Both deserializers collect a new usize boundary vector even
             // when the serialized offsets are already primitive. Searches
@@ -790,8 +1032,9 @@ fn declared_decode_bytes(
         let declared = compressed_bytes(encoding.as_ref(), array.metadata(), dtype)?;
         lower = add_decode_bytes(lower, declared)?;
         compressed_text |= matches!(encoding.as_ref(), "vortex.fsst" | "vortex.onpair");
-        // Plain structural/physical arrays need no additional admission pass
-        // unless a descendant has an encoded numeric output or text codec.
+        // Flat primitive/view buffers need no additional pass on their own.
+        // List shapes are different: ordinary filters can allocate new
+        // components even when every child is uncompressed.
         // Even a top-level Zstd text segment needs its typed row/validity
         // inventory, in addition to the frame's declared byte size.
         needs_typed |= encoding.as_ref() == "vortex.zstd";
@@ -801,9 +1044,6 @@ fn declared_decode_bytes(
                 | "vortex.bool"
                 | "vortex.null"
                 | "vortex.struct"
-                | "vortex.list"
-                | "vortex.listview"
-                | "vortex.fixed_size_list"
                 | "vortex.varbinview"
                 | "vortex.zstd"
         );
@@ -1200,6 +1440,102 @@ mod tests {
     }
 
     #[test]
+    fn constant_text_reserves_scalar_copies_before_inspection() -> VortexResult<()> {
+        use vortex::array::arrays::ConstantArray;
+        let text = "a regular document with shared constant contents";
+        let session = VortexSession::default();
+        let array_context = ArrayContext::empty();
+        let array = ConstantArray::new(Scalar::from(text), 3).into_array();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in array.serialize(&array_context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            3,
+            array.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(array_context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let scalar_copies = 2 * serialized.buffer(0)?.len() as u64;
+        let narrow = DecodeBudget {
+            remaining: AtomicU64::new(scalar_copies - 1),
+        };
+        assert!(
+            declared_decode_bytes(serialized.clone(), &flat, &session, &narrow, false).is_err()
+        );
+        assert_eq!(narrow.remaining.load(Ordering::Relaxed), scalar_copies - 1);
+        let budget = DecodeBudget::new();
+        let (work, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
+        assert_eq!(
+            work,
+            scalar_copies + text.len() as u64 + 3 * size_of::<BinaryView>() as u64
+        );
+        assert_eq!(
+            budget.remaining.load(Ordering::Relaxed),
+            MAX_QUERY_DECODE_BYTES - scalar_copies
+        );
+        budget.charge(work)?;
+        assert_eq!(
+            budget.remaining.load(Ordering::Relaxed),
+            MAX_QUERY_DECODE_BYTES - scalar_copies - work
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn raw_float_lists_admit_component_filter_workspace() -> VortexResult<()> {
+        use vortex::array::arrays::ListArray;
+        use vortex::mask::Mask;
+        let session = VortexSession::default();
+        let array_context = ArrayContext::empty();
+        let elements = PrimitiveArray::from_iter((0..12).map(|row| row as f32)).into_array();
+        let offsets = PrimitiveArray::from_iter([0_u32, 4, 8, 12]).into_array();
+        let list = ListArray::new(elements, offsets, Validity::NonNullable).into_array();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in list.serialize(&array_context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            3,
+            list.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(array_context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let budget = DecodeBudget::new();
+        let (work, backing) =
+            declared_decode_bytes(serialized.clone(), &flat, &session, &budget, true)?;
+        assert_eq!(backing, 12 * size_of::<f32>());
+        assert_eq!(work, list_projection_bytes(&list)?);
+        assert!(work >= bitmap_bytes(12) + 12 * size_of::<f32>() as u64);
+        // Static B uses the same segment guard, even with inspect_vector off.
+        assert_eq!(
+            declared_decode_bytes(serialized, &flat, &session, &DecodeBudget::new(), false)?.0,
+            work,
+        );
+        let narrow = DecodeBudget {
+            remaining: AtomicU64::new(work - 1),
+        };
+        assert!(narrow.charge(work).is_err());
+        budget.charge(work)?;
+        let filtered = list
+            .filter(Mask::from_iter([true, false, true]))?
+            .execute::<vortex::array::arrays::ListViewArray>(
+            &mut session.create_execution_ctx(),
+        )?;
+        let values = filtered
+            .elements()
+            .clone()
+            .execute::<PrimitiveArray>(&mut session.create_execution_ctx())?;
+        assert_eq!(
+            values.as_slice::<f32>(),
+            &[0., 1., 2., 3., 8., 9., 10., 11.]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn numeric_pages_count_toward_segment_expansion() -> VortexResult<()> {
         use vortex::encodings::pco::{PcoChunkInfo, PcoPageInfo};
         let metadata = PcoMetadata {
@@ -1259,7 +1595,7 @@ mod tests {
         // Both 3-element U32 shape arrays are admitted before inspection.
         // The real reader validates them once more and admits the largest
         // supported projection (four original shape passes).
-        assert_eq!(bytes, 24 * 5);
+        assert_eq!(bytes, 24 * 5 + list_projection_bytes(&list)?);
         assert_eq!(
             budget.remaining.load(Ordering::Relaxed),
             MAX_QUERY_DECODE_BYTES - 24
@@ -1349,7 +1685,7 @@ mod tests {
         }));
         assert_eq!(
             declared_decode_bytes(serialized, &flat, &session, &DecodeBudget::new(), false)?.0,
-            12 * (2 + 9)
+            12 * (2 + 9) + list_projection_bytes(&list)?
         );
         Ok(())
     }
@@ -1926,7 +2262,7 @@ mod tests {
         let budget = DecodeBudget::new();
         let (compressed, backing) =
             declared_decode_bytes(serialized, &flat, &session, &budget, true)?;
-        assert_eq!(compressed, 64 * 4);
+        assert_eq!(compressed, 64 * 4 + list_projection_bytes(&list)?);
         assert_eq!(backing, 64 * 4);
         assert_eq!(
             budget.remaining.load(Ordering::Relaxed),
