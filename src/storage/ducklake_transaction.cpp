@@ -1585,14 +1585,14 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			}
 		}
 		postgres_maintenance = postgres_inline_flush || !transaction_changes.tables_merge_adjacent.empty() ||
-		                       !transaction_changes.tables_rewrite_delete.empty();
+		                       !transaction_changes.tables_rewrite_delete.empty() || !state->GetRowValidatedTables().empty();
 	}
 	unique_ptr<PostgresMaintenanceScope> commit_maintenance;
 	auto require_complete_maintenance_metadata = [&]() {
 		if (postgres_maintenance) {
 			// A retry uses a new metadata transaction and must load a new maintenance schema.
 			commit_maintenance.reset();
-			commit_maintenance = PreparePostgresMaintenance("commit DuckLake file maintenance", false);
+			commit_maintenance = PreparePostgresMaintenance("commit validated DuckLake changes", false);
 			if (postgres_inline_flush) {
 				AcquirePostgresInlineSnapshot(true);
 			}
@@ -1728,25 +1728,43 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	context.get_table_stats = [&](TableIndex table_id) {
 		return ducklake_catalog.GetTableStats(*this, table_id);
 	};
-	context.get_table_column_schema = [&](TableIndex table_id) {
+	context.get_table_column_schema = [&](TableIndex table_id, DuckLakeSnapshot snapshot) {
 		// The full flattened schema at the commit snapshot: top-level roots (is_root=true) plus every nested
 		// struct/list/map/array leaf (is_root=false). Roots carry the inlined-data merge (TryMergeInlinedStats
 		// references columns by name and bails on any non-scalar root); leaves carry their own per-file stats keyed
 		// by leaf FieldIndex, which the rewrite recompute must merge. Each node uses its authoritative stored
 		// FieldIndex (ALTER ADD FIELD makes nested leaf ids non-contiguous, so they cannot be re-derived).
-		vector<DuckLakeColumnSchemaEntry> schema;
-		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
-		if (!entry) {
-			return schema;
-		}
-		std::function<void(const DuckLakeFieldId &, bool)> add_field = [&](const DuckLakeFieldId &field, bool is_root) {
-			schema.push_back({field.GetFieldIndex(), field.Name(), field.Type(), is_root});
-			for (auto &child : field.Children()) {
-				add_field(*child, false);
+		auto read_schema = [&](DuckLakeSnapshot at) {
+			vector<DuckLakeColumnSchemaEntry> schema;
+			auto entry = ducklake_catalog.GetEntryById(*this, at, table_id);
+			if (!entry) {
+				return schema;
 			}
+			std::function<void(const DuckLakeFieldId &, bool)> add_field = [&](const DuckLakeFieldId &field, bool is_root) {
+				schema.push_back({field.GetFieldIndex(), field.Name(), field.Type(), is_root});
+				for (auto &child : field.Children()) {
+					add_field(*child, false);
+				}
+			};
+			for (auto &field : entry->Cast<DuckLakeTableEntry>().GetFieldData().GetFieldIds()) {
+				add_field(*field, true);
+			}
+			return schema;
 		};
-		for (auto &field : entry->Cast<DuckLakeTableEntry>().GetFieldData().GetFieldIds()) {
-			add_field(*field, true);
+		auto schema = read_schema(snapshot);
+		if (snapshot.schema_version != transaction_snapshot.schema_version) {
+			// A rewrite may replay its physical output across a concurrent schema
+			// change, but its column statistics were generated for the admitted fields.
+			// Keep conservative existing bounds if those fields changed.
+			auto admitted = read_schema(transaction_snapshot);
+			if (schema.size() != admitted.size() ||
+			    !std::equal(schema.begin(), schema.end(), admitted.begin(),
+			                [](const DuckLakeColumnSchemaEntry &a, const DuckLakeColumnSchemaEntry &b) {
+				                return a.field_index == b.field_index && a.column_name == b.column_name &&
+				                       a.column_type == b.column_type && a.is_root == b.is_root;
+			                })) {
+				schema.clear();
+			}
 		}
 		return schema;
 	};
@@ -1792,12 +1810,8 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		}
 		return input;
 	};
-	context.get_exact_data_file_row_count = [&](TableIndex table_id) -> optional_idx {
-		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
-		if (!entry) {
-			return optional_idx();
-		}
-		return entry->Cast<DuckLakeTableEntry>().GetExactDataFileRowCount(*this);
+	context.get_exact_data_file_row_count = [&](TableIndex table_id, DuckLakeSnapshot snapshot) -> optional_idx {
+		return metadata_manager->GetExactDataFileRowCount(table_id, snapshot);
 	};
 	context.build_stats_map = [&](vector<DuckLakeGlobalStatsInfo> &stats) {
 		auto &schema = ducklake_catalog.GetSchemaForSnapshot(*this, GetSnapshot());

@@ -340,6 +340,7 @@ public:
 		auto maintenance = transaction.PreparePostgresMaintenance("retire empty DuckLake inline layout", false);
 		transaction.AcquirePostgresInlineSnapshot(true);
 		auto snapshot = transaction.GetSnapshot();
+		transaction.GetMetadataManager().RequireActivePostgresInlineLayout(table.GetTableId(), layout.table_name, snapshot);
 		if (transaction.GetMetadataManager().HasPostgresInlineRowsForFlush(layout.table_name, snapshot)) {
 			throw TransactionException("DuckLake inline layout changed before retirement; retry the flush");
 		}
@@ -713,6 +714,69 @@ LEFT JOIN (
 	cleanup.paths.clear();
 }
 
+// File masks are staged by an execution operator, just like the row flush.
+// A prepared or explained statement cannot write files or acquire an exclusive lease.
+class DuckLakeFlushInlineFileMasks : public PhysicalOperator {
+public:
+	DuckLakeFlushInlineFileMasks(PhysicalPlan &plan, const vector<LogicalType> &types, DuckLakeTableEntry &table)
+	    : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, types, 1), table(table) {
+	}
+	bool IsSource() const override {
+		return true;
+	}
+	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
+		return make_uniq<DuckLakeFlushDataSourceState>();
+	}
+	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk, OperatorSourceInput &input) const override {
+		auto &state = input.global_state.Cast<DuckLakeFlushDataSourceState>();
+		if (state.returned_result) {
+			return SourceResultType::FINISHED;
+		}
+		state.returned_result = true;
+		auto &transaction = DuckLakeTransaction::Get(context.client, table.catalog);
+		auto maintenance = transaction.PreparePostgresMaintenance("flush DuckLake inline file masks", false);
+		transaction.AcquirePostgresInlineSnapshot(true);
+		FlushInlinedFileDeletions(context.client, transaction.GetCatalog(), transaction, table);
+		chunk.SetCardinality(1);
+		chunk.SetValue(0, 0, Value(table.schema.name));
+		chunk.SetValue(1, 0, Value(table.name));
+		chunk.SetValue(2, 0, Value::BIGINT(0));
+		return SourceResultType::FINISHED;
+	}
+	string GetName() const override {
+		return "DUCKLAKE_FLUSH_INLINE_FILE_MASKS";
+	}
+
+private:
+	DuckLakeTableEntry &table;
+};
+
+class DuckLakeLogicalFlushInlineFileMasks : public LogicalExtensionOperator {
+public:
+	DuckLakeLogicalFlushInlineFileMasks(idx_t table_index, DuckLakeTableEntry &table)
+	    : table_index(table_index), table(table) {
+	}
+	PhysicalOperator &CreatePlan(ClientContext &, PhysicalPlanGenerator &planner) override {
+		return planner.Make<DuckLakeFlushInlineFileMasks>(types, table);
+	}
+	string GetName() const override {
+		return "DUCKLAKE_FLUSH_INLINE_FILE_MASKS";
+	}
+	string GetExtensionName() const override {
+		return "ducklake";
+	}
+	vector<ColumnBinding> GetColumnBindings() override {
+		return {{table_index, 0}, {table_index, 1}, {table_index, 2}};
+	}
+	void ResolveTypes() override {
+		types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT};
+	}
+
+private:
+	idx_t table_index;
+	DuckLakeTableEntry &table;
+};
+
 //===--------------------------------------------------------------------===//
 // Function
 //===--------------------------------------------------------------------===//
@@ -724,7 +788,6 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
 	auto &transaction = DuckLakeTransaction::Get(context, ducklake_catalog);
 	auto maintenance = transaction.PreparePostgresMaintenance("flush DuckLake inline rows", false);
-	transaction.AcquirePostgresInlineSnapshot(true);
 
 	auto &named_parameters = input.named_parameters;
 
@@ -809,8 +872,10 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 				DuckLakeDataFlusher compactor(context, ducklake_catalog, transaction, *input.binder, table, inlined_table);
 				flushes.push_back(compactor.GenerateFlushCommand());
 			}
-			// Also flush inlined file deletions for this table
-			FlushInlinedFileDeletions(context, ducklake_catalog, transaction, table);
+			// Plan file-mask staging without performing any writes at bind time.
+			if (!transaction.GetMetadataManager().GetInlinedDeletionTableName(table.GetTableId(), snapshot).empty()) {
+				flushes.push_back(make_uniq<DuckLakeLogicalFlushInlineFileMasks>(input.binder->GenerateTableIndex(), table));
+			}
 		}
 	}
 	return_names.push_back("schema_name");
