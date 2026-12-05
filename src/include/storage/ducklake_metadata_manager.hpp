@@ -542,7 +542,8 @@ protected:
 private:
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	unique_ptr<QueryResult> QueryPostgresVortexRelation(const string &table, const string &projection,
-	                                                    const string &suffix, const string &aggregate = "");
+	                                                    const string &suffix, const string &aggregate = "",
+	                                                    const vector<string> &joined_relations = {});
 	unique_ptr<QueryResult> QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
 	                                                  const string &projection, const string &suffix,
 	                                                  const string &aggregate = "");

@@ -1968,8 +1968,8 @@ struct PostgresCaptureVerifiedState final : ClientContextState {
 	mutex lock;
 	string access_signature;
 
-	// The metadata connection can be reused by a commit retry, but SET LOCAL row_security
-	// is scoped to the previous PostgreSQL transaction. Verification cannot survive it.
+	// Verification covers only the current capture in the current PostgreSQL transaction.
+	// The connection can be reused by a commit retry, but verification cannot survive it.
 	void Reset() {
 		lock_guard<mutex> guard(lock);
 		access_signature.clear();
@@ -2027,6 +2027,16 @@ void DuckLakeTransaction::MarkPostgresCaptureVerified(string access_signature) {
 	    PostgresCaptureVerifiedState::KEY);
 	lock_guard<mutex> guard(state->lock);
 	state->access_signature = std::move(access_signature);
+}
+
+void DuckLakeTransaction::ClearPostgresCaptureVerification() {
+	auto metadata = ExistingMetadataContext();
+	if (metadata) {
+		auto state = metadata->registered_state->Get<PostgresCaptureVerifiedState>(PostgresCaptureVerifiedState::KEY);
+		if (state) {
+			state->Reset();
+		}
+	}
 }
 
 string DuckLakeTransaction::GetPostgresCaptureAccessSignature() const {
