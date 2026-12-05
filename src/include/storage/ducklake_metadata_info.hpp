@@ -364,6 +364,9 @@ struct DuckLakeFileData {
 	idx_t file_size_bytes = 0;
 	optional_idx footer_size;
 	DeleteFileFormat format = DeleteFileFormat::PARQUET;
+	//! Maximum logical delete snapshot, also resolves the commit marker in a
+	//! merged positional mask. Local masks carry the uncommitted marker here.
+	optional_idx delete_snapshot_max;
 };
 
 enum class DuckLakeDataType {

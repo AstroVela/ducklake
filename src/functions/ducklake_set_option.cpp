@@ -28,7 +28,9 @@ struct InlineOptionTable {
 static void CollectTablesInSchema(ClientContext &context, DuckLakeSchemaEntry &schema_entry,
                                  SchemaIndex override_scope_id, vector<InlineOptionTable> &tables) {
 	schema_entry.Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
-		tables.push_back({entry.Cast<DuckLakeTableEntry>(), override_scope_id});
+		if (entry.type == CatalogType::TABLE_ENTRY) {
+			tables.push_back({entry.Cast<DuckLakeTableEntry>(), override_scope_id});
+		}
 	});
 }
 

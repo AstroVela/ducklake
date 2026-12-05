@@ -1350,10 +1350,10 @@ void DuckLakeTransactionState::GetNewTableInfo(DuckLakeCommitState &commit_state
 		case LocalChangeType::CREATED:
 		case LocalChangeType::RENAMED: {
 			auto old_table_id = table.GetTableId();
-			if (local_change.type == LocalChangeType::RENAMED && old_table_id.IsTransactionLocal()) {
+			if (local_change.type == LocalChangeType::RENAMED) {
 				auto existing = commit_state.committed_tables.find(old_table_id);
 				if (existing != commit_state.committed_tables.end()) {
-					// If we are rename a table in the same transaction it was created, we need to patch it
+					// Only the final name is published for this table identity.
 					RenameEmittedEntry(result.new_tables, existing->second, table.name);
 					break;
 				}
@@ -1448,10 +1448,10 @@ void DuckLakeTransactionState::GetNewViewInfo(DuckLakeCommitState &commit_state,
 		case LocalChangeType::CREATED:
 		case LocalChangeType::RENAMED: {
 			auto old_view_id = view.GetViewId();
-			if (view.GetLocalChange().type == LocalChangeType::RENAMED && old_view_id.IsTransactionLocal()) {
+			if (view.GetLocalChange().type == LocalChangeType::RENAMED) {
 				auto existing = commit_state.committed_tables.find(old_view_id);
 				if (existing != commit_state.committed_tables.end()) {
-					// renaming a view in the same transaction it was created - patch the name on the existing row
+					// Only the final name is published for this view identity.
 					RenameEmittedEntry(result.new_views, existing->second, view.name);
 					break;
 				}

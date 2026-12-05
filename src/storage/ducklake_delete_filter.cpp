@@ -189,8 +189,11 @@ DeleteFileScanResult DuckLakeDeleteFilter::ScanDeleteFile(ClientContext &context
 		}
 	}
 
-	// Create snapshot filters if we have a snapshot column and filter range is specified
-	if (has_snapshot_id && (snapshot_filter_min.IsValid() || snapshot_filter_max.IsValid())) {
+	// The commit marker sorts after all real snapshots. A lower-bound
+	// predicate can safely retain it for resolution below; an upper-bound
+	// predicate must not discard it when this mask's publication is visible.
+	if (has_snapshot_id && delete_file.delete_snapshot_max.IsValid() &&
+	    (snapshot_filter_min.IsValid() || snapshot_filter_max.IsValid())) {
 		auto filters = make_uniq<TableFilterSet>();
 		ColumnIndex snapshot_col_idx(2); // snapshot_id is column 2
 
@@ -200,13 +203,16 @@ DeleteFileScanResult DuckLakeDeleteFilter::ScanDeleteFile(ClientContext &context
 			    make_uniq<ConstantFilter>(ExpressionType::COMPARE_GREATERTHANOREQUALTO, std::move(min_constant));
 			filters->PushFilter(snapshot_col_idx, std::move(min_filter));
 		}
-		if (snapshot_filter_max.IsValid()) {
+		if (snapshot_filter_max.IsValid() &&
+		    delete_file.delete_snapshot_max.GetIndex() > snapshot_filter_max.GetIndex()) {
 			auto max_constant = Value::BIGINT(NumericCast<int64_t>(snapshot_filter_max.GetIndex()));
 			auto max_filter =
 			    make_uniq<ConstantFilter>(ExpressionType::COMPARE_LESSTHANOREQUALTO, std::move(max_constant));
 			filters->PushFilter(snapshot_col_idx, std::move(max_filter));
 		}
-		scanner.SetFilters(std::move(filters));
+		if (!filters->filters.empty()) {
+			scanner.SetFilters(std::move(filters));
+		}
 	}
 
 	DataChunk scan_chunk;
@@ -239,7 +245,6 @@ DeleteFileScanResult DuckLakeDeleteFilter::ScanDeleteFile(ClientContext &context
 			if (source_rows.IsValid() && idx_t(row_id) >= source_rows.GetIndex()) {
 				throw InvalidInputException("Compaction delete position exceeds source rows");
 			}
-			result.deleted_rows.push_back(row_id);
 			last_delete = row_id;
 
 			if (has_snapshot_id) {
@@ -249,8 +254,21 @@ DeleteFileScanResult DuckLakeDeleteFilter::ScanDeleteFile(ClientContext &context
 				if (!snapshot_data.validity.RowIsValid(snap_idx)) {
 					throw InvalidInputException("Invalid delete data - snapshot_id cannot be NULL");
 				}
-				result.snapshot_ids.push_back(NumericCast<idx_t>(snapshot_ids[snap_idx]));
+				auto snapshot = NumericCast<idx_t>(snapshot_ids[snap_idx]);
+				if (snapshot == DuckLakeConstants::PENDING_DELETE_SNAPSHOT) {
+					if (!delete_file.delete_snapshot_max.IsValid()) {
+						throw InvalidInputException("Delete mask publication snapshot is missing");
+					}
+					snapshot = delete_file.delete_snapshot_max.GetIndex();
+				}
+				// Apply the final range to resolved, not physical, snapshot IDs.
+				if ((snapshot_filter_min.IsValid() && snapshot < snapshot_filter_min.GetIndex()) ||
+				    (snapshot_filter_max.IsValid() && snapshot > snapshot_filter_max.GetIndex())) {
+					continue;
+				}
+				result.snapshot_ids.push_back(snapshot);
 			}
+			result.deleted_rows.push_back(row_id);
 		}
 	}
 	return result;

@@ -30,6 +30,17 @@ Automatic conflict retries replay staged file changes. A transaction that alread
 
 PostgreSQL file cleanup requires autocommit when removing files. Maintenance checks its inventory with unfiltered PostgreSQL metadata, including when previewing cleanup or snapshot expiration. File rewrites and flushes load their schema and statistics independently of the ordinary metadata caches, including each retry. Rewrites compare the admitted fields with the current recompute snapshot before publishing exact bounds; a concurrent field-layout change retains conservative existing bounds. A compaction also resolves its file mappings under the guarded bind and retains those complete mappings for execution. Compacted files always store the source row IDs explicitly, including after a sort key is reset. Synthetic physical column names are disjoint from user fields, while Parquet retains the reserved field IDs. A rewrite does not replace logical extrema with aggregates of text or binary inline representations. Use `cleanup_all` when writes to the data path are stopped.
 
+Merged positional deletion files preserve the historical snapshot of each
+prior position. New positions refer to the publication snapshot using a
+reserved marker in the physical snapshot column; the metadata commit
+resolves the file's partial maximum to the actual snapshot. Readers and
+subsequent physical flushes resolve the marker before applying a time-travel
+range. Retrying a commit does not rewrite an immutable delete file or move
+new deletions into an earlier snapshot. A staged inline flush also retains
+its original insertion bounds when read by the writer before commit. Table
+renames move the full staged DDL chain to the final name, preserving earlier
+constraint validation and its conflict fence.
+
 ## Publication
 
 1. From a trusted DuckLake client, call `SELECT attachment FROM ducklake_vortex_remote_source('lake','main','items')`. This reads snapshot metadata and returns the committed source file descriptor, schema and table UUIDs, metadata schema, physical field IDs, and delete offsets.
