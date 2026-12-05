@@ -401,6 +401,16 @@ DuckLakeCatalogSet &DuckLakeCatalog::GetSchemaForSnapshot(DuckLakeTransaction &t
 	return entry->catalog_set;
 }
 
+DuckLakeCatalogSet &DuckLakeCatalog::GetSchemaForValidatedAlter(DuckLakeTransaction &transaction,
+                                                                DuckLakeSnapshot snapshot) {
+	if (!transaction.IsPostgresMaintenanceActive()) {
+		throw InternalException("Validated DuckLake ALTER requires a complete metadata scope");
+	}
+	auto entry = GetSchemaCacheEntry(transaction, snapshot);
+	transaction.PinValidatedAlterSchema(entry);
+	return entry->catalog_set;
+}
+
 void DuckLakeCatalog::PinSchemaForQuery(DuckLakeTransaction &transaction, shared_ptr<DuckLakeSchemaCacheEntry> entry) {
 	if (!entry) {
 		return;

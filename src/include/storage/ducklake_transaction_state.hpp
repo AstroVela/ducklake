@@ -199,6 +199,9 @@ public:
 	string separator;
 	DuckLakeSnapshotCommit commit_info;
 
+	//! Guarded schema entries used as parents by transaction-local DDL. Keep
+	//! them alive beyond the validating query and until its new entries die.
+	unordered_map<DuckLakeSchemaCacheEntry *, shared_ptr<DuckLakeSchemaCacheEntry>> validated_ddl_schemas;
 	case_insensitive_map_t<unique_ptr<DuckLakeCatalogSet>> new_tables;
 	set<TableIndex> dropped_tables;
 

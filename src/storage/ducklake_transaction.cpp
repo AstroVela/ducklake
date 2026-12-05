@@ -2051,6 +2051,7 @@ struct PostgresMaintenanceState final : ClientContextState {
 	mutex schema_lock;
 	idx_t depth = 0;
 	unordered_map<string, shared_ptr<DuckLakeSchemaCacheEntry>> schemas;
+	map<MappingIndex, shared_ptr<DuckLakeNameMap>> mappings;
 };
 struct PostgresCompactionMappingsState final : ClientContextState {
 	static constexpr const char *KEY = "ducklake_postgres_compaction_mappings";
@@ -2151,6 +2152,7 @@ DuckLakeTransaction::PostgresMaintenanceScope::~PostgresMaintenanceScope() {
 	D_ASSERT(state->depth > 0);
 	if (--state->depth == 0) {
 		state->schemas.clear();
+		state->mappings.clear();
 	}
 }
 
@@ -2244,6 +2246,43 @@ shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeTransaction::GetPostgresMaintenance
 		return state->schemas.emplace(key, std::move(entry)).first->second;
 	}
 	return entry;
+}
+
+void DuckLakeTransaction::PinValidatedAlterSchema(shared_ptr<DuckLakeSchemaCacheEntry> entry) {
+	D_ASSERT(entry);
+	auto *key = entry.get();
+	state->validated_ddl_schemas.emplace(key, std::move(entry));
+}
+
+shared_ptr<DuckLakeNameMap> DuckLakeTransaction::GetPostgresMaintenanceMapping(MappingIndex mapping_id,
+                                                                              TableIndex table_id) {
+	if (!IsPostgresMaintenanceActive()) {
+		throw InternalException("DuckLake mapping validation requires a complete PostgreSQL metadata scope");
+	}
+	auto &metadata = *GetConnection().context;
+	auto scope = metadata.registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	{
+		lock_guard<mutex> guard(scope->schema_lock);
+		auto found = scope->mappings.find(mapping_id);
+		if (found != scope->mappings.end()) {
+			if (found->second->table_id != table_id) {
+				throw InvalidInputException("DuckLake column mapping does not belong to its table");
+			}
+			return found->second;
+		}
+	}
+	// Never consult the ordinary catalog cache while proving a complete row
+	// inventory. A prior policy-visible scan may have cached only some fields.
+	auto loaded = ducklake_catalog.ReadNameMapForMaintenance(*this, mapping_id);
+	if (loaded->table_id != table_id) {
+		throw InvalidInputException("DuckLake column mapping does not belong to its table");
+	}
+	auto mapping = make_shared_ptr<DuckLakeNameMap>(std::move(*loaded));
+	lock_guard<mutex> guard(scope->schema_lock);
+	if (!scope->depth) {
+		throw InternalException("DuckLake mapping validation scope ended before the read completed");
+	}
+	return scope->mappings.emplace(mapping_id, std::move(mapping)).first->second;
 }
 
 unique_ptr<DuckLakeTransaction::PostgresMaintenanceScope>
@@ -2897,15 +2936,7 @@ MappingIndex DuckLakeTransaction::AddNameMap(unique_ptr<DuckLakeNameMap> name_ma
 }
 
 void DuckLakeTransaction::PreparePostgresCompactionMapping(MappingIndex mapping_id, TableIndex table_id) {
-	if (!IsPostgresMaintenanceActive()) {
-		throw InternalException("PostgreSQL compaction mapping requires an unfiltered maintenance scope");
-	}
-	// Do not reuse any ordinary name-map cache. The actual query must succeed under the
-	// guarded PostgreSQL snapshot, including if a regular query previously cached this mapping.
-	auto mapping = ducklake_catalog.ReadNameMapForMaintenance(*this, mapping_id);
-	if (mapping->table_id != table_id) {
-		throw InvalidInputException("DuckLake compaction mapping does not belong to its table");
-	}
+	auto mapping = GetPostgresMaintenanceMapping(mapping_id, table_id);
 	auto state = GetConnection().context->registered_state->GetOrCreate<PostgresCompactionMappingsState>(
 	    PostgresCompactionMappingsState::KEY);
 	lock_guard<mutex> guard(state->lock);
@@ -2914,7 +2945,7 @@ void DuckLakeTransaction::PreparePostgresCompactionMapping(MappingIndex mapping_
 		state->mappings.clear();
 		state->query_id = query_id;
 	}
-	state->mappings[mapping_id] = make_shared_ptr<DuckLakeNameMap>(std::move(*mapping));
+	state->mappings[mapping_id] = std::move(mapping);
 }
 
 shared_ptr<DuckLakeNameMap> DuckLakeTransaction::GetPreparedPostgresCompactionMapping(MappingIndex mapping_id) const {
