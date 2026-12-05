@@ -269,10 +269,11 @@ public:
 	static string WriteNewTables(const vector<DuckLakeTableInfo> &new_tables,
 	                             const vector<DuckLakePath> &resolved_paths);
 	static string WriteNewViews(const vector<DuckLakeViewInfo> &new_views);
-	//! Emits the partition-key diff SQL. Caller supplies the existing partition state (fetched
-	//! via GetCatalogForSnapshot) since the diff is computed against it.
+	//! Publish the final active partition and any intermediate physical
+	//! definitions actually referenced by transaction-local data files.
 	static string WriteNewPartitionKeys(const vector<DuckLakePartitionInfo> &existing_partitions,
-	                                    const vector<DuckLakePartitionInfo> &new_partitions);
+	                                    const vector<DuckLakePartitionInfo> &new_partitions,
+	                                    const set<idx_t> &referenced_partitions);
 	//! Emits the sort-key diff SQL. Caller supplies the existing sort state (fetched via
 	//! GetCatalogForSnapshot) since the diff is computed against it.
 	static string WriteNewSortKeys(const vector<DuckLakeSortInfo> &existing_sorts,

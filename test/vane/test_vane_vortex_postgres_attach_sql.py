@@ -1907,6 +1907,68 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("INSERT INTO rewrite_layout.sorted_chain VALUES (1,[1],100),(2,[2],0)")
     assert writer("SELECT id FROM rewrite_layout.sorted_chain ORDER BY file_row_number LIMIT 1") == "2"
 
+    # A transient reset is not the final partition state of the DDL chain.
+    writer("CREATE TABLE rewrite_layout.partition_chain(a BIGINT,b BIGINT)")
+    writer("BEGIN")
+    writer("ALTER TABLE rewrite_layout.partition_chain SET PARTITIONED BY (a)")
+    writer("ALTER TABLE rewrite_layout.partition_chain RESET PARTITIONED BY")
+    writer("ALTER TABLE rewrite_layout.partition_chain RENAME TO partition_chain_final")
+    writer("ALTER TABLE rewrite_layout.partition_chain_final SET PARTITIONED BY (b)")
+    writer("COMMIT")
+    writer("INSERT INTO rewrite_layout.partition_chain_final VALUES (1,10),(1,20)")
+    assert writer("SELECT count(DISTINCT filename) FROM rewrite_layout.partition_chain_final") == "2"
+
+    # Intermediate definitions that wrote real files remain addressable by
+    # those file descriptors, but only the final spec is an active schema.
+    writer("CREATE TABLE rewrite_layout.partition_history(a BIGINT,b BIGINT)")
+    writer("BEGIN")
+    writer("ALTER TABLE rewrite_layout.partition_history SET PARTITIONED BY (a)")
+    writer("INSERT INTO rewrite_layout.partition_history VALUES (1,10),(2,10)")
+    writer("ALTER TABLE rewrite_layout.partition_history RESET PARTITIONED BY")
+    writer("ALTER TABLE rewrite_layout.partition_history SET PARTITIONED BY (b)")
+    writer("INSERT INTO rewrite_layout.partition_history VALUES (3,20),(4,30)")
+    writer("COMMIT")
+    assert writer("SELECT sum(a) FROM rewrite_layout.partition_history") == "10"
+    with backend.connect() as postgres:
+        table_id = postgres.execute(
+            f"SELECT table_id FROM {schema}.ducklake_table WHERE table_name='partition_history' AND end_snapshot IS NULL"
+        ).fetchone()["table_id"]
+        assert postgres.execute(
+            f"SELECT count(DISTINCT partition_id) AS n FROM {schema}.ducklake_data_file WHERE table_id=%s",
+            (table_id,),
+        ).fetchone()["n"] == 2
+        assert postgres.execute(
+            f"SELECT count(*) AS n FROM {schema}.ducklake_data_file d "
+            f"LEFT JOIN {schema}.ducklake_partition_info p USING(partition_id) "
+            "WHERE d.table_id=%s AND p.partition_id IS NULL", (table_id,),
+        ).fetchone()["n"] == 0
+        assert postgres.execute(
+            f"SELECT count(*) AS n FROM {schema}.ducklake_partition_info "
+            "WHERE table_id=%s AND begin_snapshot=end_snapshot", (table_id,),
+        ).fetchone()["n"] == 1
+        assert postgres.execute(
+            f"SELECT count(*) AS n FROM {schema}.ducklake_partition_info "
+            "WHERE table_id=%s AND end_snapshot IS NULL", (table_id,),
+        ).fetchone()["n"] == 1
+
+    # Bucket pruning cannot interpret an older layout by the current spec.
+    writer("CREATE TABLE rewrite_layout.bucket_history(k INTEGER)")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'bucket_history')")
+    writer("INSERT INTO rewrite_layout.bucket_history VALUES (1),(2),(3)")
+    writer("BEGIN")
+    writer("ALTER TABLE rewrite_layout.bucket_history SET PARTITIONED BY (bucket(4,k))")
+    writer("ALTER TABLE rewrite_layout.bucket_history RENAME TO bucket_history_final")
+    writer("COMMIT")
+    assert writer("SELECT k FROM rewrite_layout.bucket_history_final WHERE k=2") == "2"
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'bucket_history_final')")
+    assert writer("SELECT count(*) FROM rewrite_layout.bucket_history_final") == "3"
+    assert writer("SELECT k FROM rewrite_layout.bucket_history_final WHERE k=2") == "2"
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',0,table_name=>'bucket_history_final')")
+    writer("INSERT INTO rewrite_layout.bucket_history_final VALUES (4),(5),(6)")
+    assert writer("SELECT count(*) FROM rewrite_layout.bucket_history_final") == "6"
+    assert writer("SELECT k FROM rewrite_layout.bucket_history_final WHERE k=2") == "2"
+    assert writer("SELECT k FROM rewrite_layout.bucket_history_final WHERE k=5") == "5"
+
     writer("CREATE TABLE rewrite_layout.sorted_json(id BIGINT, doc JSON)")
     writer("ALTER TABLE rewrite_layout.sorted_json SET SORTED BY (json_type(doc -> 'k'))")
     writer("ALTER TABLE rewrite_layout.sorted_json RENAME COLUMN doc TO payload")

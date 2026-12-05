@@ -1583,8 +1583,20 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		batch_queries += DuckLakeMetadataManager::WriteNewTables(result.new_tables, resolved_table_paths);
 		auto existing_catalog = DuckLakeMetadataManager::BuildCatalogForSnapshot(
 		    commit_snapshot, context.query_metadata_with_snapshot, data_path, separator, false);
-		batch_queries +=
-		    DuckLakeMetadataManager::WriteNewPartitionKeys(existing_catalog.partitions, result.new_partition_keys);
+		set<idx_t> referenced_partitions;
+		if (!result.new_partition_keys.empty()) {
+			for (auto &entry : local_changes.Changes()) {
+				for (auto &file : entry.GetTableChanges().new_data_files) {
+					auto partition_id = file.partition_id;
+					commit_state.RemapPartitionId(partition_id);
+					if (partition_id.IsValid()) {
+						referenced_partitions.insert(partition_id.GetIndex());
+					}
+				}
+			}
+		}
+		batch_queries += DuckLakeMetadataManager::WriteNewPartitionKeys(
+		    existing_catalog.partitions, result.new_partition_keys, referenced_partitions);
 		batch_queries += DuckLakeMetadataManager::WriteNewViews(result.new_views);
 		batch_queries += DuckLakeMetadataManager::WriteNewTags(result.new_tags);
 		batch_queries += DuckLakeMetadataManager::WriteNewColumnTags(result.new_column_tags);
