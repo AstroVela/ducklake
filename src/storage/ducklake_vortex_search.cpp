@@ -393,7 +393,7 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 }
 
 void DuckLakeVortexAttachedQuery::FetchTailBusiness(ClientContext &context, const DuckLakeVortexQueryOutput &result,
-                                                    vector<vector<Value>> &rows) const try {
+                                                    vector<vector<Value>> &rows, const std::function<void()> &authorize) const try {
 	map<string, map<idx_t, idx_t>> selected;
 	for (idx_t rank = 0; rank < rows.size(); rank++) {
 		DuckLakeVortexInlineRef address;
@@ -407,6 +407,7 @@ void DuckLakeVortexAttachedQuery::FetchTailBusiness(ClientContext &context, cons
 	if (selected.empty()) {
 		return;
 	}
+	authorize();
 	auto capture = LockAttachedCapture(context);
 	AttachedMetadataScope verification(transaction);
 	auto &metadata = transaction.GetMetadataManager();

@@ -208,9 +208,10 @@ static void OpenRemoteSearch(ClientContext &context, VortexSearchState &state, D
 	CheckRemoteSearchResult(context, state.remote.get());
 	auto rows = DuckLakeVortexSearch::DecodeRows(*state.remote, request);
 	if (attachment) {
-		ducklake_vortex_remote_authorize(state.remote.get(), CheckRemoteSearchInterrupt, &context);
-		CheckRemoteSearchResult(context, state.remote.get());
-		attachment->FetchTailBusiness(context, *state.remote, rows);
+		attachment->FetchTailBusiness(context, *state.remote, rows, [&] {
+			ducklake_vortex_remote_authorize(state.remote.get(), CheckRemoteSearchInterrupt, &context);
+			CheckRemoteSearchResult(context, state.remote.get());
+		});
 	}
 	if (diagnostics) {
 		state.rows.push_back(FormatDiagnostics(output, ducklake_vortex_query_diagnostics(state.remote.get()),

@@ -350,6 +350,12 @@ void DuckLakeTransactionState::CheckForConflicts(const TransactionChangeInformat
 	for (auto &table_id : changes.altered_tables) {
 		ConflictCheck(table_id, other_changes.dropped_tables, "alter table", "dropped it");
 		ConflictCheck(table_id, other_changes.altered_tables, "alter table", "altered it");
+		if (changes.altered_tables_with_schema_version_changes.count(table_id)) {
+			// A schema change can depend on the validated row contents (e.g.
+			// SET NOT NULL). A retry cannot publish it over later inserts or updates.
+			ConflictCheck(table_id, other_changes.inserted_tables, "alter table", "inserted into it");
+			ConflictCheck(table_id, other_changes.tables_inserted_inlined, "alter table", "inserted inlined data into it");
+		}
 	}
 	for (auto &view_id : changes.altered_views) {
 		ConflictCheck(view_id, other_changes.altered_views, "alter view", "altered it");
@@ -629,7 +635,7 @@ NewNameMapInfo DuckLakeTransactionState::GetNewNameMaps(DuckLakeCommitState &com
 vector<DuckLakeDeleteFileInfo>
 DuckLakeTransactionState::GetNewDeleteFiles(const DuckLakeCommitState &commit_state,
                                             vector<DuckLakeOverwrittenDeleteFile> &overwritten_delete_files,
-                                            string &flushed_inline_file_deletes) const {
+                                            string &flushed_inline_file_deletes, idx_t transaction_snapshot_id) const {
 	vector<DuckLakeDeleteFileInfo> result;
 	// handle delete files made to existing files
 	for (auto &entry : local_changes.Changes()) {
@@ -641,7 +647,7 @@ DuckLakeTransactionState::GetNewDeleteFiles(const DuckLakeCommitState &commit_st
 					flushed_inline_file_deletes += StringUtil::Format(
 					    "DELETE FROM {METADATA_CATALOG}.%s WHERE file_id=%llu AND begin_snapshot<=%llu;",
 					    DuckLakeMetadataManager::InlinedFileDeletionTableName(table_id), file.data_file_id.index,
-					    file.max_snapshot.GetIndex());
+					    transaction_snapshot_id);
 				}
 				if (file.overwritten_delete_file.delete_file_id.IsValid()) {
 					// Apply the previous mask's retirement when the new mask commits.
@@ -1473,7 +1479,8 @@ vector<DuckLakeSchemaInfo> DuckLakeTransactionState::GetNewSchemas(DuckLakeCommi
 string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state,
                                                TransactionChangeInformation &transaction_changes,
                                                optional_ptr<vector<DuckLakeGlobalStatsInfo>> stats,
-                                               const DuckLakeCommitContext &context) {
+                                               const DuckLakeCommitContext &context,
+                                               idx_t transaction_snapshot_id) {
 	auto &commit_snapshot = commit_state.commit_snapshot;
 	// The DDL and its inline tables share this version. Lazy inline creation may advance the final snapshot version.
 	const auto catalog_snapshot = commit_snapshot;
@@ -1599,7 +1606,8 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 
 	// in case of a retry, we generate the deletion of inlined data from the tables
 	if (!flushed_inlined_tables.empty()) {
-		batch_queries += DuckLakeMetadataManager::GenerateDeleteFlushedInlinedData(flushed_inlined_tables);
+		batch_queries += DuckLakeMetadataManager::GenerateDeleteFlushedInlinedData(flushed_inlined_tables,
+		                                                                          context.retire_flushed_inlined);
 	}
 
 	// drop data files
@@ -1615,7 +1623,8 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		// write new delete files
 		vector<DuckLakeOverwrittenDeleteFile> overwritten_delete_files;
 		string flushed_inline_file_deletes;
-		auto file_list = GetNewDeleteFiles(commit_state, overwritten_delete_files, flushed_inline_file_deletes);
+		auto file_list = GetNewDeleteFiles(commit_state, overwritten_delete_files, flushed_inline_file_deletes,
+		                               transaction_snapshot_id);
 		vector<DuckLakePath> resolved_overwritten_paths;
 		resolved_overwritten_paths.reserve(overwritten_delete_files.size());
 		for (auto &file : overwritten_delete_files) {
@@ -1827,7 +1836,7 @@ void DuckLakeTransactionState::Commit(DuckLakeSnapshot transaction_snapshot,
 			DuckLakeCommitState commit_state(commit_snapshot);
 			// write the new snapshot
 			string batch_queries = DuckLakeMetadataManager::InsertSnapshotSql();
-			batch_queries += CommitChanges(commit_state, attempt_changes, stats, context);
+			batch_queries += CommitChanges(commit_state, attempt_changes, stats, context, transaction_snapshot.snapshot_id);
 			batch_queries += WriteSnapshotChanges(commit_state, attempt_changes, context.commit_info);
 			auto res = context.execute_commit_batch(commit_snapshot, batch_queries);
 			if (res->HasError()) {
