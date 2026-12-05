@@ -105,6 +105,8 @@ private:
 	TableIndex table_id;
 	double delete_threshold = 0.95;
 	DuckLakeMergeAdjacentOptions options;
+	//! Physical table layouts already resolved and pinned for this table's source groups.
+	map<idx_t, reference<DuckLakeTableEntry>> source_layouts;
 
 	CompactionType type;
 };

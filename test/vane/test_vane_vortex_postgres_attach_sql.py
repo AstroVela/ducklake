@@ -1675,6 +1675,19 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT sum(id) FROM rewrite_layout.sorted_evolved") == "5"
     assert writer("SELECT sum(score) FROM rewrite_layout.sorted_evolved") == "8"
 
+    # A historical STRUCT member rename preserves its field identity. Sorting
+    # must not replace a renamed member with NULL via a name-based STRUCT cast.
+    writer("CREATE TABLE rewrite_layout.sorted_struct(id BIGINT, s STRUCT(a INTEGER, keep INTEGER))")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_struct')")
+    writer("INSERT INTO rewrite_layout.sorted_struct VALUES (1,{'a':10,'keep':1}),(2,{'a':2,'keep':1}),(3,{'a':5,'keep':1})")
+    writer("ALTER TABLE rewrite_layout.sorted_struct RENAME COLUMN s.a TO z")
+    writer("ALTER TABLE rewrite_layout.sorted_struct SET SORTED BY (struct_extract(s,'z'))")
+    writer("DELETE FROM rewrite_layout.sorted_struct WHERE id=1")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_struct')")
+    assert writer("SELECT sum(id) FROM rewrite_layout.sorted_struct") == "5"
+    assert writer("SELECT sum(struct_extract(s,'z')) FROM rewrite_layout.sorted_struct") == "7"
+    assert writer("SELECT id FROM rewrite_layout.sorted_struct ORDER BY file_row_number LIMIT 1") == "2"
+
     # The typed logical order of FLOAT[] differs from PostgreSQL text storage
     # order. Flush must attach each delete to the correct physical output row.
     writer("CREATE TABLE rewrite_layout.sorted_vectors(id BIGINT, embedding FLOAT[])")

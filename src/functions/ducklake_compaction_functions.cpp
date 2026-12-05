@@ -495,16 +495,18 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique
 
 unique_ptr<LogicalOperator>
 DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry> source_files) {
-	// The source group's version is table-local. A version-only catalog cache may
-	// have been loaded at a different table's source snapshot and omit historical columns.
-	auto snapshot_id = source_files[0].file.begin_snapshot;
-	DuckLakeSnapshot snapshot(snapshot_id, source_files[0].schema_version, 0, 0);
-
-	auto entry = catalog.GetEntryForPhysicalSnapshot(transaction, snapshot, table_id);
-	if (!entry) {
-		throw InternalException("DuckLakeCompactor: failed to find table entry for given snapshot id");
+	// The source group's version is table-local. Resolve the canonical physical
+	// layout, and reuse it across all output groups of that same table/version.
+	auto version = source_files[0].schema_version;
+	auto layout = source_layouts.find(version);
+	if (layout == source_layouts.end()) {
+		auto entry = catalog.GetEntryForSchemaVersion(transaction, table_id, version);
+		if (!entry) {
+			throw InternalException("DuckLakeCompactor: failed to find physical table layout");
+		}
+		layout = source_layouts.emplace(version, entry->Cast<DuckLakeTableEntry>()).first;
 	}
-	auto &table = entry->Cast<DuckLakeTableEntry>();
+	auto &table = layout->second.get();
 
 	auto table_idx = binder.GenerateTableIndex();
 	unique_ptr<FunctionData> bind_data;
