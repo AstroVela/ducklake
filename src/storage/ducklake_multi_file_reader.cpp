@@ -285,6 +285,12 @@ ReaderInitializeType DuckLakeMultiFileReader::InitializeReader(MultiFileReaderDa
 			auto transaction = read_info.GetTransaction();
 			auto inlined_deletes = transaction->GetInlinedDeletes(read_info.table.GetTableId(), file_entry.file.path);
 			if (inlined_deletes) {
+				if (read_info.scan_type == DuckLakeScanType::SCAN_FOR_FLUSH) {
+					// Uncommitted deletes have no committed end snapshot yet. Filtering
+					// them out of the physical rewrite would erase historical rows.
+					throw TransactionException(
+					    "Cannot flush DuckLake inline rows with pending inline row deletes; commit the deletes first");
+				}
 				auto delete_filter = make_uniq<DuckLakeDeleteFilter>();
 				delete_filter->Initialize(*inlined_deletes);
 				reader.deletion_filter = std::move(delete_filter);
@@ -590,6 +596,10 @@ ReaderInitializeType DuckLakeMultiFileReader::CreateMapping(
 			if (read_info.scan_type == DuckLakeScanType::SCAN_FOR_COMPACTION &&
 			    transaction->GetCatalog().HasPostgresMetadata()) {
 				prepared = transaction->GetPreparedPostgresCompactionMapping(mapping_id);
+				mapping = prepared.get();
+			} else if (mapping_id.index < DuckLakeConstants::TRANSACTION_LOCAL_ID_START &&
+			           transaction->IsPostgresMaintenanceActive()) {
+				prepared = transaction->GetPostgresMaintenanceMapping(mapping_id, read_info.table_id);
 				mapping = prepared.get();
 			} else {
 				mapping = &transaction->GetMappingById(mapping_id);

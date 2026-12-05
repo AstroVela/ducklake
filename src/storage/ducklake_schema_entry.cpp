@@ -199,8 +199,25 @@ void DuckLakeSchemaEntry::Alter(CatalogTransaction catalog_transaction, AlterInf
 	switch (info.type) {
 	case AlterType::ALTER_TABLE: {
 		auto &alter = info.Cast<AlterTableInfo>();
-		auto table_entry = GetEntry(catalog_transaction, CatalogType::TABLE_ENTRY, alter.name);
-		if (table_entry->type != CatalogType::TABLE_ENTRY) {
+		unique_ptr<DuckLakeTransaction::PostgresMaintenanceScope> validation;
+		auto *target_schema = this;
+		auto &lake = catalog.Cast<DuckLakeCatalog>();
+		if (lake.HasPostgresMetadata() && alter.alter_table_type == AlterTableType::SET_NOT_NULL) {
+			// Resolve the target under complete PostgreSQL visibility, before
+			// copying its fields or checking whether the column exists.
+			validation = transaction.PreparePostgresMaintenance("validate DuckLake NOT NULL constraint", false);
+			if (!GetSchemaId().IsTransactionLocal()) {
+				auto &schemas = lake.GetSchemaForValidatedAlter(transaction, transaction.GetSnapshot());
+				auto current = schemas.GetEntryById(GetSchemaId());
+				if (!current) {
+					throw BinderException("DuckLake schema %s is not visible for validated ALTER", name);
+				}
+				target_schema = &current->Cast<DuckLakeSchemaEntry>();
+			}
+		}
+		// LookupEntry still resolves staged transaction-local table changes first.
+		auto table_entry = target_schema->GetEntry(catalog_transaction, CatalogType::TABLE_ENTRY, alter.name);
+		if (!table_entry || table_entry->type != CatalogType::TABLE_ENTRY) {
 			throw BinderException("Cannot use ALTER TABLE on entry %s - it is not a table", alter.name);
 		}
 		auto &table = table_entry->Cast<DuckLakeTableEntry>();
