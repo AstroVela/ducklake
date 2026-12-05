@@ -150,7 +150,7 @@ index 2e36fee..fec4fd5 100644
  
  } // namespace duckdb
 diff --git a/src/include/postgres_utils.hpp b/src/include/postgres_utils.hpp
-index 34d7368..3f04730 100644
+index 34d7368..022172c 100644
 --- a/src/include/postgres_utils.hpp
 +++ b/src/include/postgres_utils.hpp
 @@ -12,6 +12,8 @@
@@ -170,7 +170,7 @@ index 34d7368..3f04730 100644
  	bool has_null_byte_replacement = false;
  	string null_byte_replacement;
  
-@@ -58,9 +61,25 @@ struct PostgresCopyState {
+@@ -58,9 +61,27 @@ struct PostgresCopyState {
  
  enum class PostgresIsolationLevel { READ_COMMITTED, REPEATABLE_READ, SERIALIZABLE };
  
@@ -194,10 +194,12 @@ index 34d7368..3f04730 100644
 -	static PGconn *PGConnect(const string &dsn, const string &attach_path);
 +	static PGconn *PGConnect(PostgresDsnResolver resolve_dsn, string &dsn, const string &attach_path,
 +	                         optional_ptr<ClientContext> context);
++	//! Cancellation shared by a credential worker and its private PostgreSQL secret-store reads.
++	static std::shared_ptr<const std::atomic<bool>> CredentialInterruptSignal();
  
  	static bool UseInformationSchemaIntrospection(optional_ptr<ClientContext> context);
  	static bool StalenessQueryEnabled(ClientContext &context);
-@@ -78,6 +97,7 @@ public:
+@@ -78,6 +99,7 @@ public:
  	static LogicalType RemoveAlias(const LogicalType &type);
  	static PostgresType CreateEmptyPostgresType(const LogicalType &type);
  	static string QuotePostgresIdentifier(const string &text);
@@ -406,10 +408,10 @@ index 0000000..2f3b23a
 +
 +} // namespace duckdb
 diff --git a/src/postgres_aws.cpp b/src/postgres_aws.cpp
-index cb2de72..cb21011 100644
+index cb2de72..52ddb70 100644
 --- a/src/postgres_aws.cpp
 +++ b/src/postgres_aws.cpp
-@@ -5,7 +5,10 @@
+@@ -5,9 +5,13 @@
  
  #include "dbconnector/defer.hpp"
  
@@ -419,8 +421,11 @@ index cb2de72..cb21011 100644
 +#include "duckdb/common/types/uuid.hpp"
  #include "postgres_secrets.hpp"
  #include "postgres_utils.hpp"
++#include "vane_postgres_interrupt.hpp"
  
-@@ -55,10 +58,12 @@ static unique_ptr<SecretEntry> GetRdsSecret(SecretManager &secret_manager, Conne
+ namespace duckdb {
+ 
+@@ -55,10 +59,16 @@ static unique_ptr<SecretEntry> GetRdsSecret(SecretManager &secret_manager, Conne
  	return secret_entry;
  }
  
@@ -432,10 +437,14 @@ index cb2de72..cb21011 100644
 +	// This private connection must not start a transaction in an attached catalog while refreshing its credentials.
 +	auto &client_config = ClientConfig::GetConfig(*conn.context);
 +	client_config.user_settings.SetUserSetting(ImmediateTransactionModeSetting::SettingIndex, Value::BOOLEAN(false));
++	if (auto signal = PostgresUtils::CredentialInterruptSignal()) {
++		conn.context->registered_state->Insert(VanePostgresInterruptSignal::Key(),
++		                                      make_shared_ptr<VanePostgresInterruptSignal>(std::move(signal)));
++	}
  	RunQuery(conn, "LOAD aws");
  	RunQuery(conn, "BEGIN TRANSACTION");
  	auto deferred_rollback = dbconnector::Defer([&conn] { conn.Query("ROLLBACK"); });
-@@ -67,7 +72,7 @@ std::string PostgresAws::GenerateRdsAuthToken(AttachedDatabase &attached_db,
+@@ -67,7 +77,7 @@ std::string PostgresAws::GenerateRdsAuthToken(AttachedDatabase &attached_db,
  	auto template_secret = GetRdsSecret(secret_manager, conn, token_config.rds_secret_name);
  	const auto &kv_template_secret = dynamic_cast<const KeyValueSecret &>(*template_secret->secret);
  
@@ -1493,10 +1502,10 @@ index 3f41a8f..fceba93 100644
  		return PostgresReadResult::FINISHED;
  	}
 diff --git a/src/postgres_utils.cpp b/src/postgres_utils.cpp
-index 9edeff3..f944fbd 100644
+index 9edeff3..8b957b0 100644
 --- a/src/postgres_utils.cpp
 +++ b/src/postgres_utils.cpp
-@@ -2,24 +2,255 @@
+@@ -2,24 +2,260 @@
  #include "storage/postgres_schema_entry.hpp"
  #include "storage/postgres_transaction.hpp"
  #include "postgres_type_oids.hpp"
@@ -1563,28 +1572,29 @@ index 9edeff3..f944fbd 100644
 +	std::shared_ptr<PostgresConnectBudget> budget;
 +};
 +
-+thread_local const std::atomic<bool> *credential_worker = nullptr;
++thread_local std::shared_ptr<const std::atomic<bool>> credential_worker;
 +
 +class CredentialResolutionScope {
 +public:
-+	explicit CredentialResolutionScope(const std::atomic<bool> &abandoned) {
++	explicit CredentialResolutionScope(std::shared_ptr<const std::atomic<bool>> abandoned) {
 +		if (credential_worker) {
 +			throw InvalidConfigurationException("Recursive PostgreSQL RDS credential resolution is not supported");
 +		}
-+		credential_worker = &abandoned;
++		credential_worker = std::move(abandoned);
 +	}
 +	~CredentialResolutionScope() {
-+		credential_worker = nullptr;
++		credential_worker.reset();
 +	}
 +	CredentialResolutionScope(const CredentialResolutionScope &) = delete;
 +};
 +
-+string ResolveConnectionString(PostgresDsnResolver &resolve_dsn, const std::atomic<bool> &abandoned) {
++string ResolveConnectionString(PostgresDsnResolver &resolve_dsn,
++                               const std::shared_ptr<const std::atomic<bool>> &abandoned) {
 +	if (!resolve_dsn.prepares_credentials) {
-+		return resolve_dsn(abandoned);
++		return resolve_dsn(*abandoned);
 +	}
 +	CredentialResolutionScope scope(abandoned);
-+	return resolve_dsn(abandoned);
++	return resolve_dsn(*abandoned);
 +}
 +
 +PGconn *ConnectWithDeadline(const string &dsn) {
@@ -1645,28 +1655,22 @@ index 9edeff3..f944fbd 100644
 +		    resolve_dsn.prepares_credentials ? ConnectPhase::CREDENTIALS : ConnectPhase::OPEN,
 +		    [&] { interrupt.Check(); });
 +	}
- 
--	// both PQStatus and PQerrorMessage check for nullptr
--	if (PQstatus(conn) == CONNECTION_BAD) {
--		char *msg_cstr = PQerrorMessage(conn);
--		std::string msg = msg_cstr != nullptr ? std::string(msg_cstr) : std::string();
--		PQfinish(conn);
--		throw IOException("Unable to connect to Postgres at \"%s\": %s", attach_path, msg);
++
 +	void Connect() {
 +		try {
 +			auto token = SetThreadLocalOAuthToken(std::move(oauth_token));
 +			dsn = ResolveConnectionString(resolve_dsn, abandoned);
-+			if (!abandoned.load()) {
++			if (!abandoned->load()) {
 +				unique_ptr<PostgresConnectSlot> open_slot;
 +				if (resolve_dsn.prepares_credentials) {
 +					// Keep the credential slot until this work finishes, including any wait for opening.
 +					open_slot = make_uniq<PostgresConnectSlot>(ConnectPhase::OPEN, [&] {
-+						if (abandoned.load()) {
++						if (abandoned->load()) {
 +							throw InterruptException();
 +						}
 +					});
 +				}
-+				if (!abandoned.load()) {
++				if (!abandoned->load()) {
 +					result.reset(ConnectWithDeadline(dsn));
 +				}
 +			}
@@ -1678,9 +1682,7 @@ index 9edeff3..f944fbd 100644
 +			finished = true;
 +		}
 +		done.notify_one();
- 	}
--	PQsetNoticeProcessor(conn, PGNoticeProcessor, nullptr);
--	return conn;
++	}
 +
 +	PostgresDsnResolver resolve_dsn;
 +	unique_ptr<PostgresConnectSlot> slot;
@@ -1691,9 +1693,15 @@ index 9edeff3..f944fbd 100644
 +	std::mutex mutex;
 +	std::condition_variable done;
 +	bool finished = false;
-+	std::atomic<bool> abandoned {false};
++	std::shared_ptr<std::atomic<bool>> abandoned = std::make_shared<std::atomic<bool>>(false);
 +};
-+
+ 
+-	// both PQStatus and PQerrorMessage check for nullptr
+-	if (PQstatus(conn) == CONNECTION_BAD) {
+-		char *msg_cstr = PQerrorMessage(conn);
+-		std::string msg = msg_cstr != nullptr ? std::string(msg_cstr) : std::string();
+-		PQfinish(conn);
+-		throw IOException("Unable to connect to Postgres at \"%s\": %s", attach_path, msg);
 +PendingPostgresSocket OpenPostgresSocket(PostgresDsnResolver resolve_dsn, string &dsn,
 +                                         optional_ptr<ClientContext> context) {
 +	if (credential_worker) {
@@ -1703,23 +1711,25 @@ index 9edeff3..f944fbd 100644
 +		// Secret retrieval inside the credential worker can require an ordinary PostgreSQL
 +		// connection. Use an opening slot on the same worker, rather than launch another
 +		// worker that cannot observe abandonment of the enclosing credential preparation.
-+		auto &abandoned = *credential_worker;
++		auto abandoned = credential_worker;
 +		VanePostgresInterrupt interrupt(context);
 +		auto check = [&] {
 +			interrupt.Check();
-+			if (abandoned.load()) {
++			if (abandoned->load()) {
 +				throw InterruptException();
 +			}
 +		};
 +		PostgresConnectSlot slot(ConnectPhase::OPEN, check);
-+		dsn = resolve_dsn(abandoned);
++		dsn = resolve_dsn(*abandoned);
 +		check();
 +		auto result = PendingPostgresSocket(ConnectWithDeadline(dsn), PQfinish);
 +		check();
 +		return result;
-+	}
+ 	}
+-	PQsetNoticeProcessor(conn, PGNoticeProcessor, nullptr);
+-	return conn;
 +	if (!context) {
-+		const std::atomic<bool> active {false};
++		auto active = std::make_shared<std::atomic<bool>>(false);
 +		dsn = ResolveConnectionString(resolve_dsn, active);
 +		return PendingPostgresSocket(PQconnectdb(dsn.c_str()), PQfinish);
 +	}
@@ -1736,7 +1746,7 @@ index 9edeff3..f944fbd 100644
 +		}
 +	} catch (...) {
 +		// The worker retains its admission slot and closes any abandoned connection.
-+		attempt->abandoned.store(true);
++		attempt->abandoned->store(true);
 +		worker.detach();
 +		throw;
 +	}
@@ -1751,6 +1761,10 @@ index 9edeff3..f944fbd 100644
 +
 +} // namespace
 +
++std::shared_ptr<const std::atomic<bool>> PostgresUtils::CredentialInterruptSignal() {
++	return credential_worker;
++}
++
 +PGconn *PostgresUtils::PGConnect(PostgresDsnResolver resolve_dsn, string &dsn, const string &attach_path,
 +                                 optional_ptr<ClientContext> context) {
 +	auto conn = OpenPostgresSocket(std::move(resolve_dsn), dsn, context);
@@ -1762,7 +1776,7 @@ index 9edeff3..f944fbd 100644
  }
  
  string PostgresUtils::TypeToString(const LogicalType &input) {
-@@ -616,6 +847,13 @@ string PostgresUtils::QuotePostgresIdentifier(const string &text) {
+@@ -616,6 +852,13 @@ string PostgresUtils::QuotePostgresIdentifier(const string &text) {
  	return KeywordHelper::WriteOptionallyQuoted(text, '"', false);
  }
  
@@ -1776,7 +1790,7 @@ index 9edeff3..f944fbd 100644
  string PostgresUtils::EscapeConnectionString(const string &input) {
  	string result = "'";
  	for (auto c : input) {
-@@ -652,7 +890,7 @@ string PostgresUtils::WriteLiteralsCommaSeparated(const vector<string> &literals
+@@ -652,7 +895,7 @@ string PostgresUtils::WriteLiteralsCommaSeparated(const vector<string> &literals
  		if (i > 0) {
  			res.append(", ");
  		}

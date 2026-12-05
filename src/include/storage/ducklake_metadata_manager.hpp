@@ -340,6 +340,7 @@ public:
 	static string WriteNewMacros(const vector<DuckLakeMacroInfo> &new_macros);
 
 	virtual vector<DuckLakeColumnMappingInfo> GetColumnMappings(optional_idx start_from);
+	DuckLakeColumnMappingInfo GetColumnMapping(MappingIndex mapping_id);
 	static string WriteNewColumnMappings(const vector<DuckLakeColumnMappingInfo> &new_column_mappings);
 	//! Caller supplies one resolved path per compaction, in the same order.
 	static string WriteMergeAdjacent(const vector<DuckLakeCompactedFileInfo> &compactions,
@@ -541,7 +542,8 @@ protected:
 private:
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	unique_ptr<QueryResult> QueryPostgresVortexRelation(const string &table, const string &projection,
-	                                                    const string &suffix, const string &aggregate = "");
+	                                                    const string &suffix, const string &aggregate = "",
+	                                                    const vector<string> &joined_relations = {});
 	unique_ptr<QueryResult> QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
 	                                                  const string &projection, const string &suffix,
 	                                                  const string &aggregate = "");

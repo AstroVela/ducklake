@@ -2119,6 +2119,49 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         with backend.connect() as postgres:
             postgres.execute(f"ALTER TABLE {schema}.ducklake_column DISABLE ROW LEVEL SECURITY")
 
+    writer("CREATE TABLE config_writer.mapped_merge(id BIGINT, amount BIGINT)")
+    for start in (0, 10):
+        path = root / f"mapped-input-{start}.parquet"
+        writer(
+            f"COPY (SELECT range AS id,100+range AS amount FROM range({start},{start+10})) "
+            f"TO {literal(path)} (FORMAT PARQUET)"
+        )
+        writer(
+            f"CALL ducklake_add_data_files('config_writer','mapped_merge',{literal(path)})"
+        )
+    with backend.connect() as postgres:
+        assert postgres.execute(
+            f"SELECT count(*) AS n FROM {schema}.ducklake_data_file d "
+            f"JOIN {schema}.ducklake_table t USING (table_id) "
+            "WHERE t.table_name='mapped_merge' AND d.end_snapshot IS NULL AND d.mapping_id IS NOT NULL"
+        ).fetchone()["n"] == 2
+    # A normal scan warms the name mapping. Compaction nevertheless verifies the mapping
+    # in its own unfiltered metadata scope before any file is written.
+    assert reader("SELECT sum(amount) FROM config_limited.mapped_merge") == "2190"
+    with backend.connect() as postgres:
+        postgres.execute(f"ALTER TABLE {schema}.ducklake_name_mapping ENABLE ROW LEVEL SECURITY")
+        postgres.execute(
+            f"CREATE POLICY maintenance_mapping ON {schema}.ducklake_name_mapping FOR SELECT "
+            "TO r6_limited_options USING (true)"
+        )
+    try:
+        reader(
+            "CALL ducklake_merge_adjacent_files('config_limited','mapped_merge')",
+            "row-level security policy",
+        )
+        assert writer("SELECT sum(amount) FROM config_writer.mapped_merge") == "2190"
+    finally:
+        with backend.connect() as postgres:
+            postgres.execute(f"ALTER TABLE {schema}.ducklake_name_mapping DISABLE ROW LEVEL SECURITY")
+    reader("CALL ducklake_merge_adjacent_files('config_limited','mapped_merge')")
+    assert writer("SELECT sum(amount) FROM config_writer.mapped_merge") == "2190"
+    with backend.connect() as postgres:
+        assert postgres.execute(
+            f"SELECT count(*) AS n FROM {schema}.ducklake_data_file d "
+            f"JOIN {schema}.ducklake_table t USING (table_id) "
+            "WHERE t.table_name='mapped_merge' AND d.end_snapshot IS NULL"
+        ).fetchone()["n"] == 1
+
     writer("CREATE TABLE config_writer.stats_rewrite(id BIGINT)")
     writer("INSERT INTO config_writer.stats_rewrite SELECT range FROM range(20)")
     writer("INSERT INTO config_writer.stats_rewrite VALUES (10000)")
@@ -2345,6 +2388,35 @@ def search_checks(
     # without recreating the connection or being affected by an unrelated business table.
     assert json.loads(reader(native_search("metadata_refresh")))["hits"] == expected_after
     assert len(store.ranges) == cold
+    # A verified cache entry must not outlive a change to its effective PostgreSQL grants.
+    with server.bound.backend.connect() as c:
+        c.execute("REVOKE SELECT ON native_meta.ducklake_column FROM no_delete_access")
+    reader(native_search("metadata_refresh"), "permission denied")
+    with server.bound.backend.connect() as c:
+        c.execute("GRANT SELECT ON native_meta.ducklake_column TO no_delete_access")
+    assert json.loads(reader(native_search("metadata_refresh")))["hits"] == expected_after
+    assert len(store.ranges) == cold
+
+    # Capture must not change how an ordinary SQL branch reads its own inline relation.
+    writer("CREATE TABLE lake.inline_policy_probe(id BIGINT)")
+    writer("CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'inline_policy_probe')")
+    writer("INSERT INTO lake.inline_policy_probe VALUES (1),(2)")
+    with server.bound.backend.connect() as c:
+        inline = c.execute(
+            "SELECT d.table_name FROM native_meta.ducklake_inlined_data_tables d "
+            "JOIN native_meta.ducklake_table t USING(table_id) "
+            "WHERE t.table_name='inline_policy_probe' AND t.end_snapshot IS NULL"
+        ).fetchone()["table_name"]
+        physical = pg_sql.Identifier("native_meta", inline)
+        c.execute(pg_sql.SQL("GRANT SELECT ON {} TO no_delete_access").format(physical))
+        c.execute(pg_sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(physical))
+        c.execute(pg_sql.SQL("CREATE POLICY ordinary_inline_read ON {} FOR SELECT TO no_delete_access USING (true)").format(physical))
+    assert reader(
+        "WITH captured AS MATERIALIZED (SELECT attachment FROM "
+        "ducklake_vortex_remote_source('metadata_refresh','main','items')) "
+        "SELECT sum(p.id) FROM captured c CROSS JOIN metadata_refresh.inline_policy_probe p "
+        "WHERE length(c.attachment)>0"
+    ) == "3"
     with server.bound.backend.connect() as c:
         c.execute("DROP TABLE native_meta.ducklake_jobs")
         c.execute(f"ALTER TABLE native_meta.{deletion_table} ENABLE ROW LEVEL SECURITY")
@@ -2352,7 +2424,7 @@ def search_checks(
             f"CREATE POLICY hide_deletions ON native_meta.{deletion_table} "
             "FOR SELECT TO no_delete_access USING (false)"
         )
-    reader(native_search("restricted"), "row-level security policy")
+    reader(native_search("restricted"), "require unfiltered DuckLake metadata")
     assert len(store.ranges) == cold
     reader(native_search(index="unregistered"), "UNBOUND_DUCKLAKE_INDEX")
     require_no_pins(server.bound.backend)
@@ -2624,6 +2696,16 @@ def check_f_projection_budgets(reader, writer):
         "FROM range(30000,30017)t(i)"
     )
     reader(native_search(category="vector-width"), "Index vector dimension mismatch")
+    writer("DELETE FROM lake.items WHERE id >= 30000")
+    writer(
+        "INSERT INTO lake.items SELECT i,CASE WHEN i=30008 THEN "
+        f"list_resize({vector}::FLOAT[],65536,0::FLOAT) ELSE {vector}::FLOAT[] END,"
+        "CASE WHEN i=30008 THEN 'skipped-width' ELSE 'bounded-width' END,'gap' "
+        "FROM range(30000,30017)t(i)"
+    )
+    bounded = json.loads(reader(native_search(category="bounded-width")))
+    assert len(bounded["hits"]) == 5 and all(hit["id"] != 30008 for hit in bounded["hits"])
+    reader(native_search(category="skipped-width"), "Index vector dimension mismatch")
     writer("DELETE FROM lake.items WHERE id >= 30000")
 
 

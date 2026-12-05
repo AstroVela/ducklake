@@ -767,6 +767,7 @@ dependencies = [
  "bytes",
  "futures",
  "once_cell",
+ "prost",
  "ring",
  "rustix",
  "serde",
