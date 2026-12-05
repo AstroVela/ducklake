@@ -4264,11 +4264,7 @@ string DuckLakeMetadataManager::WriteNewDeleteFiles(const vector<DuckLakeDeleteF
 	                          delete_file_insert_query);
 }
 
-vector<DuckLakeColumnMappingInfo> DuckLakeMetadataManager::GetColumnMappings(optional_idx start_from) {
-	string filter;
-	if (start_from.IsValid()) {
-		filter = "WHERE mapping_id >= " + to_string(start_from.GetIndex());
-	}
+static vector<DuckLakeColumnMappingInfo> ReadColumnMappings(DuckLakeTransaction &transaction, const string &filter) {
 	auto result = transaction.Query(StringUtil::Format(R"(
 SELECT mapping_id, table_id, type, column_id, source_name, target_field_id, parent_column, is_partition
 FROM {METADATA_CATALOG}.ducklake_column_mapping
@@ -4277,6 +4273,9 @@ JOIN {METADATA_CATALOG}.ducklake_name_mapping USING (mapping_id)
 ORDER BY mapping_id, parent_column NULLS FIRST
 )",
 	                                                   filter));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to read DuckLake column mappings: ");
+	}
 	vector<DuckLakeColumnMappingInfo> column_maps;
 	for (auto &row : *result) {
 		MappingIndex mapping_id(row.GetValue<idx_t>(0));
@@ -4299,6 +4298,22 @@ ORDER BY mapping_id, parent_column NULLS FIRST
 		mapping_info.map_columns.push_back(std::move(name_map_column));
 	}
 	return column_maps;
+}
+
+vector<DuckLakeColumnMappingInfo> DuckLakeMetadataManager::GetColumnMappings(optional_idx start_from) {
+	string filter;
+	if (start_from.IsValid()) {
+		filter = "WHERE mapping_id >= " + to_string(start_from.GetIndex());
+	}
+	return ReadColumnMappings(transaction, filter);
+}
+
+DuckLakeColumnMappingInfo DuckLakeMetadataManager::GetColumnMapping(MappingIndex mapping_id) {
+	auto mappings = ReadColumnMappings(transaction, StringUtil::Format("WHERE mapping_id = %llu", mapping_id.index));
+	if (mappings.size() != 1 || mappings[0].mapping_id != mapping_id) {
+		throw InvalidInputException("Unknown or incomplete DuckLake column mapping %llu", mapping_id.index);
+	}
+	return std::move(mappings[0]);
 }
 
 string DuckLakeMetadataManager::WriteNewColumnMappings(const vector<DuckLakeColumnMappingInfo> &new_column_mappings) {

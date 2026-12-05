@@ -518,6 +518,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	// set the files to scan as only the files we are trying to compact
 	vector<DuckLakeFileListEntry> files_to_scan;
 	vector<DuckLakeCompactionFileEntry> actionable_source_files;
+	set<MappingIndex> prepared_mappings;
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	auto rewrite = DuckLakeVortexRewriteState::Get(context);
 #endif
@@ -569,6 +570,10 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 			                                                          source.file.row_count);
 		}
 #endif
+		if (catalog.HasPostgresMetadata() && result.mapping_id.IsValid() &&
+		    prepared_mappings.insert(result.mapping_id).second) {
+			transaction.PreparePostgresCompactionMapping(result.mapping_id, table_id);
+		}
 		actionable_source_files.push_back(source);
 		// check if this file is adjacent (row-id wise) to the previous file
 		if (!source.file.row_id_start.IsValid()) {
@@ -588,6 +593,9 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	}
 	auto &multi_file_bind_data = bind_data->Cast<MultiFileBindData>();
 	auto &read_info = scan_function.function_info->Cast<DuckLakeFunctionInfo>();
+	if (catalog.HasPostgresMetadata()) {
+		read_info.scan_type = DuckLakeScanType::SCAN_FOR_COMPACTION;
+	}
 	multi_file_bind_data.file_list = make_uniq<DuckLakeMultiFileList>(read_info, std::move(files_to_scan));
 
 	// generate the LogicalGet

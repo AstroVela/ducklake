@@ -230,8 +230,8 @@ public:
 	DuckLakeSnapshot GetSnapshot();
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	//! Attached reads share schemas only with other verified, unfiltered captures.
-	void MarkPostgresCaptureVerified();
-	bool IsPostgresCaptureVerified() const;
+	void MarkPostgresCaptureVerified(string access_signature);
+	string GetPostgresCaptureAccessSignature() const;
 	DuckLakeSnapshot RefreshVortexRewriteSnapshot();
 	bool IsVortexReadCapture() const {
 		return vortex_read_capture;
@@ -272,6 +272,9 @@ public:
 
 	MappingIndex AddNameMap(unique_ptr<DuckLakeNameMap> name_map);
 	const DuckLakeNameMap &GetMappingById(MappingIndex mapping_id);
+	//! Resolve complete mappings under the compaction bind's unfiltered PostgreSQL metadata scope.
+	void PreparePostgresCompactionMapping(MappingIndex mapping_id, TableIndex table_id);
+	shared_ptr<DuckLakeNameMap> GetPreparedPostgresCompactionMapping(MappingIndex mapping_id) const;
 
 	void AppendInlinedData(TableIndex table_id, unique_ptr<DuckLakeInlinedData> collection);
 	void SetRequiresNewInlinedTable(bool requires_new);
