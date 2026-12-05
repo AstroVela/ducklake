@@ -13,13 +13,14 @@ use prost::Message;
 use vortex::array::arrays::constant::Constant;
 use vortex::array::arrays::dict::DictMetadata;
 use vortex::array::serde::SerializedArray;
+use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, VTable, VortexSessionExecute, arrays::PrimitiveArray};
 use vortex::dtype::{DType, Nullability, PType};
 use vortex::encodings::alp::ALPRDMetadata;
 use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt, FSSTMetadata};
 use vortex::encodings::pco::{Pco, PcoMetadata};
 use vortex::encodings::runend::RunEndMetadata;
-use vortex::encodings::zstd::ZstdMetadata;
+use vortex::encodings::zstd::{Zstd, ZstdMetadata};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::file::VortexFile;
 use vortex::layout::layouts::flat::{Flat, FlatLayout};
@@ -296,6 +297,7 @@ fn text_decode_bytes(
     array: ArrayRef,
     session: &VortexSession,
     mut bytes: u64,
+    budget: &DecodeBudget,
 ) -> VortexResult<u64> {
     let mut stack = vec![array];
     while let Some(array) = stack.pop() {
@@ -310,6 +312,9 @@ fn text_decode_bytes(
         };
         if let Some(lengths) = lengths {
             bytes = add_decode_bytes(bytes, onpair_work_bytes(&array)?)?;
+            // The guard itself performs this operation once. Its complete
+            // encoded numeric backing is reserved before the first execute.
+            budget.charge(typed_numeric_bytes(&lengths, session)?)?;
             bytes = add_decode_bytes(bytes, sum_text_lengths(&lengths, session)?)?;
         }
         stack.extend(array.children_iter().cloned());
@@ -322,22 +327,43 @@ fn text_decode_bytes(
 // and Zstd. Plain primitive buffers already reside in the admitted segment.
 fn typed_numeric_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult<u64> {
     let mut bytes = 0;
+    if let Some(zstd) = array.as_opt::<Zstd>() {
+        let metadata = <Zstd as VTable>::serialize(zstd, session)?
+            .ok_or_else(|| vortex_err!("Missing Vortex Zstd frame metadata"))?;
+        bytes = add_decode_bytes(
+            bytes,
+            compressed_bytes("vortex.zstd", &metadata, Some(array.dtype()))?,
+        )?;
+    }
     if let DType::Primitive(ptype, _) = array.dtype() {
         let encoding = array.encoding_id();
-        if !matches!(encoding.as_ref(), "vortex.primitive" | "vortex.zstd") {
-            let logical = (array.len() as u64)
-                .checked_mul(ptype.byte_width() as u64)
-                .ok_or_else(|| {
-                    vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: numeric buffer size overflow")
-                })?;
-            let pages = if let Some(pco) = array.as_opt::<Pco>() {
+        let logical = (array.len() as u64)
+            .checked_mul(ptype.byte_width() as u64)
+            .ok_or_else(|| {
+                vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: numeric buffer size overflow")
+            })?;
+        // Pco and Zstd encode only valid primitive values. A nullable decoder
+        // can retain those values while also constructing the dense row slots.
+        let nullable_expansion = matches!(encoding.as_ref(), "vortex.pco" | "vortex.zstd")
+            && matches!(array.validity()?, Validity::AllInvalid | Validity::Array(_));
+        if encoding.as_ref() == "vortex.zstd" {
+            if nullable_expansion {
+                bytes = add_decode_bytes(bytes, logical)?;
+            }
+        } else if encoding.as_ref() != "vortex.primitive" {
+            let own = if let Some(pco) = array.as_opt::<Pco>() {
                 let metadata = <Pco as VTable>::serialize(pco, session)?
                     .ok_or_else(|| vortex_err!("Missing Vortex Pco page metadata"))?;
-                compressed_bytes("vortex.pco", &metadata, Some(array.dtype()))?
+                let pages = compressed_bytes("vortex.pco", &metadata, Some(array.dtype()))?;
+                if nullable_expansion {
+                    add_decode_bytes(logical, pages)?
+                } else {
+                    logical.max(pages)
+                }
             } else {
-                0
+                logical
             };
-            bytes = add_decode_bytes(bytes, logical.max(pages))?;
+            bytes = add_decode_bytes(bytes, own)?;
         }
     }
     for child in array.children_iter() {
@@ -380,6 +406,35 @@ fn vector_backing_bytes(array: &ArrayRef) -> VortexResult<usize> {
     Ok(bytes)
 }
 
+// Only metadata validation slots, not a compressed value payload, may be
+// executed while constructing the typed tree. This separates inspection work
+// from the later projection admission and avoids billing a Pco vector twice.
+fn validation_child(encoding: &str, buffers: usize, index: usize) -> bool {
+    match encoding {
+        "vortex.list" => index == 1,
+        "vortex.listview" => index == 1 || index == 2,
+        "vortex.varbin" | "vortex.chunked" | "vortex.runend" | "vortex.sparse" => index == 0,
+        "vortex.fsst" => (buffers == 3 && index == 1) || (buffers == 2 && index == 0),
+        "vortex.alp" => index == 1 || index == 3,
+        "vortex.alprd" => index == 2,
+        _ => false,
+    }
+}
+
+fn typed_validation_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult<u64> {
+    let id = array.encoding_id();
+    let mut bytes = 0;
+    for (index, child) in array.children_iter().enumerate() {
+        let work = if validation_child(id.as_ref(), array.nbuffers(), index) {
+            typed_numeric_bytes(child, session)?
+        } else {
+            typed_validation_bytes(child, session)?
+        };
+        bytes = add_decode_bytes(bytes, work)?;
+    }
+    Ok(bytes)
+}
+
 fn declared_decode_bytes(
     array: SerializedArray,
     flat: &FlatLayout,
@@ -388,23 +443,25 @@ fn declared_decode_bytes(
     inspect_vector: bool,
 ) -> VortexResult<(u64, usize)> {
     let context: &ReadContext = flat.array_ctx();
-    let mut stack = vec![(array.clone(), Some(flat.dtype().clone()))];
+    let mut stack = vec![(array.clone(), Some(flat.dtype().clone()), false)];
     let mut lower = 0_u64;
-    let mut frames = 0_u64;
+    let mut inspection = 0_u64;
     let mut compressed_text = false;
     let mut needs_typed = inspect_vector;
-    while let Some((array, dtype)) = stack.pop() {
+    while let Some((array, dtype, validation)) = stack.pop() {
         let encoding = context
             .resolve(array.encoding_id())
             .ok_or_else(|| vortex_err!("Unknown Vortex array encoding"))?;
         let declared = compressed_bytes(encoding.as_ref(), array.metadata(), dtype.as_ref())?;
         lower = add_decode_bytes(lower, declared)?;
-        if encoding.as_ref() == "vortex.zstd" {
-            frames = add_decode_bytes(frames, declared)?;
+        if validation {
+            inspection = add_decode_bytes(inspection, declared)?;
         }
         compressed_text |= matches!(encoding.as_ref(), "vortex.fsst" | "vortex.onpair");
         // Plain structural/physical arrays need no additional admission pass
         // unless a descendant has an encoded numeric output or text codec.
+        needs_typed |= encoding.as_ref() == "vortex.zstd"
+            && !matches!(dtype.as_ref(), Some(DType::Utf8(_) | DType::Binary(_)));
         needs_typed |= !matches!(
             encoding.as_ref(),
             "vortex.primitive"
@@ -420,28 +477,33 @@ fn declared_decode_bytes(
         );
         for index in 0..array.nchildren() {
             let child = child_dtype(encoding.as_ref(), dtype.as_ref(), &array, index)?;
-            stack.push((array.child(index), child));
+            let check = validation || validation_child(encoding.as_ref(), array.nbuffers(), index);
+            stack.push((array.child(index), child, check));
         }
     }
     if !needs_typed {
         return Ok((lower, 0));
     }
-    // Reserve known frame and numeric-slot work before deserialization can
-    // validate its offsets. The typed tree supplies exact sizes for any other
-    // encoded numeric children before we execute lengths or return the segment.
-    budget.charge(lower)?;
+    // Only offset/shape validation can execute during typed deserialization.
+    // Reserve its known compressed declaration before handing it to Vortex.
+    budget.charge(inspection)?;
     let length = usize::try_from(flat.row_count())
         .map_err(|_| vortex_err!("Invalid Vortex flat segment length"))?;
     let decoded = array.decode(flat.dtype(), length, context, session)?;
-    let mut bytes = add_decode_bytes(frames, typed_numeric_bytes(&decoded, session)?)?.max(lower);
-    budget.charge(bytes - lower)?;
+    let validation = typed_validation_bytes(&decoded, session)?;
+    if validation > inspection {
+        budget.charge(validation - inspection)?;
+    }
+    // All payload decoders are admitted at their exact typed widths once, at
+    // the bound segment source immediately before projection execution.
+    let mut bytes = typed_numeric_bytes(&decoded, session)?.max(lower);
     let backing = if inspect_vector {
         vector_backing_bytes(&decoded)?
     } else {
         0
     };
     if compressed_text {
-        bytes = text_decode_bytes(decoded, session, bytes)?;
+        bytes = text_decode_bytes(decoded, session, bytes, budget)?;
     }
     Ok((bytes, backing))
 }
@@ -787,10 +849,20 @@ mod tests {
             ReadContext::new(array_context.to_ids()),
         );
         let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let budget = DecodeBudget::new();
         let (compressed, backing) =
-            declared_decode_bytes(serialized, &flat, &session, &DecodeBudget::new(), true)?;
+            declared_decode_bytes(serialized, &flat, &session, &budget, true)?;
         assert_eq!(compressed, 64 * 4);
         assert_eq!(backing, 64 * 4);
+        assert_eq!(
+            budget.remaining.load(Ordering::Relaxed),
+            MAX_QUERY_DECODE_BYTES
+        );
+        budget.charge(compressed)?;
+        assert_eq!(
+            budget.remaining.load(Ordering::Relaxed),
+            MAX_QUERY_DECODE_BYTES - compressed
+        );
         Ok(())
     }
 
