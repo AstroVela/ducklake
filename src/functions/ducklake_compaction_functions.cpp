@@ -413,7 +413,7 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 
 unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique_ptr<LogicalOperator> &plan,
                                                           DuckLakeTableEntry &table,
-                                                          optional_ptr<DuckLakeSort> sort_data, bool add_tiebreakers) {
+                                                          optional_ptr<DuckLakeSort> sort_data) {
 	auto bindings = plan->GetColumnBindings();
 
 	// Parse the sort expressions from the sort_data
@@ -424,7 +424,7 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique
 	}
 
 	// Validate all column references in sort expressions exist in the table
-	DuckLakeTableEntry::ValidateSortExpressionColumns(table, pre_bound_orders);
+	DuckLakeTableEntry::ValidateSortExpressionColumns(binder.context, table, pre_bound_orders);
 
 	// Resolve types for the input plan (could be LogicalGet or LogicalProjection)
 	plan->ResolveOperatorTypes();
@@ -434,41 +434,6 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique
 
 	// Bind the ORDER BY expressions
 	auto orders = DuckLakeCompactor::BindSortOrders(binder, table, table_index, pre_bound_orders);
-
-	// Append (row_id, snapshot_id) as deterministic tiebreakers when requested so the file order
-	// exactly matches the deletes-position query's ORDER BY, including ties in the user sort key.
-	// Handles ALTER TABLE ADD COLUMN in the same transaction as the flush
-	if (add_tiebreakers) {
-		LogicalOperator *get_op = plan.get();
-		while (get_op->type != LogicalOperatorType::LOGICAL_GET) {
-			if (get_op->children.size() != 1) {
-				throw InternalException("DuckLakeCompactor::InsertSort: expected single-child operator chain to "
-				                        "LogicalGet when add_tiebreakers=true");
-			}
-			get_op = get_op->children[0].get();
-		}
-		auto &logical_get = get_op->Cast<LogicalGet>();
-		auto &column_ids = logical_get.GetColumnIds();
-		idx_t row_id_pos = DConstants::INVALID_INDEX;
-		idx_t snapshot_id_pos = DConstants::INVALID_INDEX;
-		for (idx_t i = 0; i < column_ids.size(); i++) {
-			auto primary = column_ids[i].GetPrimaryIndex();
-			if (primary == COLUMN_IDENTIFIER_ROW_ID) {
-				row_id_pos = i;
-			} else if (primary == DuckLakeMultiFileReader::COLUMN_IDENTIFIER_SNAPSHOT_ID) {
-				snapshot_id_pos = i;
-			}
-		}
-		if (row_id_pos == DConstants::INVALID_INDEX || snapshot_id_pos == DConstants::INVALID_INDEX ||
-		    row_id_pos >= bindings.size() || snapshot_id_pos >= bindings.size()) {
-			throw InternalException("DuckLakeCompactor::InsertSort: row_id and snapshot_id virtual columns must be "
-			                        "present in the LogicalGet's column_ids when add_tiebreakers=true");
-		}
-		orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
-		                    make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, bindings[row_id_pos]));
-		orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
-		                    make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, bindings[snapshot_id_pos]));
-	}
 
 	// Create the LogicalOrder operator
 	auto order = make_uniq<LogicalOrder>(std::move(orders));
@@ -516,8 +481,6 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	auto partition_id = source_files[0].file.partition_id;
 	auto partition_values = source_files[0].file.partition_values;
 
-	bool files_are_adjacent = true;
-	optional_idx prev_row_id;
 	// set the files to scan as only the files we are trying to compact
 	vector<DuckLakeFileListEntry> files_to_scan;
 	vector<DuckLakeCompactionFileEntry> actionable_source_files;
@@ -577,17 +540,6 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 			transaction.PreparePostgresCompactionMapping(result.mapping_id, table_id);
 		}
 		actionable_source_files.push_back(source);
-		// check if this file is adjacent (row-id wise) to the previous file
-		if (!source.file.row_id_start.IsValid()) {
-			// the file does not have a row_id_start defined - it cannot be adjacent
-			files_are_adjacent = false;
-		} else {
-			if (prev_row_id.IsValid() && prev_row_id.GetIndex() != source.file.row_id_start.GetIndex()) {
-				// not adjacent - we need to write row-ids to the file
-				files_are_adjacent = false;
-			}
-			prev_row_id = source.file.row_id_start.GetIndex() + source.file.row_count;
-		}
 		files_to_scan.push_back(std::move(result));
 	}
 	if (actionable_source_files.empty()) {
@@ -642,37 +594,16 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	auto &latest_table = latest_entry->Cast<DuckLakeTableEntry>();
 
 	auto sort_data = latest_table.GetSortData();
-	bool write_row_id = false;
-	bool write_snapshot_id = false;
-	switch (type) {
-	case CompactionType::MERGE_ADJACENT_TABLES: {
-		// Adjacency permits an implicit row ID only if the output preserves the
-		// source order. A current sort key can reorder historical rows.
-		write_row_id = !files_are_adjacent || sort_data;
-		write_snapshot_id = true;
-		break;
-	}
-	case CompactionType::REWRITE_DELETES: {
-		// when there are delete files, we always need to write row-ids because deleted rows create gaps
-		write_row_id = true;
-		break;
-	}
-	default:
-		throw InternalException("Invalid Compaction Type");
-	}
+	// A row_id_start does not prove physical adjacency: earlier flushes and
+	// file updates can carry explicit row IDs even when their starts are contiguous.
+	// Every rewrite preserves the actual row identity; merges also retain snapshots.
+	bool write_snapshot_id = type == CompactionType::MERGE_ADJACENT_TABLES;
 
 	DuckLakeCopyInput copy_input(context, table, data_path);
 	// merge_adjacent_files does not use partitioning information - instead we always merge within partitions
 	copy_input.partition_data = nullptr;
-	if (write_row_id) {
-		if (write_snapshot_id) {
-			copy_input.virtual_columns = InsertVirtualColumns::WRITE_ROW_ID_AND_SNAPSHOT_ID;
-		} else {
-			copy_input.virtual_columns = InsertVirtualColumns::WRITE_ROW_ID;
-		}
-	} else if (write_snapshot_id) {
-		copy_input.virtual_columns = InsertVirtualColumns::WRITE_SNAPSHOT_ID;
-	}
+	copy_input.virtual_columns = write_snapshot_id ? InsertVirtualColumns::WRITE_ROW_ID_AND_SNAPSHOT_ID
+	                                              : InsertVirtualColumns::WRITE_ROW_ID;
 
 	auto copy_options = DuckLakeInsert::GetCopyOptions(context, copy_input);
 
@@ -685,9 +616,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	for (idx_t i = 0; i < columns.PhysicalColumnCount(); i++) {
 		column_ids.emplace_back(i);
 	}
-	if (write_row_id) {
-		column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
-	}
+	column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
 	if (write_snapshot_id) {
 		column_ids.emplace_back(DuckLakeMultiFileReader::COLUMN_IDENTIFIER_SNAPSHOT_ID);
 	}
@@ -704,7 +633,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 
 	// Apply the same current order to the selected historical layout.
 	if (sort_data) {
-		auto layout_sort = DuckLakeSort::ForLayout(*sort_data, latest_table, table);
+		auto layout_sort = DuckLakeSort::ForLayout(context, *sort_data, latest_table, table);
 		root = DuckLakeCompactor::InsertSort(binder, root, table, &layout_sort);
 	}
 
@@ -743,15 +672,10 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	copy->rotate = false;
 	copy->children.push_back(std::move(root));
 
-	optional_idx target_row_id_start;
-	if (!write_row_id) {
-		target_row_id_start = source_files[0].file.row_id_start;
-	}
-
 	// followed by the compaction operator (that writes the results back to the
 	auto compaction = make_uniq<DuckLakeLogicalCompaction>(
 	    binder.GenerateTableIndex(), table, std::move(actionable_source_files), std::move(copy_input.encryption_key),
-	    partition_id, std::move(partition_values), target_row_id_start, type);
+	    partition_id, std::move(partition_values), optional_idx(), type);
 	compaction->children.push_back(std::move(copy));
 	return std::move(compaction);
 }

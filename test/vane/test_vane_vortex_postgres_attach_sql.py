@@ -1740,6 +1740,42 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=1") == old_first
     assert writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=2") == old_second
 
+    # When the current sort is reset, earlier sorted files still carry
+    # physical row IDs that need not be contiguous in scan order.
+    writer("CREATE TABLE rewrite_layout.sorted_reset(id BIGINT)")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_reset')")
+    writer("INSERT INTO rewrite_layout.sorted_reset VALUES (1),(2)")
+    writer("ALTER TABLE rewrite_layout.sorted_reset SET SORTED BY (id DESC)")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_reset')")
+    assert writer("SELECT id FROM rewrite_layout.sorted_reset ORDER BY file_row_number LIMIT 1") == "2"
+    first_id = writer("SELECT rowid FROM rewrite_layout.sorted_reset WHERE id=1")
+    second_id = writer("SELECT rowid FROM rewrite_layout.sorted_reset WHERE id=2")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',0,table_name=>'sorted_reset')")
+    writer("INSERT INTO rewrite_layout.sorted_reset VALUES (3)")
+    writer("ALTER TABLE rewrite_layout.sorted_reset RESET SORTED BY")
+    writer("CALL ducklake_merge_adjacent_files('rewrite_layout','sorted_reset')")
+    assert writer("SELECT count(DISTINCT filename) FROM rewrite_layout.sorted_reset") == "1"
+    assert writer("SELECT rowid FROM rewrite_layout.sorted_reset WHERE id=1") == first_id
+    assert writer("SELECT rowid FROM rewrite_layout.sorted_reset WHERE id=2") == second_id
+
+    # Collection elements evolve by field ID, just like top-level structs.
+    writer("CREATE TABLE rewrite_layout.sorted_list(id BIGINT, v STRUCT(a INTEGER)[])")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_list')")
+    writer("INSERT INTO rewrite_layout.sorted_list VALUES (1,[{'a':5},{'a':6}]),(2,[{'a':2}])")
+    writer("ALTER TABLE rewrite_layout.sorted_list ALTER COLUMN v SET DATA TYPE STRUCT(a INTEGER,b INTEGER)[]")
+    writer("ALTER TABLE rewrite_layout.sorted_list SET SORTED BY (len(v), coalesce(v[1].b,0))")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_list')")
+    assert writer("SELECT id FROM rewrite_layout.sorted_list ORDER BY file_row_number LIMIT 1") == "2"
+    assert writer("SELECT sum(len(v)) FROM rewrite_layout.sorted_list") == "3"
+
+    writer("CREATE TABLE rewrite_layout.sorted_map(id BIGINT, v MAP(VARCHAR,STRUCT(a INTEGER)))")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_map')")
+    writer("INSERT INTO rewrite_layout.sorted_map VALUES (1,map(['key'],[{'a':5}])),(2,map(['key'],[{'a':2}]))")
+    writer("ALTER TABLE rewrite_layout.sorted_map ALTER COLUMN v SET DATA TYPE MAP(VARCHAR,STRUCT(a INTEGER,b INTEGER))")
+    writer("ALTER TABLE rewrite_layout.sorted_map SET SORTED BY (v['key'].a)")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_map')")
+    assert writer("SELECT id FROM rewrite_layout.sorted_map ORDER BY file_row_number LIMIT 1") == "2"
+
     # A historical STRUCT member rename preserves its field identity. Sorting
     # must not replace a renamed member with NULL via a name-based STRUCT cast.
     writer("CREATE TABLE rewrite_layout.sorted_struct(id BIGINT, s STRUCT(a INTEGER, keep INTEGER))")
@@ -1778,6 +1814,15 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("ALTER TABLE rewrite_layout.sorted_json RENAME COLUMN doc TO payload")
     writer("INSERT INTO rewrite_layout.sorted_json VALUES (1,'{\"k\":1}'),(2,'{\"k\":\"x\"}')")
     assert writer("SELECT count(*) FROM rewrite_layout.sorted_json") == "2"
+    writer("CREATE SCHEMA sort_util")
+    writer("CREATE MACRO sort_util.list_filter(ignored_arg, value_arg) AS value_arg")
+    writer("CREATE TABLE rewrite_layout.sorted_macro(id BIGINT, doc JSON)")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_macro')")
+    writer("ALTER TABLE rewrite_layout.sorted_macro SET SORTED BY (sort_util.list_filter(1, doc -> 'k'))")
+    writer("INSERT INTO rewrite_layout.sorted_macro VALUES (1,'{\"k\":\"z\"}'),(2,'{\"k\":\"a\"}')")
+    writer("ALTER TABLE rewrite_layout.sorted_macro RENAME COLUMN doc TO payload")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_macro')")
+    assert writer("SELECT id FROM rewrite_layout.sorted_macro ORDER BY file_row_number LIMIT 1") == "2"
     writer("CREATE TABLE rewrite_layout.sorted_drop(vals INTEGER[])")
     writer("ALTER TABLE rewrite_layout.sorted_drop SET SORTED BY (list_sum(list_transform(vals, lambda x: x+1)))")
     writer("ALTER TABLE rewrite_layout.sorted_drop ADD COLUMN x BIGINT")
@@ -1998,8 +2043,60 @@ def check_read_committed_inline_snapshot(reader, writer, services, root):
     writer("COMMIT")
     assert reader(count) == "23"
     assert reader(scan) == "276"
+    # Pin a logical snapshot without scanning data. The next flush can publish
+    # one file containing rows from both sides of that snapshot before we
+    # acquire the representation lease. Exact count must still agree with scan.
+    writer("INSERT INTO inline_writer.items VALUES (24)")
+    reader("BEGIN")
+    reader("SELECT id FROM ducklake_current_snapshot('inline_reader')")
+    writer("INSERT INTO inline_writer.items VALUES (25)")
+    writer(flush)
+    assert reader(count) == "24"
+    assert reader(scan) == "300"
+    reader("COMMIT")
+    assert reader(count) == "25"
+
+    # The same issue applies to a delete file spanning the pinned snapshot.
+    writer("CREATE TABLE inline_writer.masked(id BIGINT)")
+    writer("CALL ducklake_set_option('inline_writer','data_inlining_row_limit',16,table_name=>'masked')")
+    writer("INSERT INTO inline_writer.masked VALUES (1),(2)")
+    writer("DELETE FROM inline_writer.masked WHERE id=1")
+    reader("BEGIN")
+    reader("SELECT id FROM ducklake_current_snapshot('inline_reader')")
+    writer("DELETE FROM inline_writer.masked WHERE id=2")
+    writer("CALL ducklake_flush_inlined_data('inline_writer',table_name=>'masked')")
+    assert reader("SELECT count(*) FROM inline_reader.masked") == "1"
+    assert reader("SELECT sum(id) FROM inline_reader.masked") == "2"
+    reader("COMMIT")
+    assert reader("SELECT count(*) FROM inline_reader.masked") == "0"
     reader("DETACH inline_reader")
     writer("DETACH inline_writer")
+
+
+def check_legacy_inline_maintenance(reader, writer, services, backend, root):
+    directory = root / "legacy-inline-maintenance"
+    schema = "legacy_inline_meta"
+    attach(writer, services.dsn, "legacy_inline_writer", directory, schema)
+    writer("CREATE TABLE legacy_inline_writer.items(id BIGINT)")
+    writer("CALL ducklake_set_option('legacy_inline_writer','data_inlining_row_limit',16,table_name=>'items')")
+    writer("INSERT INTO legacy_inline_writer.items VALUES (1),(2)")
+    # The pre-ledger catalog has one current layout; its maintenance role
+    # can replace the inline rows with a file without creating a new relation.
+    with backend.connect() as postgres:
+        postgres.execute(f"DROP TABLE {schema}.ducklake_retired_inlined_data_tables")
+        postgres.execute("CREATE ROLE r6_legacy_inline LOGIN")
+        postgres.execute(f"GRANT USAGE ON SCHEMA {schema} TO r6_legacy_inline")
+        postgres.execute(f"GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA {schema} TO r6_legacy_inline")
+    dsn = services.dsn.replace("user=r6", "user=r6_legacy_inline")
+    attach(reader, dsn, "legacy_inline_reader", directory, schema)
+    reader("CALL ducklake_flush_inlined_data('legacy_inline_reader',table_name=>'items')")
+    assert reader("SELECT sum(id) FROM legacy_inline_reader.items") == "3"
+    with backend.connect() as postgres:
+        assert postgres.execute(
+            f"SELECT to_regclass('{schema}.ducklake_retired_inlined_data_tables') AS ledger"
+        ).fetchone()["ledger"] is None
+    reader("DETACH legacy_inline_reader")
+    writer("DETACH legacy_inline_writer")
 
 
 def check_postgres_config_visibility(reader, writer, services, backend, root):
@@ -2087,7 +2184,12 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         "CALL ducklake_set_option('config_reader','data_inlining_row_limit',16)"
     )
     assert len(option_reads) == 1, option_reads
-    assert "AND (scope IS NULL)" in option_reads[0], option_reads
+    assert "scope = 'table' AND scope_id IN (" in option_reads[0], option_reads
+    global_reads = option_queries(
+        "SELECT count(*) FROM ducklake_expire_snapshots('config_reader', dry_run=>true)"
+    )
+    assert len(global_reads) == 1, global_reads
+    assert "AND (scope IS NULL)" in global_reads[0], global_reads
     reader("BEGIN")
     try:
         scoped_reads = option_queries("INSERT INTO config_reader.settings_c VALUES (123)")
@@ -2984,6 +3086,7 @@ def exercise(args, services):
                     reader, writer, services, backend, root
                 )
                 check_read_committed_inline_snapshot(reader, writer, services, root)
+                check_legacy_inline_maintenance(reader, writer, services, backend, root)
                 check_postgres_config_visibility(
                     reader, writer, services, backend, root
                 )

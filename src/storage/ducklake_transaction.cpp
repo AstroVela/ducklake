@@ -1596,16 +1596,21 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			if (postgres_inline_flush) {
 				AcquirePostgresInlineSnapshot(true);
 			}
-			if (!state->flushed_inlined_tables.empty() &&
+			context.retire_flushed_inlined = !state->flushed_inlined_tables.empty();
+			if (context.retire_flushed_inlined &&
 			    !GetConnection().TableInfo(ducklake_catalog.MetadataDatabaseName(), ducklake_catalog.MetadataSchemaName(),
 			                               "ducklake_retired_inlined_data_tables")) {
-				// An existing PostgreSQL catalog initializes the extension ledger on its
-				// first retirement. No active registration changes until this succeeds.
-				string create = "CREATE TABLE IF NOT EXISTS {METADATA_CATALOG}.ducklake_retired_inlined_data_tables("
-				                "table_id BIGINT NOT NULL, table_name VARCHAR PRIMARY KEY, schema_version BIGINT NOT NULL);";
-				auto created = metadata_manager->Execute(GetSnapshot(), create);
-				if (created->HasError()) {
-					created->GetErrorObject().Throw("Failed to initialize DuckLake inline retirement ledger: ");
+				// An old catalog needs the ledger only when a flushed layout has a successor.
+				// A DML-only maintenance role may flush the sole current layout without DDL.
+				context.retire_flushed_inlined =
+				    metadata_manager->MayRetirePostgresInlinedTables(state->flushed_inlined_tables);
+				if (context.retire_flushed_inlined) {
+					string create = "CREATE TABLE IF NOT EXISTS {METADATA_CATALOG}.ducklake_retired_inlined_data_tables("
+					                "table_id BIGINT NOT NULL, table_name VARCHAR PRIMARY KEY, schema_version BIGINT NOT NULL);";
+					auto created = metadata_manager->Execute(GetSnapshot(), create);
+					if (created->HasError()) {
+						created->GetErrorObject().Throw("Failed to initialize DuckLake inline retirement ledger: ");
+					}
 				}
 			}
 			// This metadata transaction ends with the commit attempt. Keep the guard active during stats reads.

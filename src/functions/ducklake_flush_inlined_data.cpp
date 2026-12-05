@@ -483,8 +483,8 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 
 	auto sort_data = latest_table.GetSortData();
 	if (sort_data) {
-		auto layout_sort = DuckLakeSort::ForLayout(*sort_data, latest_table, table);
-		root = DuckLakeCompactor::InsertSort(binder, root, table, &layout_sort, /*add_tiebreakers=*/true);
+		auto layout_sort = DuckLakeSort::ForLayout(context, *sort_data, latest_table, table);
+		root = DuckLakeCompactor::InsertSort(binder, root, table, &layout_sort);
 	}
 
 	// generate the LogicalCopyToFile

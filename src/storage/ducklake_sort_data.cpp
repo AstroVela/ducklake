@@ -3,6 +3,9 @@
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/lambda_expression.hpp"
@@ -27,8 +30,18 @@ static bool SameChildIdentity(const DuckLakeFieldId &current, const DuckLakeFiel
 	return true;
 }
 
+static optional_ptr<const DuckLakeFieldId> HistoricalChild(const DuckLakeFieldId &parent,
+                                                            const DuckLakeFieldId &child) {
+	for (auto &candidate : parent.Children()) {
+		if (candidate->GetFieldIndex() == child.GetFieldIndex()) {
+			return *candidate;
+		}
+	}
+	return nullptr;
+}
+
 static string LayoutSortValue(const DuckLakeFieldId &current, optional_ptr<const DuckLakeFieldId> historical,
-                              const string &source) {
+                              const string &source, idx_t depth = 0) {
 	auto cast = [&](const string &expression) {
 		return "CAST(" + expression + " AS " + current.Type().ToString() + ")";
 	};
@@ -48,42 +61,66 @@ static string LayoutSortValue(const DuckLakeFieldId &current, optional_ptr<const
 			if (packed != "struct_pack(") {
 				packed += ", ";
 			}
-			optional_ptr<const DuckLakeFieldId> old_child;
-			for (auto &candidate : historical->Children()) {
-				if (candidate->GetFieldIndex() == child->GetFieldIndex()) {
-					old_child = *candidate;
-					break;
-				}
-			}
+			auto old_child = HistoricalChild(*historical, *child);
 			string old_value;
 			if (old_child) {
 				old_value =
 				    "struct_extract(" + source + ", " + DuckLakeUtil::SQLLiteralToString(old_child->Name()) + ")";
 			}
 			packed += DuckLakeUtil::SQLIdentifierToString(child->Name()) +
-			          " := " + LayoutSortValue(*child, old_child, old_value);
+			          " := " + LayoutSortValue(*child, old_child, old_value, depth + 1);
 		}
 		packed += ")";
 		return "CASE WHEN (" + source + ") IS NULL THEN " + cast("NULL") + " ELSE " + cast(packed) + " END";
 	}
+	if ((current.Type().id() == LogicalTypeId::LIST || current.Type().id() == LogicalTypeId::ARRAY) &&
+	    current.Type().id() == historical->Type().id()) {
+		// Map each historical element through its field identities, retaining
+		// null elements and the collection length.
+		auto &element = current.GetChildByIndex(0);
+		auto prior = HistoricalChild(*historical, element);
+		auto parameter = "__ducklake_sort_element_" + to_string(depth);
+		return cast("list_transform(" + source + ", lambda " + parameter + ": " +
+		            LayoutSortValue(element, prior, parameter, depth + 1) + ")");
+	}
+	if (current.Type().id() == LogicalTypeId::MAP && historical->Type().id() == LogicalTypeId::MAP) {
+		auto parameter = "__ducklake_sort_entry_" + to_string(depth);
+		auto &key = current.GetChildByIndex(0);
+		auto &value = current.GetChildByIndex(1);
+		auto mapped_key = LayoutSortValue(key, HistoricalChild(*historical, key),
+		                                  "struct_extract(" + parameter + ", 'key')", depth + 1);
+		auto mapped_value = LayoutSortValue(value, HistoricalChild(*historical, value),
+		                                    "struct_extract(" + parameter + ", 'value')", depth + 1);
+		return cast("map_from_entries(list_transform(map_entries(" + source + "), lambda " + parameter +
+		            ": struct_pack(key := " + mapped_key + ", value := " + mapped_value + ")))");
+	}
 	if (!same_children) {
-		// Do not turn an unsupported nested layout rewrite into a successful but
-		// incorrectly sorted file. Vortex's supported FLOAT[] has no nested fields.
-		throw NotImplementedException("DuckLake sort cannot remap a changed nested collection layout");
+		throw NotImplementedException("DuckLake sort cannot remap an incompatible nested layout");
 	}
 	return cast(source);
 }
 
-// In the pinned engine only these list functions use the legacy arrow in
-// their second argument as a lambda. Other arrow expressions are JSON access.
-static bool UsesLegacyLambdaSlot(const FunctionExpression &function) {
-	static const case_insensitive_set_t names = {"list_transform", "array_transform", "list_apply",   "array_apply",
-	                                             "apply",          "list_filter",     "array_filter", "filter",
-	                                             "list_reduce",    "array_reduce",    "reduce"};
-	return function.children.size() > 1 && names.count(function.function_name);
+// The parser uses LambdaExpression for JSON arrows as well. The binder
+// chooses lambda semantics only at the second argument of a scalar function
+// with a lambda callback, not a scalar macro with the same name.
+static bool UsesLegacyLambdaSlot(ClientContext &context, const FunctionExpression &function) {
+	if (function.children.size() <= 1 ||
+	    function.children[1]->GetExpressionClass() != ExpressionClass::LAMBDA) {
+		return false;
+	}
+	auto catalog = function.catalog;
+	auto schema = function.schema;
+	Binder::BindSchemaOrCatalog(context, catalog, schema);
+	EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, function.function_name, QueryErrorContext());
+	auto entry = Catalog::GetEntry(context, catalog, schema, lookup, OnEntryNotFound::RETURN_NULL);
+	if (!entry || entry->type != CatalogType::SCALAR_FUNCTION_ENTRY) {
+		return false;
+	}
+	auto &functions = entry->Cast<ScalarFunctionCatalogEntry>().functions.functions;
+	return !functions.empty() && functions.front().GetBindLambdaCallback();
 }
 
-void DuckLakeSort::VisitFreeColumns(unique_ptr<ParsedExpression> &expression,
+void DuckLakeSort::VisitFreeColumns(ClientContext &context, unique_ptr<ParsedExpression> &expression,
                                     const std::function<void(unique_ptr<ParsedExpression> &)> &visitor,
                                     const vector<string> &avoid_capture) {
 	case_insensitive_set_t forbidden, used;
@@ -152,7 +189,7 @@ void DuckLakeSort::VisitFreeColumns(unique_ptr<ParsedExpression> &expression,
 		optional_ptr<ParsedExpression> legacy_lambda;
 		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
 			auto &function = expr->Cast<FunctionExpression>();
-			if (UsesLegacyLambdaSlot(function)) {
+			if (UsesLegacyLambdaSlot(context, function)) {
 				legacy_lambda = *function.children[1];
 			}
 		}
@@ -163,7 +200,8 @@ void DuckLakeSort::VisitFreeColumns(unique_ptr<ParsedExpression> &expression,
 	visit(expression, false);
 }
 
-DuckLakeSort DuckLakeSort::ForLayout(const DuckLakeSort &sort_data, const DuckLakeTableEntry &current,
+DuckLakeSort DuckLakeSort::ForLayout(ClientContext &context, const DuckLakeSort &sort_data,
+                                     const DuckLakeTableEntry &current,
                                      const DuckLakeTableEntry &layout) {
 	DuckLakeSort result = sort_data;
 	vector<string> historical_names;
@@ -201,7 +239,7 @@ DuckLakeSort DuckLakeSort::ForLayout(const DuckLakeSort &sort_data, const DuckLa
 		if (expressions.size() != 1) {
 			throw BinderException("Expected one DuckLake sort expression");
 		}
-		VisitFreeColumns(expressions[0], rewrite, historical_names);
+		VisitFreeColumns(context, expressions[0], rewrite, historical_names);
 		field.expression = expressions[0]->ToString();
 	}
 	return result;
