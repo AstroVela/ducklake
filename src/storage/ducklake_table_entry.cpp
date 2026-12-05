@@ -727,37 +727,28 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 		                       col.GetName());
 	}
 
-	if (transaction.GetCatalog().HasPostgresMetadata() ||
-	    transaction.HasTransactionLocalInserts(GetTableId())) {
+	bool verify_rows = true;
+	if (transaction.GetCatalog().HasPostgresMetadata()) {
 		// A constraint changes the visible schema for every reader. Validate
 		// the actual rows under a complete metadata view, never a filtered
 		// ordinary scan or the unversioned global statistics.
-		if (transaction.GetCatalog().HasPostgresMetadata() && !transaction.IsPostgresMaintenanceActive()) {
+		if (!transaction.IsPostgresMaintenanceActive()) {
 			throw InternalException("DuckLake NOT NULL validation requires a complete metadata scope");
 		}
-		VerifyNoNullValues(context, transaction, *this, col);
-		table_info.constraints.push_back(make_uniq<NotNullConstraint>(col.Logical()));
-		auto new_entry =
-		    make_uniq<DuckLakeTableEntry>(*this, table_info, LocalChange::SetNull(field_id.GetFieldIndex()));
-		return std::move(new_entry);
+	} else {
+		// Only known absence of NULLs proves the constraint. Missing or
+		// incomplete statistics (e.g. sparse imports) require the same
+		// actual-row check as a table with deleted or staged NULLs.
+		auto stats = GetTableStats(transaction);
+		if (stats) {
+			auto column_stats = stats->column_stats.find(field_id.GetFieldIndex());
+			if (column_stats != stats->column_stats.end()) {
+				auto &col_stats = column_stats->second;
+				verify_rows = !col_stats.has_null_count || col_stats.null_count != 0;
+			}
+		}
 	}
-
-	// verify the column has no NULL values currently by looking at the stats
-	auto stats = GetTableStats(transaction);
-	if (!stats) {
-		throw CatalogException(
-		    "Cannot SET NOT NULL on table %s - the table has transaction-local changes or no stats are available",
-		    name);
-	}
-
-	auto column_stats = stats->column_stats.find(field_id.GetFieldIndex());
-	if (column_stats == stats->column_stats.end()) {
-		throw CatalogException("Cannot SET NOT NULL on table %s - no column stats are available", name);
-	}
-
-	// The table could have null values deleted, so we should check real rows.
-	auto &col_stats = column_stats->second;
-	if (col_stats.has_null_count && col_stats.null_count > 0) {
+	if (verify_rows) {
 		VerifyNoNullValues(context, transaction, *this, col);
 	}
 

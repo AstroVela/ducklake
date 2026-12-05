@@ -2511,6 +2511,58 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     reader("DETACH mask_only")
     writer("DETACH mask_only")
 
+    # Expiring a historical prefix should reclaim obsolete cumulative masks
+    # even while the source file remains live. In contrast, intermediate
+    # expired snapshots between retained change-feed endpoints need their masks.
+    for puffin in (False, True):
+        catalog = f"mask_gc_{int(puffin)}"
+        gc_schema = f"{catalog}_meta"
+        gc_directory = root / catalog
+        attach(writer, services.dsn, catalog, gc_directory, gc_schema)
+        writer(f"CREATE TABLE {catalog}.items(id BIGINT)")
+        writer(f"CALL ducklake_set_option('{catalog}','write_deletion_vectors',{str(puffin).lower()},table_name=>'items')")
+        writer(f"INSERT INTO {catalog}.items SELECT range FROM range(20)")
+        versions = []
+        for offset in range(4):
+            writer(f"DELETE FROM {catalog}.items WHERE id={offset}")
+            with backend.connect() as postgres:
+                versions.append(postgres.execute(
+                    f"SELECT max(snapshot_id) AS n FROM {gc_schema}.ducklake_snapshot"
+                ).fetchone()["n"])
+        writer(f"CALL ducklake_expire_snapshots('{catalog}',versions=>[{versions[1]},{versions[2]}])")
+        changes = f"ducklake_table_deletions('{catalog}','main','items'"
+        assert writer(f"SELECT list(id ORDER BY id) FROM {changes},{versions[0]},{versions[3]})") == "[0, 1, 2, 3]"
+        with backend.connect() as postgres:
+            before = postgres.execute(
+                f"SELECT begin_snapshot,end_snapshot,path FROM {gc_schema}.ducklake_delete_file ORDER BY begin_snapshot"
+            ).fetchall()
+            if puffin:
+                assert [m["begin_snapshot"] for m in before] == versions
+            else:
+                # Positional Parquet masks carry their own row snapshots and
+                # use one cumulative physical record beginning at the first delete.
+                assert len(before) == 1 and before[0]["begin_snapshot"] == versions[0]
+                assert before[0]["end_snapshot"] is None
+            expired = postgres.execute(
+                f"SELECT snapshot_id FROM {gc_schema}.ducklake_snapshot WHERE snapshot_id<{versions[-1]} ORDER BY snapshot_id"
+            ).fetchall()
+        old_paths = [next(gc_directory.rglob(Path(m["path"]).name)) for m in before]
+        expired_ids = ",".join(str(snapshot["snapshot_id"]) for snapshot in expired)
+        writer(f"CALL ducklake_expire_snapshots('{catalog}',versions=>[{expired_ids}])")
+        with backend.connect() as postgres:
+            retained = postgres.execute(
+                f"SELECT begin_snapshot,end_snapshot,path FROM {gc_schema}.ducklake_delete_file ORDER BY begin_snapshot"
+            ).fetchall()
+            assert retained == (before[-2:] if puffin else before), retained
+            if puffin:
+                assert retained[0]["end_snapshot"] == versions[-1]
+        writer(f"CALL ducklake_cleanup_old_files('{catalog}',cleanup_all=>true)")
+        for mask, path in zip(before, old_paths, strict=True):
+            assert path.exists() == (mask in retained), path
+        assert writer(f"SELECT count(*) FROM {catalog}.items") == "16"
+        assert writer(f"SELECT list(id ORDER BY id) FROM {changes},{versions[-1]},{versions[-1]})") == "[3]"
+        writer(f"DETACH {catalog}")
+
 
 def check_lazy_inline_schema_history(reader, writer, services, backend, root):
     directory = root / "lazy-layout-data"
