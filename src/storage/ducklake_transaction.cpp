@@ -1736,9 +1736,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 				continue;
 			}
 			if (ducklake_catalog.HasPostgresMetadata() && layout.schema_version != snapshot.schema_version) {
-				auto begin = metadata_manager->GetBeginSnapshotForSchemaVersion(table_id, layout.schema_version);
-				DuckLakeSnapshot layout_snapshot(begin, layout.schema_version, 0, 0);
-				auto layout_entry = ducklake_catalog.GetEntryById(*this, layout_snapshot, table_id);
+				auto layout_entry = ducklake_catalog.GetEntryForSchemaVersion(*this, table_id, layout.schema_version);
 				if (!layout_entry) {
 					input.comparable = false;
 					return input;

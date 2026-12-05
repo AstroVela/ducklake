@@ -1,3 +1,16 @@
+diff --git a/src/include/postgres_aws.hpp b/src/include/postgres_aws.hpp
+index cd14a2b..aa75c9b 100644
+--- a/src/include/postgres_aws.hpp
++++ b/src/include/postgres_aws.hpp
+@@ -27,7 +27,7 @@ struct PostgresAwsRdsTokenConfig {
+ };
+ 
+ struct PostgresAws {
+-	static std::string GenerateRdsAuthToken(AttachedDatabase &attached_db,
++	static std::string GenerateRdsAuthToken(DatabaseInstance &db,
+ 	                                        const PostgresAwsRdsTokenConfig &token_config);
+ 
+ 	static PostgresAwsRdsTokenConfig ExtractTokenConfigFromSecret(optional_ptr<SecretEntry> secret_entry);
 diff --git a/src/include/postgres_binary_reader.hpp b/src/include/postgres_binary_reader.hpp
 index 26f89fb..60301a8 100644
 --- a/src/include/postgres_binary_reader.hpp
@@ -11,7 +24,7 @@ index 26f89fb..60301a8 100644
  
  } // namespace duckdb
 diff --git a/src/include/postgres_connection.hpp b/src/include/postgres_connection.hpp
-index 8d5cc7b..6de2d56 100644
+index 8d5cc7b..3519953 100644
 --- a/src/include/postgres_connection.hpp
 +++ b/src/include/postgres_connection.hpp
 @@ -8,12 +8,19 @@
@@ -49,13 +62,15 @@ index 8d5cc7b..6de2d56 100644
  
  	PGconn *connection;
  	mutex connection_lock;
-@@ -45,14 +55,18 @@ public:
+@@ -45,14 +55,20 @@ public:
  	PostgresConnection &operator=(PostgresConnection &&) noexcept;
  
  public:
 -	static PostgresConnection Open(const string &dsn, const string &attach_path);
 +	static PostgresConnection Open(const string &dsn, const string &attach_path,
 +	                               optional_ptr<ClientContext> context = nullptr);
++	static PostgresConnection Open(PostgresDsnResolver resolve_dsn, const string &attach_path,
++	                               optional_ptr<ClientContext> context);
  	void Execute(optional_ptr<ClientContext> context, const string &query,
  	             const PostgresParameters &params = PostgresParameters());
 +	void Commit(optional_ptr<ClientContext> context, bool track_outcome, PostgresWaitMode wait_mode);
@@ -71,7 +86,7 @@ index 8d5cc7b..6de2d56 100644
  
  	//! Submits a set of queries to be executed in the connection.
  	vector<unique_ptr<PostgresResult>> ExecuteQueries(ClientContext &context, const string &queries);
-@@ -63,18 +77,23 @@ public:
+@@ -63,18 +79,23 @@ public:
  
  	void BeginCopyTo(ClientContext &context, PostgresCopyState &state, PostgresCopyFormat format,
  	                 const string &schema_name, const string &table_name, const vector<string> &column_names);
@@ -100,7 +115,7 @@ index 8d5cc7b..6de2d56 100644
  
  	shared_ptr<OwnedPostgresConnection> GetConnection() {
  		return connection;
-@@ -85,7 +104,7 @@ public:
+@@ -85,7 +106,7 @@ public:
  
  	PGconn *GetConn() {
  		if (!connection || !connection->connection) {
@@ -109,7 +124,7 @@ index 8d5cc7b..6de2d56 100644
  		}
  		return connection->connection;
  	}
-@@ -94,8 +113,11 @@ public:
+@@ -94,8 +115,11 @@ public:
  	static bool DebugPrintQueries();
  
  private:
@@ -135,10 +150,19 @@ index 2e36fee..fec4fd5 100644
  
  } // namespace duckdb
 diff --git a/src/include/postgres_utils.hpp b/src/include/postgres_utils.hpp
-index 34d7368..d4a7eaf 100644
+index 34d7368..3686adf 100644
 --- a/src/include/postgres_utils.hpp
 +++ b/src/include/postgres_utils.hpp
-@@ -50,6 +50,7 @@ enum class PostgresCopyFormat { AUTO = 0, BINARY = 1, TEXT = 2 };
+@@ -12,6 +12,8 @@
+ #include <libpq-fe.h>
+ #include "postgres_version.hpp"
+ #include "duckdb/main/secret/secret_manager.hpp"
++#include <atomic>
++#include <functional>
+ 
+ namespace duckdb {
+ class PostgresSchemaEntry;
+@@ -50,6 +52,7 @@ enum class PostgresCopyFormat { AUTO = 0, BINARY = 1, TEXT = 2 };
  
  struct PostgresCopyState {
  	PostgresCopyFormat format = PostgresCopyFormat::AUTO;
@@ -146,16 +170,21 @@ index 34d7368..d4a7eaf 100644
  	bool has_null_byte_replacement = false;
  	string null_byte_replacement;
  
-@@ -60,7 +61,7 @@ enum class PostgresIsolationLevel { READ_COMMITTED, REPEATABLE_READ, SERIALIZABL
+@@ -58,9 +61,12 @@ struct PostgresCopyState {
  
+ enum class PostgresIsolationLevel { READ_COMMITTED, REPEATABLE_READ, SERIALIZABLE };
+ 
++using PostgresDsnResolver = std::function<string(const std::atomic<bool> &)>;
++
  class PostgresUtils {
  public:
 -	static PGconn *PGConnect(const string &dsn, const string &attach_path);
-+	static PGconn *PGConnect(const string &dsn, const string &attach_path, optional_ptr<ClientContext> context);
++	static PGconn *PGConnect(PostgresDsnResolver resolve_dsn, string &dsn, const string &attach_path,
++	                         optional_ptr<ClientContext> context);
  
  	static bool UseInformationSchemaIntrospection(optional_ptr<ClientContext> context);
  	static bool StalenessQueryEnabled(ClientContext &context);
-@@ -78,6 +79,7 @@ public:
+@@ -78,6 +84,7 @@ public:
  	static LogicalType RemoveAlias(const LogicalType &type);
  	static PostgresType CreateEmptyPostgresType(const LogicalType &type);
  	static string QuotePostgresIdentifier(const string &text);
@@ -164,7 +193,7 @@ index 34d7368..d4a7eaf 100644
  	static PostgresVersion ExtractPostgresVersion(const string &version);
  
 diff --git a/src/include/storage/postgres_catalog.hpp b/src/include/storage/postgres_catalog.hpp
-index c54afc2..e9d9aac 100644
+index c54afc2..64f606a 100644
 --- a/src/include/storage/postgres_catalog.hpp
 +++ b/src/include/storage/postgres_catalog.hpp
 @@ -36,6 +36,7 @@ public:
@@ -175,6 +204,15 @@ index c54afc2..e9d9aac 100644
  	string GetCatalogType() override {
  		return "postgres";
  	}
+@@ -43,7 +44,7 @@ public:
+ 		return default_schema.empty() ? "public" : default_schema;
+ 	}
+ 
+-	string GetConnectionString();
++	PostgresDsnResolver GetConnectionStringResolver();
+ 
+ 	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override;
+ 
 @@ -108,7 +109,7 @@ public:
  private:
  	void DropSchema(ClientContext &context, DropInfo &info) override;
@@ -184,6 +222,23 @@ index c54afc2..e9d9aac 100644
  
  	static unique_ptr<SecretEntry> GetSecretEntry(ClientContext &ctx, const std::string &secret_name);
  	static string CreateConnectionString(optional_ptr<SecretEntry> secret_entry, const string &attach_path);
+@@ -120,10 +121,13 @@ private:
+ 	string default_schema;
+ 	SecretStorageTable secret_storage_table;
+ 
++	struct RdsTokenCache {
++		std::timed_mutex lock;
++		string token;
++		std::chrono::steady_clock::time_point refreshed;
++	};
+ 	PostgresAwsRdsTokenConfig rds_token_config;
+-	std::mutex rds_token_mutex;
+-	std::string rds_token;
+-	std::chrono::steady_clock::time_point rds_token_last_refreshed;
++	shared_ptr<RdsTokenCache> rds_token_cache = make_shared_ptr<RdsTokenCache>();
+ 	std::string connection_string;
+ };
+ 
 diff --git a/src/include/storage/postgres_catalog_set.hpp b/src/include/storage/postgres_catalog_set.hpp
 index 518da00..45ec699 100644
 --- a/src/include/storage/postgres_catalog_set.hpp
@@ -337,6 +392,38 @@ index 0000000..2f3b23a
 +}
 +
 +} // namespace duckdb
+diff --git a/src/postgres_aws.cpp b/src/postgres_aws.cpp
+index cb2de72..dcc7c97 100644
+--- a/src/postgres_aws.cpp
++++ b/src/postgres_aws.cpp
+@@ -6,6 +6,7 @@
+ #include "dbconnector/defer.hpp"
+ 
+ #include "duckdb/parser/keyword_helper.hpp"
++#include "duckdb/common/types/uuid.hpp"
+ #include "postgres_secrets.hpp"
+ #include "postgres_utils.hpp"
+ 
+@@ -55,9 +56,8 @@ static unique_ptr<SecretEntry> GetRdsSecret(SecretManager &secret_manager, Conne
+ 	return secret_entry;
+ }
+ 
+-std::string PostgresAws::GenerateRdsAuthToken(AttachedDatabase &attached_db,
++std::string PostgresAws::GenerateRdsAuthToken(DatabaseInstance &db,
+                                               const PostgresAwsRdsTokenConfig &token_config) {
+-	DatabaseInstance &db = attached_db.GetDatabase();
+ 	Connection conn(db);
+ 	RunQuery(conn, "LOAD aws");
+ 	RunQuery(conn, "BEGIN TRANSACTION");
+@@ -67,7 +67,7 @@ std::string PostgresAws::GenerateRdsAuthToken(AttachedDatabase &attached_db,
+ 	auto template_secret = GetRdsSecret(secret_manager, conn, token_config.rds_secret_name);
+ 	const auto &kv_template_secret = dynamic_cast<const KeyValueSecret &>(*template_secret->secret);
+ 
+-	std::string secret_name = token_config.rds_secret_name + "_" + attached_db.GetName() + "_postgres_temp";
++	std::string secret_name = "__postgres_rds_" + UUID::ToString(UUID::GenerateRandomUUID());
+ 	std::string create_secret_query =
+ 	    MakeCreateSecretQuery(token_config.rds_secret_name, secret_name, kv_template_secret);
+ 
 diff --git a/src/postgres_binary_reader.cpp b/src/postgres_binary_reader.cpp
 index 79ee469..664a55c 100644
 --- a/src/postgres_binary_reader.cpp
@@ -385,7 +472,7 @@ index 79ee469..664a55c 100644
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index b5a1068..7d693f6 100644
+index b5a1068..459d5fc 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
 @@ -6,6 +6,8 @@
@@ -419,20 +506,27 @@ index b5a1068..7d693f6 100644
  	PQfinish(connection);
  	connection = nullptr;
  }
-@@ -41,9 +55,10 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
+@@ -41,10 +55,16 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
  	return *this;
  }
  
 -PostgresConnection PostgresConnection::Open(const string &dsn, const string &attach_path) {
 +PostgresConnection PostgresConnection::Open(const string &dsn, const string &attach_path,
 +                                            optional_ptr<ClientContext> context) {
++	return Open([dsn](const std::atomic<bool> &) { return dsn; }, attach_path, context);
++}
++
++PostgresConnection PostgresConnection::Open(PostgresDsnResolver resolve_dsn, const string &attach_path,
++                                            optional_ptr<ClientContext> context) {
  	PostgresConnection result;
 -	result.connection = make_shared_ptr<OwnedPostgresConnection>(PostgresUtils::PGConnect(dsn, attach_path));
-+	result.connection = make_shared_ptr<OwnedPostgresConnection>(PostgresUtils::PGConnect(dsn, attach_path, context));
- 	result.dsn = dsn;
+-	result.dsn = dsn;
++	result.connection = make_shared_ptr<OwnedPostgresConnection>(
++	    PostgresUtils::PGConnect(std::move(resolve_dsn), result.dsn, attach_path, context));
  	return result;
  }
-@@ -61,8 +76,275 @@ static bool ResultHasError(PGresult *result) {
+ 
+@@ -61,8 +81,275 @@ static bool ResultHasError(PGresult *result) {
  	}
  }
  
@@ -709,7 +803,7 @@ index b5a1068..7d693f6 100644
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(query + "\n");
  	}
-@@ -70,17 +352,18 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -70,17 +357,18 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  	                         .time_since_epoch()
  	                         .count();
  
@@ -736,7 +830,7 @@ index b5a1068..7d693f6 100644
  
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -93,9 +376,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -93,9 +381,10 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  
  unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientContext> context, const string &query,
                                                          optional_ptr<string> error_message,
@@ -749,7 +843,7 @@ index b5a1068..7d693f6 100644
  
  	if (ResultHasError(result)) {
  		if (error_message) {
-@@ -109,9 +393,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
+@@ -109,9 +398,9 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
  }
  
  unique_ptr<PostgresResult> PostgresConnection::Query(optional_ptr<ClientContext> context, const string &query,
@@ -761,7 +855,7 @@ index b5a1068..7d693f6 100644
  	if (!result) {
  		throw std::runtime_error(error_msg);
  	}
-@@ -123,6 +407,84 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
+@@ -123,6 +412,84 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
  	Query(context, query, params);
  }
  
@@ -846,7 +940,7 @@ index b5a1068..7d693f6 100644
  vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientContext &context, const string &queries) {
  	if (PostgresConnection::DebugPrintQueries()) {
  		Printer::Print(queries + "\n");
-@@ -130,25 +492,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -130,25 +497,25 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                         .time_since_epoch()
  	                         .count();
@@ -888,7 +982,7 @@ index b5a1068..7d693f6 100644
  	}
  	int64_t end_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
  	                       .time_since_epoch()
-@@ -157,6 +519,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
+@@ -157,6 +524,79 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
  	return results;
  }
  
@@ -968,7 +1062,7 @@ index b5a1068..7d693f6 100644
  PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  	auto result = TryQuery(context, "SELECT version(), (SELECT COUNT(*) FROM pg_settings WHERE name LIKE 'rds%')");
  	if (!result) {
-@@ -176,17 +611,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
+@@ -176,17 +616,14 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
  }
  
  bool PostgresConnection::IsOpen() {
@@ -988,7 +1082,7 @@ index b5a1068..7d693f6 100644
  	if (!IsOpen()) {
  		return false;
  	}
-@@ -197,32 +629,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
+@@ -197,32 +634,20 @@ bool PostgresConnection::PingServer(const std::string &health_check_query) {
  	if (health_check_query.empty()) {
  		return true;
  	}
@@ -1379,10 +1473,10 @@ index 3f41a8f..fceba93 100644
  		return PostgresReadResult::FINISHED;
  	}
 diff --git a/src/postgres_utils.cpp b/src/postgres_utils.cpp
-index 9edeff3..f3dc5af 100644
+index 9edeff3..0b9462e 100644
 --- a/src/postgres_utils.cpp
 +++ b/src/postgres_utils.cpp
-@@ -2,24 +2,177 @@
+@@ -2,24 +2,189 @@
  #include "storage/postgres_schema_entry.hpp"
  #include "storage/postgres_transaction.hpp"
  #include "postgres_type_oids.hpp"
@@ -1436,11 +1530,6 @@ index 9edeff3..f3dc5af 100644
 +	}
 +
 +	PostgresConnectSlot(const PostgresConnectSlot &) = delete;
-+
-+private:
-+	static constexpr idx_t MAX_CONCURRENT_OPENS = 8;
-+	std::shared_ptr<PostgresConnectBudget> budget;
-+};
  
 -	// both PQStatus and PQerrorMessage check for nullptr
 -	if (PQstatus(conn) == CONNECTION_BAD) {
@@ -1448,6 +1537,11 @@ index 9edeff3..f3dc5af 100644
 -		std::string msg = msg_cstr != nullptr ? std::string(msg_cstr) : std::string();
 -		PQfinish(conn);
 -		throw IOException("Unable to connect to Postgres at \"%s\": %s", attach_path, msg);
++private:
++	static constexpr idx_t MAX_CONCURRENT_OPENS = 8;
++	std::shared_ptr<PostgresConnectBudget> budget;
++};
++
 +PGconn *ConnectWithDeadline(const string &dsn) {
 +	char *error = nullptr;
 +	auto parameters =
@@ -1455,9 +1549,7 @@ index 9edeff3..f3dc5af 100644
 +	std::unique_ptr<char, decltype(&PQfreemem)> parse_error(error, PQfreemem);
 +	if (!parameters) {
 +		throw IOException("Invalid PostgreSQL connection parameters: %s", error ? error : "out of memory");
- 	}
--	PQsetNoticeProcessor(conn, PGNoticeProcessor, nullptr);
--	return conn;
++	}
 +
 +	// libpq loads the selected service before filling environment defaults.
 +	// Fail its local option validation after that resolution, before it opens a socket.
@@ -1492,7 +1584,9 @@ index 9edeff3..f3dc5af 100644
 +			timeout = option->val;
 +		}
 +		break;
-+	}
+ 	}
+-	PQsetNoticeProcessor(conn, PGNoticeProcessor, nullptr);
+-	return conn;
 +
 +	// Send the resolved timeout explicitly so a second service lookup cannot
 +	// turn this bounded attempt back into an unlimited one.
@@ -1502,14 +1596,18 @@ index 9edeff3..f3dc5af 100644
 +}
 +
 +struct PostgresConnectAttempt {
-+	PostgresConnectAttempt(const VanePostgresInterrupt &interrupt, const string &dsn_p)
-+	    : slot(interrupt), dsn(dsn_p), oauth_token(GetThreadLocalOAuthToken()), result(nullptr, PQfinish) {
++	PostgresConnectAttempt(const VanePostgresInterrupt &interrupt, PostgresDsnResolver resolve_dsn_p)
++	    : slot(interrupt), resolve_dsn(std::move(resolve_dsn_p)), oauth_token(GetThreadLocalOAuthToken()),
++	      result(nullptr, PQfinish) {
 +	}
 +
 +	void Connect() {
 +		try {
 +			auto token = SetThreadLocalOAuthToken(std::move(oauth_token));
-+			result.reset(ConnectWithDeadline(dsn));
++			dsn = resolve_dsn(abandoned);
++			if (!abandoned.load()) {
++				result.reset(ConnectWithDeadline(dsn));
++			}
 +		} catch (...) {
 +			error = std::current_exception();
 +		}
@@ -1521,6 +1619,7 @@ index 9edeff3..f3dc5af 100644
 +	}
 +
 +	PostgresConnectSlot slot;
++	PostgresDsnResolver resolve_dsn;
 +	string dsn;
 +	string oauth_token;
 +	PendingPostgresSocket result;
@@ -1528,16 +1627,20 @@ index 9edeff3..f3dc5af 100644
 +	std::mutex mutex;
 +	std::condition_variable done;
 +	bool finished = false;
++	std::atomic<bool> abandoned {false};
 +};
 +
-+PendingPostgresSocket OpenPostgresSocket(const string &dsn, optional_ptr<ClientContext> context) {
++PendingPostgresSocket OpenPostgresSocket(PostgresDsnResolver resolve_dsn, string &dsn,
++                                         optional_ptr<ClientContext> context) {
 +	if (!context) {
++		const std::atomic<bool> active {false};
++		dsn = resolve_dsn(active);
 +		return PendingPostgresSocket(PQconnectdb(dsn.c_str()), PQfinish);
 +	}
 +	VanePostgresInterrupt interrupt(context);
 +	// libpq resolves names and tries addresses synchronously, with its own per-host
 +	// timeouts. Keep that work and its result independent of the caller's lifetime.
-+	auto attempt = std::make_shared<PostgresConnectAttempt>(interrupt, dsn);
++	auto attempt = std::make_shared<PostgresConnectAttempt>(interrupt, std::move(resolve_dsn));
 +	std::thread worker([attempt] { attempt->Connect(); });
 +	try {
 +		std::unique_lock<std::mutex> lock(attempt->mutex);
@@ -1547,6 +1650,7 @@ index 9edeff3..f3dc5af 100644
 +		}
 +	} catch (...) {
 +		// The worker retains its admission slot and closes any abandoned connection.
++		attempt->abandoned.store(true);
 +		worker.detach();
 +		throw;
 +	}
@@ -1555,13 +1659,15 @@ index 9edeff3..f3dc5af 100644
 +	if (attempt->error) {
 +		std::rethrow_exception(attempt->error);
 +	}
++	dsn = std::move(attempt->dsn);
 +	return std::move(attempt->result);
 +}
 +
 +} // namespace
 +
-+PGconn *PostgresUtils::PGConnect(const string &dsn, const string &attach_path, optional_ptr<ClientContext> context) {
-+	auto conn = OpenPostgresSocket(dsn, context);
++PGconn *PostgresUtils::PGConnect(PostgresDsnResolver resolve_dsn, string &dsn, const string &attach_path,
++                                 optional_ptr<ClientContext> context) {
++	auto conn = OpenPostgresSocket(std::move(resolve_dsn), dsn, context);
 +	if (!conn || PQstatus(conn.get()) == CONNECTION_BAD) {
 +		throw IOException("Unable to connect to Postgres at \"%s\": %s", attach_path, PQerrorMessage(conn.get()));
 +	}
@@ -1570,7 +1676,7 @@ index 9edeff3..f3dc5af 100644
  }
  
  string PostgresUtils::TypeToString(const LogicalType &input) {
-@@ -616,6 +769,13 @@ string PostgresUtils::QuotePostgresIdentifier(const string &text) {
+@@ -616,6 +781,13 @@ string PostgresUtils::QuotePostgresIdentifier(const string &text) {
  	return KeywordHelper::WriteOptionallyQuoted(text, '"', false);
  }
  
@@ -1584,7 +1690,7 @@ index 9edeff3..f3dc5af 100644
  string PostgresUtils::EscapeConnectionString(const string &input) {
  	string result = "'";
  	for (auto c : input) {
-@@ -652,7 +812,7 @@ string PostgresUtils::WriteLiteralsCommaSeparated(const vector<string> &literals
+@@ -652,7 +824,7 @@ string PostgresUtils::WriteLiteralsCommaSeparated(const vector<string> &literals
  		if (i > 0) {
  			res.append(", ");
  		}
@@ -1594,7 +1700,7 @@ index 9edeff3..f3dc5af 100644
  	return res;
  }
 diff --git a/src/storage/postgres_catalog.cpp b/src/storage/postgres_catalog.cpp
-index 5a197d8..71db59d 100644
+index 5a197d8..e6a2775 100644
 --- a/src/storage/postgres_catalog.cpp
 +++ b/src/storage/postgres_catalog.cpp
 @@ -1,4 +1,5 @@
@@ -1603,7 +1709,15 @@ index 5a197d8..71db59d 100644
  #include "storage/postgres_schema_entry.hpp"
  #include "storage/postgres_transaction.hpp"
  #include "postgres_oauth.hpp"
-@@ -49,8 +50,9 @@ PostgresCatalog::PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, str
+@@ -11,6 +12,7 @@
+ #include "duckdb/parser/parsed_data/create_schema_info.hpp"
+ #include "duckdb/main/attached_database.hpp"
+ #include "duckdb/main/secret/secret_manager.hpp"
++#include "vane_postgres_socket.hpp"
+ 
+ namespace duckdb {
+ 
+@@ -49,8 +51,9 @@ PostgresCatalog::PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, str
  	PostgresPoolConnection connection;
  	{
  		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(ctx);
@@ -1614,7 +1728,63 @@ index 5a197d8..71db59d 100644
  	this->version = connection.GetConnection().GetPostgresVersion(ctx);
  }
  
-@@ -132,8 +134,12 @@ string PostgresCatalog::GetConnectionString() {
+@@ -103,37 +106,47 @@ string PostgresCatalog::CreateConnectionString(optional_ptr<SecretEntry> secret_
+ 	return connection_string;
+ }
+ 
+-string PostgresCatalog::GetConnectionString() {
++PostgresDsnResolver PostgresCatalog::GetConnectionStringResolver() {
+ 	if (!rds_token_config.Enabled()) {
+-		return connection_string;
++		const auto dsn = connection_string;
++		return [dsn](const std::atomic<bool> &) { return dsn; };
+ 	}
+ 
+-	// AWS RDS IAM token hadling below
+-	std::lock_guard<std::mutex> rds_token_lock(rds_token_mutex);
+-
+-	auto now = std::chrono::steady_clock::now();
+-	bool expired = false;
+-	if (rds_token.empty()) {
+-		expired = true;
+-	} else {
+-		int64_t age_seconds = std::chrono::duration_cast<std::chrono::seconds>(now - rds_token_last_refreshed).count();
+-		expired = age_seconds > rds_token_config.MaxAgeSeconds();
+-	}
+-
+-	if (expired) {
+-		this->rds_token = PostgresAws::GenerateRdsAuthToken(GetAttached(), rds_token_config);
+-		this->rds_token_last_refreshed = now;
+-		this->connection_string = rds_token_config.base_connection_string +
+-		                          "password=" + PostgresUtils::EscapeConnectionString(rds_token) + " " + attach_path;
+-	}
+-	return std::string(connection_string.data(), connection_string.length());
++	// A cancelled connection-opening worker may outlive this catalog and its pool.
++	auto db = GetAttached().GetDatabase().shared_from_this();
++	auto cache = rds_token_cache;
++	auto config = rds_token_config;
++	auto path = attach_path;
++	return [db, cache, config, path](const std::atomic<bool> &abandoned) mutable {
++		std::unique_lock<std::timed_mutex> lock(cache->lock, std::defer_lock);
++		while (!lock.try_lock_for(std::chrono::milliseconds(POSTGRES_INTERRUPT_POLL_MS))) {
++			if (abandoned.load()) {
++				throw InterruptException();
++			}
++		}
++		if (abandoned.load()) {
++			throw InterruptException();
++		}
++		auto age = std::chrono::duration_cast<std::chrono::seconds>(
++		    std::chrono::steady_clock::now() - cache->refreshed);
++		if (cache->token.empty() || age.count() > config.MaxAgeSeconds()) {
++			cache->token = PostgresAws::GenerateRdsAuthToken(*db, config);
++			cache->refreshed = std::chrono::steady_clock::now();
++		}
++		return config.base_connection_string + "password=" + PostgresUtils::EscapeConnectionString(cache->token) +
++		       " " + path;
++	};
+ }
+ 
  PostgresCatalog::~PostgresCatalog() = default;
  
  void PostgresCatalog::Initialize(bool load_builtin) {
@@ -1628,7 +1798,7 @@ index 5a197d8..71db59d 100644
  }
  
  optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) {
-@@ -211,7 +217,7 @@ void PostgresCatalog::ClearCache() {
+@@ -211,7 +224,7 @@ void PostgresCatalog::ClearCache() {
  	schemas.ClearEntries();
  }
  
@@ -1637,7 +1807,7 @@ index 5a197d8..71db59d 100644
  	// SECRET_STORAGE_TABLE = '' is specified, in this case
  	// we don't even proble the DB
  	if (secret_storage_table.DisabledByUser()) {
-@@ -219,8 +225,9 @@ void PostgresCatalog::RegisterSecretStorage() {
+@@ -219,8 +232,9 @@ void PostgresCatalog::RegisterSecretStorage() {
  	}
  
  	// Look up whether the table exists in DB
@@ -1649,7 +1819,7 @@ index 5a197d8..71db59d 100644
  
  	string attached_database_name = GetAttached().GetName();
  
-@@ -232,7 +239,7 @@ void PostgresCatalog::RegisterSecretStorage() {
+@@ -232,7 +246,7 @@ void PostgresCatalog::RegisterSecretStorage() {
  		}
  
  		// Table does not exist and was requested by user - creating it in this PG catalog
@@ -1776,7 +1946,7 @@ index fdd4d96..300fc32 100644
  		// someone else already loaded while we were waiting for the lock.
  		return;
 diff --git a/src/storage/postgres_connection_pool.cpp b/src/storage/postgres_connection_pool.cpp
-index 03518ec..9bf4f39 100644
+index 03518ec..24582f5 100644
 --- a/src/storage/postgres_connection_pool.cpp
 +++ b/src/storage/postgres_connection_pool.cpp
 @@ -3,11 +3,30 @@
@@ -1850,7 +2020,7 @@ index 03518ec..9bf4f39 100644
  
  std::unique_ptr<PostgresConnection> PostgresConnectionPool::CreateNewConnection() {
 -	auto conn = PostgresConnection::Open(postgres_catalog.GetConnectionString(), postgres_catalog.attach_path);
-+	auto conn = PostgresConnection::Open(postgres_catalog.GetConnectionString(), postgres_catalog.attach_path,
++	auto conn = PostgresConnection::Open(postgres_catalog.GetConnectionStringResolver(), postgres_catalog.attach_path,
 +	                                     postgres_pool_context.context);
  	return make_uniq<PostgresConnection>(std::move(conn));
  }

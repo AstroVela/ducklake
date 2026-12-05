@@ -506,10 +506,7 @@ void CheckIndexVectorSpecification(const Policy &p, const DuckLakeVortexIndex &i
 
 vector<string> InlineSourceColumns(Metadata &meta, DuckLakeTableEntry &table, const DuckLakeInlinedTableInfo &source) {
 	auto &catalog = meta.transaction.GetCatalog();
-	DuckLakeSnapshot source_snapshot(
-	    catalog.GetBeginSnapshotForSchemaVersion(table.GetTableId(), source.schema_version, meta.transaction),
-	    source.schema_version, 0, 0);
-	auto source_entry = catalog.GetEntryById(meta.transaction, source_snapshot, table.GetTableId());
+	auto source_entry = catalog.GetEntryForSchemaVersion(meta.transaction, table.GetTableId(), source.schema_version);
 	if (!source_entry) {
 		throw InvalidInputException("Missing optimizer inline source schema");
 	}

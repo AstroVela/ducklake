@@ -353,16 +353,25 @@ idx_t DuckLakeCatalog::GetBeginSnapshotForTable(TableIndex table_id, DuckLakeTra
 	return metadata_manager.GetBeginSnapshotForTable(table_id);
 }
 
-idx_t DuckLakeCatalog::GetBeginSnapshotForSchemaVersion(TableIndex table_id, idx_t schema_version,
-                                                        DuckLakeTransaction &transaction) {
+optional_ptr<CatalogEntry> DuckLakeCatalog::GetEntryForSchemaVersion(DuckLakeTransaction &transaction,
+                                                                      TableIndex table_id, idx_t schema_version) {
 	auto &metadata_manager = transaction.GetMetadataManager();
-	return metadata_manager.GetBeginSnapshotForSchemaVersion(table_id, schema_version);
+	auto begin = metadata_manager.GetBeginSnapshotForSchemaVersion(table_id, schema_version);
+	DuckLakeSnapshot snapshot(begin, schema_version, 0, 0);
+	auto entry = GetSchemaCacheEntry(transaction, snapshot, true);
+	PinSchemaForQuery(transaction, entry);
+	return entry->catalog_set.GetEntryById(table_id);
 }
 
 shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeCatalog::GetSchemaCacheEntry(DuckLakeTransaction &transaction,
-                                                                          DuckLakeSnapshot snapshot) {
+                                                                          DuckLakeSnapshot snapshot,
+                                                                          bool physical_layout) {
 	auto &cache = GetObjectCacheInstance();
 	auto key = SchemaCacheKey(snapshot.schema_version);
+	if (physical_layout) {
+		// Historical table schemas can start before the global catalog version represented by the layout.
+		key += StringUtil::Format(":layout:%llu", snapshot.snapshot_id);
+	}
 	auto cached = cache.Get<DuckLakeSchemaCacheEntry>(key);
 	if (cached) {
 		return cached;
