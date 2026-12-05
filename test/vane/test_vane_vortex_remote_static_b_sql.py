@@ -23,7 +23,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 
 import vortex_static_b_broker as broker
-from vortex_bound_catalog import BoundCatalog
+from vortex_bound_catalog import BoundCatalog, pack_binding
 from vortex_postgres_metadata import TypedMetadata
 from vortex_reader_sessions import ReaderReclaimer
 from vortex_remote_backend import (
@@ -99,12 +99,25 @@ def sql_environment(socket, cache):
 
 
 @contextmanager
-def sql_client(executable, socket, cache, *, interrupt_pid=None):
+def sql_client(
+    executable,
+    socket,
+    cache,
+    postgres_extension=None,
+    *,
+    interrupt_pid=None,
+    extra_env=None,
+):
     env = sql_environment(socket, cache)
+    if extra_env:
+        env.update(extra_env)
     if interrupt_pid is not None:
         env["DUCKLAKE_VORTEX_TEST_INTERRUPT"] = "1"
+    command = [str(executable)]
+    if postgres_extension is not None:
+        command.append(str(postgres_extension))
     with subprocess.Popen(
-        [str(executable)],
+        command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -113,13 +126,13 @@ def sql_client(executable, socket, cache, *, interrupt_pid=None):
         if interrupt_pid is not None:
             interrupt_pid.append(child.pid)
 
-        def query(sql, error=None):
+        def query(sql, error=None, *, allow_success=False):
             child.stdin.write(sql + "\n")
             child.stdin.flush()
             assert select.select([child.stdout], [], [], 60)[0], "SQL did not answer"
             line = child.stdout.readline().rstrip("\n")
             status, _, result = line.partition(" ")
-            if error:
+            if error and (status != "OK" or not allow_success):
                 assert status == "ERROR" and error in result, line
             else:
                 assert status == "OK", line
@@ -182,20 +195,11 @@ def publish(bound, context, snapshot, sql, pack, root):
     source = root / "source.vortex"
     export(source, "ASC")
     binding = root / "binding.json"
-    binding.write_text(
-        json.dumps(
-            {
-                "table_uuid": table_uuid,
-                "schema_hash": schema_hash,
-                "source_snapshot": snapshot,
-                "source_rows": len(rows),
-                "row_digest": identity["row_digest"],
-                "projection_digest": identity["projection_digest"],
-                "field_ids": identity["field_ids"],
-                "dimension": identity["dimension"],
-            }
-        )
-    )
+    explicit_binding = pack_binding(identity)
+    assert explicit_binding["field_ids"] == identity["field_ids"]
+    assert len(explicit_binding["field_ids"]) == 8
+    binding.write_text(json.dumps(explicit_binding))
+
     reordered = root / "reordered.vortex"
     export(reordered, "DESC")
     invalid_bundle = root / "reordered.bundle"
@@ -217,6 +221,11 @@ def publish(bound, context, snapshot, sql, pack, root):
         assert not invalid_bundle.exists()
 
     reject(binding, reordered, "differ from the captured R6 projection or order")
+    truncated = root / "truncated-binding.json"
+    truncated.write_text(
+        json.dumps({**explicit_binding, "field_ids": explicit_binding["field_ids"][:4]})
+    )
+    reject(truncated, source, "Invalid Static B source or field binding")
     pipe = root / "pack-input.fifo"
     os.mkfifo(pipe, 0o600)
     reject(pipe, source, "pack input must be a regular file")
@@ -335,8 +344,8 @@ def cancel_during_delivery(args, backend, path, query):
         def cancel_at(operation):
             entered, release = Event(), Event()
 
-            def pause(stream):
-                payload = receive(stream)
+            def pause(stream, *args):
+                payload = receive(stream, *args)
                 if payload["op"] == operation:
                     entered.set()
                     assert release.wait(10)
@@ -417,8 +426,8 @@ def check_cancelled_origin_limit(args, server, store, context, query):
     receive = broker.receive
     before = len(store.ranges)
 
-    def record(stream):
-        payload = receive(stream)
+    def record(stream, *args):
+        payload = receive(stream, *args)
         if payload.get("offset") in received:
             received[payload["offset"]].set()
         return payload

@@ -36,7 +36,6 @@ private:
 	DuckLakeCatalog &ducklake_catalog;
 	mutex transaction_lock;
 	reference_map_t<Transaction, shared_ptr<DuckLakeTransaction>> transactions;
-	bool get_snapshot = true;
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	std::unordered_set<const DuckLakeTransaction *> vortex_gc_blockers;
 	std::function<void()> vortex_gc_wake;

@@ -80,6 +80,8 @@ pub struct RemoteInput {
     table_uuid_len: u64,
     schema_hash: *const u8,
     schema_hash_len: u64,
+    attachment: *const u8,
+    attachment_len: u64,
     query: *const f32,
     dimension: u64,
     k: u64,
@@ -380,10 +382,28 @@ unsafe fn execute_remote(input: &RemoteInput) -> VortexResult<Output> {
         .then(|| read_text(input.category, input.category_len, 64 * 1024))
         .transpose()?;
     let check = |stage: &str| check_remote(input.control, input.context, stage);
+    let attachment;
+    let target = if input.attachment_len != 0 {
+        if input.table_uuid_len != 0 || input.schema_hash_len != 0 {
+            vortex_bail!("Static B SQL attachment must supply one table identity");
+        }
+        let capture = read_text(
+            input.attachment,
+            input.attachment_len,
+            remote::MAX_OPEN_REQUEST as u64,
+        )?;
+        attachment = serde_json::from_str(capture)
+            .map_err(|error| vortex_err!("Invalid DuckLake static B capture: {error}"))?;
+        remote::Target::Attached(&attachment)
+    } else {
+        remote::Target::Explicit {
+            table_uuid: read_text(input.table_uuid, input.table_uuid_len, 36)?,
+            schema_hash: read_text(input.schema_hash, input.schema_hash_len, 64)?,
+        }
+    };
     let result = remote::search(
-        read_text(input.name, input.name_len, 80)?,
-        read_text(input.table_uuid, input.table_uuid_len, 36)?,
-        read_text(input.schema_hash, input.schema_hash_len, 64)?,
+        read_text(input.name, input.name_len, 128)?,
+        target,
         unsafe { slice::from_raw_parts(input.query, input.dimension as usize) },
         input.k as usize,
         category,

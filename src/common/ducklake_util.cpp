@@ -257,12 +257,13 @@ string ToSQLString(DuckLakeMetadataManager &metadata_manager, const Value &value
 	}
 }
 
-string ToByteaHexLiteral(const string &raw_bytes) {
+static string ToPostgresByteaExpression(const string &raw_bytes) {
 	string hex;
 	for (unsigned char c : raw_bytes) {
 		hex += StringUtil::Format("%02x", static_cast<int>(c));
 	}
-	return "'\\x" + hex + "'";
+	// Hex digits are independent of PostgreSQL's string-literal settings.
+	return "pg_catalog.decode('" + hex + "', 'hex')";
 }
 
 string DuckLakeUtil::ValueToSQL(DuckLakeMetadataManager &metadata_manager, ClientContext &context, const Value &val) {
@@ -280,13 +281,13 @@ string DuckLakeUtil::ValueToSQL(DuckLakeMetadataManager &metadata_manager, Clien
 	case LogicalTypeId::VARCHAR: {
 		auto &str_val = StringValue::Get(val);
 		if (!metadata_manager.TypeIsNativelySupported(LogicalType::VARCHAR)) {
-			return ToByteaHexLiteral(str_val);
+			return ToPostgresByteaExpression(str_val);
 		}
 		return EscapeVarcharForSQL(str_val);
 	}
 	case LogicalTypeId::BLOB: {
 		if (!metadata_manager.TypeIsNativelySupported(LogicalType::BLOB)) {
-			return ToByteaHexLiteral(StringValue::Get(val));
+			return ToPostgresByteaExpression(StringValue::Get(val));
 		}
 		result = ToSQLString(metadata_manager, val);
 		break;

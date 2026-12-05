@@ -25,6 +25,16 @@ struct DuckLakeColumnSchemaEntry {
 	bool is_root;
 };
 
+struct DuckLakeVisibleInlineTable {
+	string name;
+	idx_t rows;
+};
+
+struct DuckLakeInlineStatsInput {
+	vector<DuckLakeVisibleInlineTable> tables;
+	bool comparable = true;
+};
+
 struct DuckLakeCommitContext {
 	//! Runs a metadata-DB query during conflict resolution.
 	std::function<unique_ptr<QueryResult>(string)> conflict_query_executor;
@@ -57,8 +67,8 @@ struct DuckLakeCommitContext {
 		    return false;
 	    };
 	//! Emits the SQL that registers new inlined data tables (CREATE TABLE + ducklake_inlined_data_tables INSERT).
-	std::function<string(DuckLakeSnapshot, const vector<DuckLakeTableInfo> &)> write_inlined_tables =
-	    [](DuckLakeSnapshot, const vector<DuckLakeTableInfo> &) {
+	std::function<string(DuckLakeSnapshot, const vector<DuckLakeTableInfo> &, const set<TableIndex> &)> write_inlined_tables =
+	    [](DuckLakeSnapshot, const vector<DuckLakeTableInfo> &, const set<TableIndex> &) {
 		    return string();
 	    };
 	//! Emits the SQL that appends inlined data for the given table changes (handles new inlined-table creation,
@@ -73,17 +83,14 @@ struct DuckLakeCommitContext {
 	std::function<vector<DuckLakeColumnSchemaEntry>(TableIndex)> get_table_column_schema = [](TableIndex) {
 		return vector<DuckLakeColumnSchemaEntry> {};
 	};
-	//! Names of the inlined-data tables associated with a table id at the commit snapshot.
-	std::function<vector<string>(TableIndex)> get_inlined_table_names = [](TableIndex) {
-		return vector<string> {};
+	//! Visible inline layouts and row counts for exact statistics after a rewrite.
+	std::function<DuckLakeInlineStatsInput(TableIndex, DuckLakeSnapshot)> get_inline_stats_input =
+	    [](TableIndex, DuckLakeSnapshot) {
+		    return DuckLakeInlineStatsInput {};
 	};
 	//! Exact visible row count of regular data files, when available from metadata.
 	std::function<optional_idx(TableIndex)> get_exact_data_file_row_count = [](TableIndex) {
 		return optional_idx();
-	};
-	//! Net (delete-adjusted) row count of a table's inlined-data tables.
-	std::function<idx_t(TableIndex)> get_net_inlined_row_count = [](TableIndex) {
-		return 0;
 	};
 	//! Builds a DuckLakeStats map from a vector of per-snapshot global stats (retry path).
 	std::function<unique_ptr<DuckLakeStats>(vector<DuckLakeGlobalStatsInfo> &)> build_stats_map;
@@ -155,7 +162,7 @@ public:
 	//! inlined data cannot be accounted for exactly (e.g. a non-scalar column), in which case the caller must not
 	//! claim the recomputed stats are exact.
 	bool TryMergeInlinedStats(const vector<DuckLakeColumnSchemaEntry> &columns,
-	                          const vector<string> &inlined_table_names, DuckLakeSnapshot snapshot,
+	                          const vector<DuckLakeVisibleInlineTable> &inlined_tables, DuckLakeSnapshot snapshot,
 	                          DuckLakeTableStats &target, const DuckLakeCommitContext &context);
 	vector<DuckLakeDeleteFileInfo> GetNewDeleteFiles(const DuckLakeCommitState &commit_state,
 	                                                 vector<DuckLakeOverwrittenDeleteFile> &overwritten_delete_files,

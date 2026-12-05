@@ -1,0 +1,118 @@
+diff --git a/src/include/dbconnector/pool/connection_pool.hpp b/src/include/dbconnector/pool/connection_pool.hpp
+index 626368a..3e16f0c 100644
+--- a/src/include/dbconnector/pool/connection_pool.hpp
++++ b/src/include/dbconnector/pool/connection_pool.hpp
+@@ -4,6 +4,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <deque>
++#include <functional>
+ #include <memory>
+ #include <mutex>
+ #include <thread>
+@@ -23,8 +24,8 @@ public:
+ 	ConnectionPool(ConnectionPoolConfig config = ConnectionPoolConfig());
+ 	virtual ~ConnectionPool();
+ 
+-	PooledConnection<ConnectionT> Acquire();
+-	PooledConnection<ConnectionT> WaitAcquire();
++	PooledConnection<ConnectionT> Acquire(const std::function<void()> &check = {});
++	PooledConnection<ConnectionT> WaitAcquire(const std::function<void()> &check = {});
+ 	PooledConnection<ConnectionT> TryAcquire();
+ 	PooledConnection<ConnectionT> ForceAcquire();
+ 
+diff --git a/src/include/dbconnector/pool/connection_pool_impl.hpp b/src/include/dbconnector/pool/connection_pool_impl.hpp
+index 94a20ae..17ab436 100644
+--- a/src/include/dbconnector/pool/connection_pool_impl.hpp
++++ b/src/include/dbconnector/pool/connection_pool_impl.hpp
+@@ -78,7 +78,14 @@ ConnectionPool<ConnectionT>::TryAcquireFromThreadLocal(std::chrono::steady_clock
+ 		return CachedConnection<ConnectionT>();
+ 	}
+ 
+-	if (!CheckConnectionHealthy(cache.cached_conn.GetConnection())) {
++	bool healthy;
++	try {
++		healthy = CheckConnectionHealthy(cache.cached_conn.GetConnection());
++	} catch (...) {
++		cache.Clear();
++		throw;
++	}
++	if (!healthy) {
+ 		cache.Clear();
+ 		tl_cache_misses.fetch_add(1, std::memory_order_relaxed);
+ 		return CachedConnection<ConnectionT>();
+@@ -144,7 +151,10 @@ void ConnectionPool<ConnectionT>::ReturnFromThreadLocalCache(CachedConnection<Co
+ }
+ 
+ template <typename ConnectionT>
+-PooledConnection<ConnectionT> ConnectionPool<ConnectionT>::Acquire() {
++PooledConnection<ConnectionT> ConnectionPool<ConnectionT>::Acquire(const std::function<void()> &check) {
++	if (check) {
++		check();
++	}
+ 	bool pool_disabled = false;
+ 	AcquireMode mode = AcquireMode::FORCE;
+ 	{
+@@ -161,7 +171,7 @@ PooledConnection<ConnectionT> ConnectionPool<ConnectionT>::Acquire() {
+ 	case AcquireMode::FORCE:
+ 		return ForceAcquire();
+ 	case AcquireMode::WAIT:
+-		return WaitAcquire();
++		return WaitAcquire(check);
+ 	case AcquireMode::TRY:
+ 		return TryAcquire();
+ 	default:
+@@ -170,7 +180,7 @@ PooledConnection<ConnectionT> ConnectionPool<ConnectionT>::Acquire() {
+ }
+ 
+ template <typename ConnectionT>
+-PooledConnection<ConnectionT> ConnectionPool<ConnectionT>::WaitAcquire() {
++PooledConnection<ConnectionT> ConnectionPool<ConnectionT>::WaitAcquire(const std::function<void()> &check) {
+ 	{
+ 		std::lock_guard<std::mutex> lock(pool_lock);
+ 		if (IsPoolDisabled()) {
+@@ -192,6 +202,9 @@ PooledConnection<ConnectionT> ConnectionPool<ConnectionT>::WaitAcquire() {
+ 	                std::chrono::milliseconds(wait_timeout_millis.load(std::memory_order_relaxed));
+ 
+ 	while (true) {
++		if (check) {
++			check();
++		}
+ 		if (shutdown_flag.load(std::memory_order_relaxed)) {
+ 			throw PoolException("Connection pool has been shut down");
+ 		}
+@@ -233,7 +246,13 @@ PooledConnection<ConnectionT> ConnectionPool<ConnectionT>::WaitAcquire() {
+ 		}
+ 
+ 		// Spurious wakeups re-evaluate all conditions above. The deadline is not reset.
+-		if (pool_cv.wait_until(lock, deadline) == std::cv_status::timeout) {
++		auto wake_up = check ? (std::min)(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(20))
++		                     : deadline;
++		if (pool_cv.wait_until(lock, wake_up) == std::cv_status::timeout &&
++		    std::chrono::steady_clock::now() >= deadline) {
++			if (check) {
++				check();
++			}
+ 			throw PoolException("Connection pool timeout: all " +
+ 			                    std::to_string(max_connections.load(std::memory_order_relaxed)) +
+ 			                    " connections in use, waited " +
+@@ -592,10 +611,15 @@ bool ConnectionPool<ConnectionT>::CheckConnectionNotExpiredAndHealthy(std::uniqu
+ 		return false;
+ 	}
+ 
+-	lock.unlock();
+-	auto deferred = Defer([&lock] { lock.lock(); });
+-
+-	return CheckConnectionHealthy(cached_conn.GetConnection());
++	try {
++		lock.unlock();
++		auto deferred = Defer([&lock] { lock.lock(); });
++		return CheckConnectionHealthy(cached_conn.GetConnection());
++	} catch (...) {
++		DecrementTotalConnections();
++		pool_cv.notify_one();
++		throw;
++	}
+ }
+ 
+ template <typename ConnectionT>

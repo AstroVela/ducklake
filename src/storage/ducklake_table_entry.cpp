@@ -484,11 +484,20 @@ optional_idx DuckLakeTableEntry::GetExactDataFileRowCount(DuckLakeTransaction &t
 	return metadata_manager.GetExactDataFileRowCount(GetTableId(), transaction.GetSnapshot());
 }
 
+vector<DuckLakeInlinedTableInfo> DuckLakeTableEntry::GetInlinedDataTables(DuckLakeTransaction &transaction,
+                                                                         DuckLakeSnapshot snapshot) const {
+	auto table_id = GetTableId();
+	if (transaction.GetCatalog().HasPostgresMetadata() && !table_id.IsTransactionLocal()) {
+		return transaction.GetMetadataManager().ReadInlinedTableRegistry(table_id, snapshot);
+	}
+	return inlined_data_tables;
+}
+
 idx_t DuckLakeTableEntry::GetNetInlinedRowCount(DuckLakeTransaction &transaction) {
 	auto &metadata_manager = transaction.GetMetadataManager();
 	auto snapshot = transaction.GetSnapshot();
 	idx_t total = 0;
-	for (auto &inlined_table : inlined_data_tables) {
+	for (auto &inlined_table : GetInlinedDataTables(transaction, snapshot)) {
 		total += metadata_manager.GetNetInlinedRowCount(inlined_table.table_name, snapshot);
 	}
 	return total;
@@ -747,6 +756,12 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(DuckLakeTransaction &tra
 	return std::move(new_entry);
 }
 
+static void CheckStagedInlineSchema(DuckLakeTransaction &transaction, TableIndex table_id, const ColumnList &columns) {
+	if (transaction.HasTransactionInlinedData(table_id) && !transaction.GetMetadataManager().CanInlineColumns(columns)) {
+		throw CatalogException("Cannot change to a column layout that cannot store the staged DuckLake inline rows");
+	}
+}
+
 unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
                                                         RenameColumnInfo &info) {
 	auto &duck_catalog = ParentCatalog().Cast<DuckLakeCatalog>();
@@ -776,6 +791,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 		}
 		new_columns.AddColumn(std::move(copy));
 	}
+	CheckStagedInlineSchema(transaction, GetTableId(), new_columns);
 	table_info.columns = std::move(new_columns);
 
 	auto new_entry = make_uniq<DuckLakeTableEntry>(*this, table_info,
@@ -813,6 +829,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	}
 
 	table_info.columns.AddColumn(info.new_column.Copy());
+	CheckStagedInlineSchema(transaction, GetTableId(), table_info.columns);
 
 	RequireNextColumnId(transaction);
 	auto new_entry = make_uniq<DuckLakeTableEntry>(*this, table_info, LocalChangeType::ADD_COLUMN);
@@ -1110,6 +1127,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(DuckLakeTransaction &tra
 		}
 		new_columns.AddColumn(std::move(copy));
 	}
+	CheckStagedInlineSchema(transaction, GetTableId(), new_columns);
 	table_info.columns = std::move(new_columns);
 
 	// generate the new field ids for the table

@@ -19,12 +19,16 @@
 #include "storage/ducklake_inlined_data.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
 
+#include <functional>
+#include <mutex>
+
 namespace duckdb {
 struct NewMacroInfo;
 class DuckLakeCatalog;
 class DuckLakeCatalogSet;
 class DuckLakeMetadataManager;
 class DuckLakeSchemaEntry;
+struct DuckLakeSchemaCacheEntry;
 class DuckLakeTableEntry;
 class DuckLakeViewEntry;
 struct DuckLakeNewGlobalStats;
@@ -207,9 +211,28 @@ public:
 	//! Execute SQL on the metadata connection without placeholder substitution or metadata-manager wrapping.
 	unique_ptr<QueryResult> ExecuteRaw(string query);
 	Connection &GetConnection();
+	static void ConfigurePostgresMetadataReads(ClientContext &context);
+	void RequireWritable(const char *operation) const;
+	struct PostgresMaintenanceScope {
+		PostgresMaintenanceScope(DuckLakeTransaction &transaction, std::unique_lock<std::recursive_mutex> lock);
+		~PostgresMaintenanceScope();
+
+		DuckLakeTransaction &transaction;
+		std::unique_lock<std::recursive_mutex> lock;
+		string restore;
+	};
+	unique_ptr<PostgresMaintenanceScope> PreparePostgresMaintenance(const char *operation, bool dry_run);
+	bool IsPostgresMaintenanceActive() const;
+	//! Load and retain schema within the unfiltered metadata scope, never through the ordinary ObjectCache.
+	shared_ptr<DuckLakeSchemaCacheEntry> GetPostgresMaintenanceSchema(
+	    const string &key, const std::function<shared_ptr<DuckLakeSchemaCacheEntry>()> &load);
 
 	DuckLakeSnapshot GetSnapshot();
 #ifdef DUCKLAKE_ENABLE_VORTEX
+	//! Attached reads share schemas only with other verified, unfiltered captures.
+	void MarkPostgresCaptureVerified(string access_signature);
+	void ClearPostgresCaptureVerification();
+	string GetPostgresCaptureAccessSignature() const;
 	DuckLakeSnapshot RefreshVortexRewriteSnapshot();
 	bool IsVortexReadCapture() const {
 		return vortex_read_capture;
@@ -250,6 +273,9 @@ public:
 
 	MappingIndex AddNameMap(unique_ptr<DuckLakeNameMap> name_map);
 	const DuckLakeNameMap &GetMappingById(MappingIndex mapping_id);
+	//! Resolve complete mappings under the compaction bind's unfiltered PostgreSQL metadata scope.
+	void PreparePostgresCompactionMapping(MappingIndex mapping_id, TableIndex table_id);
+	shared_ptr<DuckLakeNameMap> GetPreparedPostgresCompactionMapping(MappingIndex mapping_id) const;
 
 	void AppendInlinedData(TableIndex table_id, unique_ptr<DuckLakeInlinedData> collection);
 	void SetRequiresNewInlinedTable(bool requires_new);
@@ -286,6 +312,8 @@ public:
 		return id >= DuckLakeConstants::TRANSACTION_LOCAL_ID_START;
 	}
 	void SetConfigOption(const DuckLakeConfigOption &option);
+	bool TryGetPostgresConfigOption(const string &option, string &result, SchemaIndex schema_id, TableIndex table_id,
+	                                bool scoped_only);
 	DataFileFormat GetDataFileFormat(TableIndex table_id);
 
 	void SetCommitMessage(const DuckLakeSnapshotCommit &option);
@@ -370,10 +398,11 @@ private:
 	case_insensitive_map_t<unique_ptr<DuckLakeCatalogSet>> &GetNewMacroMap(CatalogType type);
 
 private:
+	shared_ptr<ClientContext> ExistingMetadataContext() const;
 	DuckLakeCatalog &ducklake_catalog;
 	DatabaseInstance &db;
 	unique_ptr<DuckLakeMetadataManager> metadata_manager;
-	mutex connection_lock;
+	mutable mutex connection_lock;
 	unique_ptr<Connection> connection;
 	//! Format options are read and updated in this metadata transaction, never in the shared catalog cache.
 	map<TableIndex, DataFileFormat> data_file_formats;
@@ -385,6 +414,7 @@ private:
 	idx_t local_catalog_id;
 	//! Set when this transaction inlines into a table that does not yet have an inlined-data table
 	atomic<bool> requires_new_inlined_table {false};
+	bool HasMetadataChanges() const;
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	friend class DuckLakeTransactionManager;
 	bool vortex_read_capture = false;
@@ -401,6 +431,11 @@ private:
 #endif
 
 	atomic<idx_t> catalog_version;
+	idx_t postgres_format_query_id = MAXIMUM_QUERY_ID;
+	//! Scoped settings are read from the active PostgreSQL transaction and discarded with it.
+	mutex config_lock;
+	unique_ptr<DuckLakeConfigOptions> postgres_config_options;
+	transaction_t postgres_config_query_id = MAXIMUM_QUERY_ID;
 };
 
 } // namespace duckdb

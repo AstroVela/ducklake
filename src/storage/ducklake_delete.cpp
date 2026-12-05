@@ -40,6 +40,29 @@
 
 namespace duckdb {
 
+namespace {
+struct PendingDeleteFile {
+	PendingDeleteFile(FileSystem &fs, const string &path) : fs(fs), path(path) {
+		if (fs.FileExists(path)) {
+			throw IOException("DuckLake delete output already exists: %s", path);
+		}
+	}
+	~PendingDeleteFile() {
+		if (complete) {
+			return;
+		}
+		try {
+			fs.TryRemoveFile(path);
+		} catch (...) {
+			// Preserve the original write error.
+		}
+	}
+	FileSystem &fs;
+	const string &path;
+	bool complete = false;
+};
+} // namespace
+
 template <typename InputType>
 static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputType &input) {
 	constexpr bool with_snapshots = std::is_same<InputType, WriteDeleteFileWithSnapshotsInput>::value;
@@ -89,6 +112,7 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 	DuckLakeUtil::EnsureDirectoryExists(input.fs, input.data_path);
 
 	auto function_data = copy_fun.function.copy_to_bind(input.context, bind_input, names_to_write, types_to_write);
+	PendingDeleteFile cleanup(input.fs, delete_file_path);
 	auto copy_global_state = copy_fun.function.copy_to_initialize_global(context, *function_data, delete_file_path);
 
 	// set up stats to get them from function
@@ -156,6 +180,7 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 	if (with_snapshots) {
 		delete_file.begin_snapshot = begin_snapshot;
 	}
+	cleanup.complete = true;
 	return delete_file;
 }
 
@@ -375,7 +400,7 @@ idx_t DuckLakeDelete::FinalizeDistributedWrite(ClientContext &context,
 		ValidateDistributedSourceBaseline(context, target_table, "DELETE", distributed_write_plan.worker_bind_data);
 		auto &catalog = target_table.catalog.Cast<DuckLakeCatalog>();
 		auto &schema = target_table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-		auto use_deletion_vectors = catalog.WriteDeletionVectors(schema.GetSchemaId(), target_table.GetTableId());
+		auto use_deletion_vectors = catalog.WriteDeletionVectors(context, schema.GetSchemaId(), target_table.GetTableId());
 		auto write_info = distributed::ResolveDistributedExtensionWriteInfo(context, distributed_write_plan);
 		auto decoded = DecodeDuckLakeDistributedRowDeltaResults(
 		    context, distributed_data_path, distributed_artifact_path, write_info, results,
@@ -652,7 +677,7 @@ void DuckLakeDelete::FlushDeleteWithSnapshots(DuckLakeTransaction &transaction, 
                                               const set<idx_t> &sorted_deletes, DuckLakeDeleteFile &delete_file) const {
 	auto &catalog = table.catalog.Cast<DuckLakeCatalog>();
 	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-	if (catalog.WriteDeletionVectors(schema.GetSchemaId(), table.GetTableId())) {
+	if (catalog.WriteDeletionVectors(context, schema.GetSchemaId(), table.GetTableId())) {
 		FlushMergedDeletionVector(transaction, context, global_state, filename, data_file_info, existing_delete_data,
 		                          sorted_deletes, delete_file);
 		return;
@@ -817,7 +842,7 @@ void DuckLakeDelete::FlushDelete(DuckLakeTransaction &transaction, ClientContext
 	auto &fs = FileSystem::GetFileSystem(context);
 	auto &catalog = table.catalog.Cast<DuckLakeCatalog>();
 	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-	bool use_deletion_vectors = catalog.WriteDeletionVectors(schema.GetSchemaId(), table.GetTableId());
+	bool use_deletion_vectors = catalog.WriteDeletionVectors(context, schema.GetSchemaId(), table.GetTableId());
 
 	WriteDeleteFileInput input {context,
 	                            transaction,
@@ -950,7 +975,8 @@ PhysicalOperator &DuckLakeDelete::PlanDeleteInternal(ClientContext &context, Phy
 			auto &transaction = DuckLakeTransaction::Get(context, catalog);
 			auto &scan_files = file_list->GetFiles();
 			source_prepared = !table.IsTransactionLocal() && !transaction.HasAnyLocalChanges(table.GetTableId()) &&
-			                  table.GetInlinedDataTables().empty() && !file_list->HasTransactionLocalData() &&
+			                  table.GetInlinedDataTables(transaction, source_snapshot).empty() &&
+			                  !file_list->HasTransactionLocalData() &&
 			                  scan_files.size() == native_files.size();
 			unordered_set<string> scan_paths;
 			for (const auto &scan_file : scan_files) {

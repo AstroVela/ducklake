@@ -75,9 +75,11 @@ public:
 	const ColumnChangeInfo &GetChangedFields() const {
 		return *changed_fields;
 	}
-	const vector<DuckLakeInlinedTableInfo> &GetInlinedDataTables() const {
+	const vector<DuckLakeInlinedTableInfo> &GetCachedInlinedDataTables() const {
 		return inlined_data_tables;
 	}
+	vector<DuckLakeInlinedTableInfo> GetInlinedDataTables(DuckLakeTransaction &transaction,
+	                                                     DuckLakeSnapshot snapshot) const;
 	const ColumnDefinition &GetColumnByFieldId(FieldIndex field_index) const;
 	//! Returns the root field id of a column
 	const DuckLakeFieldId &GetFieldId(PhysicalIndex column_index) const;

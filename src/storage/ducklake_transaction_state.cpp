@@ -13,9 +13,11 @@
 #include "storage/ducklake_transaction_changes.hpp"
 #include "common/ducklake_util.hpp"
 #include "common/ducklake_snapshot.hpp"
+#include "common/vane_postgres_interrupt.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
 #include <chrono>
@@ -27,15 +29,36 @@ namespace duckdb {
 
 namespace {
 
-class DuckLakeLocalCommitObserver : public ClientContextState {
+class DuckLakePostgresCommitAbortedException final : public Exception {
+public:
+	DuckLakePostgresCommitAbortedException(const ErrorData &error, bool retryable_p)
+	    : Exception(error.ExtraInfo(), error.Type(), error.RawMessage()), retryable(retryable_p) {
+	}
+
+	const bool retryable;
+};
+
+class DuckLakeCommitObserver : public VanePostgresCommitObservation {
 public:
 	bool rolled_back = false;
+	bool retryable = false;
 
 	void TransactionRollback(MetaTransaction &, ClientContext &, optional_ptr<ErrorData> error) override {
+		if (!error) {
+			return;
+		}
+		if (postgres_catalog.IsValid()) {
+			const auto &info = error->ExtraInfo();
+			const auto oid = to_string(postgres_catalog.GetIndex());
+			const auto aborted = info.find(VanePostgresInterruptOwner::CommitAbortedKey());
+			const auto conflict = info.find(VanePostgresInterruptOwner::CommitRetryableKey());
+			rolled_back = aborted != info.end() && aborted->second == oid;
+			retryable = rolled_back && conflict != info.end() && conflict->second == oid;
+			return;
+		}
 		// Only native constraint/transaction failures confirm a completed rollback.
 		// An I/O or fatal error, including after COMMIT, still has an unknown outcome.
-		rolled_back =
-		    error && (error->Type() == ExceptionType::CONSTRAINT || error->Type() == ExceptionType::TRANSACTION);
+		rolled_back = error->Type() == ExceptionType::CONSTRAINT || error->Type() == ExceptionType::TRANSACTION;
 	}
 };
 
@@ -77,21 +100,34 @@ DuckLakeTransactionState::~DuckLakeTransactionState() {
 }
 
 void DuckLakeTransactionState::CommitMetadataConnection(Connection &connection, Catalog &metadata_catalog) {
-	shared_ptr<DuckLakeLocalCommitObserver> observer;
-	if (metadata_catalog.GetCatalogType() == "duckdb") {
-		observer = connection.context->registered_state->GetOrCreate<DuckLakeLocalCommitObserver>(
-		    "ducklake_local_metadata_commit_observer");
+	const auto catalog_type = metadata_catalog.GetCatalogType();
+	const bool postgres = catalog_type == "postgres";
+	shared_ptr<DuckLakeCommitObserver> observer;
+	if (catalog_type == "duckdb" || postgres) {
+		observer = connection.context->registered_state->GetOrCreate<DuckLakeCommitObserver>(
+		    VanePostgresCommitObservation::Key());
+		observer->postgres_catalog =
+		    postgres ? optional_idx(metadata_catalog.GetAttached().oid) : optional_idx();
 		observer->rolled_back = false;
+		observer->retryable = false;
 	}
 	try {
 		connection.Commit();
-	} catch (...) {
+	} catch (const std::exception &ex) {
+		if (observer) {
+			observer->postgres_catalog = optional_idx();
+		}
 		if (observer && observer->rolled_back) {
-			// The native engine confirmed the abort before wrapping its typed error.
-			// Preserve normal conflict retries; remote errors never take this path.
+			// The metadata transaction confirmed the abort before DuckDB wrapped its typed error.
 			commit_outcome = DuckLakeCommitOutcome::NOT_COMMITTED;
+			if (postgres) {
+				throw DuckLakePostgresCommitAbortedException(ErrorData(ex), observer->retryable);
+			}
 		}
 		throw;
+	}
+	if (observer) {
+		observer->postgres_catalog = optional_idx();
 	}
 }
 
@@ -772,7 +808,7 @@ static bool IsFoldableScalarType(const LogicalType &type) {
 }
 
 bool DuckLakeTransactionState::TryMergeInlinedStats(const vector<DuckLakeColumnSchemaEntry> &columns,
-                                                    const vector<string> &inlined_table_names,
+                                                    const vector<DuckLakeVisibleInlineTable> &inlined_tables,
                                                     DuckLakeSnapshot snapshot, DuckLakeTableStats &target,
                                                     const DuckLakeCommitContext &context) {
 	// We can only compute exact inlined min/max for top-level foldable scalar columns. If any column is a
@@ -782,7 +818,7 @@ bool DuckLakeTransactionState::TryMergeInlinedStats(const vector<DuckLakeColumnS
 			return false;
 		}
 	}
-	for (auto &inlined_table_name : inlined_table_names) {
+	for (auto &inlined_table : inlined_tables) {
 		// Build one aggregate query: COUNT(*) followed by (MIN, MAX, COUNT(col), nan-flag) per column.
 		string select_list = "COUNT(*)";
 		for (auto &col : columns) {
@@ -795,15 +831,15 @@ bool DuckLakeTransactionState::TryMergeInlinedStats(const vector<DuckLakeColumnS
 			                                  col_ident, col_ident, nan_expr);
 		}
 		auto sql = DuckLakeMetadataManager::ReadInlinedDataAggregatesSql(
-		    DuckLakeUtil::SQLIdentifierToString(inlined_table_name), select_list);
+		    DuckLakeUtil::SQLIdentifierToString(inlined_table.name), select_list);
 		auto result = context.query_metadata_with_snapshot(snapshot, sql);
 		if (result->HasError()) {
 			result->GetErrorObject().Throw("Failed to read inlined-data aggregates from DuckLake: ");
 		}
 		for (auto &row : *result) {
 			auto total = static_cast<idx_t>(row.template GetValue<int64_t>(0));
-			if (total == 0) {
-				break;
+			if (total != inlined_table.rows) {
+				return false;
 			}
 			idx_t col_offset = 1;
 			for (auto &col : columns) {
@@ -950,19 +986,23 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 	// 3. Fold in committed inlined data (REWRITE_DELETES does not rewrite inlined data). Pass only the top-level
 	//    roots: TryMergeInlinedStats references each column by name against the inlined table and bails on any
 	//    non-scalar root; feeding it nested leaves would emit MIN("<leaf>") against a column that does not exist.
-	idx_t net_inlined = context.get_net_inlined_row_count(table_id);
-	if (net_inlined > 0) {
+	auto inlined = context.get_inline_stats_input(table_id, snapshot);
+	if (!inlined.comparable) {
+		return;
+	}
+	if (!inlined.tables.empty()) {
 		vector<DuckLakeColumnSchemaEntry> root_columns;
 		for (auto &col : columns) {
 			if (col.is_root) {
 				root_columns.push_back(col);
 			}
 		}
-		auto inlined_table_names = context.get_inlined_table_names(table_id);
-		if (!TryMergeInlinedStats(root_columns, inlined_table_names, snapshot, new_stats, context)) {
+		if (!TryMergeInlinedStats(root_columns, inlined.tables, snapshot, new_stats, context)) {
 			return; // cannot account for inlined data exactly - keep the existing stats and the scan fallback
 		}
-		new_stats.record_count += net_inlined;
+		for (auto &table : inlined.tables) {
+			new_stats.record_count += table.rows;
+		}
 	}
 
 	// 4. Make sure every committed column (root or nested leaf) appears so its global row is refreshed (a column with
@@ -1435,6 +1475,8 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
                                                optional_ptr<vector<DuckLakeGlobalStatsInfo>> stats,
                                                const DuckLakeCommitContext &context) {
 	auto &commit_snapshot = commit_state.commit_snapshot;
+	// The DDL and its inline tables share this version. Lazy inline creation may advance the final snapshot version.
+	const auto catalog_snapshot = commit_snapshot;
 
 	EnsureCommitInfoProvided(commit_info);
 
@@ -1495,7 +1537,7 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		}
 		batch_queries += DuckLakeMetadataManager::WriteNewTables(result.new_tables, resolved_table_paths);
 		auto existing_catalog = DuckLakeMetadataManager::BuildCatalogForSnapshot(
-		    commit_snapshot, context.query_metadata_with_snapshot, data_path, separator);
+		    commit_snapshot, context.query_metadata_with_snapshot, data_path, separator, false);
 		batch_queries +=
 		    DuckLakeMetadataManager::WriteNewPartitionKeys(existing_catalog.partitions, result.new_partition_keys);
 		batch_queries += DuckLakeMetadataManager::WriteNewViews(result.new_views);
@@ -1503,7 +1545,14 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		batch_queries += DuckLakeMetadataManager::WriteNewColumnTags(result.new_column_tags);
 		batch_queries += DuckLakeMetadataManager::WriteDroppedColumns(result.dropped_columns);
 		batch_queries += DuckLakeMetadataManager::WriteNewColumns(result.new_columns);
-		batch_queries += context.write_inlined_tables(commit_snapshot, result.new_inlined_data_tables);
+		set<TableIndex> tables_with_staged_inline_rows;
+		for (auto &entry : local_changes.Changes()) {
+			if (entry.GetTableChanges().new_inlined_data) {
+				tables_with_staged_inline_rows.insert(commit_state.GetTableId(entry.GetTableIndex()));
+			}
+		}
+		batch_queries += context.write_inlined_tables(commit_snapshot, result.new_inlined_data_tables,
+		                                              tables_with_staged_inline_rows);
 		batch_queries += DuckLakeMetadataManager::WriteNewSortKeys(existing_catalog.sorts, result.new_sort_keys);
 		new_tables_result = result.new_tables;
 		new_inlined_data_tables_result = result.new_inlined_data_tables;
@@ -1641,7 +1690,7 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 			tables_with_schema_changes.insert(new_table.id);
 		}
 	}
-	batch_queries += DuckLakeMetadataManager::InsertNewSchema(commit_snapshot, tables_with_schema_changes);
+	batch_queries += DuckLakeMetadataManager::InsertNewSchema(catalog_snapshot, tables_with_schema_changes);
 
 	return batch_queries;
 }
@@ -1803,7 +1852,9 @@ void DuckLakeTransactionState::Commit(DuckLakeSnapshot transaction_snapshot,
 			ErrorData error(ex);
 			// rollback if there is an active transaction
 			context.try_rollback();
-			bool retry_on_error = DuckLakeTransaction::RetryOnError(error.Message());
+			const auto postgres_abort = dynamic_cast<const DuckLakePostgresCommitAbortedException *>(&ex);
+			const bool retry_on_error = postgres_abort ? postgres_abort->retryable
+			                                           : DuckLakeTransaction::RetryOnError(error.Message());
 #ifdef DUCKLAKE_VANE_DISTRIBUTED
 			auto database_locked = StringUtil::Contains(StringUtil::Lower(error.Message()), "database is locked");
 			if (can_retry && (retry_on_error || database_locked) && retry_config.fail_on_snapshot_conflict) {

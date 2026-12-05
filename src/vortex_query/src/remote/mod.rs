@@ -40,8 +40,8 @@ use vortex_index::{
     VectorSearchOptions,
 };
 
-pub(crate) use broker::Broker;
 use broker::{BLOCK, MAX_OBJECT, MAX_RANGE};
+pub(crate) use broker::{Broker, MAX_OPEN_REQUEST};
 
 use crate::build_generation;
 use crate::mixed::MixedHit;
@@ -63,9 +63,47 @@ struct StaticBinding {
     source_snapshot: u64,
     source_rows: u64,
     row_digest: String,
-    projection_digest: String,
+    projection_digest: Option<String>,
     field_ids: Vec<u64>,
     dimension: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AttachedCapture {
+    table: AttachedTable,
+    snapshot_id: u64,
+    file: AttachedFile,
+    deleted_offsets: Vec<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AttachedTable {
+    metadata_schema: String,
+    schema_uuid: String,
+    table_uuid: String,
+    table_id: u64,
+    field_ids: [u64; 4],
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AttachedFile {
+    id: u64,
+    uri: String,
+    rows: u64,
+    size: u64,
+    begin_snapshot: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Explicit {
+        table_uuid: &'a str,
+        schema_hash: &'a str,
+    },
+    Attached(&'a AttachedCapture),
 }
 
 fn canonical_uuid(value: &str) -> VortexResult<()> {
@@ -99,16 +137,22 @@ impl StaticBinding {
         canonical_uuid(&self.table_uuid)?;
         validate_digest(&self.schema_hash)?;
         validate_digest(&self.row_digest)?;
-        validate_digest(&self.projection_digest)?;
+        let (field_count, min_field_id) = match &self.projection_digest {
+            Some(projected) => {
+                validate_digest(projected)?;
+                (8, 1)
+            }
+            None => (4, 0),
+        };
         vortex_ensure!(
             (65..=MAX_SOURCE_ROWS).contains(&self.source_rows)
                 && (1..=4096).contains(&self.dimension)
                 && self.source_rows * u64::from(self.dimension) * 4 <= MAX_OBJECT
-                && self.field_ids.len() == 8
+                && self.field_ids.len() == field_count
                 && self
                     .field_ids
                     .iter()
-                    .all(|id| (1..=i64::MAX as u64).contains(id))
+                    .all(|id| (min_field_id..=i64::MAX as u64).contains(id))
                 && self
                     .field_ids
                     .iter()
@@ -122,12 +166,17 @@ impl StaticBinding {
     }
 
     fn snapshot(&self, sha: &str) -> Snapshot {
+        let mut version = format!(
+            "ducklake-static-b-v1:{}:{}",
+            self.source_snapshot, self.row_digest
+        );
+        if let Some(projected) = &self.projection_digest {
+            version.push(':');
+            version.push_str(projected);
+        }
         Snapshot {
             dataset_id: format!("ducklake-table:{}", self.table_uuid),
-            version: format!(
-                "ducklake-static-b-v1:{}:{}:{}",
-                self.source_snapshot, self.row_digest, self.projection_digest
-            ),
+            version,
             schema_fingerprint: format!(
                 "ducklake-r6:{}:{}:{}",
                 self.schema_hash, self.field_ids[1], self.dimension
@@ -345,17 +394,14 @@ pub(crate) fn finish(
 
 pub(crate) fn search(
     name: &str,
-    table_uuid: &str,
-    schema_hash: &str,
+    target: Target<'_>,
     query: &[f32],
     k: usize,
     category: Option<&str>,
     check: &dyn Fn(&str) -> VortexResult<()>,
 ) -> VortexResult<Search> {
-    canonical_uuid(table_uuid)?;
-    validate_digest(schema_hash)?;
     vortex_ensure!(
-        (1..=80).contains(&name.len())
+        (1..=128).contains(&name.len())
             && (1..=64).contains(&k)
             && (1..=4096).contains(&query.len())
             && query.iter().all(|v| v.is_finite()),
@@ -365,7 +411,7 @@ pub(crate) fn search(
     let node = NODE.get_or_try_init(Node::open)?;
     let broker = Broker::connect(&node.socket)?;
     let pending = async {
-        let descriptor = broker.open(name, table_uuid, schema_hash).await?;
+        let descriptor = broker.open(name, target).await?;
         vortex_ensure!(
             query.len() == descriptor.binding.dimension as usize,
             "Static B query dimension mismatch"
@@ -465,8 +511,7 @@ pub(crate) fn search(
     let (descriptor, hits, eligible_count, generation) = node
         .runtime
         .block_on(interruptible(&broker, check, pending))?;
-    Ok(Search {
-        diagnostics: serde_json::json!({
+    let mut diagnostics = serde_json::json!({
             "source_snapshot": descriptor.binding.source_snapshot,
             "snapshot_id": descriptor.query_snapshot,
             "index_revision": descriptor.index_revision,
@@ -474,7 +519,13 @@ pub(crate) fn search(
             "visible_rows": descriptor.visible_offsets.len(),
             "eligible_rows": eligible_count,
             "ranked_take_rows": hits.len(),
-        }),
+    });
+    if let Target::Attached(capture) = target {
+        diagnostics["ducklake_table_id"] = capture.table.table_id.into();
+        diagnostics["ducklake_data_file_id"] = capture.file.id.into();
+    }
+    Ok(Search {
+        diagnostics,
         hits,
         broker,
     })
@@ -620,7 +671,7 @@ async fn verify_projection(source: &PhysicalSource, expected: &str) -> VortexRes
     Ok(())
 }
 
-/// Build a raw SPFresh bundle from a verified Vortex export of the R6 source binding.
+/// Build a raw SPFresh bundle from a Vortex file bound to an R6 export or a native attachment.
 pub fn pack_static_b(binding: &Path, source: &Path, output: &Path) -> VortexResult<()> {
     let binding: StaticBinding = serde_json::from_slice(&read_pack_input(binding, 4096)?)
         .map_err(|error| vortex_err!("Invalid Static B source binding: {error}"))?;
@@ -658,7 +709,9 @@ pub fn pack_static_b(binding: &Path, source: &Path, output: &Path) -> VortexResu
             BTreeMap::from([(SOURCE_FILE_ID, source)]),
         )
         .await?;
-        verify_projection(&physical, &binding.projection_digest).await?;
+        if let Some(projected) = &binding.projection_digest {
+            verify_projection(&physical, projected).await?;
+        }
         let index_source = Arc::new(PackedSource {
             physical,
             snapshot: snapshot.clone(),

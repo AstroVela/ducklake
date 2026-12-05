@@ -100,9 +100,6 @@ static unique_ptr<Catalog> DuckLakeAttach(optional_ptr<StorageExtensionInfo> sto
 		}
 		HandleDuckLakeOption(options, entry.first, entry.second);
 	}
-	if (options.access_mode == AccessMode::READ_ONLY && !is_create_if_not_exists_set) {
-		options.create_if_not_exists = false;
-	}
 	options.hide_metadata_catalog = options.metadata_database.empty();
 	if (options.metadata_database.empty()) {
 		options.metadata_database = "__ducklake_metadata_" + name;
@@ -112,7 +109,11 @@ static unique_ptr<Catalog> DuckLakeAttach(optional_ptr<StorageExtensionInfo> sto
 			throw InvalidInputException("SNAPSHOT_VERSION / SNAPSHOT_TIME can only be used in read-only mode");
 		}
 		attach_options.access_mode = AccessMode::READ_ONLY;
+		options.access_mode = AccessMode::READ_ONLY;
 		db.SetReadOnlyDatabase();
+	}
+	if (options.access_mode == AccessMode::READ_ONLY && !is_create_if_not_exists_set) {
+		options.create_if_not_exists = false;
 	}
 	attach_options.options["busy_timeout"] = Value::INTEGER(options.busy_timeout);
 	return make_uniq<DuckLakeCatalog>(db, std::move(options));

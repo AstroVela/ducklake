@@ -436,6 +436,16 @@ struct DuckLakeFileListExtendedEntry {
 	DuckLakeDataType data_type = DuckLakeDataType::DATA_FILE;
 };
 
+#ifdef DUCKLAKE_ENABLE_VORTEX
+struct DuckLakeVortexStaticSource {
+	DataFileIndex id;
+	DuckLakeFileData file;
+	idx_t begin_snapshot;
+	idx_t row_count;
+	set<idx_t> deleted_offsets;
+};
+#endif
+
 struct DuckLakeCompactionBaseFileData {
 	DataFileIndex id;
 	DuckLakeFileData data;

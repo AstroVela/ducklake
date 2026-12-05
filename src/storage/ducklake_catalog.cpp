@@ -6,6 +6,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -70,8 +71,9 @@ idx_t EstimateTableEntryMemory(const DuckLakeTableEntry &table) {
 	for (const auto &field_id : table.GetFieldData().GetFieldIds()) {
 		estimate += EstimateFieldIdCount(*field_id) * sizeof(DuckLakeFieldId);
 	}
-	estimate += table.GetInlinedDataTables().size() * sizeof(DuckLakeInlinedTableInfo);
-	for (const auto &inlined_table : table.GetInlinedDataTables()) {
+	const auto &inlined_tables = table.GetCachedInlinedDataTables();
+	estimate += inlined_tables.size() * sizeof(DuckLakeInlinedTableInfo);
+	for (const auto &inlined_table : inlined_tables) {
 		estimate += EstimateStringMemory(inlined_table.table_name);
 	}
 	auto partition = table.GetPartitionData();
@@ -160,7 +162,7 @@ optional_idx DuckLakeTableStatsCacheEntry::GetEstimatedCacheMemory() const {
 }
 
 optional_idx DuckLakeSchemaCacheEntry::GetEstimatedCacheMemory() const {
-	return EstimateCatalogSetMemory(catalog_set);
+	return EstimateCatalogSetMemory(catalog_set) + postgres_access_signature.size();
 }
 
 void DuckLakeSchemaPinState::QueryEnd(ClientContext &context) {
@@ -173,6 +175,12 @@ void DuckLakeSchemaPinState::Pin(shared_ptr<DuckLakeSchemaCacheEntry> entry) {
 	lock_guard<mutex> guard(lock);
 	auto *raw = entry.get();
 	pins.emplace(raw, std::move(entry));
+}
+
+bool DuckLakeCatalog::IsCommitInfoRequired() const {
+	lock_guard<mutex> guard(config_lock);
+	auto entry = options.config_options.find("require_commit_message");
+	return entry != options.config_options.end() && entry->second == "true";
 }
 
 void DuckLakeCatalog::EnsureCommitInfoProvided(const DuckLakeSnapshotCommit &commit_info) const {
@@ -192,7 +200,7 @@ DuckLakeCatalog::DuckLakeCatalog(AttachedDatabase &db_p, DuckLakeOptions options
 	auto entry = options.metadata_parameters.find("type");
 	if (entry != options.metadata_parameters.end()) {
 		// metadata type is explicitly provided - fetch it
-		metadata_type = entry->second.ToString();
+		metadata_type = StringUtil::Lower(entry->second.ToString());
 	} else {
 		// extract from the connection string
 		string path = options.metadata_path;
@@ -201,6 +209,12 @@ DuckLakeCatalog::DuckLakeCatalog(AttachedDatabase &db_p, DuckLakeOptions options
 }
 
 DuckLakeCatalog::~DuckLakeCatalog() {
+}
+
+bool DuckLakeCatalog::UsesPostgresReadCommitted() const {
+	auto isolation = options.metadata_parameters.find("isolation_level");
+	return HasPostgresMetadata() && isolation != options.metadata_parameters.end() &&
+	       StringUtil::CIEquals(isolation->second.ToString(), "read committed");
 }
 
 void DuckLakeCatalog::Initialize(bool load_builtin) {
@@ -339,22 +353,44 @@ idx_t DuckLakeCatalog::GetBeginSnapshotForTable(TableIndex table_id, DuckLakeTra
 	return metadata_manager.GetBeginSnapshotForTable(table_id);
 }
 
-idx_t DuckLakeCatalog::GetBeginSnapshotForSchemaVersion(TableIndex table_id, idx_t schema_version,
-                                                        DuckLakeTransaction &transaction) {
+optional_ptr<CatalogEntry> DuckLakeCatalog::GetEntryForSchemaVersion(DuckLakeTransaction &transaction,
+                                                                      TableIndex table_id, idx_t schema_version) {
 	auto &metadata_manager = transaction.GetMetadataManager();
-	return metadata_manager.GetBeginSnapshotForSchemaVersion(table_id, schema_version);
+	auto begin = metadata_manager.GetBeginSnapshotForSchemaVersion(table_id, schema_version);
+	DuckLakeSnapshot snapshot(begin, schema_version, 0, 0);
+	auto entry = GetSchemaCacheEntry(transaction, snapshot, true);
+	PinSchemaForQuery(transaction, entry);
+	return entry->catalog_set.GetEntryById(table_id);
 }
 
 shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeCatalog::GetSchemaCacheEntry(DuckLakeTransaction &transaction,
-                                                                          DuckLakeSnapshot snapshot) {
+                                                                          DuckLakeSnapshot snapshot,
+                                                                          bool physical_layout) {
 	auto &cache = GetObjectCacheInstance();
 	auto key = SchemaCacheKey(snapshot.schema_version);
+	string access_signature;
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	access_signature = transaction.GetPostgresCaptureAccessSignature();
+	if (!access_signature.empty()) {
+		// Never consume a possibly filtered schema from a previous ordinary SQL statement.
+		key += ":postgres-capture";
+	}
+#endif
+	if (physical_layout) {
+		// Historical table schemas can start before the global catalog version represented by the layout.
+		key += StringUtil::Format(":layout:%llu", snapshot.snapshot_id);
+	}
+	auto load = [&]() {
+		return make_shared_ptr<DuckLakeSchemaCacheEntry>(LoadSchemaForSnapshot(transaction, snapshot), access_signature);
+	};
+	if (auto guarded = transaction.GetPostgresMaintenanceSchema(key, load)) {
+		return guarded;
+	}
 	auto cached = cache.Get<DuckLakeSchemaCacheEntry>(key);
-	if (cached) {
+	if (cached && cached->postgres_access_signature == access_signature) {
 		return cached;
 	}
-	auto schema = LoadSchemaForSnapshot(transaction, snapshot);
-	auto entry = make_shared_ptr<DuckLakeSchemaCacheEntry>(std::move(schema));
+	auto entry = load();
 	cache.Put(std::move(key), entry);
 	return entry;
 }
@@ -716,6 +752,11 @@ static unique_ptr<DuckLakeNameMap> ConvertNameMap(DuckLakeColumnMappingInfo colu
 	return result;
 }
 
+unique_ptr<DuckLakeNameMap> DuckLakeCatalog::ReadNameMapForMaintenance(DuckLakeTransaction &transaction,
+                                                                      MappingIndex mapping_id) {
+	return ConvertNameMap(transaction.GetMetadataManager().GetColumnMapping(mapping_id));
+}
+
 void DuckLakeCatalog::LoadNameMaps(DuckLakeTransaction &transaction) {
 	auto snapshot = transaction.GetSnapshot();
 	if (loaded_name_map_index.IsValid() && snapshot.next_file_id <= loaded_name_map_index.GetIndex()) {
@@ -794,10 +835,13 @@ shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransactio
                                                               DuckLakeSnapshot snapshot, TableIndex table_id) {
 	auto &cache = GetObjectCacheInstance();
 	auto key = StatsCacheKey(snapshot.next_file_id, table_id);
-	auto cached = cache.Get<DuckLakeTableStatsCacheEntry>(key);
-	if (cached) {
-		auto *raw = cached.get();
-		return shared_ptr<DuckLakeTableStats>(std::move(cached), &raw->stats);
+	const bool maintenance = transaction.IsPostgresMaintenanceActive();
+	if (!maintenance) {
+		auto cached = cache.Get<DuckLakeTableStatsCacheEntry>(key);
+		if (cached) {
+			auto *raw = cached.get();
+			return shared_ptr<DuckLakeTableStats>(std::move(cached), &raw->stats);
+		}
 	}
 
 	// Load from the metadata manager
@@ -817,7 +861,9 @@ shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransactio
 	}
 
 	auto entry = make_shared_ptr<DuckLakeTableStatsCacheEntry>(std::move(*table_stats));
-	cache.Put(std::move(key), entry);
+	if (!maintenance) {
+		cache.Put(std::move(key), entry);
+	}
 	auto *raw = entry.get();
 	return shared_ptr<DuckLakeTableStats>(std::move(entry), &raw->stats);
 }
@@ -922,7 +968,39 @@ void DuckLakeCatalog::OnDetach(ClientContext &context) {
 	db_manager.DetachDatabase(context, MetadataDatabaseName(), OnEntryNotFound::RETURN_NULL);
 }
 
+namespace {
+class PostgresPreparedWriteOptions final : public ClientContextState {
+public:
+	RebindQueryInfo OnExecutePrepared(ClientContext &context, PreparedStatementCallbackInfo &info,
+	                                 RebindQueryInfo) override {
+		return RebindWrite(context, info.prepared_statement);
+	}
+
+	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
+	                                         RebindQueryInfo) override {
+		return RebindWrite(context, info.prepared_statement);
+	}
+
+private:
+	static RebindQueryInfo RebindWrite(ClientContext &context, const PreparedStatementData &prepared) {
+		auto &databases = DatabaseManager::Get(context);
+		for (const auto &modification : prepared.properties.modified_databases) {
+			auto database = databases.GetDatabase(context, modification.first);
+			if (database && database->GetCatalog().GetCatalogType() == "ducklake" &&
+			    database->GetCatalog().Cast<DuckLakeCatalog>().HasPostgresMetadata()) {
+				return RebindQueryInfo::ATTEMPT_TO_REBIND;
+			}
+		}
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+};
+} // namespace
+
 optional_idx DuckLakeCatalog::GetCatalogVersion(ClientContext &context) {
+	if (HasPostgresMetadata()) {
+		// PostgreSQL options affect physical write plans independently of the DuckLake schema version.
+		context.registered_state->GetOrCreate<PostgresPreparedWriteOptions>("ducklake_postgres_prepared_options");
+	}
 	return DuckLakeTransaction::Get(context, *this).GetCatalogVersion();
 }
 
@@ -944,7 +1022,7 @@ void DuckLakeCatalog::SetConfigOption(const DuckLakeConfigOption &option) {
 	options.config_options[key] = value;
 }
 
-bool DuckLakeCatalog::TryGetScopedConfigOption(const string &option, string &result, SchemaIndex schema_id,
+bool DuckLakeCatalog::TryGetCachedScopedOption(const string &option, string &result, SchemaIndex schema_id,
                                                TableIndex table_id) const {
 	lock_guard<mutex> guard(config_lock);
 	// search options in-order
@@ -973,11 +1051,15 @@ bool DuckLakeCatalog::TryGetScopedConfigOption(const string &option, string &res
 	return false;
 }
 
-bool DuckLakeCatalog::TryGetConfigOption(const string &option, string &result, SchemaIndex schema_id,
-                                         TableIndex table_id) const {
-	// search options in-order: table scope, schema scope, then global scope
-	if (TryGetScopedConfigOption(option, result, schema_id, table_id)) {
+bool DuckLakeCatalog::TryGetConfigOption(optional_ptr<DuckLakeTransaction> transaction, const string &option,
+                                         string &result, SchemaIndex schema_id, TableIndex table_id,
+                                         bool scoped_only) const {
+	if (transaction ? transaction->TryGetPostgresConfigOption(option, result, schema_id, table_id, scoped_only)
+	                : TryGetCachedScopedOption(option, result, schema_id, table_id)) {
 		return true;
+	}
+	if (scoped_only) {
+		return false;
 	}
 	lock_guard<mutex> guard(config_lock);
 	auto entry = options.config_options.find(option);
@@ -988,21 +1070,25 @@ bool DuckLakeCatalog::TryGetConfigOption(const string &option, string &result, S
 	return true;
 }
 
-bool DuckLakeCatalog::TryGetConfigOption(const string &option, string &result, DuckLakeTableEntry &table) const {
-	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-	auto schema_id = schema.GetSchemaId();
-	auto table_id = table.GetTableId();
-	return TryGetConfigOption(option, result, schema_id, table_id);
+bool DuckLakeCatalog::TryGetConfigOption(ClientContext &context, const string &option, string &result,
+                                         SchemaIndex schema_id, TableIndex table_id, bool scoped_only) const {
+	optional_ptr<DuckLakeTransaction> transaction;
+	if (HasPostgresMetadata()) {
+		transaction = &DuckLakeTransaction::Get(context, const_cast<DuckLakeCatalog &>(*this));
+	}
+	return TryGetConfigOption(transaction, option, result, schema_id, table_id, scoped_only);
 }
 
-idx_t DuckLakeCatalog::DataInliningRowLimit(SchemaIndex schema_index, TableIndex table_index) const {
-	return GetConfigOption<idx_t>("data_inlining_row_limit", schema_index, table_index, 10);
+bool DuckLakeCatalog::TryGetConfigOption(DuckLakeTransaction &transaction, const string &option, string &result,
+                                         SchemaIndex schema_id, TableIndex table_id) const {
+	return TryGetConfigOption(HasPostgresMetadata() ? &transaction : nullptr, option, result, schema_id, table_id,
+	                          false);
 }
 
 idx_t DuckLakeCatalog::DataInliningRowLimit(ClientContext &context, SchemaIndex schema_index,
                                             TableIndex table_index) const {
 	string value_str;
-	if (TryGetConfigOption("data_inlining_row_limit", value_str, schema_index, table_index)) {
+	if (TryGetConfigOption(context, "data_inlining_row_limit", value_str, schema_index, table_index)) {
 		return Value(value_str).GetValue<idx_t>();
 	}
 	// No explicit catalog/schema/table option set, we read the global DuckDB setting
@@ -1019,7 +1105,7 @@ idx_t DuckLakeCatalog::GetTargetFileSize(ClientContext &context, SchemaIndex sch
 	    !setting_val.ToString().empty()) {
 		return DBConfig::ParseMemoryLimit(setting_val.ToString());
 	}
-	return GetConfigOption<idx_t>("target_file_size", schema_id, table_id, DEFAULT_TARGET_FILE_SIZE);
+	return GetConfigOption<idx_t>(context, "target_file_size", schema_id, table_id, DEFAULT_TARGET_FILE_SIZE);
 }
 
 idx_t DuckLakeCatalog::GetTargetFileSize(ClientContext &context, DuckLakeTableEntry &table) const {
@@ -1085,7 +1171,13 @@ void DuckLakeCatalog::InvalidateTableStatsCache(idx_t next_file_id, TableIndex t
 }
 
 void DuckLakeCatalog::InvalidateSchemaCache(idx_t schema_version) {
-	GetObjectCacheInstance().Delete(SchemaCacheKey(schema_version));
+	auto key = SchemaCacheKey(schema_version);
+	GetObjectCacheInstance().Delete(key);
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	if (HasPostgresMetadata()) {
+		GetObjectCacheInstance().Delete(key + ":postgres-capture");
+	}
+#endif
 }
 
 string DuckLakeCatalog::SchemaPinStateKey() const {

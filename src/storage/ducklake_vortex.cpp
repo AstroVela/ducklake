@@ -297,8 +297,8 @@ void DuckLakeVortex::ValidateTable(DuckLakeTableEntry &table) {
 	if (table.GetPartitionData() || catalog.IsEncrypted()) {
 		throw NotImplementedException("Experimental Vortex writes require unpartitioned, unencrypted tables");
 	}
-	if (!catalog.MetadataType().empty() && catalog.MetadataType() != "duckdb") {
-		throw NotImplementedException("Experimental Vortex writes require a native DuckDB metadata catalog");
+	if (!catalog.MetadataType().empty() && catalog.MetadataType() != "duckdb" && !catalog.HasPostgresMetadata()) {
+		throw NotImplementedException("Experimental Vortex writes require DuckDB or PostgreSQL metadata");
 	}
 	for (auto &column : table.GetColumns().Physical()) {
 		ValidateType(column.Type());
@@ -312,8 +312,9 @@ DuckLakeCopyOptions DuckLakeVortex::CopyOptions(ClientContext &context, DuckLake
 	if (input.partition_data || !input.encryption_key.empty()) {
 		throw NotImplementedException("Experimental Vortex writes require unpartitioned, unencrypted tables");
 	}
-	if (!input.catalog.MetadataType().empty() && input.catalog.MetadataType() != "duckdb") {
-		throw NotImplementedException("Experimental Vortex writes require a native DuckDB metadata catalog");
+	if (!input.catalog.MetadataType().empty() && input.catalog.MetadataType() != "duckdb" &&
+	    !input.catalog.HasPostgresMetadata()) {
+		throw NotImplementedException("Experimental Vortex writes require DuckDB or PostgreSQL metadata");
 	}
 	auto path = LocalWritePath(context, input.data_path);
 	auto names = input.columns.GetColumnNames();

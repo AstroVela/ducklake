@@ -64,6 +64,8 @@ struct DuckLakeVortexRemoteQueryInput {
 	uint64_t table_uuid_len;
 	const uint8_t *schema_hash;
 	uint64_t schema_hash_len;
+	const uint8_t *attachment;
+	uint64_t attachment_len;
 	const float *query;
 	uint64_t dimension;
 	uint64_t k;
