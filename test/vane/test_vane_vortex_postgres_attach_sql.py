@@ -1668,6 +1668,28 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT max(cost) FROM rewrite_layout.items") == "9"
     assert writer("SELECT sum(cost) FROM rewrite_layout.items") == "23"
 
+    # Rewriting the remaining live file can tighten logical bounds even
+    # while a superseded inline layout still holds an ended historical row.
+    # A subsequent physical flush must not widen those exact bounds.
+    writer("CREATE TABLE rewrite_layout.flush_live_bounds(v BIGINT)")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',8,table_name=>'flush_live_bounds')")
+    writer("INSERT INTO rewrite_layout.flush_live_bounds VALUES (-100)")
+    with backend.connect() as postgres:
+        old_version = postgres.execute(f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot").fetchone()["n"]
+    writer("DELETE FROM rewrite_layout.flush_live_bounds WHERE v=-100")
+    writer("ALTER TABLE rewrite_layout.flush_live_bounds ADD COLUMN k BIGINT DEFAULT 0")
+    writer("ALTER TABLE rewrite_layout.flush_live_bounds SET SORTED BY (k)")
+    writer("INSERT INTO rewrite_layout.flush_live_bounds VALUES (20,5)")
+    writer("INSERT INTO rewrite_layout.flush_live_bounds SELECT 100+range,range FROM range(20)")
+    writer("DELETE FROM rewrite_layout.flush_live_bounds WHERE v>=100 AND v<119")
+    writer("CALL ducklake_rewrite_data_files('rewrite_layout','flush_live_bounds',delete_threshold=>0.5)")
+    assert writer("SELECT min(v) FROM rewrite_layout.flush_live_bounds") == "20"
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'flush_live_bounds')")
+    assert writer("SELECT count(*) FROM rewrite_layout.flush_live_bounds") == "2"
+    assert writer("SELECT min(v) FROM rewrite_layout.flush_live_bounds") == "20"
+    assert writer("SELECT max(v) FROM rewrite_layout.flush_live_bounds") == "119"
+    assert writer(f"SELECT min(v) FROM rewrite_layout.flush_live_bounds AT (VERSION=>{old_version})") == "-100"
+
     # PostgreSQL stores UBIGINT in text columns, whose physical order is not numeric order.
     writer("CREATE TABLE rewrite_layout.amounts(id BIGINT, amount UBIGINT)")
     writer(
@@ -2450,6 +2472,21 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     )
     assert writer("SELECT min(v) FROM mask_only.sparse_append") == "7"
     assert writer("SELECT count(*) FROM mask_only.sparse_append WHERE n IS NULL") == "1"
+
+    # An initial inline insertion can be removed before publication.
+    # The empty staged object must not generate an empty VALUES clause or
+    # prevent unrelated work in the same SQL transaction from committing.
+    writer("CREATE TABLE mask_only.empty_inline_stats(id BIGINT)")
+    writer("CALL ducklake_set_option('mask_only','data_inlining_row_limit',8,table_name=>'empty_inline_stats')")
+    writer("BEGIN")
+    writer("INSERT INTO mask_only.empty_inline_stats VALUES (1)")
+    writer("DELETE FROM mask_only.empty_inline_stats WHERE id=1")
+    writer("INSERT INTO mask_only.delete_retry_neighbor VALUES (77)")
+    writer("COMMIT")
+    assert writer("SELECT count(*) FROM mask_only.empty_inline_stats") == "0"
+    assert writer("SELECT count(*) FROM mask_only.delete_retry_neighbor WHERE id=77") == "1"
+    writer("INSERT INTO mask_only.empty_inline_stats VALUES (2)")
+    assert writer("SELECT sum(id) FROM mask_only.empty_inline_stats") == "2"
 
     # The row-validation conflict fence survives a table rename overlay.
     writer("CREATE TABLE mask_only.rename_constraint(id BIGINT)")
