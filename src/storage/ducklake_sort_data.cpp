@@ -2,7 +2,10 @@
 #include "common/ducklake_util.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -71,15 +74,57 @@ static string LayoutSortValue(const DuckLakeFieldId &current, optional_ptr<const
 	return cast(source);
 }
 
+void DuckLakeSort::VisitFreeColumns(unique_ptr<ParsedExpression> &expression,
+                                    const std::function<void(unique_ptr<ParsedExpression> &)> &visitor) {
+	vector<case_insensitive_set_t> scopes;
+	std::function<void(unique_ptr<ParsedExpression> &, bool)> visit;
+	visit = [&](unique_ptr<ParsedExpression> &expr, bool lambda_child) {
+		if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &column = expr->Cast<ColumnRefExpression>();
+			if (!column.IsQualified()) {
+				for (auto &scope : scopes) {
+					if (scope.count(column.GetColumnName())) {
+						return;
+					}
+				}
+			}
+			visitor(expr);
+			return;
+		}
+		if (expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+			auto &lambda = expr->Cast<LambdaExpression>();
+			// The single-arrow syntax can also be JSON access. Only a known
+			// lambda function or the explicit keyword introduces a scope.
+			if (lambda_child || lambda.syntax_type == LambdaSyntaxType::LAMBDA_KEYWORD) {
+				string error;
+				auto parameters = lambda.ExtractColumnRefExpressions(error);
+				if (error.empty()) {
+					scopes.emplace_back();
+					for (auto &parameter : parameters) {
+						auto &column = parameter.get().Cast<ColumnRefExpression>();
+						if (column.IsQualified()) {
+							throw BinderException("DuckLake sort lambda parameters must be unqualified");
+						}
+						scopes.back().insert(column.GetColumnName());
+					}
+					visit(lambda.expr, false);
+					scopes.pop_back();
+					return;
+				}
+			}
+		}
+		bool lambda_function = expr->GetExpressionClass() == ExpressionClass::FUNCTION &&
+		                       expr->Cast<FunctionExpression>().IsLambdaFunction();
+		ParsedExpressionIterator::EnumerateChildren(
+		    *expr, [&](unique_ptr<ParsedExpression> &child) { visit(child, lambda_function); });
+	};
+	visit(expression, false);
+}
+
 DuckLakeSort DuckLakeSort::ForLayout(const DuckLakeSort &sort_data, const DuckLakeTableEntry &current,
                                      const DuckLakeTableEntry &layout) {
 	DuckLakeSort result = sort_data;
-	std::function<void(unique_ptr<ParsedExpression> &)> rewrite;
-	rewrite = [&](unique_ptr<ParsedExpression> &expr) {
-		if (expr->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
-			ParsedExpressionIterator::EnumerateChildren(*expr, rewrite);
-			return;
-		}
+	auto rewrite = [&](unique_ptr<ParsedExpression> &expr) {
 		auto &column = expr->Cast<ColumnRefExpression>();
 		if (column.IsQualified()) {
 			throw BinderException("DuckLake sort expressions require unqualified columns");
@@ -110,7 +155,7 @@ DuckLakeSort DuckLakeSort::ForLayout(const DuckLakeSort &sort_data, const DuckLa
 		if (expressions.size() != 1) {
 			throw BinderException("Expected one DuckLake sort expression");
 		}
-		rewrite(expressions[0]);
+		VisitFreeColumns(expressions[0], rewrite);
 		field.expression = expressions[0]->ToString();
 	}
 	return result;

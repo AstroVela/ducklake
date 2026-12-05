@@ -1179,7 +1179,7 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                 )
                 registry_query = (
                     f"SELECT table_name FROM {schema}.ducklake_inlined_data_tables "
-                    "ORDER BY schema_version"
+                    "ORDER BY table_name"
                 )
                 with backend.connect() as postgres:
                     registered = postgres.execute(registry_query).fetchall()
@@ -1626,14 +1626,30 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("INSERT INTO rewrite_layout.items VALUES (10000)")
     writer("INSERT INTO rewrite_layout.items SELECT range FROM range(20)")
     writer("ALTER TABLE rewrite_layout.items ADD COLUMN cost BIGINT DEFAULT 7")
-    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'items')")
+    # An existing PostgreSQL MVCC snapshot must keep resolving the old physical
+    # relation even after current readers retire its now-empty registration.
+    with backend.connect() as old_reader:
+        old_reader.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        previous = old_reader.execute(
+            f"SELECT table_name,schema_version FROM {schema}.ducklake_inlined_data_tables ORDER BY schema_version"
+        ).fetchall()
+        assert len(previous) == 2, previous
+        writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'items')")
+        assert old_reader.execute(
+            f"SELECT table_name,schema_version FROM {schema}.ducklake_inlined_data_tables ORDER BY schema_version"
+        ).fetchall() == previous
+        assert old_reader.execute(pg_sql.SQL("SELECT count(*) AS n FROM {}").format(
+            pg_sql.Identifier(schema, previous[0]["table_name"])
+        )).fetchone()["n"] == 1
+        old_reader.execute("ROLLBACK")
     writer("INSERT INTO rewrite_layout.items VALUES (20000,9)")
     with backend.connect() as postgres:
         tables = postgres.execute(
-            f"SELECT table_name FROM {schema}.ducklake_inlined_data_tables "
-            "ORDER BY schema_version"
+            f"SELECT table_name,schema_version FROM {schema}.ducklake_inlined_data_tables "
+            "ORDER BY schema_version NULLS FIRST"
         ).fetchall()
         assert len(tables) == 2, tables
+        assert tables[0]["schema_version"] is None and tables[1]["schema_version"] is not None, tables
         counts = [
             postgres.execute(
                 pg_sql.SQL("SELECT count(*) AS n FROM {}").format(
@@ -1732,6 +1748,16 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT sum(id) FROM rewrite_layout.sorted_struct") == "5"
     assert writer("SELECT sum(struct_extract(s,'z')) FROM rewrite_layout.sorted_struct") == "7"
     assert writer("SELECT id FROM rewrite_layout.sorted_struct ORDER BY file_row_number LIMIT 1") == "2"
+
+    # Lambda parameters are lexical names, not table fields of the same name.
+    writer("CREATE TABLE rewrite_layout.sorted_lambda(id BIGINT, vals INTEGER[], x INTEGER)")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_lambda')")
+    writer("INSERT INTO rewrite_layout.sorted_lambda VALUES (1,[10],7),(2,[2],8)")
+    writer("ALTER TABLE rewrite_layout.sorted_lambda ALTER COLUMN x TYPE BIGINT")
+    writer("ALTER TABLE rewrite_layout.sorted_lambda SET SORTED BY (list_transform(vals, lambda x: x + 1))")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_lambda')")
+    assert writer("SELECT sum(id) FROM rewrite_layout.sorted_lambda") == "3"
+    assert writer("SELECT id FROM rewrite_layout.sorted_lambda ORDER BY file_row_number LIMIT 1") == "2"
 
     # The typed logical order of FLOAT[] differs from PostgreSQL text storage
     # order. Flush must attach each delete to the correct physical output row.
@@ -1981,6 +2007,14 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         "CALL ducklake_set_option('config_reader','data_inlining_row_limit',16)"
     )
     assert len(option_reads) == 1, option_reads
+    assert "AND (scope IS NULL)" in option_reads[0], option_reads
+    reader("BEGIN")
+    try:
+        scoped_reads = option_queries("INSERT INTO config_reader.settings_c VALUES (123)")
+        assert scoped_reads and all("AND (scope IS NULL" in entry for entry in scoped_reads), scoped_reads
+        assert any("scope = 'table' AND scope_id =" in entry for entry in scoped_reads), scoped_reads
+    finally:
+        reader("ROLLBACK")
     reader("ATTACH ':memory:' AS config_copy")
     for n in range(12):
         reader(f"CREATE TABLE config_copy.settings_copy_{n}(id BIGINT)")
@@ -2411,7 +2445,7 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         inline_name = postgres.execute(
             f"SELECT d.table_name FROM {schema}.ducklake_inlined_data_tables d "
             f"JOIN {schema}.ducklake_table t USING (table_id) "
-            "WHERE t.table_name='staged_existing' AND t.end_snapshot IS NULL "
+            "WHERE t.table_name='staged_existing' AND t.end_snapshot IS NULL AND d.schema_version IS NOT NULL "
             "ORDER BY d.schema_version DESC LIMIT 1"
         ).fetchone()["table_name"]
         inline_table = pg_sql.Identifier(schema, inline_name)
