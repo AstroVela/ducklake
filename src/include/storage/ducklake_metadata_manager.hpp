@@ -317,9 +317,11 @@ public:
 	static const char *VortexRewriteOutputTable() {
 		return "ducklake_vortex_rewrite_outputs_v1";
 	}
-	bool HasVortexFileMarkerTable(const char *marker_table);
+	bool HasPhysicalRewriteMarkerTable(const char *marker_table);
+	//! Initialize the shared physical rewrite ledger in the current metadata transaction.
+	void EnsurePhysicalRewriteMarkers();
 	//! SQL predicate for a physical rewrite marker on a file row aliased as data.
-	string VortexFileMarkerPredicate(const char *marker_table);
+	string PhysicalRewriteMarkerPredicate(const char *marker_table);
 	//! Caller supplies one resolved path per overwritten file, in the same order.
 	static string DeleteOverwrittenDeleteFiles(const vector<DuckLakeOverwrittenDeleteFile> &overwritten_files,
 	                                           const vector<DuckLakePath> &resolved_paths);
@@ -334,11 +336,11 @@ public:
 	//! Caller supplies one resolved path per compaction, in the same order.
 	static string WriteMergeAdjacent(const vector<DuckLakeCompactedFileInfo> &compactions,
 	                                 const vector<DuckLakePath> &resolved_paths);
-	static string WriteDeleteRewrites(const vector<DuckLakeCompactedFileInfo> &compactions);
+	static string WriteDeleteRewrites(const vector<DuckLakeCompactedFileInfo> &compactions, bool mark_physical);
 	//! For MERGE_ADJACENT_TABLES, resolved_paths is one path per compaction; for REWRITE_DELETES it
 	//! is ignored.
 	static string WriteCompactions(const vector<DuckLakeCompactedFileInfo> &compactions, CompactionType type,
-	                               const vector<DuckLakePath> &resolved_paths);
+	                               const vector<DuckLakePath> &resolved_paths, bool mark_physical = false);
 	//! SQL templates with {METADATA_CATALOG} / {SNAPSHOT_ID} placeholders, shared with the
 	//! server-side commit path.
 	static string InsertSnapshotSql();
@@ -513,10 +515,6 @@ private:
 	//! Check which file IDs have inlined deletions (returns set of file IDs that have deletions)
 	unordered_set<idx_t> GetFileIdsWithInlinedDeletions(TableIndex table_id, DuckLakeSnapshot snapshot,
 	                                                    const vector<idx_t> &file_ids);
-	//! Read inlined file deletions for deletion scans (includes snapshot info per row)
-	map<idx_t, unordered_map<idx_t, idx_t>> ReadInlinedFileDeletionsForRange(TableIndex table_id,
-	                                                                         DuckLakeSnapshot start_snapshot,
-	                                                                         DuckLakeSnapshot end_snapshot);
 
 	unordered_map<idx_t, string> insert_inlined_table_name_cache;
 	unordered_set<idx_t> delete_inlined_table_cache;
@@ -529,6 +527,7 @@ protected:
 	bool pending_cache_clear = false;
 
 private:
+	bool HasPostgresMetadataRelation(const string &table_name, bool require_unfiltered = false);
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	unique_ptr<QueryResult> QueryPostgresVortexRelation(const string &table, const string &projection,
 	                                                    const string &suffix,

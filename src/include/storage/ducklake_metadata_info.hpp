@@ -405,8 +405,6 @@ struct DuckLakeDeleteMaskVersion {
 
 struct DuckLakeDeleteScanEntry {
 	DuckLakeFileData file;
-	DuckLakeFileData delete_file;
-	DuckLakeFileData previous_delete_file;
 	idx_t row_count;
 	optional_idx row_id_start;
 	MappingIndex mapping_id;
@@ -419,9 +417,9 @@ struct DuckLakeDeleteScanEntry {
 	DataFileIndex file_id;
 	//! Inlined file deletions {row_id -> snapshot_id}
 	unordered_map<idx_t, idx_t> inlined_file_deletions;
-	//! Vortex change scans collect the full delete history of each physical source.
-	vector<DuckLakeDeleteMaskVersion> vortex_masks;
-	optional_idx vortex_drop_snapshot;
+	//! Change scans collect the full delete history of each physical source.
+	vector<DuckLakeDeleteMaskVersion> mask_versions;
+	optional_idx drop_snapshot;
 };
 
 struct DuckLakeFileListExtendedEntry {
