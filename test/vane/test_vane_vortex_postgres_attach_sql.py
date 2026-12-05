@@ -596,8 +596,12 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         ("ducklake_delete_file", 1),
         ("ducklake_inlined_data_tables", 65),
     ):
+        # The metadata guard first takes a zero-row relation lock; it must
+        # not perform an inventory read. Count only the bounded data query.
         inventory = [
-            entry for entry in statements if "COPY (" in entry and relation in entry
+            entry
+            for entry in statements
+            if "COPY (" in entry and relation in entry and "AS relation_probe" not in entry
         ]
         assert len(inventory) == 1, inventory
         if relation != "ducklake_inlined_data_tables":
