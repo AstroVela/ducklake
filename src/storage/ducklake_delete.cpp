@@ -40,6 +40,29 @@
 
 namespace duckdb {
 
+namespace {
+struct PendingDeleteFile {
+	PendingDeleteFile(FileSystem &fs, const string &path) : fs(fs), path(path) {
+		if (fs.FileExists(path)) {
+			throw IOException("DuckLake delete output already exists: %s", path);
+		}
+	}
+	~PendingDeleteFile() {
+		if (complete) {
+			return;
+		}
+		try {
+			fs.TryRemoveFile(path);
+		} catch (...) {
+			// Preserve the original write error.
+		}
+	}
+	FileSystem &fs;
+	const string &path;
+	bool complete = false;
+};
+} // namespace
+
 template <typename InputType>
 static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputType &input) {
 	constexpr bool with_snapshots = std::is_same<InputType, WriteDeleteFileWithSnapshotsInput>::value;
@@ -89,6 +112,7 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 	DuckLakeUtil::EnsureDirectoryExists(input.fs, input.data_path);
 
 	auto function_data = copy_fun.function.copy_to_bind(input.context, bind_input, names_to_write, types_to_write);
+	PendingDeleteFile cleanup(input.fs, delete_file_path);
 	auto copy_global_state = copy_fun.function.copy_to_initialize_global(context, *function_data, delete_file_path);
 
 	// set up stats to get them from function
@@ -156,6 +180,7 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 	if (with_snapshots) {
 		delete_file.begin_snapshot = begin_snapshot;
 	}
+	cleanup.complete = true;
 	return delete_file;
 }
 

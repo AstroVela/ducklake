@@ -562,6 +562,7 @@ LEFT JOIN (
 
 	// Write delete files
 	auto &fs = FileSystem::GetFileSystem(context);
+	UncommittedFlushFiles cleanup(fs);
 	vector<DuckLakeDeleteFile> delete_files;
 
 	// Get encryption key if the catalog is encrypted
@@ -613,6 +614,7 @@ LEFT JOIN (
 		                                              deletions_to_write,
 		                                              DeleteFileSource::FLUSH};
 		auto delete_file = DuckLakeDeleteFileWriter::WriteDeleteFileWithSnapshots(context, file_input);
+		cleanup.paths.push_back(delete_file.file_name);
 		delete_file.data_file_id = DataFileIndex(file_id);
 		delete_file.max_snapshot = file_info.max_snapshot;
 
@@ -629,6 +631,7 @@ LEFT JOIN (
 
 	// Commit removes the inlined positions only for flush masks still staged at publication.
 	transaction.AddDeletes(table_id, std::move(delete_files));
+	cleanup.paths.clear();
 }
 
 //===--------------------------------------------------------------------===//
