@@ -31,9 +31,9 @@
 #endif
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "common/vane_postgres_interrupt.hpp"
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
-#include "common/vane_postgres_interrupt.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "storage/ducklake_vortex_optimizer.hpp"
 #include "storage/ducklake_vortex_write.hpp"
@@ -910,10 +910,8 @@ Connection &DuckLakeTransaction::GetConnection() {
 		                                           Value::BOOLEAN(false));
 		if (ducklake_catalog.HasPostgresMetadata()) {
 			auto &metadata = *connection->context;
-#ifdef DUCKLAKE_ENABLE_VORTEX
 			metadata.registered_state->Insert(VanePostgresInterruptOwner::Key(),
 			                                 make_shared_ptr<VanePostgresInterruptOwner>(context));
-#endif
 			// The first metadata ATTACH may be what loads the PostgreSQL extension.
 			if (ducklake_catalog.IsInitialized()) {
 				ConfigurePostgresMetadataReads(metadata);
@@ -1572,10 +1570,19 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	// A PostgreSQL reader can retain an older registry snapshot while relation lookup sees a DROP.
 	// Retain superseded inline relations until snapshot cleanup removes their logical table.
 	context.skip_drop_empty_inlined = ducklake_catalog.HasPostgresMetadata();
-	const bool postgres_maintenance =
-	    ducklake_catalog.HasPostgresMetadata() &&
-	    (!state->flushed_inlined_tables.empty() || !transaction_changes.tables_merge_adjacent.empty() ||
-	     !transaction_changes.tables_rewrite_delete.empty());
+	bool postgres_maintenance = false;
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		postgres_maintenance = !state->flushed_inlined_tables.empty() || !transaction_changes.tables_merge_adjacent.empty() ||
+		                       !transaction_changes.tables_rewrite_delete.empty();
+		// A flush can stage masks even when the table has never contained inline data rows.
+		for (auto &entry : state->local_changes.Changes()) {
+			for (auto &deletes : entry.GetTableChanges().new_delete_files) {
+				for (auto &file : deletes.second) {
+					postgres_maintenance |= file.source == DeleteFileSource::FLUSH;
+				}
+			}
+		}
+	}
 	auto require_complete_maintenance_metadata = [&]() {
 		if (postgres_maintenance) {
 			auto maintenance = PreparePostgresMaintenance("commit DuckLake file maintenance", false);

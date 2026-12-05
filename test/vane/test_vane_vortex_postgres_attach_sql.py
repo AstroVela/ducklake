@@ -1623,6 +1623,51 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("DETACH rewrite_layout")
 
 
+def check_mask_only_flush(reader, writer, services, backend, root):
+    directory = root / "mask-only-data"
+    schema = "mask_only_meta"
+    attach(writer, services.dsn, "mask_only", directory, schema)
+    writer("CREATE TABLE mask_only.items(id BIGINT)")
+    writer("INSERT INTO mask_only.items SELECT range FROM range(20)")
+    writer("INSERT INTO mask_only.items SELECT 100+range FROM range(20)")
+    writer("DELETE FROM mask_only.items WHERE id IN (0,100)")
+    writer(
+        "CALL ducklake_set_option('mask_only','data_inlining_row_limit',16,table_name=>'items')"
+    )
+    writer("DELETE FROM mask_only.items WHERE id IN (1,101)")
+    with backend.connect() as postgres:
+        assert (
+            postgres.execute(
+                f"SELECT count(*) AS n FROM {schema}.ducklake_inlined_data_tables"
+            ).fetchone()["n"]
+            == 0
+        )
+    initial = set(directory.rglob("*.parquet"))
+    masks = sorted(directory.rglob("*-delete.parquet"))
+    assert len(masks) == 2, masks
+
+    flush = "CALL ducklake_flush_inlined_data('mask_only',table_name=>'items')"
+    # In each attempt one existing mask is unreadable. Completed outputs from other files must be reclaimed.
+    for mask in masks:
+        held = mask.with_suffix(".held")
+        mask.rename(held)
+        try:
+            writer(flush, mask.name)
+            assert set(directory.rglob("*.parquet")) == initial - {mask}
+        finally:
+            held.rename(mask)
+
+    attach(reader, services.dsn, "mask_only", directory, schema)
+    reader("FAIL FLUSH FINALIZE mask_only")
+    reader(flush, "Injected PostgreSQL flush finalization failure")
+    assert set(directory.rglob("*.parquet")) == initial
+    assert writer("SELECT count(*) FROM mask_only.items") == "36"
+    reader("DETACH mask_only")
+    writer(flush)
+    assert writer("SELECT count(*) FROM mask_only.items") == "36"
+    writer("DETACH mask_only")
+
+
 def check_postgres_config_visibility(reader, writer, services, backend, root):
     directory = root / "config-data"
     schema = "config_meta"
@@ -2396,6 +2441,7 @@ def exercise(args, services):
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
                 check_retained_inline_rewrite(writer, services, backend, root)
+                check_mask_only_flush(reader, writer, services, backend, root)
                 check_postgres_config_visibility(
                     reader, writer, services, backend, root
                 )
