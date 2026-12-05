@@ -176,16 +176,13 @@ DuckLakeTableEntry::DuckLakeTableEntry(DuckLakeTableEntry &parent, CreateTableIn
 	                                           local_change.is_column_new);
 }
 
-static void ReplaceColumnRefName(ParsedExpression &expr, const string &old_name, const string &new_name) {
-	if (expr.type == ExpressionType::COLUMN_REF) {
-		auto &colref = expr.Cast<ColumnRefExpression>();
+static void ReplaceColumnRefName(unique_ptr<ParsedExpression> &expr, const string &old_name, const string &new_name) {
+	DuckLakeSort::VisitFreeColumns(expr, [&](unique_ptr<ParsedExpression> &reference) {
+		auto &colref = reference->Cast<ColumnRefExpression>();
 		if (!colref.IsQualified() && StringUtil::CIEquals(colref.GetColumnName(), old_name)) {
 			colref.column_names.back() = new_name;
 		}
-		return;
-	}
-	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](ParsedExpression &child) { ReplaceColumnRefName(child, old_name, new_name); });
+	});
 }
 
 // ALTER TABLE RENAME COLUMN
@@ -202,7 +199,7 @@ DuckLakeTableEntry::DuckLakeTableEntry(DuckLakeTableEntry &parent, CreateTableIn
 		for (auto &sort_field : sort_data->fields) {
 			auto parsed = Parser::ParseExpressionList(sort_field.expression);
 			if (!parsed.empty()) {
-				ReplaceColumnRefName(*parsed[0], old_col_name, new_name);
+				ReplaceColumnRefName(parsed[0], old_col_name, new_name);
 				sort_field.expression = parsed[0]->ToString();
 			}
 		}
@@ -521,8 +518,9 @@ string GetPartitionColumnName(ColumnRefExpression &colref) {
 void DuckLakeTableEntry::ValidateSortExpressionColumns(DuckLakeTableEntry &table, const vector<OrderByNode> &orders) {
 	vector<string> missing_columns;
 	for (auto &order : orders) {
-		ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
-		    *order.expression, [&](const ColumnRefExpression &colref) {
+		auto expression = order.expression->Copy();
+		DuckLakeSort::VisitFreeColumns(expression, [&](unique_ptr<ParsedExpression> &reference) {
+			    auto &colref = reference->Cast<ColumnRefExpression>();
 			    if (colref.IsQualified()) {
 				    throw InvalidInputException(
 				        "Unexpected qualified column reference - only unqualified columns are supported");

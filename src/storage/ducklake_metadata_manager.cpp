@@ -580,8 +580,8 @@ vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadInlinedTableRegist
                                                                                  DuckLakeSnapshot snapshot) {
 	auto result = transaction.Query(
 	    snapshot, StringUtil::Format("SELECT table_name, schema_version FROM {METADATA_CATALOG}.ducklake_inlined_data_tables "
-	                                 "WHERE table_id = %llu ORDER BY schema_version, table_name",
-	                                 table_id.index));
+	                                 "WHERE table_id = %llu AND schema_version <= %llu ORDER BY schema_version, table_name",
+	                                 table_id.index, snapshot.schema_version));
 	return ParseInlinedTableRegistry(*result);
 }
 
@@ -708,7 +708,7 @@ string DuckLakeMetadataManager::GetInlinedTableNamesSql(TableIndex table_id) {
 	return StringUtil::Format(R"(
 SELECT DISTINCT table_name
 FROM {METADATA_CATALOG}.ducklake_inlined_data_tables
-WHERE table_id = %d)",
+WHERE table_id = %d AND schema_version IS NOT NULL)",
 	                          table_id.index);
 }
 
@@ -767,7 +767,7 @@ WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_s
 	(
 		SELECT %s
 		FROM {METADATA_CATALOG}.ducklake_inlined_data_tables inlined_data_tables
-		WHERE inlined_data_tables.table_id = tbl.table_id
+		WHERE inlined_data_tables.table_id = tbl.table_id AND inlined_data_tables.schema_version IS NOT NULL
 	)
 )",
 		                                         ListAggregation(INLINED_DATA_TABLES_FIELDS));
@@ -5613,11 +5613,29 @@ void DuckLakeMetadataManager::DeleteFlushedInlinedData(const DuckLakeInlinedTabl
 }
 
 string
-DuckLakeMetadataManager::GenerateDeleteFlushedInlinedData(const vector<FlushedInlinedTableInfo> &flushed_tables) {
+DuckLakeMetadataManager::GenerateDeleteFlushedInlinedData(const vector<FlushedInlinedTableInfo> &flushed_tables,
+                                                          bool retire_superseded) {
 	string result;
 	for (auto &flushed : flushed_tables) {
+		auto name = SQLIdentifier(flushed.inlined_table.table_name);
 		result += StringUtil::Format("DELETE FROM {METADATA_CATALOG}.%s WHERE begin_snapshot <= %d;\n",
-		                             SQLIdentifier(flushed.inlined_table.table_name), flushed.flush_snapshot_id);
+		                             name, flushed.flush_snapshot_id);
+		if (retire_superseded) {
+			// NULL schema_version is a retired physical relation, not a readable layout.
+			// Keep its exact name/table ID for eventual logical-table cleanup. PostgreSQL
+			// MVCC readers that saw the pre-flush registry still see its prior version.
+			// The commit batch inserts the new snapshot before this update; concurrent
+			// DuckLake writers serialize/retry instead of appending to a retired layout.
+			result += StringUtil::Format(R"(
+UPDATE {METADATA_CATALOG}.ducklake_inlined_data_tables AS retired
+SET schema_version = NULL
+WHERE retired.table_name = %s AND retired.schema_version = %llu
+  AND EXISTS (SELECT 1 FROM {METADATA_CATALOG}.ducklake_inlined_data_tables AS newer
+              WHERE newer.table_id = retired.table_id AND newer.schema_version > retired.schema_version)
+  AND NOT EXISTS (SELECT 1 FROM {METADATA_CATALOG}.%s);
+)", DuckLakeUtil::PostgresStringLiteral(flushed.inlined_table.table_name),
+			                             flushed.inlined_table.schema_version, name);
+		}
 	}
 	return result;
 }
@@ -5677,27 +5695,44 @@ WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_s
 	return table_sizes;
 }
 
-DuckLakeConfigOptions DuckLakeMetadataManager::ReadConfigOptions() {
+DuckLakeConfigOptions DuckLakeMetadataManager::ReadConfigOptions(SchemaIndex schema_id, TableIndex table_id) {
 	auto &catalog = transaction.GetCatalog();
 	auto table = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + ".ducklake_metadata";
-	// A filtered option can turn a required audit message or retention period into an implicit default.
+	string scopes = "scope IS NULL";
+	DuckLakeConfigOptions options;
+	if (schema_id.IsValid() && !schema_id.IsTransactionLocal()) {
+		scopes += StringUtil::Format(" OR (scope = 'schema' AND scope_id = %llu)", schema_id.index);
+		options.schemas[schema_id];
+	}
+	if (table_id.IsValid() && !table_id.IsTransactionLocal()) {
+		scopes += StringUtil::Format(" OR (scope = 'table' AND scope_id = %llu)", table_id.index);
+		options.tables[table_id];
+	}
+	// One PostgreSQL statement returns only the applicable scopes and their
+	// generation. Under read committed, a later scope must match this generation
+	// instead of silently mixing options from two statement snapshots.
 	auto query = StringUtil::Format(R"(
-SELECT key, value, scope, scope_id FROM %s
-WHERE key <> 'experimental_data_file_format'
-UNION ALL SELECT NULL, NULL, NULL, NULL
+SELECT key, value, scope, scope_id, NULL::VARCHAR AS generation FROM %s
+WHERE key <> 'experimental_data_file_format' AND key <> 'ducklake_config_generation' AND (%s)
+UNION ALL SELECT NULL, NULL, NULL, NULL,
+  CASE WHEN COUNT(*) <= 1 THEN COALESCE(MAX(value), '0') ELSE NULL END
+FROM %s WHERE key = 'ducklake_config_generation' AND scope IS NULL
+UNION ALL SELECT NULL, NULL, NULL, NULL, NULL
 WHERE pg_catalog.row_security_active(%s::pg_catalog.regclass)
-)",
-	                                table, DuckLakeUtil::PostgresStringLiteral(table));
+)", table, scopes, table, DuckLakeUtil::PostgresStringLiteral(table));
 	auto result = transaction.ExecuteRaw(
 	    StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", SQLString(catalog.MetadataDatabaseName()),
 	                       SQLString(query)));
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to read DuckLake config options: ");
 	}
-	DuckLakeConfigOptions options;
 	for (auto &row : *result) {
 		if (row.IsNull(0)) {
-			throw InvalidInputException("PostgreSQL DuckLake options require unfiltered DuckLake metadata");
+			if (row.IsNull(4) || !options.generation.empty()) {
+				throw InvalidInputException("PostgreSQL DuckLake options require unfiltered DuckLake metadata and a unique generation");
+			}
+			options.generation = row.GetValue<string>(4);
+			continue;
 		}
 		auto values = &options.global;
 		if (!row.IsNull(2)) {
@@ -5716,6 +5751,9 @@ WHERE pg_catalog.row_security_active(%s::pg_catalog.regclass)
 		if (!inserted.second && inserted.first->second != value) {
 			throw InvalidInputException("Conflicting DuckLake config option values: %s", key);
 		}
+	}
+	if (options.generation.empty()) {
+		throw InvalidInputException("Missing PostgreSQL DuckLake configuration generation");
 	}
 	return options;
 }
@@ -5807,6 +5845,40 @@ WHERE key = %s AND %s
 	}
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to write DuckLake config option: ");
+	}
+	if (postgres && option.option.key != "experimental_data_file_format") {
+		// The common version-row write above serializes all option mutations.
+		// Advance a durable generation in this same transaction, never in a
+		// process cache. The absent marker denotes generation zero.
+		auto read = StringUtil::Format("SELECT value FROM %s WHERE key = 'ducklake_config_generation' "
+		                               "AND scope IS NULL UNION ALL SELECT NULL WHERE "
+		                               "pg_catalog.row_security_active(%s::pg_catalog.regclass)",
+		                               metadata, DuckLakeUtil::PostgresStringLiteral(metadata));
+		auto marker = transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
+		                                                        SQLString(catalog.MetadataDatabaseName()), SQLString(read)));
+		if (marker->HasError()) {
+			marker->GetErrorObject().Throw("Failed to read DuckLake configuration generation: ");
+		}
+		idx_t previous = 0;
+		bool found = false;
+		for (auto &row : *marker) {
+			if (row.IsNull(0) || found) {
+				throw InvalidInputException("PostgreSQL DuckLake configuration generation requires unfiltered unique metadata");
+			}
+			previous = row.GetValue<idx_t>(0);
+			found = true;
+		}
+		if (previous >= DConstants::INVALID_INDEX - 1) {
+			throw InvalidInputException("PostgreSQL DuckLake configuration generation exhausted");
+		}
+		auto next = SQLString(to_string(previous + 1));
+		auto update = found
+		                  ? StringUtil::Format("UPDATE %s SET value = %s WHERE key = 'ducklake_config_generation' AND scope IS NULL", metadata, next)
+		                  : StringUtil::Format("INSERT INTO %s(key,value,scope,scope_id) VALUES ('ducklake_config_generation',%s,NULL,NULL)", metadata, next);
+		auto generation = write_postgres(update, "key = 'ducklake_config_generation' AND scope IS NULL AND value = " + next);
+		if (generation->HasError()) {
+			generation->GetErrorObject().Throw("Failed to advance DuckLake configuration generation: ");
+		}
 	}
 }
 

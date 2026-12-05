@@ -937,7 +937,8 @@ case_insensitive_map_t<unique_ptr<DuckLakeCatalogSet>> &DuckLakeTransaction::Get
 
 bool DuckLakeTransaction::ChangesMade() const {
 	return state->SchemaChangesMade() || state->local_changes.HasChanges() || !state->dropped_files.empty() ||
-	       !new_name_maps.name_maps.empty() || !pending_data_file_formats.empty();
+	       !new_name_maps.name_maps.empty() || !pending_data_file_formats.empty() ||
+	       (ducklake_catalog.HasPostgresMetadata() && !state->flushed_inlined_tables.empty());
 }
 
 bool DuckLakeTransaction::HasMetadataChanges() const {
@@ -1567,9 +1568,10 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	    native_retries ? DuckLakeVortexIndex::BoundCatalogIdentity(*this) : DuckLakeVortexCatalogIdentity {};
 #endif
 	DuckLakeCommitContext context;
-	// A PostgreSQL reader can retain an older registry snapshot while relation lookup sees a DROP.
-	// Retain superseded inline relations until snapshot cleanup removes their logical table.
-	context.skip_drop_empty_inlined = ducklake_catalog.HasPostgresMetadata();
+	// Retire emptied superseded layouts atomically with the new files. PostgreSQL
+	// retains the physical relation for older MVCC readers until logical table cleanup.
+	context.retire_flushed_inlined = ducklake_catalog.HasPostgresMetadata();
+	context.skip_drop_empty_inlined = context.retire_flushed_inlined;
 	bool postgres_maintenance = false;
 	if (ducklake_catalog.HasPostgresMetadata()) {
 		postgres_maintenance = !state->flushed_inlined_tables.empty() || !transaction_changes.tables_merge_adjacent.empty() ||
@@ -1836,8 +1838,37 @@ bool DuckLakeTransaction::TryGetPostgresConfigOption(const string &option, strin
 	lock_guard<mutex> guard(config_lock);
 	const auto query_id = active_query.load();
 	const bool refresh = ducklake_catalog.UsesPostgresReadCommitted() && query_id != postgres_config_query_id;
-	if (!postgres_config_options || refresh) {
-		postgres_config_options = make_uniq<DuckLakeConfigOptions>(metadata_manager->ReadConfigOptions());
+	if (refresh) {
+		postgres_config_options.reset();
+	}
+	const bool committed_schema = schema_id.IsValid() && !schema_id.IsTransactionLocal();
+	const bool committed_table = table_id.IsValid() && !table_id.IsTransactionLocal();
+	if (!postgres_config_options ||
+	    (committed_schema && !postgres_config_options->schemas.count(schema_id)) ||
+	    (committed_table && !postgres_config_options->tables.count(table_id))) {
+		auto loaded = metadata_manager->ReadConfigOptions(schema_id, table_id);
+		if (!postgres_config_options) {
+			postgres_config_options = make_uniq<DuckLakeConfigOptions>(std::move(loaded));
+		} else {
+			auto &current = *postgres_config_options;
+			if (current.generation != loaded.generation || current.global != loaded.global) {
+				throw TransactionException("PostgreSQL DuckLake configuration changed during this statement; retry it");
+			}
+			for (auto &entry : loaded.schemas) {
+				auto existing = current.schemas.find(entry.first);
+				if (existing != current.schemas.end() && existing->second != entry.second) {
+					throw TransactionException("PostgreSQL DuckLake schema configuration changed during this statement");
+				}
+				current.schemas.emplace(entry.first, std::move(entry.second));
+			}
+			for (auto &entry : loaded.tables) {
+				auto existing = current.tables.find(entry.first);
+				if (existing != current.tables.end() && existing->second != entry.second) {
+					throw TransactionException("PostgreSQL DuckLake table configuration changed during this statement");
+				}
+				current.tables.emplace(entry.first, std::move(entry.second));
+			}
+		}
 		postgres_config_query_id = query_id;
 	}
 	const auto &settings = *postgres_config_options;

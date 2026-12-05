@@ -105,6 +105,9 @@ struct DuckLakeCommitContext {
 	DuckLakeSnapshotCommit commit_info;
 	//! When true, Commit() skips the post-commit DropEmptySupersededInlinedTables cleanup.
 	bool skip_drop_empty_inlined = false;
+	//! PostgreSQL retires flushed, empty superseded registry entries in the commit batch;
+	//! their physical relations remain reachable by older metadata MVCC snapshots.
+	bool retire_flushed_inlined = false;
 };
 
 //! Holds the per-transaction mutable change state (new/dropped/renamed catalog entries, local file
