@@ -327,6 +327,10 @@ void DuckLakeTransactionState::CheckForConflicts(const TransactionChangeInformat
 		ConflictCheck(table_id, other_changes.altered_tables, "delete from table", "altered it");
 		ConflictCheck(table_id, other_changes.tables_deleted_inlined, "delete from table", "deleted from it");
 		ConflictCheck(table_id, other_changes.tables_flushed_inlined, "delete from table", "flushed the inlined data");
+		// Inline file masks address the physical source file. A compaction that
+		// replaced it invalidates those positions just as it invalidates delete files.
+		ConflictCheck(table_id, other_changes.tables_merge_adjacent, "delete from table", "compacted it");
+		ConflictCheck(table_id, other_changes.tables_rewrite_delete, "delete from table", "compacted it");
 		ConflictCheck(table_id, other_changes.inserted_tables, "delete from table", "inserted into it");
 		ConflictCheck(table_id, other_changes.tables_inserted_inlined, "delete from table", "inserted into it");
 	}
@@ -338,23 +342,48 @@ void DuckLakeTransactionState::CheckForConflicts(const TransactionChangeInformat
 	for (auto &table_id : changes.tables_merge_adjacent) {
 		ConflictCheck(table_id, other_changes.dropped_tables, "compact table", "dropped it");
 		ConflictCheck(table_id, other_changes.tables_deleted_from, "compact table", "deleted from it");
+		ConflictCheck(table_id, other_changes.tables_deleted_inlined, "compact table", "deleted from it");
 		ConflictCheck(table_id, other_changes.tables_merge_adjacent, "compact table", "compacted it");
 		ConflictCheck(table_id, other_changes.tables_rewrite_delete, "compact table", "compacted it");
 	}
 	for (auto &table_id : changes.tables_rewrite_delete) {
 		ConflictCheck(table_id, other_changes.dropped_tables, "compact table", "dropped it");
 		ConflictCheck(table_id, other_changes.tables_deleted_from, "compact table", "deleted from it");
+		ConflictCheck(table_id, other_changes.tables_deleted_inlined, "compact table", "deleted from it");
 		ConflictCheck(table_id, other_changes.tables_merge_adjacent, "compact table", "compacted it");
 		ConflictCheck(table_id, other_changes.tables_rewrite_delete, "compact table", "compacted it");
 	}
 	for (auto &table_id : changes.altered_tables) {
 		ConflictCheck(table_id, other_changes.dropped_tables, "alter table", "dropped it");
 		ConflictCheck(table_id, other_changes.altered_tables, "alter table", "altered it");
-		if (changes.altered_tables_with_schema_version_changes.count(table_id)) {
-			// A schema change can depend on the validated row contents (e.g.
-			// SET NOT NULL). A retry cannot publish it over later inserts or updates.
-			ConflictCheck(table_id, other_changes.inserted_tables, "alter table", "inserted into it");
-			ConflictCheck(table_id, other_changes.tables_inserted_inlined, "alter table", "inserted inlined data into it");
+	}
+	// SET NOT NULL depends on the admitted row contents, not merely the
+	// schema version. A retry cannot replay that validation over later
+	// inserts or updates; row-independent ALTERs can still commit over an append.
+	for (auto &schema : new_tables) {
+		for (auto &entry : schema.second->GetEntries()) {
+			if (entry.second->type != CatalogType::TABLE_ENTRY) {
+				continue;
+			}
+			auto table_id = entry.second->Cast<DuckLakeTableEntry>().GetTableId();
+			const bool appended = other_changes.inserted_tables.count(table_id) ||
+			                      other_changes.tables_inserted_inlined.count(table_id);
+			if (!appended || !changes.altered_tables.count(table_id)) {
+				continue;
+			}
+			auto *alter = entry.second.get();
+			while (true) {
+				if (alter->Cast<DuckLakeTableEntry>().GetLocalChange().type == LocalChangeType::SET_NULL) {
+					ConflictCheck(table_id, other_changes.inserted_tables, "set not null", "inserted into it");
+					ConflictCheck(table_id, other_changes.tables_inserted_inlined, "set not null",
+					              "inserted inlined data into it");
+					break;
+				}
+				if (!alter->HasChild()) {
+					break;
+				}
+				alter = &alter->Child();
+			}
 		}
 	}
 	for (auto &view_id : changes.altered_views) {
