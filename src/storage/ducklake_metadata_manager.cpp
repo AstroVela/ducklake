@@ -538,7 +538,8 @@ CROSS JOIN (SELECT COALESCE(SUM(del.delete_count), 0) AS delete_count, MAX(del.p
               AND {SNAPSHOT_ID} >= del.begin_snapshot
               AND ({SNAPSHOT_ID} < del.end_snapshot OR del.end_snapshot IS NULL)
               AND {SNAPSHOT_ID} >= data.begin_snapshot
-              AND ({SNAPSHOT_ID} < data.end_snapshot OR data.end_snapshot IS NULL)) delete_counts",
+              AND ({SNAPSHOT_ID} < data.end_snapshot OR data.end_snapshot IS NULL)) delete_counts
+)",
 	                                  inlined_deletion_subquery);
 	if (!inlined_deletion_table.empty()) {
 		query = StringUtil::Format(R"(
