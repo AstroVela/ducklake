@@ -4160,7 +4160,8 @@ def check_historical_inline_defaults(args, writer, services, server, store, data
         publication = root / f"{catalog}-publication"
         publication.mkdir()
         with patch.object(store, "query_only", False):
-            publish(server.attached, capture, args.pack, publication)
+            request, _, _ = stage_base(server.attached, capture, args.pack, publication, 0)
+            assert server.attached.publish(*request, 1)["revision"] == 1
         # A B-only selection must not materialize any old inline payload,
         # even if its initial default exceeds the selected payload limit.
         assert len(json.loads(writer(native_search(catalog)))["hits"]) == 5
