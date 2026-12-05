@@ -494,7 +494,7 @@ mod tests {
         let session = VortexSession::default();
         let array_context = ArrayContext::empty();
         let elements =
-            PrimitiveArray::from_iter([Some(1_f32), None, None, Some(2_f32)]).into_array();
+            PrimitiveArray::from_option_iter([Some(1_f32), None, None, Some(2_f32)]).into_array();
         let offsets = PrimitiveArray::from_iter([0_u32, 1, 3, 4]).into_array();
         let list = ListArray::new(elements, offsets, Validity::NonNullable).into_array();
         let mut bytes = ByteBufferMut::empty();
