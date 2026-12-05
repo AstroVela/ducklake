@@ -1788,7 +1788,12 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("BEGIN")
     writer("ALTER TABLE rewrite_layout.rename_merge RENAME TO rename_merge_new")
     assert writer("SELECT table_name FROM ducklake_merge_adjacent_files('rewrite_layout','rename_merge_new')") == "rename_merge_new"
-    writer("COMMIT")
+    # The existing commit rule prohibits combining compaction and logical
+    # catalog writes, even though the internal scan can bind the renamed table.
+    writer("COMMIT", "Transactions can either make changes OR perform compaction")
+    assert writer("SELECT count(DISTINCT filename) FROM rewrite_layout.rename_merge") == "2"
+    writer("ALTER TABLE rewrite_layout.rename_merge RENAME TO rename_merge_new")
+    assert writer("SELECT table_name FROM ducklake_merge_adjacent_files('rewrite_layout','rename_merge_new')") == "rename_merge_new"
     assert writer("SELECT count(DISTINCT filename) FROM rewrite_layout.rename_merge_new") == "1"
     assert writer("SELECT sum(id) FROM rewrite_layout.rename_merge_new") == "3"
 
@@ -1860,6 +1865,13 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("INSERT INTO rewrite_layout.sorted_dot VALUES (3,'b')")
     writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_dot')")
     assert writer("SELECT count(*) FROM rewrite_layout.sorted_dot") == "3"
+    # A table-qualified receiver takes precedence over an identically named
+    # STRUCT root. Sort keys reject that qualification rather than change it.
+    writer("CREATE TABLE rewrite_layout.sort_ambiguous(label VARCHAR, sort_ambiguous STRUCT(label VARCHAR))")
+    writer(
+        "ALTER TABLE rewrite_layout.sort_ambiguous SET SORTED BY (sort_ambiguous.label.lower())",
+        "Unexpected qualified column reference",
+    )
     writer("CREATE TABLE rewrite_layout.sorted_drop(vals INTEGER[])")
     writer("ALTER TABLE rewrite_layout.sorted_drop SET SORTED BY (list_sum(list_transform(vals, lambda x: x+1)))")
     writer("ALTER TABLE rewrite_layout.sorted_drop ADD COLUMN x BIGINT")
@@ -1992,6 +2004,28 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     reader("DETACH mask_only")
     writer(flush)
     assert writer("SELECT count(*) FROM mask_only.items") == "36"
+    # A concurrent small inline delete can repeat a position already
+    # represented by an earlier external deletion. The mask retains the
+    # earliest snapshot, but the later inline record must also be consumed.
+    writer("CREATE TABLE mask_only.overlap(id BIGINT)")
+    writer("INSERT INTO mask_only.overlap SELECT range FROM range(20)")
+    writer("CALL ducklake_set_option('mask_only','data_inlining_row_limit',8,table_name=>'overlap')")
+    attach(reader, services.dsn, "mask_only", directory, schema)
+    reader("BEGIN")
+    reader("DELETE FROM mask_only.overlap WHERE id=0")
+    writer("DELETE FROM mask_only.overlap WHERE id<10")
+    reader("COMMIT")
+    with backend.connect() as postgres:
+        table_id = postgres.execute(
+            f"SELECT table_id FROM {schema}.ducklake_table WHERE table_name='overlap' AND end_snapshot IS NULL"
+        ).fetchone()["table_id"]
+        mask_table = pg_sql.Identifier(schema, f"ducklake_inlined_delete_{table_id}")
+        assert postgres.execute(pg_sql.SQL("SELECT count(*) AS n FROM {}").format(mask_table)).fetchone()["n"] == 1
+    writer("CALL ducklake_flush_inlined_data('mask_only',table_name=>'overlap')")
+    assert writer("SELECT count(*) FROM mask_only.overlap") == "10"
+    with backend.connect() as postgres:
+        assert postgres.execute(pg_sql.SQL("SELECT count(*) AS n FROM {}").format(mask_table)).fetchone()["n"] == 0
+    reader("DETACH mask_only")
     writer("DETACH mask_only")
 
 
@@ -2121,6 +2155,18 @@ def check_read_committed_inline_snapshot(reader, writer, services, root):
     assert reader("SELECT count(*) FROM inline_reader.stats_pinned WHERE id<50") == "1"
     reader("COMMIT")
     assert reader("SELECT max(id) FROM inline_reader.stats_pinned") == "200"
+    # A data-dependent DDL validation must not be replayed over a later
+    # ordinary insert (whether file-backed or inline) that adds a NULL.
+    attach(reader, services.dsn, "inline_ddl", directory, schema, isolation="read committed")
+    for table, inlining in (("constraint_file", 0), ("constraint_inline", 16)):
+        writer(f"CREATE TABLE inline_writer.{table}(id BIGINT)")
+        writer(f"CALL ducklake_set_option('inline_writer','data_inlining_row_limit',{inlining},table_name=>'{table}')")
+        reader("BEGIN")
+        reader(f"ALTER TABLE inline_ddl.{table} ALTER COLUMN id SET NOT NULL")
+        writer(f"INSERT INTO inline_writer.{table} VALUES (NULL)")
+        reader("COMMIT", "Transaction conflict")
+        assert writer(f"SELECT count(*) FROM inline_writer.{table} WHERE id IS NULL") == "1"
+    reader("DETACH inline_ddl")
     reader("DETACH inline_reader")
     writer("DETACH inline_writer")
 

@@ -32,7 +32,8 @@ struct DuckLakeSort {
 	vector<DuckLakeSortField> fields;
 
 	//! Visit only free table-column references, preserving lexical lambda parameters.
-	static void VisitFreeColumns(ClientContext &context, unique_ptr<ParsedExpression> &expression,
+	static void VisitFreeColumns(ClientContext &context, const DuckLakeTableEntry &table,
+	                             unique_ptr<ParsedExpression> &expression,
 	                             const std::function<void(unique_ptr<ParsedExpression> &)> &visitor,
 	                             const vector<string> &avoid_capture = {});
 	//! Bind current sort expressions to a historical physical layout by immutable field ID.

@@ -5748,7 +5748,7 @@ WHERE NOT EXISTS (
 	auto &catalog = transaction.GetCatalog();
 	for (auto &snapshot : snapshots) {
 		for (auto &table_id : stats_table_ids) {
-			catalog.InvalidateTableStatsCache(snapshot.next_file_id, table_id);
+			catalog.InvalidateTableStatsCache(snapshot.next_file_id, snapshot.id, table_id);
 		}
 	}
 }
