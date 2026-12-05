@@ -2210,17 +2210,18 @@ vector<DuckLakeDeleteScanEntry> DuckLakeMetadataManager::GetTableDeletions(DuckL
 		logical_drop += " AND NOT " + physical_retirement;
 	}
 
-	// First find all physical sources with possible logical deletions in the
-	// range. Then collect every mask version for those sources, not only the
-	// current mask: a flat cumulative mask has lost its earlier timestamps.
+	// The mask immediately before the range already contains all earlier
+	// external positions. Include its endpoint and every in-range version,
+	// not the entire cumulative history for this source on each query.
 	string query = StringUtil::Format(R"(
 WITH mask_versions AS (
     SELECT data_file_id, begin_snapshot, path, path_is_relative, file_size_bytes,
            footer_size, encryption_key, format, partial_max
     FROM {METADATA_CATALOG}.ducklake_delete_file
     WHERE table_id = %llu AND begin_snapshot <= {SNAPSHOT_ID}
+      AND (end_snapshot IS NULL OR end_snapshot >= %llu)
 )
-)", table_id.index);
+)", table_id.index, start_snapshot.snapshot_id);
 	if (!inlined_table.empty()) {
 		query += StringUtil::Format(R"(
 , inlined_dels AS (
