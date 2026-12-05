@@ -1985,10 +1985,17 @@ DuckLakeTransaction::PostgresMaintenanceScope::~PostgresMaintenanceScope() {
 }
 
 bool DuckLakeTransaction::IsPostgresMaintenanceActive() const {
-	if (!ducklake_catalog.HasPostgresMetadata() || !connection) {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
 		return false;
 	}
-	auto state = connection->context->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	shared_ptr<PostgresMaintenanceState> state;
+	{
+		lock_guard<mutex> guard(connection_lock);
+		if (!connection) {
+			return false;
+		}
+		state = connection->context->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	}
 	if (!state) {
 		return false;
 	}
@@ -1998,10 +2005,17 @@ bool DuckLakeTransaction::IsPostgresMaintenanceActive() const {
 
 shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeTransaction::GetPostgresMaintenanceSchema(
     const string &key, const std::function<shared_ptr<DuckLakeSchemaCacheEntry>()> &load) {
-	if (!ducklake_catalog.HasPostgresMetadata() || !connection) {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
 		return nullptr;
 	}
-	auto state = connection->context->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	shared_ptr<PostgresMaintenanceState> state;
+	{
+		lock_guard<mutex> guard(connection_lock);
+		if (!connection) {
+			return nullptr;
+		}
+		state = connection->context->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	}
 	if (!state) {
 		return nullptr;
 	}
