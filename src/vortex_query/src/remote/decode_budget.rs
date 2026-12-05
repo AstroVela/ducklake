@@ -5,28 +5,27 @@
 //! even when only a few values are selected. Admit the complete touched segment
 //! before handing it to Vortex's projection executor.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message;
 use vortex::array::arrays::constant::Constant;
-use vortex::array::arrays::dict::DictMetadata;
-use vortex::array::serde::SerializedArray;
+use vortex::array::serde::{ArrayChildren, SerializedArray};
+use vortex::array::session::ArraySessionExt;
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, VTable, VortexSessionExecute, arrays::PrimitiveArray};
-use vortex::dtype::{DType, Nullability, PType};
-use vortex::encodings::alp::ALPRDMetadata;
-use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt, FSSTMetadata};
+use vortex::dtype::{DType, PType};
+use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt};
 use vortex::encodings::pco::{Pco, PcoMetadata};
-use vortex::encodings::runend::RunEndMetadata;
 use vortex::encodings::zstd::{Zstd, ZstdMetadata};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::file::VortexFile;
 use vortex::layout::layouts::flat::{Flat, FlatLayout};
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex::session::{VortexSession, registry::ReadContext};
-use vortex_onpair::{OnPair, OnPairArraySlotsExt, OnPairMetadata};
+use vortex_onpair::{OnPair, OnPairArraySlotsExt};
 
 use super::local::FreshRead;
 
@@ -78,10 +77,9 @@ fn compressed_bytes(encoding: &str, metadata: &[u8], dtype: Option<&DType>) -> V
                     vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed frame sizes overflow")
                 })
             }),
-        // Pco may decode a complete page even for a small slice. Carry the
-        // logical dtype through known metadata slots before deserializing. A
-        // genuinely unknown slot uses the smallest possible Pco width here;
-        // the typed tree is admitted at its exact width before execution.
+        // Pco may decode a complete page even for a small slice. The
+        // metadata-only pass uses a lower bound for unknown child types; the
+        // array plugin supplies the exact dtype when requesting each child.
         "vortex.pco" => {
             let width = match dtype {
                 Some(DType::Primitive(ptype, _)) => ptype.byte_width() as u64,
@@ -108,129 +106,6 @@ fn compressed_bytes(encoding: &str, metadata: &[u8], dtype: Option<&DType>) -> V
         )),
         _ => Ok(0),
     }
-}
-
-// Pinned Vortex's List and VarBin vtables keep these wire types private.
-// Only the numeric slot type fields are needed for early metadata admission.
-#[derive(Clone, Message)]
-struct ListSlotTypes {
-    #[prost(int32, tag = "2")]
-    offsets: i32,
-    #[prost(int32, tag = "3")]
-    sizes: i32,
-}
-
-#[derive(Clone, Message)]
-struct VarBinSlotType {
-    #[prost(int32, tag = "1")]
-    offsets: i32,
-}
-
-fn numeric_dtype(ptype: PType) -> DType {
-    DType::Primitive(ptype, Nullability::NonNullable)
-}
-
-fn child_dtype(
-    encoding: &str,
-    dtype: Option<&DType>,
-    array: &SerializedArray,
-    index: usize,
-) -> VortexResult<Option<DType>> {
-    let read_type = |value| {
-        PType::try_from(value)
-            .map(numeric_dtype)
-            .map_err(|_| vortex_err!("Invalid Vortex numeric child type"))
-    };
-    let child = match (encoding, dtype) {
-        ("vortex.list" | "vortex.listview", Some(DType::List(element, _))) if index == 0 => {
-            Some(element.as_ref().clone())
-        }
-        ("vortex.list" | "vortex.listview", _)
-            if index == 1 || (encoding == "vortex.listview" && index == 2) =>
-        {
-            let metadata = ListSlotTypes::decode(array.metadata())
-                .map_err(|error| vortex_err!("Invalid Vortex list metadata: {error}"))?;
-            Some(read_type(if index == 1 {
-                metadata.offsets
-            } else {
-                metadata.sizes
-            })?)
-        }
-        ("vortex.fixed_size_list", Some(DType::FixedSizeList(element, _, _))) if index == 0 => {
-            Some(element.as_ref().clone())
-        }
-        ("vortex.varbin", _) if index == 0 => {
-            let metadata = VarBinSlotType::decode(array.metadata())
-                .map_err(|error| vortex_err!("Invalid Vortex VarBin metadata: {error}"))?;
-            Some(read_type(metadata.offsets)?)
-        }
-        ("vortex.struct", Some(DType::Struct(fields, _))) => {
-            let first = array.nchildren().checked_sub(fields.nfields());
-            first
-                .and_then(|first| index.checked_sub(first))
-                .and_then(|field| fields.field_by_index(field))
-        }
-        ("vortex.dict", Some(dtype)) if index == 1 => Some(dtype.clone()),
-        ("vortex.dict", _) if index == 0 => {
-            let metadata = DictMetadata::decode(array.metadata())
-                .map_err(|error| vortex_err!("Invalid Vortex dictionary metadata: {error}"))?;
-            Some(numeric_dtype(metadata.codes_ptype()))
-        }
-        ("vortex.chunked", _) if index == 0 => Some(numeric_dtype(PType::U64)),
-        ("vortex.chunked", Some(dtype)) => Some(dtype.clone()),
-        ("vortex.runend", Some(dtype)) if index == 1 => Some(dtype.clone()),
-        ("vortex.runend", _) if index == 0 => {
-            let metadata = RunEndMetadata::decode(array.metadata())
-                .map_err(|error| vortex_err!("Invalid Vortex RunEnd metadata: {error}"))?;
-            Some(numeric_dtype(metadata.ends_ptype()))
-        }
-        ("vortex.sparse", Some(dtype)) if index == 1 => Some(dtype.clone()),
-        ("vortex.zigzag", Some(DType::Primitive(ptype, _))) if index == 0 => {
-            Some(numeric_dtype(ptype.to_unsigned()))
-        }
-        ("vortex.alp", Some(DType::Primitive(PType::F32, _))) if index == 0 => {
-            Some(numeric_dtype(PType::I32))
-        }
-        ("vortex.alp", Some(DType::Primitive(PType::F64, _))) if index == 0 => {
-            Some(numeric_dtype(PType::I64))
-        }
-        ("vortex.alp", Some(dtype)) if index == 2 => Some(dtype.clone()),
-        ("vortex.alprd", Some(DType::Primitive(PType::F32, _))) if index == 1 => {
-            Some(numeric_dtype(PType::U32))
-        }
-        ("vortex.alprd", Some(DType::Primitive(PType::F64, _))) if index == 1 => {
-            Some(numeric_dtype(PType::U64))
-        }
-        ("vortex.alprd", _) if index == 0 || index == 3 => {
-            let metadata = ALPRDMetadata::decode(array.metadata())
-                .map_err(|error| vortex_err!("Invalid Vortex ALPRD metadata: {error}"))?;
-            Some(numeric_dtype(metadata.left_parts_ptype()))
-        }
-        ("vortex.fsst", _) => {
-            let metadata = FSSTMetadata::decode(array.metadata())
-                .map_err(|error| vortex_err!("Invalid Vortex FSST metadata: {error}"))?;
-            match (array.nbuffers(), index) {
-                (2, 0) => Some(DType::Binary(Nullability::Nullable)),
-                (2, 1) | (3, 0) => Some(numeric_dtype(metadata.get_uncompressed_lengths_ptype()?)),
-                (3, 1) => Some(numeric_dtype(metadata.codes_offsets_ptype())),
-                _ => None,
-            }
-        }
-        ("vortex.onpair", _) if index < 4 => {
-            let metadata = OnPairMetadata::decode(array.metadata())
-                .map_err(|error| vortex_err!("Invalid Vortex OnPair metadata: {error}"))?;
-            Some(read_type(
-                [
-                    metadata.dict_offsets_ptype,
-                    metadata.codes_ptype,
-                    metadata.codes_offsets_ptype,
-                    metadata.uncompressed_lengths_ptype,
-                ][index],
-            )?)
-        }
-        _ => None,
-    };
-    Ok(child)
 }
 
 fn add_decode_bytes(current: u64, additional: u64) -> VortexResult<u64> {
@@ -406,33 +281,111 @@ fn vector_backing_bytes(array: &ArrayRef) -> VortexResult<usize> {
     Ok(bytes)
 }
 
-// Only metadata validation slots, not a compressed value payload, may be
-// executed while constructing the typed tree. This separates inspection work
-// from the later projection admission and avoids billing a Pco vector twice.
-fn validation_child(encoding: &str, buffers: usize, index: usize) -> bool {
+// These are the child slots that the pinned Vortex deserializers may
+// execute while reconstructing an array. A value payload is only admitted
+// for the subsequent projection; shape validation is actual preflight work.
+fn validation_child(encoding: &str, buffers: usize, index: usize, dtype: &DType) -> bool {
+    let patch_conversion = vortex::array::arrays::patched::use_experimental_patches();
     match encoding {
         "vortex.list" => index == 1,
         "vortex.listview" => index == 1 || index == 2,
         "vortex.varbin" | "vortex.chunked" | "vortex.runend" | "vortex.sparse" => index == 0,
         "vortex.fsst" => (buffers == 3 && index == 1) || (buffers == 2 && index == 0),
-        "vortex.alp" => index == 1 || index == 3,
+        "vortex.alp" => index == 1 || index == 3 || (patch_conversion && index == 2),
         "vortex.alprd" => index == 2,
+        "fastlanes.bitpacked" => {
+            // A patchless BitPacked node may instead have a boolean validity child.
+            matches!(dtype, DType::Primitive(_, _))
+                && (index == 0 || (patch_conversion && index == 1))
+        }
         _ => false,
     }
 }
 
-fn typed_validation_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult<u64> {
-    let id = array.encoding_id();
-    let mut bytes = 0;
-    for (index, child) in array.children_iter().enumerate() {
-        let work = if validation_child(id.as_ref(), array.nbuffers(), index) {
-            typed_numeric_bytes(child, session)?
-        } else {
-            typed_validation_bytes(child, session)?
+// Vortex's serialized nodes don't store their own lengths or dtypes. Its
+// public ArrayChildren interface carries both, exactly as selected by the
+// encoding plugin. Interpose there rather than guessing metadata slot widths
+// or charging after a parent has already executed its children.
+struct InspectionDecoder<'a> {
+    context: &'a ReadContext,
+    session: &'a VortexSession,
+    budget: &'a DecodeBudget,
+    validation_bytes: Cell<u64>,
+    declared_bytes: Cell<u64>,
+}
+
+impl InspectionDecoder<'_> {
+    fn decode(&self, array: &SerializedArray, dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
+        let encoding = self
+            .context
+            .resolve(array.encoding_id())
+            .ok_or_else(|| vortex_err!("Unknown Vortex array encoding"))?;
+        let declared = compressed_bytes(encoding.as_ref(), array.metadata(), Some(dtype))?;
+        self.declared_bytes
+            .set(add_decode_bytes(self.declared_bytes.get(), declared)?);
+        let plugin = self
+            .session
+            .arrays()
+            .registry()
+            .get(&encoding)
+            .ok_or_else(|| vortex_err!("Unknown Vortex array encoding {encoding}"))?;
+        let buffers = (0..array.nbuffers())
+            .map(|index| array.buffer(index))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let children = InspectionChildren {
+            parent: array,
+            encoding: encoding.as_ref(),
+            decoder: self,
         };
-        bytes = add_decode_bytes(bytes, work)?;
+        // This is a throwaway typed tree for admission, not the query's data
+        // result. The real Vortex reader populates its own serialized stats.
+        let decoded = plugin.deserialize(
+            dtype,
+            len,
+            array.metadata(),
+            &buffers,
+            &children,
+            self.session,
+        )?;
+        vortex_ensure!(
+            decoded.dtype() == dtype
+                && decoded.len() == len
+                && plugin.is_supported_encoding(&decoded.encoding_id()),
+            "Invalid typed Vortex inspection array"
+        );
+        Ok(decoded)
     }
-    Ok(bytes)
+
+    fn reserve_validation(&self, array: &ArrayRef) -> VortexResult<()> {
+        let bytes = typed_numeric_bytes(array, self.session)?;
+        let total = add_decode_bytes(self.validation_bytes.get(), bytes)?;
+        self.budget.charge(bytes)?;
+        self.validation_bytes.set(total);
+        Ok(())
+    }
+}
+
+struct InspectionChildren<'a, 'b> {
+    parent: &'a SerializedArray,
+    encoding: &'a str,
+    decoder: &'a InspectionDecoder<'b>,
+}
+
+impl ArrayChildren for InspectionChildren<'_, '_> {
+    fn get(&self, index: usize, dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
+        vortex_ensure!(index < self.len(), "Invalid Vortex array child index");
+        let child = self.decoder.decode(&self.parent.child(index), dtype, len)?;
+        if validation_child(self.encoding, self.parent.nbuffers(), index, dtype) {
+            // The parent has not received the child yet and thus cannot run
+            // its validator until the complete numeric backing is admitted.
+            self.decoder.reserve_validation(&child)?;
+        }
+        Ok(child)
+    }
+
+    fn len(&self) -> usize {
+        self.parent.nchildren()
+    }
 }
 
 fn declared_decode_bytes(
@@ -443,25 +396,22 @@ fn declared_decode_bytes(
     inspect_vector: bool,
 ) -> VortexResult<(u64, usize)> {
     let context: &ReadContext = flat.array_ctx();
-    let mut stack = vec![(array.clone(), Some(flat.dtype().clone()), false)];
+    let mut stack = vec![(array.clone(), true)];
     let mut lower = 0_u64;
-    let mut inspection = 0_u64;
     let mut compressed_text = false;
     let mut needs_typed = inspect_vector;
-    while let Some((array, dtype, validation)) = stack.pop() {
+    while let Some((array, root)) = stack.pop() {
+        let dtype = root.then(|| flat.dtype());
         let encoding = context
             .resolve(array.encoding_id())
             .ok_or_else(|| vortex_err!("Unknown Vortex array encoding"))?;
-        let declared = compressed_bytes(encoding.as_ref(), array.metadata(), dtype.as_ref())?;
+        let declared = compressed_bytes(encoding.as_ref(), array.metadata(), dtype)?;
         lower = add_decode_bytes(lower, declared)?;
-        if validation {
-            inspection = add_decode_bytes(inspection, declared)?;
-        }
         compressed_text |= matches!(encoding.as_ref(), "vortex.fsst" | "vortex.onpair");
         // Plain structural/physical arrays need no additional admission pass
         // unless a descendant has an encoded numeric output or text codec.
         needs_typed |= encoding.as_ref() == "vortex.zstd"
-            && !matches!(dtype.as_ref(), Some(DType::Utf8(_) | DType::Binary(_)));
+            && !matches!(dtype, Some(DType::Utf8(_) | DType::Binary(_)));
         needs_typed |= !matches!(
             encoding.as_ref(),
             "vortex.primitive"
@@ -476,27 +426,27 @@ fn declared_decode_bytes(
                 | "vortex.zstd"
         );
         for index in 0..array.nchildren() {
-            let child = child_dtype(encoding.as_ref(), dtype.as_ref(), &array, index)?;
-            let check = validation || validation_child(encoding.as_ref(), array.nbuffers(), index);
-            stack.push((array.child(index), child, check));
+            stack.push((array.child(index), false));
         }
     }
     if !needs_typed {
         return Ok((lower, 0));
     }
-    // Only offset/shape validation can execute during typed deserialization.
-    // Reserve its known compressed declaration before handing it to Vortex.
-    budget.charge(inspection)?;
     let length = usize::try_from(flat.row_count())
         .map_err(|_| vortex_err!("Invalid Vortex flat segment length"))?;
-    let decoded = array.decode(flat.dtype(), length, context, session)?;
-    let validation = typed_validation_bytes(&decoded, session)?;
-    if validation > inspection {
-        budget.charge(validation - inspection)?;
-    }
-    // All payload decoders are admitted at their exact typed widths once, at
-    // the bound segment source immediately before projection execution.
-    let mut bytes = typed_numeric_bytes(&decoded, session)?.max(lower);
+    let decoder = InspectionDecoder {
+        context,
+        session,
+        budget,
+        validation_bytes: Cell::new(0),
+        declared_bytes: Cell::new(0),
+    };
+    let decoded = decoder.decode(&array, flat.dtype(), length)?;
+    // The plugin gave every child its actual dtype/length. All projection
+    // payloads are admitted at that width, once, before returning the segment.
+    let mut bytes = typed_numeric_bytes(&decoded, session)?
+        .max(decoder.declared_bytes.get())
+        .max(lower);
     let backing = if inspect_vector {
         vector_backing_bytes(&decoded)?
     } else {
@@ -818,6 +768,72 @@ mod tests {
         let dictionary = DictArray::try_new(codes, values)?.into_array();
         // Two selected values and the complete encoded dictionary are admitted.
         assert_eq!(typed_numeric_bytes(&dictionary, &session)?, (64 + 2) * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn encoded_shape_slots_are_reserved_before_their_parent() -> VortexResult<()> {
+        use vortex::array::arrays::ListViewArray;
+        use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
+        let session = VortexSession::default();
+        let array_context = ArrayContext::empty();
+        let mut ctx = session.create_execution_ctx();
+        let offsets = bitpack_encode(&PrimitiveArray::from_iter([0_u32, 2, 4]), 3, None, &mut ctx)?
+            .into_array();
+        let sizes = bitpack_encode(&PrimitiveArray::from_iter([2_u32, 2, 2]), 2, None, &mut ctx)?
+            .into_array();
+        let elements = PrimitiveArray::from_iter([1_f32, 2., 3., 4., 5., 6.]).into_array();
+        let list =
+            ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable)?.into_array();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in list.serialize(&array_context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            3,
+            list.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(array_context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let budget = DecodeBudget::new();
+        let (bytes, _) =
+            declared_decode_bytes(serialized.clone(), &flat, &session, &budget, false)?;
+        // Both 3-element U32 shape arrays are admitted before the validator;
+        // the subsequent projection is returned as a separate charge.
+        assert_eq!(bytes, 24);
+        assert_eq!(
+            budget.remaining.load(Ordering::Relaxed),
+            MAX_QUERY_DECODE_BYTES - 24
+        );
+        let depleted = DecodeBudget {
+            remaining: AtomicU64::new(11),
+        };
+        let decoder = InspectionDecoder {
+            context: flat.array_ctx(),
+            session: &session,
+            budget: &depleted,
+            validation_bytes: Cell::new(0),
+            declared_bytes: Cell::new(0),
+        };
+        let children = InspectionChildren {
+            parent: &serialized,
+            encoding: "vortex.listview",
+            decoder: &decoder,
+        };
+        // The parent can't obtain the first encoded shape child on an
+        // insufficient remaining budget, so cannot execute it for validation.
+        assert!(
+            children
+                .get(
+                    1,
+                    &DType::Primitive(PType::U32, vortex::dtype::Nullability::NonNullable),
+                    3
+                )
+                .is_err()
+        );
+        assert_eq!(decoder.validation_bytes.get(), 0);
+        assert_eq!(depleted.remaining.load(Ordering::Relaxed), 11);
         Ok(())
     }
 
