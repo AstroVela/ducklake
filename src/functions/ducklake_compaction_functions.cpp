@@ -495,16 +495,18 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique
 
 unique_ptr<LogicalOperator>
 DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry> source_files) {
-	// The source group's version is table-local. A version-only catalog cache may
-	// have been loaded at a different table's source snapshot and omit historical columns.
-	auto snapshot_id = source_files[0].file.begin_snapshot;
-	DuckLakeSnapshot snapshot(snapshot_id, source_files[0].schema_version, 0, 0);
-
-	auto entry = catalog.GetEntryForPhysicalSnapshot(transaction, snapshot, table_id);
-	if (!entry) {
-		throw InternalException("DuckLakeCompactor: failed to find table entry for given snapshot id");
+	// The source group's version is table-local. Resolve the canonical physical
+	// layout, and reuse it across all output groups of that same table/version.
+	auto version = source_files[0].schema_version;
+	auto layout = source_layouts.find(version);
+	if (layout == source_layouts.end()) {
+		auto entry = catalog.GetEntryForSchemaVersion(transaction, table_id, version);
+		if (!entry) {
+			throw InternalException("DuckLakeCompactor: failed to find physical table layout");
+		}
+		layout = source_layouts.emplace(version, entry->Cast<DuckLakeTableEntry>()).first;
 	}
-	auto &table = entry->Cast<DuckLakeTableEntry>();
+	auto &table = layout->second.get();
 
 	auto table_idx = binder.GenerateTableIndex();
 	unique_ptr<FunctionData> bind_data;
@@ -519,7 +521,6 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	// set the files to scan as only the files we are trying to compact
 	vector<DuckLakeFileListEntry> files_to_scan;
 	vector<DuckLakeCompactionFileEntry> actionable_source_files;
-	set<MappingIndex> prepared_mappings;
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	auto rewrite = DuckLakeVortexRewriteState::Get(context);
 #endif
@@ -625,12 +626,29 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 		}
 	}
 
+	// If compaction should be ordered, add Order By (and projection) to logical plan
+	// Do not pull the sort setting at the time of the creation of the files being compacted,
+	// and instead pull the latest sort setting
+	// First, see if there are transaction local changes to the table
+	// Then fall back to latest snapshot if no local changes
+	auto latest_entry = transaction.GetTransactionLocalEntry(CatalogType::TABLE_ENTRY, table.schema.name, table.name);
+	if (!latest_entry) {
+		auto latest_snapshot = transaction.GetSnapshot();
+		latest_entry = catalog.GetEntryById(transaction, latest_snapshot, table_id);
+		if (!latest_entry) {
+			throw InternalException("DuckLakeCompactor: failed to find local table entry");
+		}
+	}
+	auto &latest_table = latest_entry->Cast<DuckLakeTableEntry>();
+
+	auto sort_data = latest_table.GetSortData();
 	bool write_row_id = false;
 	bool write_snapshot_id = false;
 	switch (type) {
 	case CompactionType::MERGE_ADJACENT_TABLES: {
-		// if files are adjacent, we don't need to write the row-id to the file
-		write_row_id = !files_are_adjacent;
+		// Adjacency permits an implicit row ID only if the output preserves the
+		// source order. A current sort key can reorder historical rows.
+		write_row_id = !files_are_adjacent || sort_data;
 		write_snapshot_id = true;
 		break;
 	}
@@ -684,22 +702,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 		root = DuckLakeInsert::InsertCasts(binder, root);
 	}
 
-	// If compaction should be ordered, add Order By (and projection) to logical plan
-	// Do not pull the sort setting at the time of the creation of the files being compacted,
-	// and instead pull the latest sort setting
-	// First, see if there are transaction local changes to the table
-	// Then fall back to latest snapshot if no local changes
-	auto latest_entry = transaction.GetTransactionLocalEntry(CatalogType::TABLE_ENTRY, table.schema.name, table.name);
-	if (!latest_entry) {
-		auto latest_snapshot = transaction.GetSnapshot();
-		latest_entry = catalog.GetEntryById(transaction, latest_snapshot, table_id);
-		if (!latest_entry) {
-			throw InternalException("DuckLakeCompactor: failed to find local table entry");
-		}
-	}
-	auto &latest_table = latest_entry->Cast<DuckLakeTableEntry>();
-
-	auto sort_data = latest_table.GetSortData();
+	// Apply the same current order to the selected historical layout.
 	if (sort_data) {
 		auto layout_sort = DuckLakeSort::ForLayout(*sort_data, latest_table, table);
 		root = DuckLakeCompactor::InsertSort(binder, root, table, &layout_sort);

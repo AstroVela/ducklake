@@ -223,7 +223,7 @@ public:
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	vector<DuckLakeVortexSnapshotFile> GetVortexSnapshotFiles(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
 	                                                          idx_t max_files);
-	vector<DuckLakeInlinedTableInfo> ReadVortexInlineTableRegistry(TableIndex table_id);
+	vector<DuckLakeInlinedTableInfo> ReadVortexInlineTableRegistry(TableIndex table_id, DuckLakeSnapshot snapshot);
 	vector<DuckLakeColumnInfo> ReadVortexInlineColumns(TableIndex table_id, idx_t schema_version,
 	                                                  DuckLakeSnapshot snapshot, const vector<FieldIndex> &fields);
 	DuckLakeVortexInlineStats ReadVortexInlineStats(DuckLakeSnapshot snapshot, const string &table, idx_t limit,
