@@ -147,7 +147,7 @@ SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, C
 		auto partition_sql_exprs = table.GetPartitionSQLExpressions();
 		string projection = "row_id, begin_snapshot, end_snapshot";
 		if (!sort_order_sql.empty() || !partition_sql_exprs.empty()) {
-			if (table.catalog.HasPostgresMetadata()) {
+			if (transaction.GetCatalog().HasPostgresMetadata()) {
 				// PostgreSQL stores some logical types (including LIST) as text and
 				// VARCHAR as raw BYTEA. Reconstruct the same logical columns used by
 				// the inline reader before evaluating sort or partition expressions.
