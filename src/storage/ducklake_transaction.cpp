@@ -1716,16 +1716,38 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		}
 		return schema;
 	};
-	context.get_inlined_table_names = [&](TableIndex table_id) {
-		vector<string> names;
-		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
+	context.get_inline_stats_input = [&](TableIndex table_id, DuckLakeSnapshot snapshot) {
+		DuckLakeInlineStatsInput input;
+		auto entry = ducklake_catalog.GetEntryById(*this, snapshot, table_id);
 		if (!entry) {
-			return names;
+			return input;
 		}
-		for (auto &t : entry->Cast<DuckLakeTableEntry>().GetInlinedDataTables(*this, transaction_snapshot)) {
-			names.push_back(t.table_name);
+		auto &table = entry->Cast<DuckLakeTableEntry>();
+		for (auto &layout : table.GetInlinedDataTables(*this, snapshot)) {
+			auto count = metadata_manager->GetNetInlinedRowCount(layout.table_name, snapshot);
+			if (count == 0) {
+				continue;
+			}
+			if (ducklake_catalog.HasPostgresMetadata() && layout.schema_version != snapshot.schema_version) {
+				auto begin = metadata_manager->GetBeginSnapshotForSchemaVersion(table_id, layout.schema_version);
+				DuckLakeSnapshot layout_snapshot(begin, layout.schema_version, 0, 0);
+				auto layout_entry = ducklake_catalog.GetEntryById(*this, layout_snapshot, table_id);
+				if (!layout_entry) {
+					input.comparable = false;
+					return input;
+				}
+				auto &historical_table = layout_entry->Cast<DuckLakeTableEntry>();
+				for (auto &field : table.GetFieldData().GetFieldIds()) {
+					auto prior = historical_table.GetFieldId(field->GetFieldIndex());
+					if (!prior || prior->Name() != field->Name() || prior->Type() != field->Type()) {
+						input.comparable = false;
+						return input;
+					}
+				}
+			}
+			input.tables.push_back({layout.table_name, count});
 		}
-		return names;
+		return input;
 	};
 	context.get_exact_data_file_row_count = [&](TableIndex table_id) -> optional_idx {
 		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
@@ -1733,13 +1755,6 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			return optional_idx();
 		}
 		return entry->Cast<DuckLakeTableEntry>().GetExactDataFileRowCount(*this);
-	};
-	context.get_net_inlined_row_count = [&](TableIndex table_id) -> idx_t {
-		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
-		if (!entry) {
-			return 0;
-		}
-		return entry->Cast<DuckLakeTableEntry>().GetNetInlinedRowCount(*this);
 	};
 	context.build_stats_map = [&](vector<DuckLakeGlobalStatsInfo> &stats) {
 		auto &schema = ducklake_catalog.GetSchemaForSnapshot(*this, GetSnapshot());

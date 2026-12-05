@@ -808,7 +808,7 @@ static bool IsFoldableScalarType(const LogicalType &type) {
 }
 
 bool DuckLakeTransactionState::TryMergeInlinedStats(const vector<DuckLakeColumnSchemaEntry> &columns,
-                                                    const vector<string> &inlined_table_names,
+                                                    const vector<DuckLakeVisibleInlineTable> &inlined_tables,
                                                     DuckLakeSnapshot snapshot, DuckLakeTableStats &target,
                                                     const DuckLakeCommitContext &context) {
 	// We can only compute exact inlined min/max for top-level foldable scalar columns. If any column is a
@@ -818,7 +818,7 @@ bool DuckLakeTransactionState::TryMergeInlinedStats(const vector<DuckLakeColumnS
 			return false;
 		}
 	}
-	for (auto &inlined_table_name : inlined_table_names) {
+	for (auto &inlined_table : inlined_tables) {
 		// Build one aggregate query: COUNT(*) followed by (MIN, MAX, COUNT(col), nan-flag) per column.
 		string select_list = "COUNT(*)";
 		for (auto &col : columns) {
@@ -831,15 +831,15 @@ bool DuckLakeTransactionState::TryMergeInlinedStats(const vector<DuckLakeColumnS
 			                                  col_ident, col_ident, nan_expr);
 		}
 		auto sql = DuckLakeMetadataManager::ReadInlinedDataAggregatesSql(
-		    DuckLakeUtil::SQLIdentifierToString(inlined_table_name), select_list);
+		    DuckLakeUtil::SQLIdentifierToString(inlined_table.name), select_list);
 		auto result = context.query_metadata_with_snapshot(snapshot, sql);
 		if (result->HasError()) {
 			result->GetErrorObject().Throw("Failed to read inlined-data aggregates from DuckLake: ");
 		}
 		for (auto &row : *result) {
 			auto total = static_cast<idx_t>(row.template GetValue<int64_t>(0));
-			if (total == 0) {
-				break;
+			if (total != inlined_table.rows) {
+				return false;
 			}
 			idx_t col_offset = 1;
 			for (auto &col : columns) {
@@ -986,19 +986,23 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 	// 3. Fold in committed inlined data (REWRITE_DELETES does not rewrite inlined data). Pass only the top-level
 	//    roots: TryMergeInlinedStats references each column by name against the inlined table and bails on any
 	//    non-scalar root; feeding it nested leaves would emit MIN("<leaf>") against a column that does not exist.
-	idx_t net_inlined = context.get_net_inlined_row_count(table_id);
-	if (net_inlined > 0) {
+	auto inlined = context.get_inline_stats_input(table_id, snapshot);
+	if (!inlined.comparable) {
+		return;
+	}
+	if (!inlined.tables.empty()) {
 		vector<DuckLakeColumnSchemaEntry> root_columns;
 		for (auto &col : columns) {
 			if (col.is_root) {
 				root_columns.push_back(col);
 			}
 		}
-		auto inlined_table_names = context.get_inlined_table_names(table_id);
-		if (!TryMergeInlinedStats(root_columns, inlined_table_names, snapshot, new_stats, context)) {
+		if (!TryMergeInlinedStats(root_columns, inlined.tables, snapshot, new_stats, context)) {
 			return; // cannot account for inlined data exactly - keep the existing stats and the scan fallback
 		}
-		new_stats.record_count += net_inlined;
+		for (auto &table : inlined.tables) {
+			new_stats.record_count += table.rows;
+		}
 	}
 
 	// 4. Make sure every committed column (root or nested leaf) appears so its global row is refreshed (a column with
