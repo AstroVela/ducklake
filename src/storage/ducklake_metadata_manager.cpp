@@ -585,6 +585,24 @@ vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadInlinedTableRegist
 	return ParseInlinedTableRegistry(*result);
 }
 
+bool DuckLakeMetadataManager::HasPostgresInlineRowsForFlush(const string &table_name, DuckLakeSnapshot snapshot) {
+	auto &catalog = transaction.GetCatalog();
+	auto relation = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + "." +
+	                DuckLakeUtil::SQLIdentifierToString(table_name);
+	// A flush also materializes rows with an end_snapshot, so net visibility is not enough.
+	// Use the exact physical relation name, outside the metadata placeholder substitution.
+	auto sql = StringUtil::Format("SELECT 1 AS present FROM %s WHERE begin_snapshot <= %llu LIMIT 1", relation,
+	                              snapshot.snapshot_id);
+	auto result = transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
+	                                                        DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
+	                                                        DuckLakeUtil::SQLLiteralToString(sql)));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to check DuckLake inline rows for flush: ");
+	}
+	auto chunk = result->Fetch();
+	return chunk && chunk->size() != 0;
+}
+
 #ifdef DUCKLAKE_ENABLE_VORTEX
 vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadVortexInlineTableRegistry(TableIndex table_id) {
 	constexpr idx_t MAX_INLINE_TABLES = 64;
