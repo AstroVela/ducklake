@@ -4124,8 +4124,12 @@ def check_historical_inline_defaults(args, writer, services, server, store, data
             writer(f"CREATE TABLE {catalog}.items(embedding FLOAT[])")
             writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
             writer(f"INSERT INTO {catalog}.items VALUES ({vector}::FLOAT[])")
-            writer(f"ALTER TABLE {catalog}.items ADD COLUMN id BIGINT DEFAULT 9000")
-            writer(f"ALTER TABLE {catalog}.items ADD COLUMN category VARCHAR DEFAULT {literal(category)}")
+            if mode == "null":
+                writer(f"ALTER TABLE {catalog}.items ADD COLUMN id BIGINT")
+                writer(f"ALTER TABLE {catalog}.items ADD COLUMN category VARCHAR")
+            else:
+                writer(f"ALTER TABLE {catalog}.items ADD COLUMN id BIGINT DEFAULT 9000")
+                writer(f"ALTER TABLE {catalog}.items ADD COLUMN category VARCHAR DEFAULT {literal(category)}")
             value = None
             if mode == "value":
                 value = "original '猫"
@@ -4158,14 +4162,22 @@ def check_historical_inline_defaults(args, writer, services, server, store, data
         if mode == "oversized":
             writer(native_search(catalog, category=category), "exceeds its byte budget")
         else:
-            result = json.loads(writer(native_search(catalog, category=category)))
-            hits = result["hits"]
-            assert len(hits) == 1 and hits[0]["id"] == 9000
-            assert hits[0]["category"] == category and hits[0]["payload"] == value
+            if mode == "null":
+                search = (
+                    "SELECT to_json(r) FROM ducklake_vortex_search_diagnostics("
+                    f"'{catalog}','main','items','knn',{vector}::FLOAT[],1) r"
+                )
+                expected_id, expected_category, predicate = None, None, "id IS NULL"
+            else:
+                search = native_search(catalog, category=category)
+                expected_id, expected_category, predicate = 9000, category, f"category={literal(category)}"
+            hits = json.loads(writer(search))["hits"]
+            assert len(hits) == 1 and hits[0]["id"] == expected_id
+            assert hits[0]["category"] == expected_category and hits[0]["payload"] == value
             assert hits[0]["embedding"] == vector
             ordinary = json.loads(writer(
                 f"SELECT to_json(struct_pack(id:=id,category:=category,payload:=payload)) "
-                f"FROM {catalog}.items WHERE category={literal(category)}"
+                f"FROM {catalog}.items WHERE {predicate}"
             ))
             assert ordinary == {key: hits[0][key] for key in ("id", "category", "payload")}
         if mode == "value":
