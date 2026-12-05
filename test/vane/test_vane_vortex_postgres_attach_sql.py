@@ -2620,6 +2620,16 @@ def check_f_projection_budgets(reader, writer):
     )
     reader(native_search(category="vector-width"), "Index vector dimension mismatch")
     writer("DELETE FROM lake.items WHERE id >= 30000")
+    writer(
+        "INSERT INTO lake.items SELECT i,CASE WHEN i=30008 THEN "
+        f"list_resize({vector}::FLOAT[],65536,0::FLOAT) ELSE {vector}::FLOAT[] END,"
+        "CASE WHEN i=30008 THEN 'skipped-width' ELSE 'bounded-width' END,'gap' "
+        "FROM range(30000,30017)t(i)"
+    )
+    bounded = json.loads(reader(native_search(category="bounded-width")))
+    assert len(bounded["hits"]) == 5 and all(hit["id"] != 30008 for hit in bounded["hits"])
+    reader(native_search(category="skipped-width"), "Index vector dimension mismatch")
+    writer("DELETE FROM lake.items WHERE id >= 30000")
 
 
 def check_mixed(
