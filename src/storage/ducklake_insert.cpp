@@ -663,6 +663,9 @@ DuckLakeColumnStats DuckLakeInsert::ParseColumnStats(const LogicalType &type, co
 
 void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, DataChunk &chunk,
                                      const string &encryption_key, optional_idx partition_id, bool set_snapshot_id) {
+	auto &columns = global_state.table.GetColumns();
+	auto row_id_name = DuckLakeUtil::InternalFileColumnName(columns, "_ducklake_internal_row_id");
+	auto snapshot_id_name = DuckLakeUtil::InternalFileColumnName(columns, "_ducklake_internal_snapshot_id");
 	for (idx_t r = 0; r < chunk.size(); r++) {
 		DuckLakeDataFile data_file;
 		data_file.file_name = chunk.GetValue(0, r).GetValue<string>();
@@ -685,8 +688,8 @@ void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, Da
 			auto &col_name = StringValue::Get(struct_children[0]);
 			auto &col_stats = MapValue::GetChildren(struct_children[1]);
 			auto column_names = DuckLakeUtil::ParseQuotedList(col_name, '.');
-			// FIXME: this should be checked differently
-			if (column_names[0] == "_ducklake_internal_snapshot_id") {
+			// The synthetic names are disjoint from the actual table fields.
+			if (column_names[0] == snapshot_id_name) {
 				if (set_snapshot_id) {
 					// set start snapshot id based on the minimum written to the file
 					auto snapshot_stats = ParseColumnStats(LogicalType::UBIGINT, col_stats);
@@ -699,7 +702,7 @@ void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, Da
 				}
 				continue;
 			}
-			if (column_names[0] == "_ducklake_internal_row_id") {
+			if (column_names[0] == row_id_name) {
 				if (set_snapshot_id) {
 					// extract the min row_id so flushed files preserve the original row_id_start
 					auto row_id_stats = ParseColumnStats(LogicalType::BIGINT, col_stats);
@@ -865,17 +868,18 @@ static bool WriteSnapshotId(InsertVirtualColumns virtual_columns) {
 	       virtual_columns == InsertVirtualColumns::WRITE_ROW_ID_AND_SNAPSHOT_ID;
 }
 
-static Value WrittenFieldIds(DuckLakeFieldData &field_data, InsertVirtualColumns virtual_columns) {
+static Value WrittenFieldIds(DuckLakeFieldData &field_data, InsertVirtualColumns virtual_columns,
+                             const string &row_id_name, const string &snapshot_id_name) {
 	child_list_t<Value> values;
 	for (idx_t c_idx = 0; c_idx < field_data.GetColumnCount(); c_idx++) {
 		auto &field_id = field_data.GetByRootIndex(PhysicalIndex(c_idx));
 		values.emplace_back(field_id.Name(), GetFieldIdValue(field_id));
 	}
 	if (WriteRowId(virtual_columns)) {
-		values.emplace_back("_ducklake_internal_row_id", Value::BIGINT(MultiFileReader::ROW_ID_FIELD_ID));
+		values.emplace_back(row_id_name, Value::BIGINT(MultiFileReader::ROW_ID_FIELD_ID));
 	}
 	if (WriteSnapshotId(virtual_columns)) {
-		values.emplace_back("_ducklake_internal_snapshot_id",
+		values.emplace_back(snapshot_id_name,
 		                    Value::BIGINT(MultiFileReader::LAST_UPDATED_SEQUENCE_NUMBER_ID));
 	}
 	return Value::STRUCT(std::move(values));
@@ -1034,8 +1038,10 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 		generated_ids = DuckLakeFieldData::FromColumns(copy_input.columns);
 	}
 	auto &field_ids = copy_input.field_data ? *copy_input.field_data : *generated_ids;
+	auto row_id_name = DuckLakeUtil::InternalFileColumnName(copy_input.columns, "_ducklake_internal_row_id");
+	auto snapshot_id_name = DuckLakeUtil::InternalFileColumnName(copy_input.columns, "_ducklake_internal_snapshot_id");
 	vector<Value> field_input;
-	field_input.push_back(WrittenFieldIds(field_ids, copy_input.virtual_columns));
+	field_input.push_back(WrittenFieldIds(field_ids, copy_input.virtual_columns, row_id_name, snapshot_id_name));
 	info->options["field_ids"] = std::move(field_input);
 	if (!copy_input.encryption_key.empty()) {
 		child_list_t<Value> values;
@@ -1088,11 +1094,11 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 	auto names_to_write = copy_input.columns.GetColumnNames();
 	auto types_to_write = copy_input.columns.GetColumnTypes();
 	if (WriteRowId(copy_input.virtual_columns)) {
-		names_to_write.push_back("_ducklake_internal_row_id");
+		names_to_write.push_back(row_id_name);
 		types_to_write.push_back(LogicalType::BIGINT);
 	}
 	if (WriteSnapshotId(copy_input.virtual_columns)) {
-		names_to_write.push_back("_ducklake_internal_snapshot_id");
+		names_to_write.push_back(snapshot_id_name);
 		types_to_write.push_back(LogicalType::BIGINT);
 	}
 

@@ -196,25 +196,29 @@ optional_ptr<CatalogEntry> DuckLakeSchemaEntry::CreateType(CatalogTransaction tr
 void DuckLakeSchemaEntry::Alter(CatalogTransaction catalog_transaction, AlterInfo &info) {
 	auto &context = catalog_transaction.GetContext();
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
+	auto &lake = catalog.Cast<DuckLakeCatalog>();
+	unique_ptr<DuckLakeTransaction::PostgresMaintenanceScope> validation;
+	auto *target_schema = this;
+	const bool alters_table = info.type == AlterType::ALTER_TABLE || info.type == AlterType::SET_COLUMN_COMMENT ||
+	                          (info.type == AlterType::SET_COMMENT &&
+	                           info.Cast<SetCommentInfo>().entry_catalog_type == CatalogType::TABLE_ENTRY);
+	if (lake.HasPostgresMetadata() && alters_table) {
+		// Every staged table overlay must start from a complete logical
+		// descriptor, even if this statement only changes a comment. Subsequent
+		// row-dependent DDL can then safely reuse that transaction-local entry.
+		validation = transaction.PreparePostgresMaintenance("alter DuckLake table", false);
+		if (!GetSchemaId().IsTransactionLocal()) {
+			auto &schemas = lake.GetSchemaForValidatedAlter(transaction, transaction.GetSnapshot());
+			auto current = schemas.GetEntryById(GetSchemaId());
+			if (!current) {
+				throw BinderException("DuckLake schema %s is not visible for validated ALTER", name);
+			}
+			target_schema = &current->Cast<DuckLakeSchemaEntry>();
+		}
+	}
 	switch (info.type) {
 	case AlterType::ALTER_TABLE: {
 		auto &alter = info.Cast<AlterTableInfo>();
-		unique_ptr<DuckLakeTransaction::PostgresMaintenanceScope> validation;
-		auto *target_schema = this;
-		auto &lake = catalog.Cast<DuckLakeCatalog>();
-		if (lake.HasPostgresMetadata() && alter.alter_table_type == AlterTableType::SET_NOT_NULL) {
-			// Resolve the target under complete PostgreSQL visibility, before
-			// copying its fields or checking whether the column exists.
-			validation = transaction.PreparePostgresMaintenance("validate DuckLake NOT NULL constraint", false);
-			if (!GetSchemaId().IsTransactionLocal()) {
-				auto &schemas = lake.GetSchemaForValidatedAlter(transaction, transaction.GetSnapshot());
-				auto current = schemas.GetEntryById(GetSchemaId());
-				if (!current) {
-					throw BinderException("DuckLake schema %s is not visible for validated ALTER", name);
-				}
-				target_schema = &current->Cast<DuckLakeSchemaEntry>();
-			}
-		}
 		// LookupEntry still resolves staged transaction-local table changes first.
 		auto table_entry = target_schema->GetEntry(catalog_transaction, CatalogType::TABLE_ENTRY, alter.name);
 		if (!table_entry || table_entry->type != CatalogType::TABLE_ENTRY) {
@@ -224,7 +228,7 @@ void DuckLakeSchemaEntry::Alter(CatalogTransaction catalog_transaction, AlterInf
 		auto new_table = table.Alter(context, transaction, alter);
 		if (alter.alter_table_type == AlterTableType::RENAME_TABLE) {
 			// We must check if this view name does not yet exist.
-			auto existing_table = GetEntry(catalog_transaction, CatalogType::TABLE_ENTRY, new_table->name);
+			auto existing_table = target_schema->GetEntry(catalog_transaction, CatalogType::TABLE_ENTRY, new_table->name);
 			if (StringUtil::Lower(alter.name) != StringUtil::Lower(new_table->name) && existing_table) {
 				throw BinderException("Cannot rename table %s to %s, since %s already exists.", alter.name,
 				                      new_table->name, new_table->name);
@@ -257,8 +261,8 @@ void DuckLakeSchemaEntry::Alter(CatalogTransaction catalog_transaction, AlterInf
 		auto &alter = info.Cast<SetCommentInfo>();
 		switch (alter.entry_catalog_type) {
 		case CatalogType::TABLE_ENTRY: {
-			auto table_entry = GetEntry(catalog_transaction, CatalogType::TABLE_ENTRY, alter.name);
-			if (table_entry->type != CatalogType::TABLE_ENTRY) {
+			auto table_entry = target_schema->GetEntry(catalog_transaction, CatalogType::TABLE_ENTRY, alter.name);
+			if (!table_entry || table_entry->type != CatalogType::TABLE_ENTRY) {
 				throw BinderException("Cannot use ALTER TABLE on entry %s - it is not a table", alter.name);
 			}
 			auto &table = table_entry->Cast<DuckLakeTableEntry>();
@@ -283,8 +287,8 @@ void DuckLakeSchemaEntry::Alter(CatalogTransaction catalog_transaction, AlterInf
 	}
 	case AlterType::SET_COLUMN_COMMENT: {
 		auto &alter = info.Cast<SetColumnCommentInfo>();
-		auto table_entry = GetEntry(catalog_transaction, CatalogType::TABLE_ENTRY, alter.name);
-		if (table_entry->type != CatalogType::TABLE_ENTRY) {
+		auto table_entry = target_schema->GetEntry(catalog_transaction, CatalogType::TABLE_ENTRY, alter.name);
+		if (!table_entry || table_entry->type != CatalogType::TABLE_ENTRY) {
 			throw BinderException("Cannot comment on columns for entry %s - it is not a table", alter.name);
 		}
 		auto &table = table_entry->Cast<DuckLakeTableEntry>();
