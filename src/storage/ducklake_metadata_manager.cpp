@@ -5381,18 +5381,19 @@ VALUES %s;
 		}
 	}
 
-	// All retained mask versions of a surviving source participate in the
-	// change feed, even when one or more intermediate snapshots have expired.
-	// Reclaim the history with its source, not independently of its successors.
+	// A range change scan needs every mask whose visibility ends at or
+	// after its start, including the cumulative predecessor at that exact
+	// boundary. Preserve gaps between retained snapshots, but masks ending
+	// strictly before the earliest retained snapshot cannot be read again.
 	result = transaction.Query(R"(
 SELECT delete_file_id, table_id, path, path_is_relative
 FROM {METADATA_CATALOG}.ducklake_delete_file masks
 WHERE NOT EXISTS (
     SELECT 1 FROM {METADATA_CATALOG}.ducklake_data_file data
     WHERE data.data_file_id = masks.data_file_id
-);)");
+) OR masks.end_snapshot < (SELECT MIN(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot);)");
 	if (result->HasError()) {
-		result->GetErrorObject().Throw("Failed to identify expired DuckLake delete mask sources: ");
+		result->GetErrorObject().Throw("Failed to identify expired DuckLake delete masks: ");
 	}
 	vector<DuckLakeFileForCleanup> cleanup_deletes;
 	for (auto &row : *result) {

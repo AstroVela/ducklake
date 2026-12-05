@@ -245,3 +245,39 @@ statement error
 INSERT INTO ducklake.not_null_after_update_transaction VALUES (NULL);
 ----
 NOT NULL constraint failed
+
+
+# An imported file without a physical field makes its global statistics
+# incomplete. NULL does not mean proven absence of null values.
+statement ok
+CREATE TABLE ducklake.not_null_unknown_stats(id BIGINT, n BIGINT DEFAULT 7);
+
+statement ok
+INSERT INTO ducklake.not_null_unknown_stats VALUES (1,NULL),(2,9);
+
+statement ok
+COPY (SELECT 3::BIGINT AS id) TO '${DATA_PATH}/not_null_unknown_stats.parquet' (FORMAT PARQUET);
+
+statement ok
+CALL ducklake_add_data_files('ducklake','not_null_unknown_stats','${DATA_PATH}/not_null_unknown_stats.parquet',allow_missing=>true);
+
+query I
+SELECT count(*) FROM ducklake.not_null_unknown_stats WHERE n IS NULL;
+----
+1
+
+statement error
+ALTER TABLE ducklake.not_null_unknown_stats ALTER n SET NOT NULL;
+----
+has NULL values
+
+statement ok
+DELETE FROM ducklake.not_null_unknown_stats WHERE n IS NULL;
+
+statement ok
+ALTER TABLE ducklake.not_null_unknown_stats ALTER n SET NOT NULL;
+
+statement error
+INSERT INTO ducklake.not_null_unknown_stats VALUES (4,NULL);
+----
+NOT NULL constraint failed
