@@ -281,6 +281,12 @@ string BoundedText(const string &column, idx_t bytes) {
 string OversizeText(const string &column, idx_t bytes) {
 	return StringUtil::Format("COALESCE(octet_length(%s)>%d, false)", column, bytes);
 }
+
+bool IsInlineText(const LogicalType &type) {
+	// postgres_query can return the text representation as BLOB; the
+	// metadata manager only reinterprets BLOB to VARCHAR, never numerics.
+	return type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::BLOB;
+}
 } // namespace
 
 string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
@@ -424,6 +430,10 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 		if (result->HasError()) {
 			result->ThrowError();
 		}
+		if (result->types.size() != 3 || result->types[0] != LogicalType::BIGINT ||
+		    !IsInlineText(result->types[1]) || !IsInlineText(result->types[2])) {
+			throw InvalidInputException("DuckLake T candidate projection types disagree with the physical layout");
+		}
 		auto data =
 		    metadata.TransformInlinedData(*result, {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::VARCHAR});
 		for (auto &chunk : data->data->Chunks()) {
@@ -515,8 +525,22 @@ void DuckLakeVortexAttachedQuery::FetchTailBusiness(ClientContext &context, cons
 		if (projected->HasError()) {
 			projected->ThrowError();
 		}
+		if (projected->types.size() != 4 || projected->types[0] != LogicalType::BIGINT ||
+		    !IsInlineText(projected->types[2]) || projected->types[3] != LogicalType::BOOLEAN) {
+			throw InvalidInputException("DuckLake T ranked projection types disagree with the physical layout");
+		}
+		// Preserve the actual PostgreSQL physical ID width. TransformInlinedData
+		// reinterprets only text; treating a historical INTEGER vector as
+		// BIGINT here would read the wrong adjacent physical slots. The logical
+		// widening is done below, after reading each value at its original type.
+		auto projected_id_type = projected->types[1];
+		if (IsInlineText(projected_id_type)) {
+			projected_id_type = LogicalType::VARCHAR;
+		} else if (!projected_id_type.IsNumeric() && projected_id_type.id() != LogicalTypeId::BOOLEAN) {
+			throw InvalidInputException("DuckLake T ranked ID projection is not numeric or its text representation");
+		}
 		auto data = metadata.TransformInlinedData(
-		    *projected, {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::BOOLEAN});
+		    *projected, {LogicalType::BIGINT, projected_id_type, LogicalType::VARCHAR, LogicalType::BOOLEAN});
 		for (auto &chunk : data->data->Chunks()) {
 			for (idx_t row = 0; row < chunk.size(); row++) {
 				auto rank = group.second.find(chunk.GetValue(0, row).GetValue<idx_t>());
