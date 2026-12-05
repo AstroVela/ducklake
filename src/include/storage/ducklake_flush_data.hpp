@@ -22,12 +22,14 @@ class DuckLakeFlushData : public PhysicalOperator {
 public:
 	DuckLakeFlushData(PhysicalPlan &physical_plan, const vector<LogicalType> &types, DuckLakeTableEntry &table,
 	                  DuckLakeInlinedTableInfo inlined_table, string encryption_key, optional_idx partition_id,
-	                  PhysicalOperator &child, DataFileFormat file_format);
+	                  string result_schema, string result_table, PhysicalOperator &child, DataFileFormat file_format);
 
 	DuckLakeTableEntry &table;
 	DuckLakeInlinedTableInfo inlined_table;
 	string encryption_key;
 	optional_idx partition_id;
+	string result_schema;
+	string result_table;
 	DataFileFormat file_format;
 
 public:

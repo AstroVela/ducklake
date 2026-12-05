@@ -55,10 +55,12 @@ static void AttachDeleteFilesToWrittenFiles(vector<DuckLakeDeleteFile> &delete_f
 DuckLakeFlushData::DuckLakeFlushData(PhysicalPlan &physical_plan, const vector<LogicalType> &types,
                                      DuckLakeTableEntry &table, DuckLakeInlinedTableInfo inlined_table_p,
                                      string encryption_key_p, optional_idx partition_id,
-                                     PhysicalOperator &child, DataFileFormat file_format_p)
+                                     string result_schema_p, string result_table_p, PhysicalOperator &child,
+                                     DataFileFormat file_format_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, types, 0), table(table),
       inlined_table(std::move(inlined_table_p)), encryption_key(std::move(encryption_key_p)),
-      partition_id(partition_id), file_format(file_format_p) {
+      partition_id(partition_id), result_schema(std::move(result_schema_p)), result_table(std::move(result_table_p)),
+      file_format(file_format_p) {
 	children.push_back(child);
 }
 
@@ -89,8 +91,8 @@ SourceResultType DuckLakeFlushData::GetDataInternal(ExecutionContext &context, D
 
 	auto &gstate = this->sink_state->Cast<DuckLakeInsertGlobalState>();
 	chunk.SetCardinality(1);
-	chunk.SetValue(0, 0, Value(table.schema.name));
-	chunk.SetValue(1, 0, Value(table.name));
+	chunk.SetValue(0, 0, Value(result_schema));
+	chunk.SetValue(1, 0, Value(result_table));
 	chunk.SetValue(2, 0, Value::BIGINT(static_cast<int64_t>(gstate.rows_flushed)));
 	return SourceResultType::FINISHED;
 }
@@ -270,9 +272,11 @@ string DuckLakeFlushData::GetName() const {
 class DuckLakeLogicalFlush : public LogicalExtensionOperator {
 public:
 	DuckLakeLogicalFlush(idx_t table_index, DuckLakeTableEntry &table, DuckLakeInlinedTableInfo inlined_table_p,
-	                     string encryption_key_p, optional_idx partition_id_p)
+	                     string encryption_key_p, optional_idx partition_id_p, string result_schema_p,
+	                     string result_table_p)
 	    : table_index(table_index), table(table), inlined_table(std::move(inlined_table_p)),
-	      encryption_key(std::move(encryption_key_p)), partition_id(partition_id_p) {
+	      encryption_key(std::move(encryption_key_p)), partition_id(partition_id_p),
+	      result_schema(std::move(result_schema_p)), result_table(std::move(result_table_p)) {
 	}
 
 	idx_t table_index;
@@ -280,13 +284,15 @@ public:
 	DuckLakeInlinedTableInfo inlined_table;
 	string encryption_key;
 	optional_idx partition_id;
+	string result_schema;
+	string result_table;
 
 public:
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
 		auto file_format = DataFileFormatFromString(children[0]->Cast<LogicalCopyToFile>().file_extension);
 		auto &child = planner.CreatePlan(*children[0]);
 		return planner.Make<DuckLakeFlushData>(types, table, std::move(inlined_table), std::move(encryption_key),
-		                                       partition_id, child, file_format);
+		                                       partition_id, std::move(result_schema), std::move(result_table), child, file_format);
 	}
 
 	string GetName() const override {
@@ -414,14 +420,18 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 	}
 	auto &table = entry->Cast<DuckLakeTableEntry>();
 
+	auto latest_entry = catalog.GetEntryById(transaction, transaction.GetSnapshot(), table_id);
+	if (!latest_entry) {
+		throw InternalException("DuckLakeDataFlusher: failed to find current logical table");
+	}
+	auto &latest_table = latest_entry->Cast<DuckLakeTableEntry>();
 	auto table_idx = binder.GenerateTableIndex();
 	unique_ptr<FunctionData> bind_data;
-	EntryLookupInfo info(CatalogType::TABLE_ENTRY, table.name);
-	auto scan_function = table.GetScanFunction(context, bind_data, info);
+	auto scan_function = table.GetMaintenanceScanFunction(context, bind_data, transaction, latest_table,
+	                                                      DuckLakeScanType::SCAN_FOR_FLUSH);
 
 	auto &multi_file_bind_data = bind_data->Cast<MultiFileBindData>();
 	auto &read_info = scan_function.function_info->Cast<DuckLakeFunctionInfo>();
-	read_info.scan_type = DuckLakeScanType::SCAN_FOR_FLUSH;
 	multi_file_bind_data.file_list = make_uniq<DuckLakeMultiFileList>(read_info, inlined_table);
 
 	optional_idx partition_id;
@@ -466,21 +476,7 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 		root = DuckLakeInsert::InsertCasts(binder, root);
 	}
 
-	// If flush should be ordered, add Order By (and projection) to logical plan
-	// Do not pull the sort setting at the time of the creation of the rows being flushed,
-	// and instead pull the latest sort setting
-	// First, see if there are transaction local changes to the table
-	// Then fall back to latest snapshot if no local changes
-	auto latest_entry = transaction.GetTransactionLocalEntry(CatalogType::TABLE_ENTRY, table.schema.name, table.name);
-	if (!latest_entry) {
-		auto latest_snapshot = transaction.GetSnapshot();
-		latest_entry = catalog.GetEntryById(transaction, latest_snapshot, table_id);
-		if (!latest_entry) {
-			throw InternalException("DuckLakeDataFlusher: failed to find latest table entry for latest snapshot id");
-		}
-	}
-	auto &latest_table = latest_entry->Cast<DuckLakeTableEntry>();
-
+	// Sort by the current logical table, remapped to the physical inline layout.
 	auto sort_data = latest_table.GetSortData();
 	if (sort_data) {
 		auto layout_sort = DuckLakeSort::ForLayout(context, *sort_data, latest_table, table);
@@ -516,7 +512,8 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 	// followed by the compaction operator (that writes the results back to the
 	auto compaction =
 	    make_uniq<DuckLakeLogicalFlush>(binder.GenerateTableIndex(), table, inlined_table,
-	                                    std::move(copy_input.encryption_key), partition_id);
+	                                    std::move(copy_input.encryption_key), partition_id,
+	                                    latest_table.schema.name, latest_table.name);
 	compaction->children.push_back(std::move(copy));
 	return std::move(compaction);
 }
@@ -528,7 +525,6 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 struct FileDeleteInfo {
 	string file_path;
 	set<PositionWithSnapshot> deletions;
-	idx_t max_snapshot = 0;
 
 	// Existing delete file info (if any)
 	bool has_existing_delete_file = false;
@@ -620,7 +616,6 @@ LEFT JOIN (
 				auto path = chunk->GetValue(1, row_idx).GetValue<string>();
 				auto path_is_relative = chunk->GetValue(2, row_idx).GetValue<bool>();
 				file_info.file_path = path_is_relative ? table.DataPath() + path : path;
-				file_info.max_snapshot = begin_snapshot;
 
 				// Check for existing delete file
 				if (!chunk->GetValue(5, row_idx).IsNull()) {
@@ -638,9 +633,6 @@ LEFT JOIN (
 						    DeleteFileFormatFromString(chunk->GetValue(10, row_idx).GetValue<string>());
 					}
 				}
-			} else {
-				// Update max_snapshot for subsequent rows
-				file_info.max_snapshot = MaxValue(file_info.max_snapshot, begin_snapshot);
 			}
 
 			// Add the deletion
@@ -690,11 +682,6 @@ LEFT JOIN (
 
 			// Merge existing deletions with new inlined deletions
 			MergeDeletesWithSnapshots(existing_deletions, file_info.existing_delete_begin_snapshot, merged_deletions);
-
-			// Update max_snapshot to include existing deletions
-			for (auto &pos : merged_deletions) {
-				file_info.max_snapshot = MaxValue(file_info.max_snapshot, static_cast<idx_t>(pos.snapshot_id));
-			}
 		}
 
 		// Use reference to either merged or original deletions
@@ -711,7 +698,6 @@ LEFT JOIN (
 		auto delete_file = DuckLakeDeleteFileWriter::WriteDeleteFileWithSnapshots(context, file_input);
 		cleanup.paths.push_back(delete_file.file_name);
 		delete_file.data_file_id = DataFileIndex(file_id);
-		delete_file.max_snapshot = file_info.max_snapshot;
 
 		if (overwrites_existing) {
 			delete_file.overwrites_existing_delete = true;

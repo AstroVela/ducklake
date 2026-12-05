@@ -34,10 +34,11 @@ public:
 	DuckLakeLogicalCompaction(idx_t table_index, DuckLakeTableEntry &table,
 	                          vector<DuckLakeCompactionFileEntry> source_files_p, string encryption_key_p,
 	                          optional_idx partition_id, vector<Value> partition_values_p, optional_idx row_id_start,
-	                          CompactionType type)
+	                          string result_schema_p, string result_table_p, CompactionType type)
 	    : table_index(table_index), table(table), source_files(std::move(source_files_p)),
 	      encryption_key(std::move(encryption_key_p)), partition_id(partition_id),
-	      partition_values(std::move(partition_values_p)), row_id_start(row_id_start), type(type) {
+	      partition_values(std::move(partition_values_p)), row_id_start(row_id_start),
+	      result_schema(std::move(result_schema_p)), result_table(std::move(result_table_p)), type(type) {
 	}
 
 	idx_t table_index;
@@ -47,6 +48,8 @@ public:
 	optional_idx partition_id;
 	vector<Value> partition_values;
 	optional_idx row_id_start;
+	string result_schema;
+	string result_table;
 	CompactionType type;
 
 public:
@@ -54,8 +57,8 @@ public:
 		auto file_format = DataFileFormatFromString(children[0]->Cast<LogicalCopyToFile>().file_extension);
 		auto &child = planner.CreatePlan(*children[0]);
 		return planner.Make<DuckLakeCompaction>(types, table, std::move(source_files), std::move(encryption_key),
-		                                        partition_id, std::move(partition_values), row_id_start, child, type,
-		                                        file_format);
+		                                        partition_id, std::move(partition_values), row_id_start, std::move(result_schema),
+		                                        std::move(result_table), child, type, file_format);
 	}
 
 	string GetName() const override {

@@ -79,10 +79,12 @@ DuckLakeCompaction::DuckLakeCompaction(PhysicalPlan &physical_plan, const vector
                                        DuckLakeTableEntry &table, vector<DuckLakeCompactionFileEntry> source_files_p,
                                        string encryption_key_p, optional_idx partition_id,
                                        vector<Value> partition_values_p, optional_idx row_id_start,
-                                       PhysicalOperator &child, CompactionType type, DataFileFormat file_format_p)
+                                       string result_schema_p, string result_table_p, PhysicalOperator &child,
+                                       CompactionType type, DataFileFormat file_format_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, types, 0), table(table),
       source_files(std::move(source_files_p)), encryption_key(std::move(encryption_key_p)), partition_id(partition_id),
-      partition_values(std::move(partition_values_p)), row_id_start(row_id_start), type(type),
+      partition_values(std::move(partition_values_p)), row_id_start(row_id_start),
+      result_schema(std::move(result_schema_p)), result_table(std::move(result_table_p)), type(type),
       file_format(file_format_p) {
 	children.push_back(child);
 }
@@ -120,8 +122,8 @@ SourceResultType DuckLakeCompaction::GetDataInternal(ExecutionContext &context, 
 	auto files_created = gstate.written_files.size();
 
 	chunk.SetCardinality(1);
-	chunk.SetValue(0, 0, Value(table.schema.name));
-	chunk.SetValue(1, 0, Value(table.name));
+	chunk.SetValue(0, 0, Value(result_schema));
+	chunk.SetValue(1, 0, Value(result_table));
 	chunk.SetValue(2, 0, Value::BIGINT(static_cast<int64_t>(source_files.size())));
 	chunk.SetValue(3, 0, Value::BIGINT(static_cast<int64_t>(files_created)));
 	return SourceResultType::FINISHED;
@@ -473,10 +475,15 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	}
 	auto &table = layout->second.get();
 
+	auto latest_entry = catalog.GetEntryById(transaction, transaction.GetSnapshot(), table_id);
+	if (!latest_entry) {
+		throw InternalException("DuckLakeCompactor: failed to find current logical table");
+	}
+	auto &latest_table = latest_entry->Cast<DuckLakeTableEntry>();
 	auto table_idx = binder.GenerateTableIndex();
 	unique_ptr<FunctionData> bind_data;
-	EntryLookupInfo info(CatalogType::TABLE_ENTRY, table.name);
-	auto scan_function = table.GetScanFunction(context, bind_data, info);
+	auto scan_function = table.GetMaintenanceScanFunction(context, bind_data, transaction, latest_table,
+	                                                      DuckLakeScanType::SCAN_FOR_COMPACTION);
 
 	auto partition_id = source_files[0].file.partition_id;
 	auto partition_values = source_files[0].file.partition_values;
@@ -547,9 +554,6 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	}
 	auto &multi_file_bind_data = bind_data->Cast<MultiFileBindData>();
 	auto &read_info = scan_function.function_info->Cast<DuckLakeFunctionInfo>();
-	if (catalog.HasPostgresMetadata()) {
-		read_info.scan_type = DuckLakeScanType::SCAN_FOR_COMPACTION;
-	}
 	multi_file_bind_data.file_list = make_uniq<DuckLakeMultiFileList>(read_info, std::move(files_to_scan));
 
 	// generate the LogicalGet
@@ -578,21 +582,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 		}
 	}
 
-	// If compaction should be ordered, add Order By (and projection) to logical plan
-	// Do not pull the sort setting at the time of the creation of the files being compacted,
-	// and instead pull the latest sort setting
-	// First, see if there are transaction local changes to the table
-	// Then fall back to latest snapshot if no local changes
-	auto latest_entry = transaction.GetTransactionLocalEntry(CatalogType::TABLE_ENTRY, table.schema.name, table.name);
-	if (!latest_entry) {
-		auto latest_snapshot = transaction.GetSnapshot();
-		latest_entry = catalog.GetEntryById(transaction, latest_snapshot, table_id);
-		if (!latest_entry) {
-			throw InternalException("DuckLakeCompactor: failed to find local table entry");
-		}
-	}
-	auto &latest_table = latest_entry->Cast<DuckLakeTableEntry>();
-
+	// Sort by the current logical table, remapped to the selected physical layout.
 	auto sort_data = latest_table.GetSortData();
 	// A row_id_start does not prove physical adjacency: earlier flushes and
 	// file updates can carry explicit row IDs even when their starts are contiguous.
@@ -675,7 +665,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	// followed by the compaction operator (that writes the results back to the
 	auto compaction = make_uniq<DuckLakeLogicalCompaction>(
 	    binder.GenerateTableIndex(), table, std::move(actionable_source_files), std::move(copy_input.encryption_key),
-	    partition_id, std::move(partition_values), optional_idx(), type);
+	    partition_id, std::move(partition_values), optional_idx(), latest_table.schema.name, latest_table.name, type);
 	compaction->children.push_back(std::move(copy));
 	return std::move(compaction);
 }

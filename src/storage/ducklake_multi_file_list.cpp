@@ -129,7 +129,11 @@ idx_t DuckLakeMultiFileList::GetTotalFileCount() const {
 }
 
 unique_ptr<NodeStatistics> DuckLakeMultiFileList::GetCardinality(ClientContext &context) const {
-	auto stats = read_info.table.GetTableStats(context);
+	auto transaction = read_info.GetTransaction();
+	if (read_info.snapshot.snapshot_id != transaction->GetSnapshot().snapshot_id) {
+		return nullptr;
+	}
+	auto stats = read_info.table.GetTableStats(*transaction);
 	if (!stats) {
 		return nullptr;
 	}
@@ -138,6 +142,10 @@ unique_ptr<NodeStatistics> DuckLakeMultiFileList::GetCardinality(ClientContext &
 
 DuckLakeTableEntry &DuckLakeMultiFileList::GetTable() {
 	return read_info.table;
+}
+
+DuckLakeSnapshot DuckLakeMultiFileList::GetScanSnapshot() const {
+	return read_info.snapshot;
 }
 
 OpenFileInfo DuckLakeMultiFileList::GetFile(idx_t i) const {
