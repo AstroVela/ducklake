@@ -24,6 +24,7 @@ struct DuckLakeColumnInfo;
 struct SetPartitionedByInfo;
 struct SetCommentInfo;
 class DuckLakeTransaction;
+enum class DuckLakeScanType;
 
 struct ColumnChangeInfo {
 	vector<DuckLakeNewColumn> new_fields;
@@ -113,6 +114,10 @@ public:
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data,
 	                              const EntryLookupInfo &lookup_info) override;
+	//! Bind an already authorized logical table's historical physical layout for maintenance.
+	TableFunction GetMaintenanceScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data,
+	                                         DuckLakeTransaction &transaction, const DuckLakeTableEntry &current,
+	                                         DuckLakeScanType type);
 
 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
 
@@ -140,9 +145,11 @@ public:
 
 	//! Validates that all column references in sort expressions exist in the table
 	static void ValidateSortExpressionColumns(ClientContext &context, DuckLakeTableEntry &table,
-	                                          const vector<OrderByNode> &orders);
+	                                          vector<OrderByNode> &orders);
 
 private:
+	TableFunction BindScan(ClientContext &context, unique_ptr<FunctionData> &bind_data,
+	                       DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, RenameTableInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, SetPartitionedByInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction, SetNotNullInfo &info);

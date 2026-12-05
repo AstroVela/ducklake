@@ -371,12 +371,8 @@ unique_ptr<FunctionData> DuckLakeFunctions::BindDuckLakeScan(ClientContext &cont
 
 TableFunction DuckLakeTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data,
                                                   const EntryLookupInfo &lookup_info) {
-	auto function = DuckLakeFunctions::GetDuckLakeScanFunction(*context.db);
 	auto &transaction = DuckLakeTransaction::Get(context, ParentCatalog());
-	auto function_info =
-	    DuckLakeFunctionInfo::Create(*this, transaction, transaction.GetSnapshot(lookup_info.GetAtClause()));
-	auto table_id = function_info->table_id;
-	function.function_info = std::move(function_info);
+	auto table_id = GetTableId();
 	auto &dropped_tables = transaction.GetDroppedTables();
 	auto &renamed_tables = transaction.GetRenamedTables();
 	if (dropped_tables.find(table_id) != dropped_tables.end()) {
@@ -401,10 +397,35 @@ TableFunction DuckLakeTableEntry::GetScanFunction(ClientContext &context, unique
 		}
 	}
 
+	return BindScan(context, bind_data, transaction, transaction.GetSnapshot(lookup_info.GetAtClause()));
+}
+
+TableFunction DuckLakeTableEntry::GetMaintenanceScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data,
+                                                              DuckLakeTransaction &transaction,
+                                                              const DuckLakeTableEntry &current,
+                                                              DuckLakeScanType type) {
+	if (&current.ParentCatalog() != &ParentCatalog() || &transaction.GetCatalog() != &ParentCatalog() ||
+	    current.GetTableId() != GetTableId() || current.GetTableUUID() != GetTableUUID() ||
+	    transaction.GetDroppedTables().count(GetTableId()) ||
+	    (type != DuckLakeScanType::SCAN_FOR_FLUSH && type != DuckLakeScanType::SCAN_FOR_COMPACTION)) {
+		throw BinderException("DuckLake maintenance table identity or lifecycle changed");
+	}
+	// A physical layout's old name is not a public table lookup. Keep its
+	// exact field IDs and types while authorizing the current logical table.
+	auto function = BindScan(context, bind_data, transaction, transaction.GetSnapshot());
+	auto &info = function.function_info->Cast<DuckLakeFunctionInfo>();
+	info.SetScanType(function, type);
+	info.table_name = current.name;
+	return function;
+}
+
+TableFunction DuckLakeTableEntry::BindScan(ClientContext &context, unique_ptr<FunctionData> &bind_data,
+                                            DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot) {
+	auto function = DuckLakeFunctions::GetDuckLakeScanFunction(*context.db);
+	function.function_info = DuckLakeFunctionInfo::Create(*this, transaction, snapshot);
 	bind_data = DuckLakeFunctions::BindDuckLakeScan(context, function);
 	auto &multi_file_bind_data = bind_data->Cast<MultiFileBindData>();
 	multi_file_bind_data.virtual_columns = GetVirtualColumns();
-
 	return function;
 }
 
@@ -469,8 +490,13 @@ shared_ptr<DuckLakeTableStats> DuckLakeTableEntry::GetTableStats(DuckLakeTransac
 		return nullptr;
 	}
 	auto &dl_catalog = catalog.Cast<DuckLakeCatalog>();
+	if (dl_catalog.UsesPostgresReadCommitted() || dl_catalog.CatalogSnapshot()) {
+		// Global stats are not versioned. A later PostgreSQL statement may
+		// see a different lake snapshot; equal counts do not make its bounds
+		// valid for this query. Exact counts still use visible files and rows.
+		return nullptr;
+	}
 	if (transaction.HasTransactionLocalInserts(GetTableId())) {
-		// no stats if there are transaction-local inserts
 		return nullptr;
 	}
 	return dl_catalog.GetTableStats(transaction, GetTableId());
@@ -516,11 +542,10 @@ string GetPartitionColumnName(ColumnRefExpression &colref) {
 }
 
 void DuckLakeTableEntry::ValidateSortExpressionColumns(ClientContext &context, DuckLakeTableEntry &table,
-                                                       const vector<OrderByNode> &orders) {
+                                                       vector<OrderByNode> &orders) {
 	vector<string> missing_columns;
 	for (auto &order : orders) {
-		auto expression = order.expression->Copy();
-		DuckLakeSort::VisitFreeColumns(context, expression, [&](unique_ptr<ParsedExpression> &reference) {
+		DuckLakeSort::VisitFreeColumns(context, order.expression, [&](unique_ptr<ParsedExpression> &reference) {
 			    auto &colref = reference->Cast<ColumnRefExpression>();
 			    if (colref.IsQualified()) {
 				    throw InvalidInputException(
@@ -702,7 +727,8 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 		                       col.GetName());
 	}
 
-	if (transaction.HasTransactionLocalInserts(GetTableId())) {
+	if (transaction.GetCatalog().UsesPostgresReadCommitted() ||
+	    transaction.HasTransactionLocalInserts(GetTableId())) {
 		VerifyNoNullValues(context, transaction, *this, col);
 		table_info.constraints.push_back(make_uniq<NotNullConstraint>(col.Logical()));
 		auto new_entry =

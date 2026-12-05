@@ -23,7 +23,8 @@ public:
 	DuckLakeCompaction(PhysicalPlan &physical_plan, const vector<LogicalType> &types, DuckLakeTableEntry &table,
 	                   vector<DuckLakeCompactionFileEntry> source_files_p, string encryption_key,
 	                   optional_idx partition_id, vector<Value> partition_values, optional_idx row_id_start,
-	                   PhysicalOperator &child, CompactionType type, DataFileFormat file_format);
+	                   string result_schema, string result_table, PhysicalOperator &child, CompactionType type,
+	                   DataFileFormat file_format);
 
 	DuckLakeTableEntry &table;
 	vector<DuckLakeCompactionFileEntry> source_files;
@@ -31,6 +32,8 @@ public:
 	optional_idx partition_id;
 	vector<Value> partition_values;
 	optional_idx row_id_start;
+	string result_schema;
+	string result_table;
 	CompactionType type;
 	DataFileFormat file_format;
 

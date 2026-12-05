@@ -835,8 +835,12 @@ shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransactio
                                                               DuckLakeSnapshot snapshot, TableIndex table_id) {
 	auto &cache = GetObjectCacheInstance();
 	auto key = StatsCacheKey(snapshot.next_file_id, table_id);
-	const bool maintenance = transaction.IsPostgresMaintenanceActive();
-	if (!maintenance) {
+	if (HasPostgresMetadata()) {
+		// Inline writes can advance the logical snapshot without allocating a file.
+		key += ":" + to_string(snapshot.snapshot_id);
+	}
+	const bool cacheable = !transaction.IsPostgresMaintenanceActive() && !UsesPostgresReadCommitted();
+	if (cacheable) {
 		auto cached = cache.Get<DuckLakeTableStatsCacheEntry>(key);
 		if (cached) {
 			auto *raw = cached.get();
@@ -861,7 +865,7 @@ shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransactio
 	}
 
 	auto entry = make_shared_ptr<DuckLakeTableStatsCacheEntry>(std::move(*table_stats));
-	if (!maintenance) {
+	if (cacheable) {
 		cache.Put(std::move(key), entry);
 	}
 	auto *raw = entry.get();

@@ -7,6 +7,7 @@
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -50,8 +51,8 @@ static string LayoutSortValue(const DuckLakeFieldId &current, optional_ptr<const
 		return cast(current.GetColumnData().initial_default.ToSQLString());
 	}
 	auto same_children = SameChildIdentity(current, *historical);
-	if (same_children && current.Type() == historical->Type()) {
-		return source;
+	if (same_children) {
+		return current.Type() == historical->Type() ? source : cast(source);
 	}
 	if (current.Type().id() == LogicalTypeId::STRUCT && historical->Type().id() == LogicalTypeId::STRUCT) {
 		// Ordinary DuckLake STRUCTs can evolve by a nested rename, add or drop.
@@ -94,25 +95,53 @@ static string LayoutSortValue(const DuckLakeFieldId &current, optional_ptr<const
 		return cast("map_from_entries(list_transform(map_entries(" + source + "), lambda " + parameter +
 		            ": struct_pack(key := " + mapped_key + ", value := " + mapped_value + ")))");
 	}
-	if (!same_children) {
-		throw NotImplementedException("DuckLake sort cannot remap an incompatible nested layout");
-	}
-	return cast(source);
+	throw NotImplementedException("DuckLake sort cannot remap an incompatible nested layout");
 }
 
-// The parser uses LambdaExpression for JSON arrows as well. The binder
-// chooses lambda semantics only at the second argument of a scalar function
-// with a lambda callback, not a scalar macro with the same name.
-static bool UsesLegacyLambdaSlot(ClientContext &context, const FunctionExpression &function) {
-	if (function.children.size() <= 1 ||
-	    function.children[1]->GetExpressionClass() != ExpressionClass::LAMBDA) {
-		return false;
-	}
+// Follow DuckDB's catalog resolution before treating a dotted function as
+// either a qualified scalar/macro or a method on a column. The latter's
+// receiver lives in FunctionExpression::schema until binding.
+static optional_ptr<CatalogEntry> NormalizeSortFunction(ClientContext &context, FunctionExpression &function) {
 	auto catalog = function.catalog;
 	auto schema = function.schema;
 	Binder::BindSchemaOrCatalog(context, catalog, schema);
 	EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, function.function_name, QueryErrorContext());
 	auto entry = Catalog::GetEntry(context, catalog, schema, lookup, OnEntryNotFound::RETURN_NULL);
+	if (entry || schema.empty()) {
+		return entry;
+	}
+	EntryLookupInfo table_lookup(CatalogType::TABLE_FUNCTION_ENTRY, function.function_name, QueryErrorContext());
+	if (Catalog::GetEntry(context, catalog, schema, table_lookup, OnEntryNotFound::RETURN_NULL)) {
+		return nullptr;
+	}
+	entry = Catalog::GetEntry(context, INVALID_CATALOG, INVALID_SCHEMA, lookup, OnEntryNotFound::RETURN_NULL);
+	if (!entry) {
+		return nullptr;
+	}
+	unique_ptr<ParsedExpression> receiver;
+	if (catalog.empty()) {
+		receiver = make_uniq<ColumnRefExpression>(schema);
+	} else {
+		// Qualified table-column references remain disallowed for sort keys.
+		// A dotted STRUCT field is an extraction from its unqualified root.
+		vector<unique_ptr<ParsedExpression>> args;
+		args.push_back(make_uniq<ColumnRefExpression>(catalog));
+		args.push_back(make_uniq<ConstantExpression>(Value(schema)));
+		receiver = make_uniq<FunctionExpression>("struct_extract", std::move(args));
+	}
+	function.children.insert(function.children.begin(), std::move(receiver));
+	function.catalog = INVALID_CATALOG;
+	function.schema = INVALID_SCHEMA;
+	return entry;
+}
+
+static bool HasLegacyLambdaArgument(const FunctionExpression &function) {
+	return function.children.size() > 1 &&
+	       function.children[1]->GetExpressionClass() == ExpressionClass::LAMBDA &&
+	       function.children[1]->Cast<LambdaExpression>().syntax_type != LambdaSyntaxType::LAMBDA_KEYWORD;
+}
+
+static bool SupportsLambda(optional_ptr<CatalogEntry> entry) {
 	if (!entry || entry->type != CatalogType::SCALAR_FUNCTION_ENTRY) {
 		return false;
 	}
@@ -131,6 +160,16 @@ void DuckLakeSort::VisitFreeColumns(ClientContext &context, unique_ptr<ParsedExp
 	if (!forbidden.empty()) {
 		ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
 		    *expression, [&](const ColumnRefExpression &ref) { used.insert(ref.GetColumnName()); });
+		// A not-yet-normalized method receiver is stored as a function
+		// qualifier. Do not generate a lambda parameter that could capture it.
+		ParsedExpressionIterator::VisitExpression<FunctionExpression>(*expression, [&](const FunctionExpression &fn) {
+			if (!fn.schema.empty()) {
+				used.insert(fn.schema);
+			}
+			if (!fn.catalog.empty()) {
+				used.insert(fn.catalog);
+			}
+		});
 	}
 	idx_t next_parameter = 0;
 	vector<case_insensitive_map_t<string>> scopes;
@@ -189,8 +228,13 @@ void DuckLakeSort::VisitFreeColumns(ClientContext &context, unique_ptr<ParsedExp
 		optional_ptr<ParsedExpression> legacy_lambda;
 		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
 			auto &function = expr->Cast<FunctionExpression>();
-			if (UsesLegacyLambdaSlot(context, function)) {
-				legacy_lambda = *function.children[1];
+			if (!function.schema.empty() || HasLegacyLambdaArgument(function)) {
+				auto entry = NormalizeSortFunction(context, function);
+				// A scalar macro can accept a JSON arrow in its second argument.
+				// Only the actual scalar lambda callback creates a lexical scope.
+				if (HasLegacyLambdaArgument(function) && SupportsLambda(entry)) {
+					legacy_lambda = *function.children[1];
+				}
 			}
 		}
 		ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
