@@ -30,7 +30,16 @@ pub(super) struct FreshReservation {
 
 impl FreshReservation {
     pub async fn reserve(count: usize) -> VortexResult<Arc<Self>> {
-        Self::acquire(F_DESCRIPTORS.clone(), count).await
+        // Local filesystem close can be delayed indefinitely by the operating system.
+        // Bound admission even when other scans in the same SQL statement hold slots.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Self::acquire(F_DESCRIPTORS.clone(), count),
+        )
+        .await
+        .map_err(|_| {
+            vortex_err!("DUCKLAKE_F_ADMISSION_BUSY: local descriptor budget is occupied")
+        })?
     }
 
     async fn acquire(slots: Arc<Semaphore>, count: usize) -> VortexResult<Arc<Self>> {
@@ -86,9 +95,9 @@ async fn local_io<T: Send + 'static>(
 /// DuckLake creates a new local path for each committed file. Hold the open inode
 /// before asking the broker to admit a view so removing a name cannot change its bytes.
 pub(super) struct OpenFresh {
-    file: File,
+    file: Option<File>,
     size: u64,
-    _reservation: Arc<FreshReservation>,
+    reservation: Arc<FreshReservation>,
 }
 
 impl OpenFresh {
@@ -115,12 +124,33 @@ impl OpenFresh {
                 "DuckLake F file disagrees with the ReadView size or type"
             );
             Ok(Self {
-                file,
+                file: Some(file),
                 size,
-                _reservation: reservation,
+                reservation,
             })
         })
         .await
+    }
+
+    fn file(&self) -> &File {
+        self.file.as_ref().expect("open F descriptor")
+    }
+}
+
+impl Drop for OpenFresh {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            // The pool was initialized before opening this file. Closing a regular file can
+            // itself block, so do not run it in Tokio's query future or on DuckDB's SQL thread.
+            // Each queued close retains the descriptor reservation. At most 32 such jobs can
+            // exist, even if both local workers are blocked and cannot consume the queue.
+            let pool = LOCAL_IO.get().expect("F filesystem pool initialized");
+            let reservation = self.reservation.clone();
+            drop(pool.runtime.spawn_blocking(move || {
+                drop(file);
+                drop(reservation);
+            }));
+        }
     }
 }
 
@@ -221,7 +251,7 @@ impl VortexReadAt for FreshRead {
             }
             let buffer = local_io(move || {
                 let mut buffer = ByteBufferMut::zeroed_aligned(length, alignment);
-                opened.file.read_exact_at(buffer.as_mut_slice(), offset)?;
+                opened.file().read_exact_at(buffer.as_mut_slice(), offset)?;
                 Ok(buffer.freeze())
             })
             .await?;
@@ -283,10 +313,20 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn interrupted_local_work_retains_bounded_slots_and_leaves_control_pool_free()
     -> VortexResult<()> {
+        let descriptors = Arc::new(Semaphore::new(1));
+        let reservation = FreshReservation::acquire(descriptors.clone(), 1).await?;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("close-after-interruption");
+        std::fs::write(&path, [0; 16])?;
+        let held_file = OpenFresh::open(path, 16, reservation).await?;
         let mut release = Vec::new();
         for _ in 0..LOCAL_IO_WORKERS {
             release.push(hold_local_slot_and_interrupt().await);
         }
+        // Dropping the file must neither wait for a filesystem worker nor release the fd budget
+        // before that worker actually closes it.
+        drop(held_file);
+        assert_eq!(descriptors.available_permits(), 0);
         // The main runtime's blocking pool remains available for broker control operations.
         tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| ()))
             .await
@@ -320,6 +360,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), local_io(|| Ok(())))
             .await
             .expect("released local slot")?;
+        let released_descriptor = tokio::time::timeout(
+            Duration::from_secs(2),
+            FreshReservation::acquire(descriptors, 1),
+        )
+        .await
+        .expect("queued close releases its reservation")?;
+        drop(released_descriptor);
         Ok(())
     }
 
@@ -350,8 +397,12 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(slots.available_permits(), 1);
         drop(reader);
-        assert_eq!(slots.available_permits(), 3);
-        let all = FreshReservation::acquire(slots.clone(), 3).await?;
+        let all = tokio::time::timeout(
+            Duration::from_secs(2),
+            FreshReservation::acquire(slots.clone(), 3),
+        )
+        .await
+        .expect("close completes and returns all descriptor slots")?;
         assert_eq!(slots.available_permits(), 0);
         drop(all);
         assert_eq!(slots.available_permits(), 3);
