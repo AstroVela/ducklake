@@ -1659,7 +1659,92 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_layout')")
     assert writer("SELECT count(*) FROM rewrite_layout.sorted_layout") == "3"
     assert writer("SELECT sum(c3) FROM rewrite_layout.sorted_layout") == "11"
+
+    # Preserve a nonempty older layout when a sorting expression references a
+    # field added later. The physical rewrite uses the initial default.
+    writer("CREATE TABLE rewrite_layout.sorted_evolved(id BIGINT)")
+    writer(
+        "CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_evolved')"
+    )
+    writer("INSERT INTO rewrite_layout.sorted_evolved VALUES (1),(2)")
+    writer(
+        "ALTER TABLE rewrite_layout.sorted_evolved ADD COLUMN score BIGINT DEFAULT 7"
+    )
+    writer("ALTER TABLE rewrite_layout.sorted_evolved SET SORTED BY (score + id)")
+    writer("INSERT INTO rewrite_layout.sorted_evolved VALUES (3,1)")
+    writer("DELETE FROM rewrite_layout.sorted_evolved WHERE id=1")
+    writer(
+        "CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_evolved')"
+    )
+    assert writer("SELECT sum(id) FROM rewrite_layout.sorted_evolved") == "5"
+    assert writer("SELECT sum(score) FROM rewrite_layout.sorted_evolved") == "8"
+
+    # The typed logical order of FLOAT[] differs from PostgreSQL text storage
+    # order. Flush must attach each delete to the correct physical output row.
+    writer("CREATE TABLE rewrite_layout.sorted_vectors(id BIGINT, embedding FLOAT[])")
+    writer("ALTER TABLE rewrite_layout.sorted_vectors SET SORTED BY (embedding)")
+    writer(
+        "CALL ducklake_set_option('rewrite_layout','experimental_data_file_format','vortex',table_name=>'sorted_vectors')"
+    )
+    writer(
+        "CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_vectors')"
+    )
+    writer("INSERT INTO rewrite_layout.sorted_vectors VALUES (1,[2]),(2,[10]),(3,[3])")
+    with backend.connect() as postgres:
+        before_delete = postgres.execute(
+            f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot"
+        ).fetchone()["n"]
+    writer("DELETE FROM rewrite_layout.sorted_vectors WHERE id=2")
+    assert writer("SELECT sum(id) FROM rewrite_layout.sorted_vectors") == "4"
+    writer(
+        "CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_vectors')"
+    )
+    assert writer("SELECT sum(id) FROM rewrite_layout.sorted_vectors") == "4"
+    assert (
+        writer(
+            f"SELECT sum(id) FROM rewrite_layout.sorted_vectors AT (VERSION => {before_delete})"
+        )
+        == "6"
+    )
     writer("DETACH rewrite_layout")
+
+    # Raw inline payloads must round-trip regardless of the PG connection's
+    # standard_conforming_strings setting.
+    dsn = make_conninfo(services.dsn, options="-c standard_conforming_strings=off")
+    attach(
+        writer, dsn, "escaped_write", root / "escaped-write-data", "escaped_write_meta"
+    )
+    assert (
+        writer(
+            "FROM postgres_query('__ducklake_metadata_escaped_write', "
+            "'SELECT current_setting(''standard_conforming_strings'')')"
+        )
+        == "off"
+    )
+    writer("CREATE TABLE escaped_write.items(id BIGINT, payload VARCHAR)")
+    writer(
+        "CALL ducklake_set_option('escaped_write','experimental_data_file_format','vortex',table_name=>'items')"
+    )
+    writer(
+        "CALL ducklake_set_option('escaped_write','data_inlining_row_limit',16,table_name=>'items')"
+    )
+    writer("INSERT INTO escaped_write.items VALUES (1,'az'),(2,'q' || chr(92) || 'z')")
+    assert (
+        writer("SELECT count(*) FROM escaped_write.items WHERE id=1 AND payload='az'")
+        == "1"
+    )
+    assert (
+        writer(
+            "SELECT count(*) FROM escaped_write.items WHERE id=2 AND payload='q' || chr(92) || 'z'"
+        )
+        == "1"
+    )
+    writer("CALL ducklake_flush_inlined_data('escaped_write',table_name=>'items')")
+    assert (
+        writer("SELECT count(*) FROM escaped_write.items WHERE id=1 AND payload='az'")
+        == "1"
+    )
+    writer("DETACH escaped_write")
 
 
 def check_mask_only_flush(reader, writer, services, backend, root):
@@ -2186,6 +2271,53 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
             f"JOIN {schema}.ducklake_table t USING (table_id) "
             "WHERE t.table_name='mapped_merge' AND d.end_snapshot IS NULL"
         ).fetchone()["n"] == 1
+
+    # A table-local schema version can be shared by a different table's later
+    # file layout. Whole-catalog compaction must not reuse the later catalog for
+    # a historical source group and drop columns from old snapshots.
+    writer("BEGIN")
+    writer("CREATE TABLE config_writer.layout_merge_a(id BIGINT, amount BIGINT)")
+    writer("CREATE TABLE config_writer.layout_merge_z(id BIGINT, amount BIGINT)")
+    writer("COMMIT")
+    for name in ("layout_merge_a", "layout_merge_z"):
+        writer(
+            f"CALL ducklake_set_option('config_writer','data_inlining_row_limit',0,table_name=>'{name}')"
+        )
+    writer("INSERT INTO config_writer.layout_merge_z VALUES (1,31)")
+    writer("INSERT INTO config_writer.layout_merge_z VALUES (2,47)")
+    with backend.connect() as postgres:
+        historical = postgres.execute(
+            f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot"
+        ).fetchone()["n"]
+    writer("ALTER TABLE config_writer.layout_merge_z DROP COLUMN amount")
+    writer("INSERT INTO config_writer.layout_merge_a VALUES (1,11)")
+    writer("INSERT INTO config_writer.layout_merge_a VALUES (2,13)")
+    assert (
+        writer(
+            f"SELECT sum(amount) FROM config_writer.layout_merge_z AT (VERSION => {historical})"
+        )
+        == "78"
+    )
+    reader("CALL ducklake_merge_adjacent_files('config_limited')")
+    assert (
+        writer(
+            f"SELECT sum(amount) FROM config_writer.layout_merge_z AT (VERSION => {historical})"
+        )
+        == "78"
+    )
+    assert writer("SELECT sum(amount) FROM config_writer.layout_merge_a") == "24"
+    with backend.connect() as postgres:
+        counts = postgres.execute(
+            f"SELECT t.table_name,count(*) AS n FROM {schema}.ducklake_data_file d "
+            f"JOIN {schema}.ducklake_table t USING (table_id) "
+            "WHERE t.table_name IN ('layout_merge_a','layout_merge_z') "
+            "AND t.end_snapshot IS NULL AND d.end_snapshot IS NULL GROUP BY t.table_name "
+            "ORDER BY t.table_name"
+        ).fetchall()
+        assert counts == [
+            {"table_name": "layout_merge_a", "n": 1},
+            {"table_name": "layout_merge_z", "n": 1},
+        ], counts
 
     writer("CREATE TABLE config_writer.stats_rewrite(id BIGINT)")
     writer("INSERT INTO config_writer.stats_rewrite SELECT range FROM range(20)")

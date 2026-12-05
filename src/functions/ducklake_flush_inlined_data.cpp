@@ -28,6 +28,7 @@
 #include "duckdb/common/types/blob.hpp"
 #include "functions/ducklake_compaction_functions.hpp"
 #include "storage/ducklake_sort_data.hpp"
+#include "common/ducklake_util.hpp"
 
 namespace duckdb {
 
@@ -144,6 +145,24 @@ SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, C
 	if (!global_state.written_files.empty()) {
 		DeletesPerFile deletes_per_file;
 		auto partition_sql_exprs = table.GetPartitionSQLExpressions();
+		string projection = "row_id, begin_snapshot, end_snapshot";
+		if (!sort_order_sql.empty() || !partition_sql_exprs.empty()) {
+			if (table.catalog.HasPostgresMetadata()) {
+				// PostgreSQL stores some logical types (including LIST) as text and
+				// VARCHAR as raw BYTEA. Reconstruct the same logical columns used by
+				// the inline reader before evaluating sort or partition expressions.
+				auto &manager = transaction.GetMetadataManager();
+				for (auto &column : table.GetColumns().Physical()) {
+					auto name = DuckLakeUtil::SQLIdentifierToString(column.Name());
+					auto expression = column.Type().id() == LogicalTypeId::VARCHAR
+					                      ? "decode(" + name + ")"
+					                      : manager.CastColumnToTarget(name, column.Type());
+					projection += ", " + expression + " AS " + name;
+				}
+			} else {
+				projection = "*";
+			}
+		}
 
 		// Track cumulative row offset per partition so each file knows its range
 		unordered_map<string, idx_t> partition_row_offsets;
@@ -172,16 +191,17 @@ SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, C
 			}
 			auto deleted_rows_result =
 			    transaction.Query(snapshot, StringUtil::Format(R"(
-				WITH all_rows AS (
+				WITH logical_rows AS (
+					SELECT %s FROM {METADATA_CATALOG}.%s WHERE {SNAPSHOT_ID} >= begin_snapshot
+				), all_rows AS (
 					SELECT end_snapshot, ROW_NUMBER() OVER (ORDER BY %s) - 1 AS output_position
-					FROM {METADATA_CATALOG}.%s
-					WHERE {SNAPSHOT_ID} >= begin_snapshot%s
+					FROM logical_rows WHERE true%s
 				)
 				SELECT end_snapshot, output_position
 				FROM all_rows
 				WHERE end_snapshot IS NOT NULL
 				AND output_position >= %d AND output_position < %d;)",
-			                                                   order_by, inlined_table.table_name, extra_filter,
+			                                                   projection, inlined_table.table_name, order_by, extra_filter,
 			                                                   file_offset, file_offset + file.row_count));
 
 			for (auto &row : *deleted_rows_result) {
@@ -384,8 +404,9 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 	string sort_order_sql;
 	auto sort_data = latest_table.GetSortData();
 	if (sort_data) {
-		root = DuckLakeCompactor::InsertSort(binder, root, latest_table, sort_data, /*add_tiebreakers=*/true);
-		sort_order_sql = DuckLakeSort::BuildSortOrderSQL(*sort_data, latest_table.GetColumns(), table.GetColumns());
+		auto layout_sort = DuckLakeSort::ForLayout(*sort_data, latest_table, table);
+		root = DuckLakeCompactor::InsertSort(binder, root, table, &layout_sort, /*add_tiebreakers=*/true);
+		sort_order_sql = DuckLakeSort::BuildSortOrderSQL(layout_sort);
 	}
 
 	// generate the LogicalCopyToFile

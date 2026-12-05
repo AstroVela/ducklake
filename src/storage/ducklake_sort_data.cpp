@@ -1,32 +1,63 @@
 #include "storage/ducklake_sort_data.hpp"
 
-#include "duckdb/parser/column_list.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/common/exception_format_value.hpp"
-#include "duckdb/parser/parser.hpp"
-#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
-#include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "storage/ducklake_table_entry.hpp"
 
 namespace duckdb {
 
-// Round-trip user sort expressions through the parser so non-bare-column expressions (e.g.
-// `(id + 0)`) survive into the deletes-position query.
-
-// FIXME: TODO: Macros and other user-catalog references will fail at bind time on the metadata connection
-string DuckLakeSort::BuildSortOrderSQL(const DuckLakeSort &sort_data, const ColumnList &current_columns,
-                                       const ColumnList &inlined_columns) {
-	// Build rename map: current physical name -> inlined physical name (only entries that differ).
-	case_insensitive_map_t<string> rename_map;
-	auto column_count = MinValue(current_columns.PhysicalColumnCount(), inlined_columns.PhysicalColumnCount());
-	for (idx_t i = 0; i < column_count; i++) {
-		auto &current_name = current_columns.GetColumn(PhysicalIndex(i)).Name();
-		auto &inlined_name = inlined_columns.GetColumn(PhysicalIndex(i)).Name();
-		if (current_name != inlined_name) {
-			rename_map[current_name] = inlined_name;
+DuckLakeSort DuckLakeSort::ForLayout(const DuckLakeSort &sort_data, const DuckLakeTableEntry &current,
+                                     const DuckLakeTableEntry &layout) {
+	DuckLakeSort result = sort_data;
+	std::function<void(unique_ptr<ParsedExpression> &)> rewrite;
+	rewrite = [&](unique_ptr<ParsedExpression> &expr) {
+		if (expr->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			ParsedExpressionIterator::EnumerateChildren(*expr, rewrite);
+			return;
 		}
+		auto &column = expr->Cast<ColumnRefExpression>();
+		if (column.IsQualified()) {
+			throw BinderException("DuckLake sort expressions require unqualified columns");
+		}
+		for (auto &field : current.GetFieldData().GetFieldIds()) {
+			if (!StringUtil::CIEquals(field->Name(), column.GetColumnName())) {
+				continue;
+			}
+			auto historical = layout.GetFieldId(field->GetFieldIndex());
+			if (historical) {
+				expr = make_uniq<ColumnRefExpression>(historical->Name());
+				if (historical->Type() != field->Type()) {
+					expr = make_uniq<CastExpression>(field->Type(), std::move(expr));
+				}
+			} else {
+				// The normal file mapper supplies the initial default for a field
+				// that was added after these physical rows were written.
+				auto value = field->GetColumnData().initial_default;
+				expr = make_uniq<CastExpression>(field->Type(), make_uniq<ConstantExpression>(std::move(value)));
+			}
+			return;
+		}
+		throw BinderException("DuckLake sort column %s is not a physical field", column.GetColumnName());
+	};
+	for (auto &field : result.fields) {
+		if (field.dialect != "duckdb") {
+			continue;
+		}
+		auto expressions = Parser::ParseExpressionList(field.expression);
+		if (expressions.size() != 1) {
+			throw BinderException("Expected one DuckLake sort expression");
+		}
+		rewrite(expressions[0]);
+		field.expression = expressions[0]->ToString();
 	}
+	return result;
+}
 
+string DuckLakeSort::BuildSortOrderSQL(const DuckLakeSort &sort_data) {
 	string result;
 	for (auto &field : sort_data.fields) {
 		if (field.dialect != "duckdb") {
@@ -35,22 +66,7 @@ string DuckLakeSort::BuildSortOrderSQL(const DuckLakeSort &sort_data, const Colu
 		if (!result.empty()) {
 			result += ", ";
 		}
-		// Only re-parse + rewrite when columns were renamed between the inlined-table
-		// write and the flush.
-		if (rename_map.empty()) {
-			result += field.expression;
-		} else {
-			auto parsed = Parser::ParseExpressionList(field.expression);
-			D_ASSERT(parsed.size() == 1);
-			ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(
-			    *parsed[0], [&](ColumnRefExpression &colref) {
-				    auto entry = rename_map.find(colref.GetColumnName());
-				    if (entry != rename_map.end()) {
-					    colref.column_names.back() = entry->second;
-				    }
-			    });
-			result += parsed[0]->ToString();
-		}
+		result += field.expression;
 		result += (field.sort_direction == OrderType::ASCENDING) ? " ASC" : " DESC";
 		result += (field.null_order == OrderByNullType::NULLS_FIRST) ? " NULLS FIRST" : " NULLS LAST";
 	}
