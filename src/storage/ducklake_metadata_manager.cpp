@@ -702,9 +702,13 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
 		result->GetErrorObject().Throw("Failed to resolve DuckLake T source schema: ");
 	}
 	vector<DuckLakeColumnInfo> columns;
+	set<FieldIndex> seen;
 	for (auto &row : *result) {
 		DuckLakeColumnInfo column;
 		column.id = FieldIndex(row.GetValue<idx_t>(0));
+		if (!seen.insert(column.id).second) {
+			throw InvalidInputException("Ambiguous DuckLake T source schema");
+		}
 		column.name = row.GetValue<string>(1);
 		column.type = row.GetValue<string>(2);
 		if (!row.IsNull(3)) {
@@ -716,9 +720,9 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
 		}
 		columns.push_back(std::move(column));
 	}
-	if (columns.size() != fields.size()) {
-		throw InvalidInputException("Missing or ambiguous DuckLake T source schema");
-	}
+	// Fields added after this physical inline layout have no column here.
+	// The caller projects their current field's initial default, just as
+	// the ordinary DuckLake reader does for missing physical fields.
 	return columns;
 }
 

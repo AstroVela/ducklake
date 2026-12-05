@@ -444,12 +444,22 @@ fn chunked_filter_work_bytes(array: &ArrayRef) -> VortexResult<u64> {
         .unwrap_or(0);
     let nonempty_chunks = chunked.non_empty_chunks().count();
     let scratch_slots = largest_chunk.min(selected);
-    let high_water = (chunks as u64).max(row_buffer_bytes(scratch_slots as u64, 2)?);
-    let clone_slots = high_water
-        .checked_mul(nonempty_chunks.min(selected) as u64)
-        .ok_or_else(|| {
-            vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: chunk clone capacity overflow")
-        })?;
+    // Scratch grows in physical chunk order. A large late chunk cannot
+    // retroactively grow clones made for earlier small chunks. Each touched
+    // chunk contributes at most one clone; the largest possible subset of
+    // these monotone prefix bounds is the suffix of min(nonempty, selected).
+    let first_charged = nonempty_chunks.saturating_sub(selected);
+    let mut high_water = chunks as u64;
+    let mut clone_slots = 0_u64;
+    for (index, chunk) in chunked.non_empty_chunks().enumerate() {
+        let chunk_slots = chunk.len().min(selected);
+        high_water = high_water.max(row_buffer_bytes(chunk_slots as u64, 2)?);
+        if index >= first_charged {
+            clone_slots = clone_slots.checked_add(high_water).ok_or_else(|| {
+                vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: chunk clone capacity overflow")
+            })?;
+        }
+    }
     let scratch = growing_buffer_bytes(row_buffer_bytes(
         chunks.max(scratch_slots) as u64,
         size_of::<u64>(),
@@ -1922,6 +1932,28 @@ mod tests {
             .enumerate()
             .filter_map(|(i, keep)| keep.then_some(i as u32))
             .collect();
+        assert_eq!(selected.as_slice::<u32>(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_large_late_chunk_does_not_inflate_earlier_filter_clones() -> VortexResult<()> {
+        use vortex::array::arrays::ChunkedArray;
+        use vortex::mask::Mask;
+        let session = VortexSession::default();
+        let mut chunks: Vec<ArrayRef> = (0_u32..64)
+            .map(|i| PrimitiveArray::from_iter(i * 64..(i + 1) * 64).into_array())
+            .collect();
+        let rows = 64_u32 * 64 + 32768;
+        chunks.push(PrimitiveArray::from_iter(64 * 64..rows).into_array());
+        let source = ChunkedArray::from_iter(chunks).into_array();
+        // A late large chunk may grow its own clone, but the first 64
+        // chunks can only clone the much smaller initial scratch capacity.
+        assert!(chunked_filter_work_bytes(&source)? < 2 * 1024 * 1024);
+        let selected = source
+            .filter(Mask::from_iter((0..rows).map(|value| value % 3 != 0)))?
+            .execute::<PrimitiveArray>(&mut session.create_execution_ctx())?;
+        let expected: Vec<_> = (0..rows).filter(|value| value % 3 != 0).collect();
         assert_eq!(selected.as_slice::<u32>(), expected);
         Ok(())
     }

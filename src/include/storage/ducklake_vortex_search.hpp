@@ -17,12 +17,21 @@ struct DuckLakeVortexSearchResult {
 	string diagnostics;
 };
 
+struct DuckLakeVortexTailBusiness {
+	vector<string> columns;
+	bool uses_initial_id;
+	bool uses_initial_payload;
+};
+
 struct DuckLakeVortexAttachedQuery {
 	DuckLakeTransaction &transaction;
 	DuckLakeSnapshot snapshot;
 	string inventory;
 	string tail;
-	map<string, vector<string>> tail_business_columns;
+	map<string, DuckLakeVortexTailBusiness> tail_business_columns;
+	Value tail_initial_id;
+	Value tail_initial_payload;
+	bool tail_initial_payload_oversized = false;
 	void FetchTailBusiness(ClientContext &context, const DuckLakeVortexQueryOutput &result,
 	                       vector<vector<Value>> &rows, const std::function<void()> &authorize) const;
 };

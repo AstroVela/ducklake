@@ -4053,6 +4053,68 @@ def check_mixed(
         }
 
 
+def check_historical_inline_defaults(args, writer, services, server, store, data, root):
+    vector = row(1170)["embedding"]
+    for mode in ("value", "null", "oversized"):
+        catalog = f"inline_initial_{mode}"
+        directory = root / f"{catalog}-data"
+        schema = f"{catalog}_meta"
+        attach(writer, services.dsn, catalog, directory, schema)
+        writer(f"CREATE TABLE {catalog}.items(embedding FLOAT[])")
+        writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
+        writer(f"INSERT INTO {catalog}.items VALUES ({vector}::FLOAT[])")
+        writer(f"ALTER TABLE {catalog}.items ADD COLUMN id BIGINT DEFAULT 9000")
+        category = f"legacy-{mode}"
+        writer(f"ALTER TABLE {catalog}.items ADD COLUMN category VARCHAR DEFAULT {literal(category)}")
+        value = None
+        if mode == "value":
+            value = "original '猫"
+        elif mode == "oversized":
+            value = "x" * (1024 * 1024 + 1)
+        default = "" if value is None else f" DEFAULT {literal(value)}"
+        writer(f"ALTER TABLE {catalog}.items ADD COLUMN payload VARCHAR{default}")
+        # The schema's current defaults can differ from the initial defaults
+        # which apply to the historical inline layout.
+        writer(f"ALTER TABLE {catalog}.items ALTER COLUMN id SET DEFAULT 9001")
+        writer(f"ALTER TABLE {catalog}.items ALTER COLUMN category SET DEFAULT 'later-category'")
+        writer(f"ALTER TABLE {catalog}.items ALTER COLUMN payload SET DEFAULT 'later-payload'")
+        writer(f"CALL ducklake_set_option('{catalog}','experimental_data_file_format','vortex',table_name=>'items')")
+        writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',0,table_name=>'items')")
+        writer(
+            f"INSERT INTO {catalog}.items(id,embedding,category,payload) "
+            f"SELECT id,embedding,category,payload FROM read_json({literal(data)},"
+            "columns={id:'BIGINT',embedding:'FLOAT[]',category:'VARCHAR',payload:'VARCHAR'}) "
+            "ORDER BY id LIMIT 128"
+        )
+        capture = describe(writer, catalog)
+        assert capture["file"]["rows"] == 128
+        publication = root / f"{catalog}-publication"
+        publication.mkdir()
+        with patch.object(store, "query_only", False):
+            publish(server.attached, capture, args.pack, publication)
+        # A B-only selection must not materialize any old inline payload,
+        # even if its initial default exceeds the selected payload limit.
+        assert len(json.loads(writer(native_search(catalog)))["hits"]) == 5
+        if mode == "oversized":
+            writer(native_search(catalog, category=category), "exceeds its byte budget")
+        else:
+            result = json.loads(writer(native_search(catalog, category=category)))
+            hits = result["hits"]
+            assert len(hits) == 1 and hits[0]["id"] == 9000
+            assert hits[0]["category"] == category and hits[0]["payload"] == value
+            ordinary = json.loads(writer(
+                f"SELECT to_json(struct_pack(id:=id,category:=category,payload:=payload)) "
+                f"FROM {catalog}.items WHERE category={literal(category)}"
+            ))
+            assert ordinary == {key: hits[0][key] for key in ("id", "category", "payload")}
+        if mode == "value":
+            writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
+            writer(f"INSERT INTO {catalog}.items(embedding) VALUES ({vector}::FLOAT[])")
+            later = json.loads(writer(native_search(catalog, category="later-category")))["hits"]
+            assert len(later) == 1 and later[0]["id"] == 9001 and later[0]["payload"] == "later-payload"
+        writer(f"DETACH {catalog}")
+
+
 def check_f_descriptor_delivery(args, writer, services, server, store, data, root, socket):
     alias = "descriptor_join"
     directory = root / "descriptor-join-data"
@@ -4298,6 +4360,8 @@ def exercise(args, services):
                 check_f_descriptor_delivery(
                     args, writer, services, server, store, data, root, path
                 )
+                check_historical_inline_defaults(args, writer, services, server, store, data, root)
+                require_no_pins(backend)
                 return report
         finally:
             server.shutdown()
