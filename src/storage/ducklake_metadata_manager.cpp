@@ -612,11 +612,18 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
 	}
 	// An inline relation can be created by an INSERT with no table schema change. Find the schema
 	// applicable to that relation's version without loading an earlier catalog into the current schema cache.
+	// As in GetBeginSnapshotForSchemaVersion, use the table's creation snapshot when its history starts
+	// without an explicit schema-version record.
 	auto filter = StringUtil::Format(R"(
  AS col CROSS JOIN (
-    SELECT begin_snapshot FROM %s.ducklake_schema_versions
-    WHERE table_id = %llu AND schema_version <= %llu AND begin_snapshot <= %llu
-    ORDER BY schema_version DESC, begin_snapshot DESC LIMIT 1
+    SELECT COALESCE(
+        (SELECT begin_snapshot FROM %s.ducklake_schema_versions
+         WHERE table_id = %llu AND schema_version <= %llu AND begin_snapshot <= %llu
+         ORDER BY schema_version DESC, begin_snapshot DESC LIMIT 1),
+        (SELECT begin_snapshot FROM %s.ducklake_table
+         WHERE table_id = %llu AND begin_snapshot <= %llu
+         ORDER BY begin_snapshot LIMIT 1)
+    ) AS begin_snapshot
  ) AS version
  LEFT JOIN %s.ducklake_column AS element
    ON element.table_id = col.table_id AND element.parent_column = col.column_id
@@ -628,7 +635,8 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
  LIMIT %llu
 )",
 	                                 schema, table_id.index, schema_version, snapshot.snapshot_id, schema,
-	                                 table_id.index, field_ids, fields.size() + 1);
+	                                 table_id.index, snapshot.snapshot_id, schema, table_id.index, field_ids,
+	                                 fields.size() + 1);
 	auto result = QueryPostgresVortexRelation(
 	    "ducklake_column", "col.column_id, col.column_name, col.column_type, "
 	                       "element.column_id AS element_id, element.column_name AS element_name, "

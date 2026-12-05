@@ -1,12 +1,15 @@
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures::{FutureExt, future::BoxFuture};
+use once_cell::sync::OnceCell;
 use rustix::fs::{Mode, OFlags, open};
+use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::{Alignment, ByteBufferMut};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
@@ -14,8 +17,77 @@ use vortex::io::{CoalesceConfig, ReadAuthorization, VortexReadAt};
 
 use super::broker::MAX_RANGE;
 
+const LOCAL_IO_WORKERS: usize = 2;
+
+struct LocalIoPool {
+    runtime: Runtime,
+    slots: Arc<Semaphore>,
+}
+
+static LOCAL_IO: OnceCell<LocalIoPool> = OnceCell::new();
+
+// The broker's blocking pool also carries authorization, delivery and close requests. Never
+// let an unavailable local file occupy those workers. A cancelled syscall keeps its own slot
+// until it returns, so repeated interruption cannot accumulate detached filesystem work.
+async fn local_io<T: Send + 'static>(
+    operation: impl FnOnce() -> VortexResult<T> + Send + 'static,
+) -> VortexResult<T> {
+    let pool = LOCAL_IO.get_or_try_init(|| {
+        Ok::<_, std::io::Error>(LocalIoPool {
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(LOCAL_IO_WORKERS)
+                .thread_name("ducklake-f-io")
+                .build()?,
+            slots: Arc::new(Semaphore::new(LOCAL_IO_WORKERS)),
+        })
+    })?;
+    let slot = pool
+        .slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|error| vortex_err!("DuckLake F I/O slot failed: {error}"))?;
+    pool.runtime
+        .spawn_blocking(move || {
+            let _slot = slot;
+            operation()
+        })
+        .await
+        .map_err(|error| vortex_err!("DuckLake F I/O task failed: {error}"))?
+}
+
 /// DuckLake creates a new local path for each committed file. Hold the open inode
-/// so unlinking that name during a query cannot change the bytes seen by the view.
+/// before asking the broker to admit a view so removing a name cannot change its bytes.
+pub(super) struct OpenFresh {
+    file: File,
+    size: u64,
+}
+
+impl OpenFresh {
+    pub async fn open(path: PathBuf, size: u64) -> VortexResult<Self> {
+        vortex_ensure!(
+            path.is_absolute(),
+            "DuckLake F requires an absolute local source"
+        );
+        local_io(move || {
+            let fd = open(
+                &path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?;
+            let file = File::from(fd);
+            let metadata = file.metadata()?;
+            vortex_ensure!(
+                metadata.is_file() && metadata.len() == size,
+                "DuckLake F file disagrees with the ReadView size or type"
+            );
+            Ok(Self { file, size })
+        })
+        .await
+    }
+}
+
 pub(super) struct FreshRead {
     file: Arc<File>,
     size: u64,
@@ -33,35 +105,18 @@ impl Drop for VectorReadGuard<'_> {
 }
 
 impl FreshRead {
-    pub fn open(
-        path: &Path,
-        size: u64,
+    pub fn new(
+        opened: OpenFresh,
         authorize: Arc<ReadAuthorization>,
         vector_bytes_remaining: Arc<AtomicUsize>,
-    ) -> VortexResult<Self> {
-        vortex_ensure!(
-            path.is_absolute(),
-            "DuckLake F requires an absolute local source"
-        );
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?;
-        let file = File::from(fd);
-        let metadata = file.metadata()?;
-        vortex_ensure!(
-            metadata.is_file() && metadata.len() == size,
-            "DuckLake F file disagrees with the ReadView size or type"
-        );
-        Ok(Self {
-            file: Arc::new(file),
-            size,
+    ) -> Self {
+        Self {
+            file: Arc::new(opened.file),
+            size: opened.size,
             authorize,
             vector_reads: AtomicBool::new(false),
             vector_bytes_remaining,
-        })
+        }
     }
 
     pub fn vector_reads(&self) -> VectorReadGuard<'_> {
@@ -130,13 +185,12 @@ impl VortexReadAt for FreshRead {
                         )
                     })?;
             }
-            let buffer = tokio::task::spawn_blocking(move || {
+            let buffer = local_io(move || {
                 let mut buffer = ByteBufferMut::zeroed_aligned(length, alignment);
                 file.read_exact_at(buffer.as_mut_slice(), offset)?;
-                Ok::<_, std::io::Error>(buffer.freeze())
+                Ok(buffer.freeze())
             })
-            .await
-            .map_err(|error| vortex_err!("DuckLake F range task failed: {error}"))??;
+            .await?;
             authorize().await?;
             Ok(BufferHandle::new_host(buffer))
         }
@@ -148,6 +202,93 @@ impl VortexReadAt for FreshRead {
 mod tests {
     use super::*;
 
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    async fn hold_local_slot_and_interrupt() -> mpsc::Sender<()> {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = mpsc::channel();
+        let cancelled = AtomicBool::new(false);
+        let check = |_: &str| {
+            if cancelled.load(Ordering::Acquire) {
+                Err(vortex_err!("test interruption"))
+            } else {
+                Ok(())
+            }
+        };
+        let query = super::super::interruptible(
+            None,
+            &check,
+            local_io(move || {
+                let _ = entered.send(());
+                held.recv_timeout(Duration::from_secs(10))
+                    .map_err(|error| vortex_err!("held local work: {error}"))?;
+                Ok(())
+            }),
+        );
+        let stop = async {
+            let ready = tokio::time::timeout(Duration::from_secs(3), ready).await;
+            cancelled.store(true, Ordering::Release);
+            ready
+                .expect("local worker started")
+                .expect("worker entered");
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(query, stop) })
+                .await
+                .expect("interruption must not wait for a blocked local syscall");
+        assert!(
+            result
+                .expect_err("interrupted")
+                .to_string()
+                .contains("test interruption")
+        );
+        release
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interrupted_local_work_retains_bounded_slots_and_leaves_control_pool_free()
+    -> VortexResult<()> {
+        let mut release = Vec::new();
+        for _ in 0..LOCAL_IO_WORKERS {
+            release.push(hold_local_slot_and_interrupt().await);
+        }
+        // The main runtime's blocking pool remains available for broker control operations.
+        tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| ()))
+            .await
+            .expect("control pool available")
+            .expect("control job completed");
+
+        let called = Arc::new(AtomicBool::new(false));
+        let marker = called.clone();
+        let start = Instant::now();
+        let check = |_: &str| {
+            if start.elapsed() >= Duration::from_millis(100) {
+                Err(vortex_err!("test interruption while waiting for a slot"))
+            } else {
+                Ok(())
+            }
+        };
+        let result = super::super::interruptible(
+            None,
+            &check,
+            local_io(move || {
+                marker.store(true, Ordering::Release);
+                Ok(())
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!called.load(Ordering::Acquire));
+        for sender in release {
+            sender.send(()).expect("cancelled work retains its slot");
+        }
+        tokio::time::timeout(Duration::from_secs(2), local_io(|| Ok(())))
+            .await
+            .expect("released local slot")?;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn vector_read_budget_is_shared_across_fresh_files() -> VortexResult<()> {
         let directory = tempfile::tempdir()?;
@@ -157,8 +298,12 @@ mod tests {
         std::fs::write(&second, [0; 16])?;
         let budget = Arc::new(AtomicUsize::new(8));
         let authorize: Arc<ReadAuthorization> = Arc::new(|| async { Ok(()) }.boxed());
-        let first = FreshRead::open(&first, 16, authorize.clone(), budget.clone())?;
-        let second = FreshRead::open(&second, 16, authorize, budget)?;
+        let first = FreshRead::new(
+            OpenFresh::open(first, 16).await?,
+            authorize.clone(),
+            budget.clone(),
+        );
+        let second = FreshRead::new(OpenFresh::open(second, 16).await?, authorize, budget);
         {
             let _reads = first.vector_reads();
             first.read_at(0, 5, Alignment::none()).await?;

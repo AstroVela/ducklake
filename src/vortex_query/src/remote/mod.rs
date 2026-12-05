@@ -55,7 +55,7 @@ use crate::source::{
     BusinessFields, BusinessRow, Capture, PhysicalSource, decode_business, decode_vectors,
     physical_name,
 };
-use local::FreshRead;
+use local::{FreshRead, OpenFresh};
 
 const SOURCE_FILE_ID: u64 = 1;
 const MAX_SOURCE_ROWS: u64 = 100_000;
@@ -446,7 +446,7 @@ pub(crate) struct ReadLease {
 }
 
 async fn interruptible<T>(
-    broker: &Broker,
+    broker: Option<&Broker>,
     check: &dyn Fn(&str) -> VortexResult<()>,
     query: impl Future<Output = VortexResult<T>>,
 ) -> VortexResult<T> {
@@ -462,7 +462,9 @@ async fn interruptible<T>(
         result = query => result,
     };
     if result.is_err() {
-        broker.abort();
+        if let Some(broker) = broker {
+            broker.abort();
+        }
     }
     result
 }
@@ -476,7 +478,7 @@ pub(crate) fn finish(
         .get()
         .ok_or_else(|| vortex_err!("Static B node is unavailable"))?;
     node.runtime
-        .block_on(interruptible(broker, check, broker.finish(close)))
+        .block_on(interruptible(Some(broker), check, broker.finish(close)))
 }
 
 pub(crate) fn search(
@@ -497,10 +499,10 @@ pub(crate) fn search(
     );
     check("remote_open")?;
     let node = NODE.get_or_try_init(Node::open)?;
-    let broker = Broker::connect(&node.socket)?;
-    let pending = async {
-        // Any candidate can be the remote B, whose native file may already be gone. Hold every
-        // available local inode before asking the broker to admit the view.
+    // Any candidate can be the remote B, whose native file may already be gone. Hold every
+    // available local inode before asking the broker to admit the view. Prepare the files in
+    // interruptible, bounded local work before taking a broker connection.
+    let files = node.runtime.block_on(interruptible(None, check, async {
         let mut local = BTreeMap::new();
         if let Target::Attached(capture) = target {
             vortex_ensure!(
@@ -511,19 +513,34 @@ pub(crate) fn search(
                         .all(|pair| pair[0].file.id < pair[1].file.id),
                 "Invalid DuckLake F file inventory"
             );
-            let vector_bytes = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
             for entry in &capture.files {
                 check("remote_open_f")?;
-                if let Ok(reader) = FreshRead::open(
-                    Path::new(&entry.file.uri),
-                    entry.file.size,
-                    broker.authorization(),
-                    vector_bytes.clone(),
-                ) {
-                    local.insert(entry.file.id, Arc::new(reader));
+                if let Ok(file) =
+                    OpenFresh::open(PathBuf::from(&entry.file.uri), entry.file.size).await
+                {
+                    local.insert(entry.file.id, file);
                 }
             }
         }
+        Ok(local)
+    }))?;
+    check("remote_open")?;
+    let broker = Broker::connect(&node.socket)?;
+    let pending = async {
+        let vector_bytes = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
+        let mut local: BTreeMap<_, _> = files
+            .into_iter()
+            .map(|(id, file)| {
+                (
+                    id,
+                    Arc::new(FreshRead::new(
+                        file,
+                        broker.authorization(),
+                        vector_bytes.clone(),
+                    )),
+                )
+            })
+            .collect();
         let opened_files: Vec<_> = local.keys().copied().collect();
         let descriptor = broker.open(name, target, &opened_files).await?;
         vortex_ensure!(
@@ -766,7 +783,7 @@ pub(crate) fn search(
         })
     };
     node.runtime
-        .block_on(interruptible(&broker, check, pending))
+        .block_on(interruptible(Some(&broker), check, pending))
 }
 
 async fn category_offsets(

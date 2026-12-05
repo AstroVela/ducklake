@@ -2358,6 +2358,26 @@ def check_literal_inline_tail(reader, backend, table_id, snapshot_id):
             assert [(hit["id"], hit["payload"]) for hit in result["hits"]] == [
                 (6099, "published via metadata")
             ]
+            # The initial table layout need not have a separate schema-version entry.
+            history = postgres.execute(
+                "SELECT begin_snapshot,schema_version,table_id FROM native_meta.ducklake_schema_versions "
+                "WHERE table_id=%s",
+                (table_id,),
+            ).fetchall()
+            assert history
+            postgres.execute(
+                "DELETE FROM native_meta.ducklake_schema_versions WHERE table_id=%s",
+                (table_id,),
+            )
+            try:
+                initial = json.loads(reader(native_search(category="t-only")))
+                assert initial["hits"] == result["hits"]
+            finally:
+                for entry in history:
+                    postgres.execute(
+                        "INSERT INTO native_meta.ducklake_schema_versions VALUES (%s,%s,%s)",
+                        (entry["begin_snapshot"], entry["schema_version"], entry["table_id"]),
+                    )
         finally:
             with postgres.transaction():
                 postgres.execute(pg_sql.SQL("DROP TABLE {}").format(decoy))
