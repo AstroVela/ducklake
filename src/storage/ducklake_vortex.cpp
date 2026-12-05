@@ -290,6 +290,64 @@ shared_ptr<BaseFileReader> DuckLakeVortex::CreateReader(ClientContext &context, 
 #endif
 }
 
+void DuckLakeVortex::ScanFlushIdentities(ClientContext &context, const DuckLakeDataFile &file,
+                                          const std::function<void(idx_t, int64_t, int64_t)> &visit) {
+	ValidateEnabled();
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	TableFunction scan;
+	vector<LogicalType> types;
+	vector<string> names;
+	auto bind = BindVortexFile(context, file.file_name, scan, types, names);
+	vector<column_t> ids;
+	for (auto name : {"_ducklake_internal_row_id", "_ducklake_internal_snapshot_id"}) {
+		auto entry = std::find(names.begin(), names.end(), name);
+		if (entry == names.end() || types[entry - names.begin()] != LogicalType::BIGINT) {
+			throw InvalidInputException("Flushed Vortex file is missing its row identity columns");
+		}
+		ids.push_back(entry - names.begin());
+	}
+	ids.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+	TableFunctionInitInput init(bind.get(), std::move(ids), {}, nullptr);
+	auto global = scan.init_global(context, init);
+	ThreadContext thread(context);
+	ExecutionContext execution(context, thread, nullptr);
+	auto local = scan.init_local(execution, init, global.get());
+	DataChunk chunk;
+	chunk.Initialize(context, {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::UBIGINT});
+	idx_t count = 0;
+	while (true) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		chunk.Reset();
+		TableFunctionInput input(bind.get(), local.get(), global.get());
+		scan.function(context, input, chunk);
+		for (idx_t i = 0; i < chunk.size(); i++) {
+			auto row = chunk.GetValue(0, i);
+			auto begin = chunk.GetValue(1, i);
+			auto position = chunk.GetValue(2, i);
+			if (row.IsNull() || begin.IsNull() || position.IsNull()) {
+				throw InvalidInputException("Flushed Vortex row identity is NULL");
+			}
+			visit(position.GetValue<idx_t>(), row.GetValue<int64_t>(), begin.GetValue<int64_t>());
+			count++;
+		}
+		if (input.async_result.GetResultType() == AsyncResultType::BLOCKED && input.async_result.HasTasks()) {
+			input.async_result.ExecuteTasksSynchronously();
+			continue;
+		}
+		if (!chunk.size() && input.async_result.GetResultType() != AsyncResultType::HAVE_MORE_OUTPUT) {
+			break;
+		}
+	}
+	if (count != file.row_count) {
+		throw InvalidInputException("Flushed Vortex row identity count changed");
+	}
+#else
+	throw InternalException("Vortex support is disabled");
+#endif
+}
+
 void DuckLakeVortex::ValidateTable(DuckLakeTableEntry &table) {
 	ValidateEnabled();
 #ifdef DUCKLAKE_ENABLE_VORTEX

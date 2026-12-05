@@ -213,6 +213,9 @@ public:
 	Connection &GetConnection();
 	static void ConfigurePostgresMetadataReads(ClientContext &context);
 	void RequireWritable(const char *operation) const;
+	//! Protect a READ COMMITTED data scan against publication of a new inline representation.
+	//! Flushes take the corresponding exclusive lease before reading or replacing inline data or masks.
+	void AcquirePostgresInlineSnapshot(bool write);
 	struct PostgresMaintenanceScope {
 		PostgresMaintenanceScope(DuckLakeTransaction &transaction, std::unique_lock<std::recursive_mutex> lock);
 		~PostgresMaintenanceScope();
@@ -314,6 +317,7 @@ public:
 	void SetConfigOption(const DuckLakeConfigOption &option);
 	bool TryGetPostgresConfigOption(const string &option, string &result, SchemaIndex schema_id, TableIndex table_id,
 	                                bool scoped_only);
+	void PrefetchPostgresConfigOptions(const vector<SchemaIndex> &schemas, const vector<TableIndex> &tables);
 	DataFileFormat GetDataFileFormat(TableIndex table_id);
 
 	void SetCommitMessage(const DuckLakeSnapshotCommit &option);
@@ -434,6 +438,8 @@ private:
 	idx_t postgres_format_query_id = MAXIMUM_QUERY_ID;
 	//! Scoped settings are read from the active PostgreSQL transaction and discarded with it.
 	mutex config_lock;
+	//! Caller holds config_lock.
+	void LoadPostgresConfigOptions(const vector<SchemaIndex> &schemas, const vector<TableIndex> &tables);
 	unique_ptr<DuckLakeConfigOptions> postgres_config_options;
 	transaction_t postgres_config_query_id = MAXIMUM_QUERY_ID;
 };

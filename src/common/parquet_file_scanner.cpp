@@ -116,11 +116,25 @@ bool ParquetFileScanner::Scan(DataChunk &chunk) {
 		InitializeScan();
 	}
 
-	TableFunctionInput function_input(bind_data.get(), local_state.get(), global_state.get());
-	chunk.Reset();
-	parquet_scan.function(context, function_input, chunk);
-
-	return chunk.size() > 0;
+	while (true) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		TableFunctionInput function_input(bind_data.get(), local_state.get(), global_state.get());
+		chunk.Reset();
+		parquet_scan.function(context, function_input, chunk);
+		if (function_input.async_result.GetResultType() == AsyncResultType::BLOCKED &&
+		    function_input.async_result.HasTasks()) {
+			function_input.async_result.ExecuteTasksSynchronously();
+			if (!chunk.size()) {
+				continue;
+			}
+		}
+		if (!chunk.size() && function_input.async_result.GetResultType() == AsyncResultType::HAVE_MORE_OUTPUT) {
+			continue;
+		}
+		return chunk.size() > 0;
+	}
 }
 
 } // namespace duckdb

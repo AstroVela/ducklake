@@ -32,12 +32,11 @@ struct DuckLakeSort {
 
 	//! Visit only free table-column references, preserving lexical lambda parameters.
 	static void VisitFreeColumns(unique_ptr<ParsedExpression> &expression,
-	                             const std::function<void(unique_ptr<ParsedExpression> &)> &visitor);
+	                             const std::function<void(unique_ptr<ParsedExpression> &)> &visitor,
+	                             const vector<string> &avoid_capture = {});
 	//! Bind current sort expressions to a historical physical layout by immutable field ID.
 	static DuckLakeSort ForLayout(const DuckLakeSort &sort_data, const DuckLakeTableEntry &current,
 	                              const DuckLakeTableEntry &layout);
-	//! Render the already-mapped logical order for the inline delete-position query.
-	static string BuildSortOrderSQL(const DuckLakeSort &sort_data);
 };
 
 } // namespace duckdb
