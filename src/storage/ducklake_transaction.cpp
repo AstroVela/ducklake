@@ -1959,6 +1959,19 @@ struct PostgresMaintenanceState final : ClientContextState {
 #ifdef DUCKLAKE_ENABLE_VORTEX
 struct PostgresCaptureVerifiedState final : ClientContextState {
 	static constexpr const char *KEY = "ducklake_postgres_capture_verified";
+	atomic<bool> verified {false};
+
+	// The metadata connection can be reused by a commit retry, but SET LOCAL row_security
+	// is scoped to the previous PostgreSQL transaction. Verification cannot survive it.
+	void TransactionBegin(MetaTransaction &, ClientContext &) override {
+		verified = false;
+	}
+	void TransactionCommit(MetaTransaction &, ClientContext &) override {
+		verified = false;
+	}
+	void TransactionRollback(MetaTransaction &, ClientContext &) override {
+		verified = false;
+	}
 };
 #endif
 } // namespace
@@ -1996,8 +2009,9 @@ shared_ptr<ClientContext> DuckLakeTransaction::ExistingMetadataContext() const {
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
 void DuckLakeTransaction::MarkPostgresCaptureVerified() {
-	GetConnection().context->registered_state->GetOrCreate<PostgresCaptureVerifiedState>(
+	auto state = GetConnection().context->registered_state->GetOrCreate<PostgresCaptureVerifiedState>(
 	    PostgresCaptureVerifiedState::KEY);
+	state->verified = true;
 }
 
 bool DuckLakeTransaction::IsPostgresCaptureVerified() const {
@@ -2005,7 +2019,11 @@ bool DuckLakeTransaction::IsPostgresCaptureVerified() const {
 		return false;
 	}
 	auto metadata = ExistingMetadataContext();
-	return metadata && metadata->registered_state->Get<PostgresCaptureVerifiedState>(PostgresCaptureVerifiedState::KEY);
+	if (!metadata) {
+		return false;
+	}
+	auto state = metadata->registered_state->Get<PostgresCaptureVerifiedState>(PostgresCaptureVerifiedState::KEY);
+	return state && state->verified.load();
 }
 #endif
 
