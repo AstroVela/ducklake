@@ -1672,6 +1672,54 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     writer("DETACH mask_only")
 
 
+def check_lazy_inline_schema_history(reader, writer, services, backend, root):
+    directory = root / "lazy-layout-data"
+    schema = "lazy_layout_meta"
+    attach(writer, services.dsn, "lazy_layout", directory, schema)
+    writer("CREATE TABLE lazy_layout.items(id BIGINT)")
+    writer("ALTER TABLE lazy_layout.items ADD COLUMN cost BIGINT DEFAULT 7")
+    writer("CREATE TABLE lazy_layout.neighbor(value BIGINT)")
+    writer("INSERT INTO lazy_layout.neighbor VALUES (88)")
+    writer(
+        "CALL ducklake_set_option('lazy_layout','data_inlining_row_limit',16,table_name=>'items')"
+    )
+    writer("INSERT INTO lazy_layout.items VALUES (1,29)")
+    with backend.connect() as postgres:
+        snapshot = postgres.execute(
+            f"SELECT max(snapshot_id) AS id FROM {schema}.ducklake_snapshot"
+        ).fetchone()["id"]
+        layout = postgres.execute(
+            f"SELECT table_id, schema_version FROM {schema}.ducklake_inlined_data_tables"
+        ).fetchone()
+        assert postgres.execute(
+            f"SELECT begin_snapshot FROM {schema}.ducklake_schema_versions "
+            "WHERE table_id=%s AND schema_version=%s",
+            (layout["table_id"], layout["schema_version"]),
+        ).fetchone() == {"begin_snapshot": snapshot}
+    writer("CREATE TABLE lazy_layout.advance(value BIGINT)")
+
+    attach(reader, services.dsn, "lazy_layout", directory, schema)
+    assert reader("SELECT cost FROM lazy_layout.items WHERE id=1") == "29"
+    reader("DETACH lazy_layout")
+
+    # A registry from before this fix may have only the preceding logical table schema version.
+    with backend.connect() as postgres:
+        postgres.execute(
+            f"DELETE FROM {schema}.ducklake_schema_versions WHERE table_id=%s AND schema_version=%s",
+            (layout["table_id"], layout["schema_version"]),
+        )
+    attach(reader, services.dsn, "lazy_layout", directory, schema)
+    assert reader("SELECT cost FROM lazy_layout.items WHERE id=1") == "29"
+    assert (
+        reader(f"SELECT value FROM lazy_layout.neighbor AT (VERSION => {snapshot})")
+        == "88"
+    )
+    reader("CALL ducklake_flush_inlined_data('lazy_layout',table_name=>'items')")
+    assert reader("SELECT cost FROM lazy_layout.items WHERE id=1") == "29"
+    reader("DETACH lazy_layout")
+    writer("DETACH lazy_layout")
+
+
 def check_postgres_config_visibility(reader, writer, services, backend, root):
     directory = root / "config-data"
     schema = "config_meta"
@@ -2812,6 +2860,9 @@ def exercise(args, services):
                 check_postgres_write_retry(reader, writer)
                 check_retained_inline_rewrite(writer, services, backend, root)
                 check_mask_only_flush(reader, writer, services, backend, root)
+                check_lazy_inline_schema_history(
+                    reader, writer, services, backend, root
+                )
                 check_postgres_config_visibility(
                     reader, writer, services, backend, root
                 )
