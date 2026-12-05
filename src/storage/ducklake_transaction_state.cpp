@@ -1086,7 +1086,7 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 			new_stats.column_stats.erase(col.field_index);
 		}
 		if (new_stats.column_stats.find(col.field_index) == new_stats.column_stats.end()) {
-			new_stats.column_stats.insert(make_pair(col.field_index, DuckLakeColumnStats(col.column_type)));
+			new_stats.column_stats.insert(make_pair(col.field_index, DuckLakeColumnStats::Unknown(col.column_type)));
 		}
 	}
 
@@ -1166,10 +1166,8 @@ NewDataInfo DuckLakeTransactionState::GetNewDataFiles(string &batch_query, DuckL
 			new_inlined_data.table_id = table_id;
 			new_inlined_data.row_id_start = new_stats.next_row_id;
 
-			// merge column stats
-			for (auto &entry : inlined_data.column_stats) {
-				new_stats.MergeStats(entry.first, entry.second);
-			}
+			// Merge the logical row inventory with the same complete-coverage rule as files.
+			new_stats.MergeDataStats(inlined_data.column_stats, record_count);
 
 			// update global stats
 			new_stats.record_count += record_count;
