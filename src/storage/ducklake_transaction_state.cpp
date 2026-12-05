@@ -1191,9 +1191,13 @@ NewDataInfo DuckLakeTransactionState::GetNewDataFiles(string &batch_query, DuckL
 				commit_state.commit_snapshot.next_file_id++;
 			}
 		}
-		// update the global stats for this table based on the newly written data
-		batch_query += DuckLakeMetadataManager::UpdateGlobalTableStatsSql(
-		    DuckLakeTransaction::ConvertNewGlobalStats(table_id, new_globals));
+		// A staged insert followed by a local delete may leave an empty
+		// inlined object. Do not initialize a stats row for no logical or
+		// physical data; an existing row can be updated without column values.
+		if (new_globals.initialized || new_stats.record_count || new_stats.table_size_bytes || new_stats.next_row_id) {
+			batch_query += DuckLakeMetadataManager::UpdateGlobalTableStatsSql(
+			    DuckLakeTransaction::ConvertNewGlobalStats(table_id, new_globals));
+		}
 	}
 	return result;
 }
