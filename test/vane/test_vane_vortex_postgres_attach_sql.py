@@ -2263,6 +2263,7 @@ def check_mask_only_flush(reader, writer, services, backend, root):
         if format == "vortex":
             writer(f"CALL ducklake_set_option('mask_only','experimental_data_file_format','vortex',table_name=>'{table}')")
         writer(f"INSERT INTO {name} VALUES (1),(2)")
+        first_inserted = latest()
         writer(f"INSERT INTO {name} VALUES (3),(4)")
         inserted = latest()
         identities = writer(f"SELECT list(rowid ORDER BY id) FROM {name}")
@@ -2292,6 +2293,14 @@ def check_mask_only_flush(reader, writer, services, backend, root):
             ) == "0"
         assert writer(
             f"SELECT sum(id) FROM ducklake_table_deletions('mask_only','main','{table}',{deleted},{rewritten})"
+        ) == "1"
+        # At the current (rewrite) snapshot, live extrema no longer contain
+        # id=1. Neither change feed may use those table statistics to prune it.
+        assert writer(
+            f"SELECT count(*) FROM ducklake_table_deletions('mask_only','main','{table}',{deleted},{rewritten}) WHERE id=1"
+        ) == "1"
+        assert writer(
+            f"SELECT count(*) FROM ducklake_table_insertions('mask_only','main','{table}',{first_inserted},{rewritten}) WHERE id=1"
         ) == "1"
         # A later adjacent merge must inherit the rewrite's nonlogical snapshot.
         writer(f"INSERT INTO {name} VALUES (5)")
@@ -2358,6 +2367,62 @@ def check_mask_only_flush(reader, writer, services, backend, root):
             f"SELECT list(id ORDER BY id) FROM ducklake_table_deletions('mask_only','main','{table}',{inserted},{final})"
         ) == "[0, 1, 2, 3, 4, 5, 6]"
         assert writer(f"SELECT count(*) FROM {name}") == "13"
+        # A latest-only change query needs the immediately preceding
+        # cumulative mask, not every older retained physical mask.
+        with backend.connect() as postgres:
+            oldest = postgres.execute(
+                f"SELECT d.path FROM {schema}.ducklake_delete_file d JOIN {schema}.ducklake_table t USING(table_id) "
+                f"WHERE t.table_name='{table}' AND d.end_snapshot<{final} ORDER BY d.begin_snapshot LIMIT 1"
+            ).fetchone()["path"]
+        [old_file] = list(directory.rglob(Path(oldest).name))
+        held = old_file.with_suffix(".held")
+        old_file.rename(held)
+        try:
+            assert writer(
+                f"SELECT list(id ORDER BY id) FROM ducklake_table_deletions('mask_only','main','{table}',{final},{final})"
+            ) == "[5, 6]"
+        finally:
+            held.rename(old_file)
+
+    # Superseding a staged positional mask must retain the committed file's
+    # path alongside its ID, not schedule the already-removed staged output.
+    writer("CREATE TABLE mask_only.puffin_cleanup(id BIGINT)")
+    writer("CALL ducklake_set_option('mask_only','write_deletion_vectors',true,table_name=>'puffin_cleanup')")
+    writer("INSERT INTO mask_only.puffin_cleanup SELECT range FROM range(20)")
+    writer("DELETE FROM mask_only.puffin_cleanup WHERE id=0")
+    before = latest()
+    with backend.connect() as postgres:
+        original = postgres.execute(
+            f"SELECT d.path FROM {schema}.ducklake_delete_file d JOIN {schema}.ducklake_table t USING(table_id) "
+            "WHERE t.table_name='puffin_cleanup' AND d.end_snapshot IS NULL"
+        ).fetchone()["path"]
+    [original_file] = list(directory.rglob(Path(original).name))
+    writer("CALL ducklake_set_option('mask_only','write_deletion_vectors',false,table_name=>'puffin_cleanup')")
+    writer("BEGIN")
+    writer("DELETE FROM mask_only.puffin_cleanup WHERE id=1")
+    writer("DELETE FROM mask_only.puffin_cleanup WHERE id=2")
+    writer("COMMIT")
+    assert writer("SELECT count(*) FROM mask_only.puffin_cleanup") == "17"
+    assert writer(f"SELECT count(*) FROM mask_only.puffin_cleanup AT (VERSION=>{before})") == "19"
+    assert original_file.exists()
+    writer("CALL ducklake_cleanup_old_files('mask_only',cleanup_all=>true)")
+    assert not original_file.exists()
+
+    # A physical file can omit a field authorized by allow_missing, while SQL
+    # reads its initial default or NULL. Rewrite stats must cover that file too.
+    writer("CREATE TABLE mask_only.missing_stats(id BIGINT, v BIGINT DEFAULT 7, n BIGINT)")
+    writer("INSERT INTO mask_only.missing_stats VALUES (1,7,0),(2,9,9),(3,9,9)")
+    missing_file = root / "missing-rewrite-field.parquet"
+    writer(f"COPY (SELECT 20::BIGINT AS id) TO {literal(missing_file)} (FORMAT PARQUET)")
+    writer(
+        f"CALL ducklake_add_data_files('mask_only','missing_stats',{literal(missing_file)},allow_missing=>true)"
+    )
+    writer("DELETE FROM mask_only.missing_stats WHERE id=1")
+    writer("CALL ducklake_rewrite_data_files('mask_only','missing_stats',delete_threshold=>0.1)")
+    assert writer("SELECT min(v) FROM mask_only.missing_stats") == "7"
+    assert writer("SELECT max(v) FROM mask_only.missing_stats") == "9"
+    assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE v=7") == "1"
+    assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE n IS NULL") == "1"
 
     # The row-validation conflict fence survives a table rename overlay.
     writer("CREATE TABLE mask_only.rename_constraint(id BIGINT)")

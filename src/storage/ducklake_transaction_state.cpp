@@ -943,9 +943,22 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 	// schema (roots + nested leaves), so per-file stats keyed by a nested-leaf FieldIndex resolve here too - without
 	// the leaves, an un-rewritten file's nested-leaf stats would be dropped and the global min/max corrupted.
 	map<FieldIndex, LogicalType> type_by_field;
+	set<FieldIndex> root_fields;
 	for (auto &col : columns) {
 		type_by_field.insert(make_pair(col.field_index, col.column_type));
+		if (col.is_root) {
+			root_fields.insert(col.field_index);
+		}
 	}
+
+	// Missing physical fields may read initial defaults or NULL. Bounds from
+	// only the files that actually store a field cannot be exact for the table.
+	map<FieldIndex, idx_t> covered_files;
+	idx_t live_files = 0;
+	auto covers_file = [&](FieldIndex field, const DuckLakeColumnStats &stats, idx_t rows) {
+		return rows > 0 && (!root_fields.count(field) ||
+		                   (stats.has_num_values && stats.has_null_count && stats.num_values == rows));
+	};
 
 	DuckLakeTableStats new_stats;
 	new_stats.next_row_id = current_stats->next_row_id; // monotonic - carried forward, never recomputed
@@ -959,6 +972,8 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 	}
 	bool have_file = false;
 	idx_t last_file_id = 0;
+	idx_t file_rows = 0;
+	set<FieldIndex> seen_fields;
 	for (auto &row : *result) {
 		auto data_file_id = static_cast<idx_t>(row.GetValue<int64_t>(0));
 		if (removed_source_ids.find(DataFileIndex(data_file_id)) != removed_source_ids.end()) {
@@ -967,9 +982,12 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 		if (!have_file || data_file_id != last_file_id) {
 			have_file = true;
 			last_file_id = data_file_id;
-			new_stats.record_count += static_cast<idx_t>(row.GetValue<int64_t>(1));
+			file_rows = static_cast<idx_t>(row.GetValue<int64_t>(1));
+			live_files += file_rows > 0;
+			seen_fields.clear();
+			new_stats.record_count += file_rows;
 			new_stats.table_size_bytes += static_cast<idx_t>(row.GetValue<int64_t>(2));
-			parquet_gross_rows += static_cast<idx_t>(row.GetValue<int64_t>(1));
+			parquet_gross_rows += file_rows;
 		}
 		if (row.IsNull(3)) {
 			continue; // file without column stats
@@ -1003,6 +1021,9 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 		if (!row.IsNull(9) && col_stats.extra_stats) {
 			col_stats.extra_stats->Deserialize(row.GetValue<string>(9));
 		}
+		if (seen_fields.insert(field_idx).second && covers_file(field_idx, col_stats, file_rows)) {
+			covered_files[field_idx]++;
+		}
 		new_stats.MergeStats(field_idx, col_stats);
 	}
 
@@ -1014,7 +1035,11 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 		new_stats.record_count += file.row_count;
 		new_stats.table_size_bytes += file.file_size_bytes;
 		parquet_gross_rows += file.row_count;
+		live_files += file.row_count > 0;
 		for (auto &col_entry : file.column_stats) {
+			if (covers_file(col_entry.first, col_entry.second, file.row_count)) {
+				covered_files[col_entry.first]++;
+			}
 			new_stats.MergeStats(col_entry.first, col_entry.second);
 		}
 	}
@@ -1055,6 +1080,11 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 	//    populated for tables with staged inserts, so a pure-rewrite commit can see an empty
 	//    current_stats.column_stats.
 	for (auto &col : columns) {
+		if (covered_files[col.field_index] != live_files) {
+			// Do not publish bounds or null flags derived from incomplete
+			// physical coverage, even if the global row count is exact.
+			new_stats.column_stats.erase(col.field_index);
+		}
 		if (new_stats.column_stats.find(col.field_index) == new_stats.column_stats.end()) {
 			new_stats.column_stats.insert(make_pair(col.field_index, DuckLakeColumnStats(col.column_type)));
 		}

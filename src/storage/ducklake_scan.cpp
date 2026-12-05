@@ -278,6 +278,11 @@ DuckLakeFunctionInfo::Create(DuckLakeTableEntry &table, DuckLakeTransaction &tra
 
 void DuckLakeFunctionInfo::SetScanType(TableFunction &function, DuckLakeScanType type) {
 	scan_type = type;
+	if (type != DuckLakeScanType::SCAN_TABLE) {
+		// Live table bounds do not describe historical changes or a maintenance
+		// scan of a selected physical schema. They must not prune those rows.
+		function.statistics = nullptr;
+	}
 	if (type == DuckLakeScanType::SCAN_DELETIONS) {
 		// Deletion snapshot IDs are assigned in FinalizeChunk, after file readers apply filters.
 		function.filter_pushdown = false;
