@@ -317,7 +317,7 @@ R7 本地实验使用实际 RocksDB 和 SPFresh AddIndexSPFresh／DeleteIndex。
 | R3 物理回收与读者保护 | **已实现并验证**：重写、稀疏 B→F、退休、意图 GC、旧视图、事务完成唤醒 | 已通过受控取消／崩溃边界；持续吞吐问题转入 R4 |
 | R4 长期维护稳态 | **暂缓，未完成**。历史 A/B 候选已撤回，固定 CPU 的 A/A 未达到精度门槛。历史引用诊断测得大输入的路径处理循环平均 30.637 ms | 历史文件名预筛选已撤回，当前路径身份有异名符号链接回归。持续清理与开放停滞仍待验收。当前基线的 30 分钟稳态验证暂缓 |
 | R5 容量与产品契约 | **部分完成**。已有浮点、请求 epoch、回执、reference／WAL、容量 admission、私有查询目录和 UUID 退休的确定性验收。退休历史用例覆盖 inline 表、表级配置、源文件、generation 及原生块复用。签名安装态已用 4,096 条 128 维向量核对多 B／F／T 的召回、替换和删除后的可见性，以及同一快照下的 B3 发布、选择性合并和旧 generation 回收。接入 Vortex `dc0b9c5a` 后，10,000 条 SIFT-Small 的原始行序与哈希行序均完成 B1／B2／B3 发布。签名安装态 800 组查询全部达到 0.8 门槛，普通和稀有过滤的最低 recall@10 分别为 1.0 和 0.9。F→B3 绑定同一业务快照。384 维 Qdrant 文档嵌入验证了 64 行尾批拒绝、65 行尾批发布，400 次对照中有 28 次 `article` 过滤低于 0.8 门槛，漏项落在原 head 探测范围之外。接入 Vortex #39 后，签名安装态的 400 组 SQL 全部达标，两个阶段的最低过滤 Recall@10 均为 0.9。删除与类别替换通过 B/F/T 可见性验收。30,000 条 SIFT 向量的签名 SQL 在 48 次有匹配的稀疏查询中用满 4,096 次检查，34 次低于召回门槛，漏项均对应未进入合格判断的 head。接入 Vortex #40 后，同一封存 ReadView 的 48 条稀疏查询 Recall@10 均达到 1.0，24 条无过滤对照逐项一致。384 维的 400 组查询、B/F/T 可见性和源文件回收后的旧 ReadView 均通过。同一封存 B 的 64／65／128 个首选归属 head 验证中，64 个时 48 条查询均为精确 Top-10。超过 64 个时，96 条有界 BKT 查询中有 28 条低于 0.8，均用满 4,096 次叶检查且 posting 数低于 64，漏项的归属 head 未进入资格判断。Vortex #41 签名候选通过 472 组 SQL 配对。384 维两个阶段的 `article` 最低 Recall@10 均由 0.9 升至 1.0，SIFT 稀疏对照和源文件回收后的旧 ReadView 通过。原生扩展矩阵仍有 5 个集中布局查询低于 0.8。[固定数据集召回](native-vortex-recall-baseline.md) · [SIFT-Small 验收](native-vortex-siftsmall-recall.md) · [Qdrant 文档嵌入验收](native-vortex-qdrant-docs-recall.md) · [过滤路由签名 SQL 验收](native-vortex-spfresh-filtered-sql.md) · [稀疏过滤触顶验收](native-vortex-spfresh-sparse-cap.md) · [归属 head 直达签名接入](native-vortex-spfresh-direct-sql.md) · [归属 head 上限召回](native-vortex-spfresh-owner-boundary.md) · [过滤排序签名接入](native-vortex-spfresh-ranked-sql.md) | 集中 256／512 行过滤用满 64 个 posting 时的召回、更大数据的路由质量、延迟与吞吐，以及长期磁盘和 RSS 容量仍待验证 |
-| R6 云端与分布式 | **原生混合查询已通过本地端到端验收，代码在草稿叠栈**。普通 PostgreSQL `ATTACH` 固定一个快照，合并 S3 上已发布的 B、同节点 Vortex 文件 F 与 PostgreSQL 内联行 T。[原生混合查询](native-vortex-postgres-attach.md) · [Reader session](native-vortex-reader-sessions.md) | B 换代、原生文件回收与旧读者交付已在本地验收。下一项是 SQL 进程重启后的 NVMe 命中。真实 AWS／TLS／IAM、HA、固定视图 fan-out 和分布式 top-k 待独立验证 |
+| R6 云端与分布式 | **原生混合查询已通过本地端到端验收，代码在草稿叠栈**。普通 PostgreSQL `ATTACH` 固定一个快照，合并 S3 上已发布的 B、同节点 Vortex 文件 F 与 PostgreSQL 内联行 T。[原生混合查询](native-vortex-postgres-attach.md) · [Reader session](native-vortex-reader-sessions.md) | B 换代、原生文件回收与旧读者交付已在本地验收。五轮 SQL 进程重启验收均命中持久 NVMe 缓存，新增 S3 请求为 0。真实 AWS／TLS／IAM、生产负载下的尾延迟与吞吐、HA、固定视图 fan-out 和分布式 top-k 待独立验证 |
 | R7 SPFresh 原生在线更新 | **本地发布、测试签名安装态、常规混合查询、后台自动推进与显式串行 split／merge**。原生增删和串行重平衡通过同一发布事务推进 generation、游标和覆盖水位。已有种子索引的后台策略固定读事务，将已落盘的 F 推进到 B。[串行重平衡](native-vortex-dynamic-publication.md#显式串行-lire-分裂) | 验收后台 LIRE 并发，再评估质量与 I/O 收益 |
 
 原 RFC 的静态索引、实时可见、B/F/T、compaction／GC 目标在 R0–R3 有对应实现；其 Iceberg 专属物化、云端 fencing 和分布式 serving 并未因 DuckLake 本地链路通过而完成。保留原 RFC 作为历史来源，本文件作为 DuckLake 路线的总纲。
@@ -376,8 +376,10 @@ PostgreSQL／MinIO 的原生验证覆盖按需 SPFresh posting 读取、并发�
 
 B 换代验收使用真实 DuckLake compaction、快照过期和物理文件清理。换代后的 SQL 使用新 revision，在途查询从原 S3 版本继续读 B，并用已打开的文件描述符读被清理的 F。旧查询结束后，R6 回收旧 source、index 和 manifest 的精确版本。[原生 B 换代验收](native-vortex-postgres-attach.md#base-replacement-and-cleanup)
 
-1. 对同一版本对象分别验收冷启动、RAM 命中和进程重启后的 NVMe 命中，记录 S3 请求数、读取字节与延迟。
-2. 逐项验收真实 AWS 的对象版本与权限，再推进固定 ReadView 的多节点查询和全局 top-k。
+同一 10,240 行快照完成五轮原生 SQL 测试。每轮全冷读发出 56 次 S3 Range GET，共 3,217,824 字节。关闭 SQL 进程并确认缓存文件页全部逐出 RAM 后，新进程首查新增 0 次 S3 请求。冷读、NVMe 重启首查和同进程热读的中位延迟分别为 1,193.911、603.639 和 514.251 ms。[NVMe 重启验收](native-vortex-remote-static-b.md#sql-worker-restart)
+
+1. 验收真实 AWS 的对象版本与权限，并在代表性负载下测量三种缓存状态的尾延迟、吞吐和 I/O。
+2. 按固定 ReadView 验收多节点查询和全局 top-k。
 
 ## 12. 文档与实现导航
 
