@@ -5,6 +5,9 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
+#include <atomic>
+#include <memory>
+
 namespace duckdb {
 
 class VanePostgresCommitConflictException final : public TransactionException {
@@ -51,16 +54,40 @@ private:
 	weak_ptr<ClientContext> owner;
 };
 
+// A bounded credential worker can own a private DuckDB connection after its caller
+// has stopped waiting. Its nested PostgreSQL operations share the worker's owned signal.
+class VanePostgresInterruptSignal final : public ClientContextState {
+public:
+	explicit VanePostgresInterruptSignal(std::shared_ptr<const std::atomic<bool>> signal_p)
+	    : signal(std::move(signal_p)) {
+	}
+
+	static constexpr const char *Key() {
+		return "vane_postgres_interrupt_signal_v1";
+	}
+
+	bool IsInterrupted() const {
+		return signal && signal->load();
+	}
+
+private:
+	std::shared_ptr<const std::atomic<bool>> signal;
+};
+
 class VanePostgresInterrupt {
 public:
 	explicit VanePostgresInterrupt(optional_ptr<ClientContext> context)
 	    : context(context), owner(context ? context->registered_state->Get<VanePostgresInterruptOwner>(
 	                                           VanePostgresInterruptOwner::Key())
-	                                     : nullptr) {
+	                                     : nullptr),
+	      signal(context ? context->registered_state->Get<VanePostgresInterruptSignal>(
+	                           VanePostgresInterruptSignal::Key())
+	                     : nullptr) {
 	}
 
 	bool IsInterrupted() const {
-		return (context && context->IsInterrupted()) || (owner && owner->IsInterrupted());
+		return (context && context->IsInterrupted()) || (owner && owner->IsInterrupted()) ||
+		       (signal && signal->IsInterrupted());
 	}
 
 	void Check() const {
@@ -72,6 +99,7 @@ public:
 private:
 	optional_ptr<ClientContext> context;
 	shared_ptr<VanePostgresInterruptOwner> owner;
+	shared_ptr<VanePostgresInterruptSignal> signal;
 };
 
 } // namespace duckdb

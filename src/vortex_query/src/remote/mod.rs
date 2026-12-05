@@ -2,6 +2,7 @@
 
 mod broker;
 mod bundle;
+mod decode_budget;
 mod local;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use once_cell::sync::OnceCell;
 use ring::digest::{Context, SHA256};
@@ -32,7 +34,7 @@ use vortex::array::{
 use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::dtype::{FieldNames, Nullability};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
-use vortex::expr::{Expression, byte_length, eq, get_item, lit, pack, root, select};
+use vortex::expr::{Expression, byte_length, eq, get_item, list_length, lit, pack, root, select};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::runtime::{single::block_on, tokio::TokioRuntime};
 use vortex::io::session::RuntimeSessionExt;
@@ -55,6 +57,7 @@ use crate::source::{
     BusinessFields, BusinessRow, Capture, PhysicalSource, decode_business, decode_vectors,
     physical_name,
 };
+use decode_budget::{DecodeBudget, guard_file};
 use local::{FreshRead, FreshReservation, OpenFresh};
 
 const SOURCE_FILE_ID: u64 = 1;
@@ -557,6 +560,7 @@ pub(crate) fn search(
         );
         let base_id = descriptor.base_file_id.unwrap_or(SOURCE_FILE_ID);
         let attached = matches!(target, Target::Attached(_));
+        let decode_budget = attached.then(|| Arc::new(DecodeBudget::new()));
         let mut fresh = Vec::new();
         if let Target::Attached(capture) = target {
             local.remove(&base_id);
@@ -591,6 +595,10 @@ pub(crate) fn search(
             .with_initial_read_size(16 * 1024)
             .open_read(file_reader)
             .await?;
+        let base = match &decode_budget {
+            Some(budget) => guard_file(base, budget.clone())?,
+            None => base,
+        };
         vortex_ensure!(
             base.row_count() == descriptor.binding.source_rows,
             "Static B source row count mismatches the seal"
@@ -648,20 +656,23 @@ pub(crate) fn search(
         );
         let mut top = TopK::new(k);
         let dimension = descriptor.binding.dimension;
-        if attached {
-            let mut b_offsets: Vec<_> = ann.iter().map(|hit| hit.row.row_offset).collect();
-            b_offsets.sort_unstable();
+        let b_scored = if attached {
+            let mut offsets: Vec<_> = ann.iter().map(|hit| hit.row.row_offset).collect();
+            offsets.sort_unstable();
             check("remote_b_vectors")?;
-            score_file(
-                &base, base_id, &b_offsets, &fields[0], query, &session, &mut top,
+            let vectors = score_file(
+                &base, base_id, &offsets, &fields[0], query, &session, &mut top,
             )
             .await?;
-        }
+            Some(ScoredVectors { offsets, vectors })
+        } else {
+            None
+        };
         let mut sources = BTreeMap::from([(
             base_id,
             RankedFile {
                 file: base,
-                scored: None,
+                scored: b_scored,
             },
         )]);
         let mut f_visible = 0;
@@ -674,6 +685,10 @@ pub(crate) fn search(
                 .with_initial_read_size(16 * 1024)
                 .open_read(reader.clone())
                 .await?;
+            let source = guard_file(
+                source,
+                decode_budget.as_ref().expect("attached F budget").clone(),
+            )?;
             vortex_ensure!(
                 source.row_count() == entry.file.rows,
                 "DuckLake F row count changed"
@@ -692,7 +707,7 @@ pub(crate) fn search(
             let vectors = {
                 let _reads = reader.vector_reads();
                 check("remote_f_vectors")?;
-                score_file(
+                score_fresh_file(
                     &source,
                     entry.file.id,
                     &eligible,
@@ -890,6 +905,100 @@ async fn score_file(
     Ok(vectors)
 }
 
+// F is not sealed by the base packer. Check list lengths (offsets and validity only)
+// before requesting any elements so malformed or skipped wide lists cannot expand
+// an entire cross-chunk vector array before the dimension check.
+async fn score_fresh_file(
+    file: &VortexFile,
+    file_id: u64,
+    offsets: &[u64],
+    field: &String,
+    query: &[f32],
+    session: &VortexSession,
+    top: &mut TopK,
+) -> VortexResult<Vec<f32>> {
+    if offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    vortex_ensure!(
+        file.row_count() <= 8192 && offsets.iter().all(|&offset| offset < file.row_count()),
+        "DuckLake F vector projection exceeds its row budget"
+    );
+    let all_offsets: Vec<_> = (0..file.row_count()).collect();
+    let lengths = take_file_projection(
+        file,
+        list_length(get_item(field.as_str(), root())),
+        &all_offsets,
+    )
+    .await?;
+    let mut context = session.create_execution_ctx();
+    let lengths = lengths.execute::<PrimitiveArray>(&mut context)?;
+    let valid = lengths
+        .validity()?
+        .execute_mask(lengths.len(), &mut context)?;
+    let lengths = lengths.as_slice::<u64>();
+    let dimension = query.len() as u64;
+    for &offset in offsets {
+        let row = offset as usize;
+        vortex_ensure!(valid.value(row), "Index vectors cannot contain NULL lists");
+        vortex_ensure!(lengths[row] == dimension, "Index vector dimension mismatch");
+    }
+    let has_wide_rows = lengths
+        .iter()
+        .zip(valid.iter())
+        .any(|(&length, valid)| valid && length > dimension);
+    let mut vectors = Vec::with_capacity(offsets.len() * query.len());
+    // If all physical rows have bounded width, sparse takes cannot pull an arbitrarily
+    // wide excluded child. Otherwise use only contiguous eligible runs. Decode each
+    // scan batch separately instead of canonicalizing a cross-chunk ListView.
+    let mut start = 0;
+    while start < offsets.len() {
+        let mut end = offsets.len();
+        if has_wide_rows {
+            end = start + 1;
+            while end < offsets.len() && offsets[end] == offsets[end - 1] + 1 {
+                end += 1;
+            }
+        }
+        let run = &offsets[start..end];
+        let projection = select(FieldNames::from_iter([field.as_str()]), root());
+        let mut stream = file
+            .scan()?
+            .with_projection(projection.bind(file.dtype())?)
+            .with_row_indices(StrictSortedBuffer::try_new(Buffer::copy_from(run))?)
+            .with_ordered(true)
+            .with_concurrency(1)
+            .into_array_stream()?;
+        let mut row = 0;
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            let decoded = decode_vectors(&batch, query.len() as u32, session)?;
+            for vector in decoded.chunks_exact(query.len()) {
+                let offset = *run
+                    .get(row)
+                    .ok_or_else(|| vortex_err!("DuckLake F returned too many vectors"))?;
+                top.offer_vector(
+                    RowRef::File {
+                        file_id,
+                        row_offset: offset,
+                    },
+                    query,
+                    vector,
+                    false,
+                )?;
+                row += 1;
+            }
+            vectors.extend(decoded);
+        }
+        vortex_ensure!(
+            row == run.len(),
+            "DuckLake F returned an unexpected vector count"
+        );
+        start = end;
+    }
+    Ok(vectors)
+}
+
 struct ScoredVectors {
     offsets: Vec<u64>,
     vectors: Vec<f32>,
@@ -902,7 +1011,7 @@ impl ScoredVectors {
             let row = self
                 .offsets
                 .binary_search(offset)
-                .map_err(|_| vortex_err!("Ranked DuckLake F row was not scored"))?;
+                .map_err(|_| vortex_err!("Ranked DuckLake file row was not scored"))?;
             let start = row * dimension;
             vectors.extend_from_slice(&self.vectors[start..start + dimension]);
         }

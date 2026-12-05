@@ -162,7 +162,7 @@ optional_idx DuckLakeTableStatsCacheEntry::GetEstimatedCacheMemory() const {
 }
 
 optional_idx DuckLakeSchemaCacheEntry::GetEstimatedCacheMemory() const {
-	return EstimateCatalogSetMemory(catalog_set);
+	return EstimateCatalogSetMemory(catalog_set) + postgres_access_signature.size();
 }
 
 void DuckLakeSchemaPinState::QueryEnd(ClientContext &context) {
@@ -368,8 +368,10 @@ shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeCatalog::GetSchemaCacheEntry(DuckLa
                                                                           bool physical_layout) {
 	auto &cache = GetObjectCacheInstance();
 	auto key = SchemaCacheKey(snapshot.schema_version);
+	string access_signature;
 #ifdef DUCKLAKE_ENABLE_VORTEX
-	if (transaction.IsPostgresCaptureVerified()) {
+	access_signature = transaction.GetPostgresCaptureAccessSignature();
+	if (!access_signature.empty()) {
 		// Never consume a possibly filtered schema from a previous ordinary SQL statement.
 		key += ":postgres-capture";
 	}
@@ -378,12 +380,14 @@ shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeCatalog::GetSchemaCacheEntry(DuckLa
 		// Historical table schemas can start before the global catalog version represented by the layout.
 		key += StringUtil::Format(":layout:%llu", snapshot.snapshot_id);
 	}
-	auto load = [&]() { return make_shared_ptr<DuckLakeSchemaCacheEntry>(LoadSchemaForSnapshot(transaction, snapshot)); };
+	auto load = [&]() {
+		return make_shared_ptr<DuckLakeSchemaCacheEntry>(LoadSchemaForSnapshot(transaction, snapshot), access_signature);
+	};
 	if (auto guarded = transaction.GetPostgresMaintenanceSchema(key, load)) {
 		return guarded;
 	}
 	auto cached = cache.Get<DuckLakeSchemaCacheEntry>(key);
-	if (cached) {
+	if (cached && cached->postgres_access_signature == access_signature) {
 		return cached;
 	}
 	auto entry = load();
@@ -746,6 +750,11 @@ static unique_ptr<DuckLakeNameMap> ConvertNameMap(DuckLakeColumnMappingInfo colu
 		}
 	}
 	return result;
+}
+
+unique_ptr<DuckLakeNameMap> DuckLakeCatalog::ReadNameMapForMaintenance(DuckLakeTransaction &transaction,
+                                                                      MappingIndex mapping_id) {
+	return ConvertNameMap(transaction.GetMetadataManager().GetColumnMapping(mapping_id));
 }
 
 void DuckLakeCatalog::LoadNameMaps(DuckLakeTransaction &transaction) {
