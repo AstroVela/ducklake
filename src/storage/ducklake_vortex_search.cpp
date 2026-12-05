@@ -170,7 +170,7 @@ AttachedTable ResolveAttachment(ClientContext &context, Catalog &catalog, const 
 	}
 	AttachedTable attached {lake, transaction, table, snapshot, std::move(capture), std::move(verification), {}};
 	attached.CheckLocalChanges();
-	attached.inlined_tables = transaction.GetMetadataManager().ReadVortexInlineTableRegistry(table.GetTableId());
+	attached.inlined_tables = transaction.GetMetadataManager().ReadVortexInlineTableRegistry(table.GetTableId(), snapshot);
 	return attached;
 }
 

@@ -646,14 +646,37 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         == "5"
     )
 
+    # A future physical inline layout is not part of a historical ReadView.
+    # The read-only role has no grant on that new relation.
+    writer("ALTER TABLE literal_schema.items ADD COLUMN later BIGINT DEFAULT 0")
+    writer("INSERT INTO literal_schema.items SELECT 9001,embedding,category,payload,0 FROM literal_schema.items WHERE id=0")
+    registry = pg_sql.Identifier(name, "ducklake_inlined_data_tables")
     with backend.connect() as postgres:
-        registry = pg_sql.Identifier(name, "ducklake_inlined_data_tables")
+        historical_version = postgres.execute(
+            pg_sql.SQL("SELECT schema_version FROM {} WHERE snapshot_id=%s").format(pg_sql.Identifier(name, "ducklake_snapshot")),
+            (before_delete,),
+        ).fetchone()["schema_version"]
+        layouts = postgres.execute(
+            pg_sql.SQL("SELECT table_name FROM {} WHERE table_id=%s AND schema_version>%s").format(registry),
+            (original["table"]["table_id"], historical_version),
+        ).fetchall()
+        assert layouts, layouts
+        for layout in layouts:
+            qualified = pg_sql.Identifier(name, layout["table_name"]).as_string()
+            assert not postgres.execute(
+                "SELECT pg_catalog.has_table_privilege('r6_namespace',%s,'SELECT') AS allowed", (qualified,)
+            ).fetchone()["allowed"]
+    attach(reader, dsn, "quoted_history", source, name, snapshot=before_delete, read_only=True)
+    assert describe(reader, "quoted_history") == original
+    reader("DETACH quoted_history")
+
+    with backend.connect() as postgres:
         postgres.execute(
             pg_sql.SQL(
                 "INSERT INTO {}(table_id,table_name,schema_version) "
-                "SELECT %s, 'r6_over_budget_'||n, n FROM generate_series(100,164) n"
+                "SELECT %s, 'r6_over_budget_'||n, %s FROM generate_series(100,164) n"
             ).format(registry),
-            (original["table"]["table_id"],),
+            (original["table"]["table_id"], historical_version),
         )
     reader(
         "SELECT attachment FROM ducklake_vortex_remote_source('quoted_reader','main','items')",
