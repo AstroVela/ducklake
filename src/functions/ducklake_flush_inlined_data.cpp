@@ -546,22 +546,17 @@ static void FlushInlinedFileDeletions(ClientContext &context, DuckLakeCatalog &c
 		return;
 	}
 
-	// Query the inlined deletions with file paths and existing delete file info
-	auto retirement = metadata_manager.VortexFileMarkerPredicate(DuckLakeMetadataManager::VortexRetiredSourceTable());
-	// Only materialize inline records visible at the admitted flush snapshot.
-	// The cleanup cutoff is this snapshot, not the maximum surviving mask
-	// entry (duplicate positions retain their earliest deletion).
-	string file_filter = "WHERE del.begin_snapshot <= {SNAPSHOT_ID}";
-	if (!retirement.empty()) {
-		// Keep historical inline masks for a retired source and for a completed mask version.
-		file_filter += " AND NOT (" + retirement + R"(
-OR EXISTS (
-    SELECT 1 FROM {METADATA_CATALOG}.ducklake_delete_file previous
-    WHERE previous.data_file_id = data.data_file_id AND previous.end_snapshot = existing_del.begin_snapshot
-)
-)
-)";
-	}
+	// Replacing an active mask must not move its begin snapshot across a
+	// retained predecessor. Older inline positions and ended sources remain
+	// in the metadata because they supply historical queries and changes.
+	string file_filter = R"(WHERE del.begin_snapshot <= {SNAPSHOT_ID} AND data.end_snapshot IS NULL
+AND (
+    NOT EXISTS (
+        SELECT 1 FROM {METADATA_CATALOG}.ducklake_delete_file previous
+        WHERE previous.data_file_id = data.data_file_id AND previous.end_snapshot = existing_del.begin_snapshot
+    )
+    OR del.begin_snapshot >= existing_del.begin_snapshot
+))";
 	auto deletions_result =
 	    transaction.Query(snapshot, StringUtil::Format(R"(
 SELECT del.file_id, data.path, data.path_is_relative, del.row_id, del.begin_snapshot,

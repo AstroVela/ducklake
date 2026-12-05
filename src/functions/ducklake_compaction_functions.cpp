@@ -298,6 +298,24 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 #endif
 	auto files = metadata_manager.GetFilesForCompaction(table, type, delete_threshold, snapshot, filter_options,
 	                                                    include_undeleted);
+	// The committed inventory remains visible until publication. Do not select a
+	// physical source already replaced by another staged compaction in this transaction.
+	set<DataFileIndex> staged_sources;
+	for (auto &entry : transaction.GetLocalChanges().Changes()) {
+		if (entry.GetTableIndex() != table.GetTableId()) {
+			continue;
+		}
+		for (auto &compaction : entry.GetTableChanges().compactions) {
+			for (auto &source : compaction.source_files) {
+				staged_sources.insert(source.file.id);
+			}
+		}
+	}
+	files.erase(std::remove_if(files.begin(), files.end(),
+	                           [&](const DuckLakeCompactionFileEntry &file) {
+		                           return staged_sources.count(file.file.id) != 0;
+	                           }),
+	            files.end());
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	if (rewrite) {
 		if (type != CompactionType::REWRITE_DELETES || table.GetTableId().index != rewrite->table_id) {

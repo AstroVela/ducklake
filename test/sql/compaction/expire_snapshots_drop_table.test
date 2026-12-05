@@ -48,11 +48,13 @@ CALL ducklake_expire_snapshots('ducklake', versions => [3])
 statement ok
 CALL ducklake_cleanup_old_files('ducklake', cleanup_all => true);
 
-# the deletes from snapshot 3 should now be gone
+# The superseded positional mask was replaced, but a flat cumulative Puffin
+# mask still needs its predecessor while the source file remains.
 query I
-SELECT COUNT(*) FROM GLOB('${DATA_PATH}/ducklake_expire_snapshots_drop_table_files/main/test/*')
+SELECT COUNT(*) = CASE WHEN current_setting('ducklake_write_deletion_vectors') THEN 3 ELSE 2 END
+FROM GLOB('${DATA_PATH}/ducklake_expire_snapshots_drop_table_files/main/test/*')
 ----
-2
+true
 
 # now expire snapshots 1, 2 and 4 - this should fully remove all traces of the table
 statement ok

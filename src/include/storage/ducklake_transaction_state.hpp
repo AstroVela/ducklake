@@ -42,6 +42,10 @@ struct DuckLakeCommitContext {
 	std::function<DuckLakeSnapshot()> get_snapshot;
 	//! Executes the batched snapshot/changes SQL against the metadata DB.
 	std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string &)> execute_commit_batch;
+	//! Admit ordinary physical rewrites to the native metadata ledger.
+	std::function<bool()> prepare_physical_rewrite_markers = []() {
+		return false;
+	};
 	//! Optional hooks below default to a no-op/constant; callers override only the ones they need.
 	//! Runs final local checks and cache cleanup before attempting the commit.
 	std::function<void()> before_commit = []() {

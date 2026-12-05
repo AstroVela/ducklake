@@ -129,6 +129,9 @@ idx_t DuckLakeMultiFileList::GetTotalFileCount() const {
 }
 
 unique_ptr<NodeStatistics> DuckLakeMultiFileList::GetCardinality(ClientContext &context) const {
+	if (read_info.scan_type != DuckLakeScanType::SCAN_TABLE) {
+		return nullptr;
+	}
 	auto transaction = read_info.GetTransaction();
 	if (read_info.snapshot.snapshot_id != transaction->GetSnapshot().snapshot_id) {
 		return nullptr;

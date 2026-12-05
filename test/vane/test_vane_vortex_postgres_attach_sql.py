@@ -2257,6 +2257,205 @@ def check_mask_only_flush(reader, writer, services, backend, root):
         assert writer(f"SELECT count(*) FROM mask_only.{table} AT (VERSION => {intervening})") == "19"
         assert writer(f"SELECT count(*) FROM mask_only.{table}") == "16"
 
+    # Compaction stages each immutable physical source at most once, and
+    # delete-rewrite publication is not a logical change at its new snapshot.
+    def latest():
+        with backend.connect() as postgres:
+            return postgres.execute(
+                f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot"
+            ).fetchone()["n"]
+
+    for format in ("parquet", "vortex"):
+        table = f"repeat_compaction_{format}"
+        name = f"mask_only.{table}"
+        writer(f"CREATE TABLE {name}(id BIGINT)")
+        if format == "vortex":
+            writer(f"CALL ducklake_set_option('mask_only','experimental_data_file_format','vortex',table_name=>'{table}')")
+        writer(f"INSERT INTO {name} VALUES (1),(2)")
+        first_inserted = latest()
+        writer(f"INSERT INTO {name} VALUES (3),(4)")
+        inserted = latest()
+        identities = writer(f"SELECT list(rowid ORDER BY id) FROM {name}")
+        merge = f"ducklake_merge_adjacent_files('mask_only','{table}')"
+        writer("BEGIN")
+        assert writer(f"SELECT count(*) FROM {merge}") == "1"
+        assert writer(f"SELECT count(*) FROM {merge}") == "0"
+        writer("COMMIT")
+        assert writer(f"SELECT count(DISTINCT filename) FROM {name}") == "1"
+        assert writer(f"SELECT list(rowid ORDER BY id) FROM {name}") == identities
+        assert writer(f"SELECT sum(id) FROM {name} AT (VERSION=>{inserted})") == "10"
+        writer(f"DELETE FROM {name} WHERE id=1")
+        deleted = latest()
+        survivors = writer(f"SELECT list(rowid ORDER BY id) FROM {name}")
+        rewrite = f"ducklake_rewrite_data_files('mask_only','{table}',delete_threshold=>0.1)"
+        writer("BEGIN")
+        assert writer(f"SELECT count(*) FROM {rewrite}") == "1"
+        assert writer(f"SELECT count(*) FROM {rewrite}") == "0"
+        writer("COMMIT")
+        rewritten = latest()
+        assert writer(f"SELECT sum(id) FROM {name}") == "9"
+        assert writer(f"SELECT list(rowid ORDER BY id) FROM {name}") == survivors
+        assert writer(f"SELECT sum(id) FROM {name} AT (VERSION=>{deleted})") == "9"
+        for kind in ("insertions", "deletions", "changes"):
+            assert writer(
+                f"SELECT count(*) FROM ducklake_table_{kind}('mask_only','main','{table}',{rewritten},{rewritten})"
+            ) == "0"
+        assert writer(
+            f"SELECT sum(id) FROM ducklake_table_deletions('mask_only','main','{table}',{deleted},{rewritten})"
+        ) == "1"
+        # At the current (rewrite) snapshot, live extrema no longer contain
+        # id=1. Neither change feed may use those table statistics to prune it.
+        assert writer(
+            f"SELECT count(*) FROM ducklake_table_deletions('mask_only','main','{table}',{deleted},{rewritten}) WHERE id=1"
+        ) == "1"
+        assert writer(
+            f"SELECT count(*) FROM ducklake_table_insertions('mask_only','main','{table}',{first_inserted},{rewritten}) WHERE id=1"
+        ) == "1"
+        # A later adjacent merge must inherit the rewrite's nonlogical snapshot.
+        writer(f"INSERT INTO {name} VALUES (5)")
+        appended = latest()
+        assert writer(f"SELECT count(*) FROM {merge}") == "1"
+        assert writer(
+            f"SELECT sum(id) FROM ducklake_table_insertions('mask_only','main','{table}',{rewritten},{appended})"
+        ) == "5"
+        assert writer(f"SELECT list(rowid ORDER BY id) FROM {name} WHERE id<=4") == survivors
+
+    # Every flat Puffin publication has its own visibility interval. Mixing
+    # physical inline flushes and flat vectors must retain older inline history.
+    for format in ("parquet", "vortex"):
+        table = f"puffin_history_{format}"
+        name = f"mask_only.{table}"
+        writer(f"CREATE TABLE {name}(id BIGINT)")
+        if format == "vortex":
+            writer(f"CALL ducklake_set_option('mask_only','experimental_data_file_format','vortex',table_name=>'{table}')")
+        writer(f"CALL ducklake_set_option('mask_only','write_deletion_vectors',true,table_name=>'{table}')")
+        writer(f"INSERT INTO {name} SELECT range FROM range(20)")
+        inserted = latest()
+        versions = []
+        for offset in range(5):
+            limit = 8 if offset in (2, 4) else 0
+            writer(f"CALL ducklake_set_option('mask_only','data_inlining_row_limit',{limit},table_name=>'{table}')")
+            writer(f"DELETE FROM {name} WHERE id={offset}")
+            versions.append(latest())
+        assert writer(f"SELECT count(*) FROM {name}") == "15"
+        writer(f"CALL ducklake_flush_inlined_data('mask_only',table_name=>'{table}')")
+        for offset, version in enumerate(versions):
+            assert writer(f"SELECT count(*) FROM {name} AT (VERSION=>{version})") == str(19-offset)
+            assert writer(
+                f"SELECT count(*) FROM {name} AT (VERSION=>{version}) WHERE id<={offset}"
+            ) == "0"
+            assert writer(
+                f"SELECT list(id ORDER BY id) FROM ducklake_table_deletions('mask_only','main','{table}',{version},{version})"
+            ) == f"[{offset}]"
+        assert writer(
+            f"SELECT list(id ORDER BY id) FROM ducklake_table_deletions('mask_only','main','{table}',{versions[0]},{versions[-1]})"
+        ) == "[0, 1, 2, 3, 4]"
+        with backend.connect() as postgres:
+            table_id = postgres.execute(
+                f"SELECT table_id FROM {schema}.ducklake_table WHERE table_name='{table}' AND end_snapshot IS NULL"
+            ).fetchone()["table_id"]
+            inline = pg_sql.Identifier(schema, f"ducklake_inlined_delete_{table_id}")
+            assert postgres.execute(pg_sql.SQL("SELECT array_agg(row_id ORDER BY row_id) AS ids FROM {}").format(inline)).fetchone()["ids"] == [2]
+        # Changing the mask representation within a transaction must not
+        # backdate its newly staged positions to the committed mask.
+        writer(f"CALL ducklake_set_option('mask_only','data_inlining_row_limit',0,table_name=>'{table}')")
+        writer("BEGIN")
+        writer(f"DELETE FROM {name} WHERE id=5")
+        writer(f"CALL ducklake_set_option('mask_only','write_deletion_vectors',false,table_name=>'{table}')")
+        writer(f"DELETE FROM {name} WHERE id=6")
+        writer("COMMIT")
+        final = latest()
+        assert writer(f"SELECT count(*) FROM {name} AT (VERSION=>{versions[-1]})") == "15"
+        assert writer(
+            f"SELECT list(id ORDER BY id) FROM ducklake_table_deletions('mask_only','main','{table}',{final},{final})"
+        ) == "[5, 6]"
+        # Expiring intermediate snapshot IDs cannot drop predecessors still
+        # needed to reconstruct the live source's deletion history.
+        writer(f"CALL ducklake_expire_snapshots('mask_only',versions=>[{versions[0]},{versions[1]}])")
+        assert writer(
+            f"SELECT list(id ORDER BY id) FROM ducklake_table_deletions('mask_only','main','{table}',{inserted},{final})"
+        ) == "[0, 1, 2, 3, 4, 5, 6]"
+        assert writer(f"SELECT count(*) FROM {name}") == "13"
+        # A latest-only change query needs the immediately preceding
+        # cumulative mask, not every older retained physical mask.
+        with backend.connect() as postgres:
+            oldest = postgres.execute(
+                f"SELECT d.path FROM {schema}.ducklake_delete_file d JOIN {schema}.ducklake_table t USING(table_id) "
+                f"WHERE t.table_name='{table}' AND d.end_snapshot<{final} ORDER BY d.begin_snapshot LIMIT 1"
+            ).fetchone()["path"]
+        [old_file] = list(directory.rglob(Path(oldest).name))
+        held = old_file.with_suffix(".held")
+        old_file.rename(held)
+        try:
+            assert writer(
+                f"SELECT list(id ORDER BY id) FROM ducklake_table_deletions('mask_only','main','{table}',{final},{final})"
+            ) == "[5, 6]"
+        finally:
+            held.rename(old_file)
+
+    # Superseding a staged positional mask must retain the committed file's
+    # path alongside its ID, not schedule the already-removed staged output.
+    writer("CREATE TABLE mask_only.puffin_cleanup(id BIGINT)")
+    writer("CALL ducklake_set_option('mask_only','write_deletion_vectors',true,table_name=>'puffin_cleanup')")
+    writer("INSERT INTO mask_only.puffin_cleanup SELECT range FROM range(20)")
+    writer("DELETE FROM mask_only.puffin_cleanup WHERE id=0")
+    before = latest()
+    with backend.connect() as postgres:
+        original = postgres.execute(
+            f"SELECT d.path FROM {schema}.ducklake_delete_file d JOIN {schema}.ducklake_table t USING(table_id) "
+            "WHERE t.table_name='puffin_cleanup' AND d.end_snapshot IS NULL"
+        ).fetchone()["path"]
+    [original_file] = list(directory.rglob(Path(original).name))
+    writer("CALL ducklake_set_option('mask_only','write_deletion_vectors',false,table_name=>'puffin_cleanup')")
+    writer("BEGIN")
+    writer("DELETE FROM mask_only.puffin_cleanup WHERE id=1")
+    writer("DELETE FROM mask_only.puffin_cleanup WHERE id=2")
+    writer("COMMIT")
+    assert writer("SELECT count(*) FROM mask_only.puffin_cleanup") == "17"
+    assert writer(f"SELECT count(*) FROM mask_only.puffin_cleanup AT (VERSION=>{before})") == "19"
+    assert original_file.exists()
+    writer("CALL ducklake_cleanup_old_files('mask_only',cleanup_all=>true)")
+    assert not original_file.exists()
+
+    # A physical file can omit a field authorized by allow_missing, while SQL
+    # reads its initial default or NULL. Rewrite stats must cover that file too.
+    writer("CREATE TABLE mask_only.missing_stats(id BIGINT, v BIGINT DEFAULT 7, n BIGINT)")
+    writer("INSERT INTO mask_only.missing_stats VALUES (1,7,0),(2,9,9),(3,9,9)")
+    missing_file = root / "missing-rewrite-field.parquet"
+    writer(f"COPY (SELECT 20::BIGINT AS id) TO {literal(missing_file)} (FORMAT PARQUET)")
+    writer(
+        f"CALL ducklake_add_data_files('mask_only','missing_stats',{literal(missing_file)},allow_missing=>true)"
+    )
+    assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE n IS NULL") == "1"
+    writer("DELETE FROM mask_only.missing_stats WHERE id=1")
+    writer("CALL ducklake_rewrite_data_files('mask_only','missing_stats',delete_threshold=>0.1)")
+    assert writer("SELECT min(v) FROM mask_only.missing_stats") == "7"
+    assert writer("SELECT max(v) FROM mask_only.missing_stats") == "9"
+    assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE v=7") == "1"
+    assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE n IS NULL") == "1"
+    # Reload the persisted unknown bounds on the next regular append; they
+    # must not be interpreted as an earlier all-NULL population.
+    writer("INSERT INTO mask_only.missing_stats VALUES (30,50,50)")
+    assert writer("SELECT min(v) FROM mask_only.missing_stats") == "7"
+    assert writer("SELECT max(v) FROM mask_only.missing_stats") == "50"
+    assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE v=7") == "1"
+    assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE n IS NULL") == "1"
+
+    # The reverse ordering is equally important: an exact rewrite followed
+    # by an imported file with missing fields must clear those prior bounds.
+    writer("CREATE TABLE mask_only.sparse_append(id BIGINT, v BIGINT DEFAULT 7, n BIGINT)")
+    writer("INSERT INTO mask_only.sparse_append VALUES (1,9,9),(2,9,9),(3,9,9)")
+    writer("DELETE FROM mask_only.sparse_append WHERE id=1")
+    writer("CALL ducklake_rewrite_data_files('mask_only','sparse_append',delete_threshold=>0.1)")
+    assert writer("SELECT min(v) FROM mask_only.sparse_append") == "9"
+    sparse_file = root / "sparse-append-field.parquet"
+    writer(f"COPY (SELECT 20::BIGINT AS id) TO {literal(sparse_file)} (FORMAT PARQUET)")
+    writer(
+        f"CALL ducklake_add_data_files('mask_only','sparse_append',{literal(sparse_file)},allow_missing=>true)"
+    )
+    assert writer("SELECT min(v) FROM mask_only.sparse_append") == "7"
+    assert writer("SELECT count(*) FROM mask_only.sparse_append WHERE n IS NULL") == "1"
+
     # The row-validation conflict fence survives a table rename overlay.
     writer("CREATE TABLE mask_only.rename_constraint(id BIGINT)")
     writer("INSERT INTO mask_only.rename_constraint VALUES (1)")

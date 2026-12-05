@@ -679,10 +679,12 @@ DuckLakeTransactionState::GetNewDeleteFiles(const DuckLakeCommitState &commit_st
 		for (auto &file_entry : table_changes.new_delete_files) {
 			for (auto &file : file_entry.second) {
 				if (file.source == DeleteFileSource::FLUSH) {
+					// Consume only the interval represented by this published mask.
+					// Older rows can still be required before a retained predecessor ends.
 					flushed_inline_file_deletes += StringUtil::Format(
-					    "DELETE FROM {METADATA_CATALOG}.%s WHERE file_id=%llu AND begin_snapshot<=%llu;",
+					    "DELETE FROM {METADATA_CATALOG}.%s WHERE file_id=%llu AND begin_snapshot>=%llu AND begin_snapshot<=%llu;",
 					    DuckLakeMetadataManager::InlinedFileDeletionTableName(table_id), file.data_file_id.index,
-					    transaction_snapshot_id);
+					    file.begin_snapshot.GetIndex(), transaction_snapshot_id);
 				}
 				if (file.overwritten_delete_file.delete_file_id.IsValid()) {
 					// Apply the previous mask's retirement when the new mask commits.
@@ -941,9 +943,22 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 	// schema (roots + nested leaves), so per-file stats keyed by a nested-leaf FieldIndex resolve here too - without
 	// the leaves, an un-rewritten file's nested-leaf stats would be dropped and the global min/max corrupted.
 	map<FieldIndex, LogicalType> type_by_field;
+	set<FieldIndex> root_fields;
 	for (auto &col : columns) {
 		type_by_field.insert(make_pair(col.field_index, col.column_type));
+		if (col.is_root) {
+			root_fields.insert(col.field_index);
+		}
 	}
+
+	// Missing physical fields may read initial defaults or NULL. Bounds from
+	// only the files that actually store a field cannot be exact for the table.
+	map<FieldIndex, idx_t> covered_files;
+	idx_t live_files = 0;
+	auto covers_file = [&](FieldIndex field, const DuckLakeColumnStats &stats, idx_t rows) {
+		return rows > 0 && (!root_fields.count(field) ||
+		                   (stats.has_num_values && stats.has_null_count && stats.num_values == rows));
+	};
 
 	DuckLakeTableStats new_stats;
 	new_stats.next_row_id = current_stats->next_row_id; // monotonic - carried forward, never recomputed
@@ -957,6 +972,8 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 	}
 	bool have_file = false;
 	idx_t last_file_id = 0;
+	idx_t file_rows = 0;
+	set<FieldIndex> seen_fields;
 	for (auto &row : *result) {
 		auto data_file_id = static_cast<idx_t>(row.GetValue<int64_t>(0));
 		if (removed_source_ids.find(DataFileIndex(data_file_id)) != removed_source_ids.end()) {
@@ -965,9 +982,12 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 		if (!have_file || data_file_id != last_file_id) {
 			have_file = true;
 			last_file_id = data_file_id;
-			new_stats.record_count += static_cast<idx_t>(row.GetValue<int64_t>(1));
+			file_rows = static_cast<idx_t>(row.GetValue<int64_t>(1));
+			live_files += file_rows > 0;
+			seen_fields.clear();
+			new_stats.record_count += file_rows;
 			new_stats.table_size_bytes += static_cast<idx_t>(row.GetValue<int64_t>(2));
-			parquet_gross_rows += static_cast<idx_t>(row.GetValue<int64_t>(1));
+			parquet_gross_rows += file_rows;
 		}
 		if (row.IsNull(3)) {
 			continue; // file without column stats
@@ -1001,6 +1021,9 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 		if (!row.IsNull(9) && col_stats.extra_stats) {
 			col_stats.extra_stats->Deserialize(row.GetValue<string>(9));
 		}
+		if (seen_fields.insert(field_idx).second && covers_file(field_idx, col_stats, file_rows)) {
+			covered_files[field_idx]++;
+		}
 		new_stats.MergeStats(field_idx, col_stats);
 	}
 
@@ -1012,7 +1035,11 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 		new_stats.record_count += file.row_count;
 		new_stats.table_size_bytes += file.file_size_bytes;
 		parquet_gross_rows += file.row_count;
+		live_files += file.row_count > 0;
 		for (auto &col_entry : file.column_stats) {
+			if (covers_file(col_entry.first, col_entry.second, file.row_count)) {
+				covered_files[col_entry.first]++;
+			}
 			new_stats.MergeStats(col_entry.first, col_entry.second);
 		}
 	}
@@ -1053,8 +1080,13 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 	//    populated for tables with staged inserts, so a pure-rewrite commit can see an empty
 	//    current_stats.column_stats.
 	for (auto &col : columns) {
+		if (covered_files[col.field_index] != live_files) {
+			// Do not publish bounds or null flags derived from incomplete
+			// physical coverage, even if the global row count is exact.
+			new_stats.column_stats.erase(col.field_index);
+		}
 		if (new_stats.column_stats.find(col.field_index) == new_stats.column_stats.end()) {
-			new_stats.column_stats.insert(make_pair(col.field_index, DuckLakeColumnStats(col.column_type)));
+			new_stats.column_stats.insert(make_pair(col.field_index, DuckLakeColumnStats::Unknown(col.column_type)));
 		}
 	}
 
@@ -1134,10 +1166,8 @@ NewDataInfo DuckLakeTransactionState::GetNewDataFiles(string &batch_query, DuckL
 			new_inlined_data.table_id = table_id;
 			new_inlined_data.row_id_start = new_stats.next_row_id;
 
-			// merge column stats
-			for (auto &entry : inlined_data.column_stats) {
-				new_stats.MergeStats(entry.first, entry.second);
-			}
+			// Merge the logical row inventory with the same complete-coverage rule as files.
+			new_stats.MergeDataStats(inlined_data.column_stats, record_count);
 
 			// update global stats
 			new_stats.record_count += record_count;
@@ -1525,6 +1555,19 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 
 	EnsureCommitInfoProvided(commit_info);
 
+	// The execution plan can contain multiple maintenance operators bound before
+	// either one stages its result. Independently validate ownership at publication.
+	set<DataFileIndex> compaction_sources;
+	for (auto &entry : local_changes.Changes()) {
+		for (auto &compaction : entry.GetTableChanges().compactions) {
+			for (auto &source : compaction.source_files) {
+				if (!compaction_sources.insert(source.file.id).second) {
+					throw InvalidInputException("DuckLake compaction source staged more than once; commit compactions separately");
+				}
+			}
+		}
+	}
+
 	string batch_queries;
 	// drop entries
 	if (!dropped_tables.empty()) {
@@ -1715,9 +1758,13 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 
 		auto compaction_rewrite_delete_changes = GetCompactionChanges(commit_state, CompactionType::REWRITE_DELETES);
 		batch_queries += write_data_files_sql(compaction_rewrite_delete_changes.new_files);
-		// REWRITE_DELETES ignores resolved_paths; pass empty.
+		// Publication, historical source retirement and change-feed markers share
+		// this one metadata transaction.
+		const bool mark_physical = !compaction_rewrite_delete_changes.compacted_files.empty() &&
+		                           context.prepare_physical_rewrite_markers();
 		batch_queries += DuckLakeMetadataManager::WriteCompactions(
-		    compaction_rewrite_delete_changes.compacted_files, CompactionType::REWRITE_DELETES, vector<DuckLakePath>());
+		    compaction_rewrite_delete_changes.compacted_files, CompactionType::REWRITE_DELETES, vector<DuckLakePath>(),
+		    mark_physical);
 
 		// Rewriting deletes physically removes deleted rows, so the affected tables can become delete-free
 		// again. Recompute their EXACT global stats from the post-rewrite file set so MIN/MAX can once more be
