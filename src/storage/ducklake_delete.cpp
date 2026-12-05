@@ -741,6 +741,12 @@ void DuckLakeDelete::FlushDelete(DuckLakeTransaction &transaction, ClientContext
                                  ColumnDataCollection &deleted_rows) const {
 	// find the matching data file for the deletion
 	auto data_file_info = delete_map->GetExtendedFileInfo(filename);
+	if (!data_file_info.file_id.IsValid() && data_file_info.data_type == DuckLakeDataType::DATA_FILE &&
+	    transaction.GetLocalChanges().HasFlushedDataFile(table.GetTableId(), filename)) {
+		// A staged flush file carries committed historical row versions. It is
+		// not an ordinary disposable transaction-local insertion.
+		throw TransactionException("Cannot delete a staged inline flush file; commit the flush first");
+	}
 
 	// sort and duplicate eliminate the deletes
 	set<idx_t> sorted_deletes;

@@ -86,6 +86,7 @@ public:
 	bool HasTransactionLocalInserts(TableIndex table_id) const;
 	bool HasTransactionInlinedData(TableIndex table_id) const;
 	vector<DuckLakeDataFile> GetTransactionLocalFiles(TableIndex table_id) const;
+	bool HasFlushedDataFile(TableIndex table_id, const string &path = string()) const;
 	shared_ptr<DuckLakeInlinedData> GetTransactionLocalInlinedData(ClientContext &context, TableIndex table_id) const;
 	void DropTransactionLocalFile(ClientContext &context, TableIndex table_id, const string &path);
 	void AppendFiles(TableIndex table_id, vector<DuckLakeDataFile> files);
@@ -229,7 +230,8 @@ public:
 	//! Load and retain schema within the unfiltered metadata scope, never through the ordinary ObjectCache.
 	shared_ptr<DuckLakeSchemaCacheEntry> GetPostgresMaintenanceSchema(
 	    const string &key, const std::function<shared_ptr<DuckLakeSchemaCacheEntry>()> &load);
-	void PinValidatedAlterSchema(shared_ptr<DuckLakeSchemaCacheEntry> entry);
+	shared_ptr<DuckLakeSchemaCacheEntry> PinValidatedAlterSchema(idx_t schema_version,
+	                                                          shared_ptr<DuckLakeSchemaCacheEntry> entry);
 	shared_ptr<DuckLakeNameMap> GetPostgresMaintenanceMapping(MappingIndex mapping_id, TableIndex table_id);
 
 	DuckLakeSnapshot GetSnapshot();
