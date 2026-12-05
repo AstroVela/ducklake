@@ -499,7 +499,33 @@ pub(crate) fn search(
     let node = NODE.get_or_try_init(Node::open)?;
     let broker = Broker::connect(&node.socket)?;
     let pending = async {
-        let descriptor = broker.open(name, target).await?;
+        // Any candidate can be the remote B, whose native file may already be gone. Hold every
+        // available local inode before asking the broker to admit the view.
+        let mut local = BTreeMap::new();
+        if let Target::Attached(capture) = target {
+            vortex_ensure!(
+                (1..=17).contains(&capture.files.len())
+                    && capture
+                        .files
+                        .windows(2)
+                        .all(|pair| pair[0].file.id < pair[1].file.id),
+                "Invalid DuckLake F file inventory"
+            );
+            let vector_bytes = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
+            for entry in &capture.files {
+                check("remote_open_f")?;
+                if let Ok(reader) = FreshRead::open(
+                    Path::new(&entry.file.uri),
+                    entry.file.size,
+                    broker.authorization(),
+                    vector_bytes.clone(),
+                ) {
+                    local.insert(entry.file.id, Arc::new(reader));
+                }
+            }
+        }
+        let opened_files: Vec<_> = local.keys().copied().collect();
+        let descriptor = broker.open(name, target, &opened_files).await?;
         vortex_ensure!(
             query.len() == descriptor.binding.dimension as usize,
             "Static B query dimension mismatch"
@@ -508,19 +534,17 @@ pub(crate) fn search(
         let attached = matches!(target, Target::Attached(_));
         let mut fresh = Vec::new();
         if let Target::Attached(capture) = target {
-            let vector_bytes = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
+            local.remove(&base_id);
             for entry in &capture.files {
                 if entry.file.id == base_id {
                     continue;
                 }
-                check("remote_open_f")?;
-                let reader = FreshRead::open(
-                    Path::new(&entry.file.uri),
-                    entry.file.size,
-                    broker.authorization(),
-                    vector_bytes.clone(),
-                )?;
-                fresh.push((entry, Arc::new(reader)));
+                let reader = local.remove(&entry.file.id).ok_or_else(|| {
+                    vortex_err!(
+                        "DUCKLAKE_F_UNAVAILABLE: local file was unavailable before admission"
+                    )
+                })?;
+                fresh.push((entry, reader));
             }
         }
         let workspace = tempfile::Builder::new()

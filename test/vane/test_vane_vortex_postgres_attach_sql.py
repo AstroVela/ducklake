@@ -2438,7 +2438,9 @@ def check_renamed_inline_tail(args, writer, services, store, source_dir, root, s
     writer("BEGIN")
     writer("ALTER TABLE lake.tail_rename RENAME COLUMN embedding TO old_embedding")
     writer("INSERT INTO lake.tail_rename_companion VALUES (1)")
-    writer(f"INSERT INTO lake.tail_rename VALUES (201,{vector},'short','during rename')")
+    writer(
+        f"INSERT INTO lake.tail_rename VALUES (201,{vector},'short','during rename')"
+    )
     writer("COMMIT")
     writer("ALTER TABLE lake.tail_rename RENAME COLUMN old_embedding TO embedding")
 
@@ -2471,7 +2473,7 @@ def check_f_projection_budgets(reader, writer):
 
 
 def check_mixed(
-    args, writer, services, backend, store, capture, source_dir, root, socket
+    args, writer, services, backend, server, store, capture, source_dir, root, socket
 ):
     append_mixed(writer)
     with backend.connect() as c:
@@ -2502,6 +2504,40 @@ def check_mixed(
     if written[0]["path_is_relative"]:
         fresh = Path(capture["file"]["uri"]).parent / fresh
     moved = fresh.with_suffix(".held-fd")
+
+    with sql_client(
+        args.driver, socket, root / "admission-cache", args.postgres_extension
+    ) as admission_reader:
+        attach(admission_reader, services.dsn, "lake", source_dir, "native_meta")
+        oracle = native_oracle(admission_reader, "lake")
+        original_capture = server.attached.capture_attachment
+        admitted = []
+
+        def remove_at_admission(*args):
+            original_capture(*args)
+            fresh.rename(moved)
+            admitted.append(True)
+
+        try:
+            with patch.object(
+                server.attached, "capture_attachment", remove_at_admission
+            ):
+                held = json.loads(admission_reader(native_search()))
+            assert admitted and held["hits"] == oracle, held
+        finally:
+            if moved.exists():
+                moved.rename(fresh)
+        require_no_pins(backend)
+
+        fresh.rename(moved)
+        mark = len(store.ranges)
+        try:
+            admission_reader(native_search(), "DUCKLAKE_F_UNAVAILABLE")
+            assert len(store.ranges) == mark
+            require_no_pins(backend)
+        finally:
+            moved.rename(fresh)
+
     completed = []
 
     def mutate_after_candidate_capture(key, _):
@@ -2765,6 +2801,7 @@ def exercise(args, services):
                     writer,
                     services,
                     backend,
+                    server,
                     store,
                     capture,
                     source_dir,
