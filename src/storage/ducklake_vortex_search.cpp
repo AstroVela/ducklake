@@ -217,17 +217,12 @@ struct TailColumns {
 	LogicalType embedding_type;
 };
 
-// Match DuckLake's allowed widening of a primitive field by stable field ID.
-// The current route has only BIGINT business IDs and FLOAT vector components.
-bool CanWidenInlineNumber(const LogicalType &source, const LogicalType &target) {
-	if (source == target) {
-		return true;
-	}
-	if (!source.IsNumeric() && source.id() != LogicalTypeId::BOOLEAN) {
-		return false;
-	}
-	LogicalType common;
-	return LogicalType::TryGetMaxLogicalTypeUnchecked(source, target, common) && common == target;
+// A stable field ID's committed schema evolution was already validated
+// at each DDL step. A one-step common-type check is not transitive (e.g.
+// BOOLEAN -> INTEGER -> FLOAT). As for ordinary DuckLake scans, read the
+// original numerical type and let DuckDB cast it to the current type.
+bool IsHistoricalInlineNumber(const LogicalType &source) {
+	return source.IsNumeric() || source.id() == LogicalTypeId::BOOLEAN;
 }
 
 TailColumns InlineColumns(AttachedTable &attached, const DuckLakeInlinedTableInfo &source,
@@ -256,10 +251,10 @@ TailColumns InlineColumns(AttachedTable &attached, const DuckLakeInlinedTableInf
 		}
 		const auto &target = query_field->Type();
 		if (type != target) {
-			const bool widen_id = index == 0 && CanWidenInlineNumber(type, target);
-			const bool widen_vector = index == 1 && type.id() == LogicalTypeId::LIST &&
-			                          CanWidenInlineNumber(ListType::GetChildType(type), ListType::GetChildType(target));
-			if (!widen_id && !widen_vector) {
+			const bool historical_id = index == 0 && IsHistoricalInlineNumber(type);
+			const bool historical_vector = index == 1 && type.id() == LogicalTypeId::LIST &&
+			                               IsHistoricalInlineNumber(ListType::GetChildType(type));
+			if (!historical_id && !historical_vector) {
 				throw InvalidInputException("DuckLake T source field type changed: %llu", field.index);
 			}
 		}
