@@ -881,22 +881,32 @@ unique_ptr<LogicalOperator> BindCompaction(ClientContext &context, TableFunction
 	}
 
 	if (input.inputs.size() == 1) {
-		// No default schema/table, we will perform rewrites on deletes in the whole database
+		// Enumerate the selected catalog first so PostgreSQL can batch all
+		// applicable option scopes in one statement, not one request per table.
 		auto schemas = ducklake_catalog.GetSchemas(context);
+		vector<SchemaIndex> schema_ids;
+		vector<TableIndex> table_ids;
+		vector<reference<DuckLakeTableEntry>> tables;
 		for (auto &cur_schema : schemas) {
 			cur_schema.get().Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
 				if (entry.type == CatalogType::TABLE_ENTRY) {
-					auto &dl_cur_schema = cur_schema.get().Cast<DuckLakeSchemaEntry>();
 					auto &cur_table = entry.Cast<DuckLakeTableEntry>();
-					if (ducklake_catalog.GetConfigOption<string>(context, "auto_compact", dl_cur_schema.GetSchemaId(),
-					                                             cur_table.GetTableId(), "true") == "true") {
-						auto delete_threshold =
-						    GetDeleteThreshold(context, dl_cur_schema.GetSchemaId(), cur_table, ducklake_catalog, input);
-						GenerateCompaction(context, transaction, ducklake_catalog, input, cur_table, type,
-						                   delete_threshold, max_files, min_file_size, max_file_size, compactions);
-					}
+					schema_ids.push_back(cur_schema.get().Cast<DuckLakeSchemaEntry>().GetSchemaId());
+					table_ids.push_back(cur_table.GetTableId());
+					tables.push_back(cur_table);
 				}
 			});
+		}
+		transaction.PrefetchPostgresConfigOptions(schema_ids, table_ids);
+		for (auto &entry : tables) {
+			auto &cur_table = entry.get();
+			auto schema_id = cur_table.ParentSchema().Cast<DuckLakeSchemaEntry>().GetSchemaId();
+			if (ducklake_catalog.GetConfigOption<string>(context, "auto_compact", schema_id,
+			                                             cur_table.GetTableId(), "true") == "true") {
+				auto delete_threshold = GetDeleteThreshold(context, schema_id, cur_table, ducklake_catalog, input);
+				GenerateCompaction(context, transaction, ducklake_catalog, input, cur_table, type,
+				                   delete_threshold, max_files, min_file_size, max_file_size, compactions);
+			}
 		}
 		return GenerateCompactionOperator(input, bind_index, compactions);
 	} else if (input.inputs.size() == 2) {

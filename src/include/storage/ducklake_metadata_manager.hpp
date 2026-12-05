@@ -384,7 +384,7 @@ public:
 	virtual void DeleteSnapshots(const vector<DuckLakeSnapshotInfo> &snapshots);
 	virtual vector<DuckLakeTableSizeInfo> GetTableSizes(DuckLakeSnapshot snapshot);
 	virtual void SetConfigOption(const DuckLakeConfigOption &option);
-	DuckLakeConfigOptions ReadConfigOptions(SchemaIndex schema_id, TableIndex table_id);
+	DuckLakeConfigOptions ReadConfigOptions(const vector<SchemaIndex> &schemas, const vector<TableIndex> &tables);
 	virtual string GetPathForSchema(SchemaIndex schema_id, vector<DuckLakeSchemaInfo> &new_schemas_result);
 	virtual string GetPathForTable(TableIndex table_id, const vector<DuckLakeTableInfo> &new_tables,
 	                               const vector<DuckLakeSchemaInfo> &new_schemas_result);

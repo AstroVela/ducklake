@@ -1174,8 +1174,8 @@ def check_postgres_commit_reply(args, services, backend, data, root, fault):
                     f"SELECT 9002,embedding,category,payload FROM {fault}.items WHERE id=0"
                 )
                 registry_query = (
-                    f"SELECT table_name FROM {schema}.ducklake_inlined_data_tables "
-                    "ORDER BY table_name"
+                    f"SELECT table_name FROM {schema}.ducklake_inlined_data_tables UNION ALL "
+                    f"SELECT table_name FROM {schema}.ducklake_retired_inlined_data_tables ORDER BY table_name"
                 )
                 with backend.connect() as postgres:
                     registered = postgres.execute(registry_query).fetchall()
@@ -1641,11 +1641,12 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("INSERT INTO rewrite_layout.items VALUES (20000,9)")
     with backend.connect() as postgres:
         tables = postgres.execute(
-            f"SELECT table_name,schema_version FROM {schema}.ducklake_inlined_data_tables "
-            "ORDER BY schema_version NULLS FIRST"
+            f"SELECT table_name,schema_version,true AS retired FROM {schema}.ducklake_retired_inlined_data_tables "
+            f"UNION ALL SELECT table_name,schema_version,false FROM {schema}.ducklake_inlined_data_tables "
+            "ORDER BY retired DESC,schema_version"
         ).fetchall()
         assert len(tables) == 2, tables
-        assert tables[0]["schema_version"] is None and tables[1]["schema_version"] is not None, tables
+        assert tables[0]["retired"] and not tables[1]["retired"], tables
         counts = [
             postgres.execute(
                 pg_sql.SQL("SELECT count(*) AS n FROM {}").format(
@@ -1695,6 +1696,13 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_layout')")
     assert writer("SELECT count(*) FROM rewrite_layout.sorted_layout") == "3"
     assert writer("SELECT sum(c3) FROM rewrite_layout.sorted_layout") == "11"
+    with backend.connect() as postgres:
+        active = postgres.execute(
+            f"SELECT count(*) AS n FROM {schema}.ducklake_inlined_data_tables d "
+            f"JOIN {schema}.ducklake_table t USING(table_id) WHERE t.table_name='sorted_layout' "
+            "AND t.end_snapshot IS NULL"
+        ).fetchone()["n"]
+        assert active == 1, active
 
     # Preserve a nonempty older layout when a sorting expression references a
     # field added later. The physical rewrite uses the initial default.
@@ -1754,6 +1762,41 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_lambda')")
     assert writer("SELECT sum(id) FROM rewrite_layout.sorted_lambda") == "3"
     assert writer("SELECT id FROM rewrite_layout.sorted_lambda ORDER BY file_row_number LIMIT 1") == "2"
+
+    # A free current column can map to the old name of a lambda parameter.
+    # The lambda parameter is alpha-renamed before the historical substitution.
+    writer("CREATE TABLE rewrite_layout.sorted_capture(id BIGINT, vals INTEGER[], x BIGINT)")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_capture')")
+    writer("INSERT INTO rewrite_layout.sorted_capture VALUES (1,[1],100),(2,[2],0)")
+    writer("ALTER TABLE rewrite_layout.sorted_capture RENAME COLUMN x TO weight")
+    writer("ALTER TABLE rewrite_layout.sorted_capture SET SORTED BY (list_sum(list_transform(vals, lambda x: x + weight)))")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_capture')")
+    assert writer("SELECT id FROM rewrite_layout.sorted_capture ORDER BY file_row_number LIMIT 1") == "2"
+
+    writer("CREATE TABLE rewrite_layout.sorted_json(id BIGINT, doc JSON)")
+    writer("ALTER TABLE rewrite_layout.sorted_json SET SORTED BY (json_type(doc -> 'k'))")
+    writer("ALTER TABLE rewrite_layout.sorted_json RENAME COLUMN doc TO payload")
+    writer("INSERT INTO rewrite_layout.sorted_json VALUES (1,'{\"k\":1}'),(2,'{\"k\":\"x\"}')")
+    assert writer("SELECT count(*) FROM rewrite_layout.sorted_json") == "2"
+    writer("CREATE TABLE rewrite_layout.sorted_drop(vals INTEGER[])")
+    writer("ALTER TABLE rewrite_layout.sorted_drop SET SORTED BY (list_sum(list_transform(vals, lambda x: x+1)))")
+    writer("ALTER TABLE rewrite_layout.sorted_drop ADD COLUMN x BIGINT")
+    writer("ALTER TABLE rewrite_layout.sorted_drop DROP COLUMN x")
+
+    # A caller's sorting context may differ from the metadata connection.
+    # The delete mask is derived from actually written row identities, not
+    # by reevaluating the sort expression using another session's timezone.
+    writer("SET TimeZone='America/New_York'")
+    try:
+        writer("CREATE TABLE rewrite_layout.sorted_timezone(id BIGINT, ts TIMESTAMPTZ)")
+        writer("ALTER TABLE rewrite_layout.sorted_timezone SET SORTED BY (hour(ts))")
+        writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_timezone')")
+        writer("INSERT INTO rewrite_layout.sorted_timezone VALUES (1,TIMESTAMPTZ '2025-01-01 00:30:00+00'),(2,TIMESTAMPTZ '2025-01-01 05:30:00+00')")
+        writer("DELETE FROM rewrite_layout.sorted_timezone WHERE id=1")
+        writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_timezone')")
+        assert writer("SELECT id FROM rewrite_layout.sorted_timezone") == "2"
+    finally:
+        writer("RESET TimeZone")
 
     # The typed logical order of FLOAT[] differs from PostgreSQL text storage
     # order. Flush must attach each delete to the correct physical output row.
@@ -1916,6 +1959,47 @@ def check_lazy_inline_schema_history(reader, writer, services, backend, root):
     assert reader("SELECT cost FROM lazy_layout.items WHERE id=1") == "29"
     reader("DETACH lazy_layout")
     writer("DETACH lazy_layout")
+
+
+def check_read_committed_inline_snapshot(reader, writer, services, root):
+    directory = root / "read-committed-inline-data"
+    schema = "read_committed_inline_meta"
+    attach(writer, services.dsn, "inline_writer", directory, schema)
+    attach(
+        reader, services.dsn, "inline_reader", directory, schema,
+        read_only=True, isolation="read committed",
+    )
+    writer("CREATE TABLE inline_writer.items(id BIGINT)")
+    writer("CALL ducklake_set_option('inline_writer','data_inlining_row_limit',16,table_name=>'items')")
+    writer("INSERT INTO inline_writer.items VALUES (1),(2)")
+    writer("INSERT INTO inline_writer.items SELECT range+3 FROM range(20)")
+    flush = "CALL ducklake_flush_inlined_data('inline_writer',table_name=>'items')"
+    scan = "SELECT sum(id) FROM inline_reader.items"
+    count = "SELECT count(*) FROM inline_reader.items"
+    conflict = "DuckLake inline representation is in use by another PostgreSQL transaction"
+
+    # A read-committed metadata transaction must keep its file and inline
+    # representation together even across separate data reads.
+    reader("BEGIN")
+    assert reader(count) == "22"
+    assert reader(scan) == "253"
+    writer(flush, conflict)
+    assert reader(scan) == "253"
+    reader("COMMIT")
+    writer(flush)
+    assert reader(count) == "22"
+    assert reader(scan) == "253"
+
+    # An uncommitted flush cannot expose half of its replacement to a reader.
+    writer("INSERT INTO inline_writer.items VALUES (23)")
+    writer("BEGIN")
+    writer(flush)
+    reader(scan, conflict)
+    writer("COMMIT")
+    assert reader(count) == "23"
+    assert reader(scan) == "276"
+    reader("DETACH inline_reader")
+    writer("DETACH inline_writer")
 
 
 def check_postgres_config_visibility(reader, writer, services, backend, root):
@@ -2899,6 +2983,7 @@ def exercise(args, services):
                 check_lazy_inline_schema_history(
                     reader, writer, services, backend, root
                 )
+                check_read_committed_inline_snapshot(reader, writer, services, root)
                 check_postgres_config_visibility(
                     reader, writer, services, backend, root
                 )

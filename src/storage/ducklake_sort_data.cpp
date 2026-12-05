@@ -74,16 +74,38 @@ static string LayoutSortValue(const DuckLakeFieldId &current, optional_ptr<const
 	return cast(source);
 }
 
+// In the pinned engine only these list functions use the legacy arrow in
+// their second argument as a lambda. Other arrow expressions are JSON access.
+static bool UsesLegacyLambdaSlot(const FunctionExpression &function) {
+	static const case_insensitive_set_t names = {"list_transform", "array_transform", "list_apply",   "array_apply",
+	                                             "apply",          "list_filter",     "array_filter", "filter",
+	                                             "list_reduce",    "array_reduce",    "reduce"};
+	return function.children.size() > 1 && names.count(function.function_name);
+}
+
 void DuckLakeSort::VisitFreeColumns(unique_ptr<ParsedExpression> &expression,
-                                    const std::function<void(unique_ptr<ParsedExpression> &)> &visitor) {
-	vector<case_insensitive_set_t> scopes;
+                                    const std::function<void(unique_ptr<ParsedExpression> &)> &visitor,
+                                    const vector<string> &avoid_capture) {
+	case_insensitive_set_t forbidden, used;
+	for (auto &name : avoid_capture) {
+		forbidden.insert(name);
+		used.insert(name);
+	}
+	if (!forbidden.empty()) {
+		ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
+		    *expression, [&](const ColumnRefExpression &ref) { used.insert(ref.GetColumnName()); });
+	}
+	idx_t next_parameter = 0;
+	vector<case_insensitive_map_t<string>> scopes;
 	std::function<void(unique_ptr<ParsedExpression> &, bool)> visit;
 	visit = [&](unique_ptr<ParsedExpression> &expr, bool lambda_child) {
 		if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 			auto &column = expr->Cast<ColumnRefExpression>();
 			if (!column.IsQualified()) {
-				for (auto &scope : scopes) {
-					if (scope.count(column.GetColumnName())) {
+				for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
+					auto parameter = scope->find(column.GetColumnName());
+					if (parameter != scope->end()) {
+						column.column_names.back() = parameter->second;
 						return;
 					}
 				}
@@ -93,19 +115,33 @@ void DuckLakeSort::VisitFreeColumns(unique_ptr<ParsedExpression> &expression,
 		}
 		if (expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
 			auto &lambda = expr->Cast<LambdaExpression>();
-			// The single-arrow syntax can also be JSON access. Only a known
-			// lambda function or the explicit keyword introduces a scope.
 			if (lambda_child || lambda.syntax_type == LambdaSyntaxType::LAMBDA_KEYWORD) {
 				string error;
 				auto parameters = lambda.ExtractColumnRefExpressions(error);
 				if (error.empty()) {
 					scopes.emplace_back();
-					for (auto &parameter : parameters) {
-						auto &column = parameter.get().Cast<ColumnRefExpression>();
+					auto rename_parameter = [&](unique_ptr<ParsedExpression> &parameter) {
+						auto &column = parameter->Cast<ColumnRefExpression>();
 						if (column.IsQualified()) {
 							throw BinderException("DuckLake sort lambda parameters must be unqualified");
 						}
-						scopes.back().insert(column.GetColumnName());
+						auto original = column.GetColumnName();
+						string renamed = original;
+						if (forbidden.count(original)) {
+							do {
+								renamed = "__ducklake_sort_param_" + to_string(next_parameter++);
+							} while (used.count(renamed));
+							used.insert(renamed);
+							column.column_names.back() = renamed;
+						}
+						scopes.back()[original] = std::move(renamed);
+					};
+					if (lambda.lhs->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+						rename_parameter(lambda.lhs);
+					} else {
+						for (auto &parameter : lambda.lhs->Cast<FunctionExpression>().children) {
+							rename_parameter(parameter);
+						}
 					}
 					visit(lambda.expr, false);
 					scopes.pop_back();
@@ -113,10 +149,16 @@ void DuckLakeSort::VisitFreeColumns(unique_ptr<ParsedExpression> &expression,
 				}
 			}
 		}
-		bool lambda_function = expr->GetExpressionClass() == ExpressionClass::FUNCTION &&
-		                       expr->Cast<FunctionExpression>().IsLambdaFunction();
-		ParsedExpressionIterator::EnumerateChildren(
-		    *expr, [&](unique_ptr<ParsedExpression> &child) { visit(child, lambda_function); });
+		optional_ptr<ParsedExpression> legacy_lambda;
+		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &function = expr->Cast<FunctionExpression>();
+			if (UsesLegacyLambdaSlot(function)) {
+				legacy_lambda = *function.children[1];
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
+			visit(child, legacy_lambda && legacy_lambda.get() == child.get());
+		});
 	};
 	visit(expression, false);
 }
@@ -124,6 +166,10 @@ void DuckLakeSort::VisitFreeColumns(unique_ptr<ParsedExpression> &expression,
 DuckLakeSort DuckLakeSort::ForLayout(const DuckLakeSort &sort_data, const DuckLakeTableEntry &current,
                                      const DuckLakeTableEntry &layout) {
 	DuckLakeSort result = sort_data;
+	vector<string> historical_names;
+	for (auto &field : layout.GetFieldData().GetFieldIds()) {
+		historical_names.push_back(field->Name());
+	}
 	auto rewrite = [&](unique_ptr<ParsedExpression> &expr) {
 		auto &column = expr->Cast<ColumnRefExpression>();
 		if (column.IsQualified()) {
@@ -155,26 +201,11 @@ DuckLakeSort DuckLakeSort::ForLayout(const DuckLakeSort &sort_data, const DuckLa
 		if (expressions.size() != 1) {
 			throw BinderException("Expected one DuckLake sort expression");
 		}
-		VisitFreeColumns(expressions[0], rewrite);
+		VisitFreeColumns(expressions[0], rewrite, historical_names);
 		field.expression = expressions[0]->ToString();
 	}
 	return result;
 }
 
-string DuckLakeSort::BuildSortOrderSQL(const DuckLakeSort &sort_data) {
-	string result;
-	for (auto &field : sort_data.fields) {
-		if (field.dialect != "duckdb") {
-			continue;
-		}
-		if (!result.empty()) {
-			result += ", ";
-		}
-		result += field.expression;
-		result += (field.sort_direction == OrderType::ASCENDING) ? " ASC" : " DESC";
-		result += (field.null_order == OrderByNullType::NULLS_FIRST) ? " NULLS FIRST" : " NULLS LAST";
-	}
-	return result;
-}
 
 } // namespace duckdb

@@ -182,7 +182,7 @@ static void ReplaceColumnRefName(unique_ptr<ParsedExpression> &expr, const strin
 		if (!colref.IsQualified() && StringUtil::CIEquals(colref.GetColumnName(), old_name)) {
 			colref.column_names.back() = new_name;
 		}
-	});
+	}, {new_name});
 }
 
 // ALTER TABLE RENAME COLUMN
@@ -891,8 +891,8 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(DuckLakeTransaction &tra
 	if (sort_data) {
 		auto orders = DuckLakeCompactor::ParseSortOrders(*sort_data);
 		for (auto &order : orders) {
-			ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
-			    *order.expression, [&](const ColumnRefExpression &colref) {
+			DuckLakeSort::VisitFreeColumns(order.expression, [&](unique_ptr<ParsedExpression> &reference) {
+				    auto &colref = reference->Cast<ColumnRefExpression>();
 				    if (StringUtil::CIEquals(colref.GetColumnName(), col.Name())) {
 					    throw CatalogException(
 					        "Cannot drop column \"%s\" - the table is sorted by this column. Reset or "
