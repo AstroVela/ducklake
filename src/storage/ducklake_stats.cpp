@@ -242,11 +242,14 @@ void DuckLakeTableStats::MergeDataStats(const map<FieldIndex, DuckLakeColumnStat
 }
 
 void DuckLakeTableStats::MergeFileStats(const DuckLakeDataFile &file) {
-	MergeDataStats(file.column_stats, file.row_count);
 	if (!file.max_partial_file_snapshot.IsValid()) {
+		MergeDataStats(file.column_stats, file.row_count);
 		record_count += file.row_count;
 		next_row_id += file.row_count;
 	}
+	// A physical inline flush moves already-accounted logical rows and can
+	// include ended historical rows. Keep its per-file statistics, but do
+	// not merge those physical extrema into the live table.
 	table_size_bytes += file.file_size_bytes;
 }
 
