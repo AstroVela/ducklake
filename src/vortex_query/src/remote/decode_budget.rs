@@ -961,7 +961,7 @@ mod tests {
 
     #[test]
     fn fsst_validation_reuses_offsets_and_reserves_real_reader_work() -> VortexResult<()> {
-        use vortex::array::arrays::varbin::{VarBinArrayExt, VarBinArraySlotsExt};
+        use vortex::array::arrays::varbin::VarBinArraySlotsExt;
         use vortex::array::arrays::{VarBinArray, VarBinViewArray};
         use vortex::encodings::fsst::{FSSTArrayExt, fsst_compress, fsst_train_compressor};
         let session = VortexSession::default();
