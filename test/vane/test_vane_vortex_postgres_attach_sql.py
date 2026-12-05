@@ -2532,7 +2532,13 @@ def check_mask_only_flush(reader, writer, services, backend, root):
             before = postgres.execute(
                 f"SELECT begin_snapshot,end_snapshot,path FROM {gc_schema}.ducklake_delete_file ORDER BY begin_snapshot"
             ).fetchall()
-            assert [m["begin_snapshot"] for m in before] == versions
+            if puffin:
+                assert [m["begin_snapshot"] for m in before] == versions
+            else:
+                # Positional Parquet masks carry their own row snapshots and
+                # use one cumulative physical record beginning at the first delete.
+                assert len(before) == 1 and before[0]["begin_snapshot"] == versions[0]
+                assert before[0]["end_snapshot"] is None
             expired = postgres.execute(
                 f"SELECT snapshot_id FROM {gc_schema}.ducklake_snapshot WHERE snapshot_id<{versions[-1]} ORDER BY snapshot_id"
             ).fetchall()
@@ -2543,11 +2549,12 @@ def check_mask_only_flush(reader, writer, services, backend, root):
             retained = postgres.execute(
                 f"SELECT begin_snapshot,end_snapshot,path FROM {gc_schema}.ducklake_delete_file ORDER BY begin_snapshot"
             ).fetchall()
-            assert retained == before[-2:], retained
-            assert retained[0]["end_snapshot"] == versions[-1]
+            assert retained == (before[-2:] if puffin else before), retained
+            if puffin:
+                assert retained[0]["end_snapshot"] == versions[-1]
         writer(f"CALL ducklake_cleanup_old_files('{catalog}',cleanup_all=>true)")
-        assert all(not path.exists() for path in old_paths[:-2])
-        assert all(path.exists() for path in old_paths[-2:])
+        for mask, path in zip(before, old_paths, strict=True):
+            assert path.exists() == (mask in retained), path
         assert writer(f"SELECT count(*) FROM {catalog}.items") == "16"
         assert writer(f"SELECT list(id ORDER BY id) FROM {changes},{versions[-1]},{versions[-1]})") == "[3]"
         writer(f"DETACH {catalog}")
