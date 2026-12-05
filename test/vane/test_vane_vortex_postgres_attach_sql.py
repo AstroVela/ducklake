@@ -2421,12 +2421,35 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     writer(
         f"CALL ducklake_add_data_files('mask_only','missing_stats',{literal(missing_file)},allow_missing=>true)"
     )
+    assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE n IS NULL") == "1"
     writer("DELETE FROM mask_only.missing_stats WHERE id=1")
     writer("CALL ducklake_rewrite_data_files('mask_only','missing_stats',delete_threshold=>0.1)")
     assert writer("SELECT min(v) FROM mask_only.missing_stats") == "7"
     assert writer("SELECT max(v) FROM mask_only.missing_stats") == "9"
     assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE v=7") == "1"
     assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE n IS NULL") == "1"
+    # Reload the persisted unknown bounds on the next regular append; they
+    # must not be interpreted as an earlier all-NULL population.
+    writer("INSERT INTO mask_only.missing_stats VALUES (30,50,50)")
+    assert writer("SELECT min(v) FROM mask_only.missing_stats") == "7"
+    assert writer("SELECT max(v) FROM mask_only.missing_stats") == "50"
+    assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE v=7") == "1"
+    assert writer("SELECT count(*) FROM mask_only.missing_stats WHERE n IS NULL") == "1"
+
+    # The reverse ordering is equally important: an exact rewrite followed
+    # by an imported file with missing fields must clear those prior bounds.
+    writer("CREATE TABLE mask_only.sparse_append(id BIGINT, v BIGINT DEFAULT 7, n BIGINT)")
+    writer("INSERT INTO mask_only.sparse_append VALUES (1,9,9),(2,9,9),(3,9,9)")
+    writer("DELETE FROM mask_only.sparse_append WHERE id=1")
+    writer("CALL ducklake_rewrite_data_files('mask_only','sparse_append',delete_threshold=>0.1)")
+    assert writer("SELECT min(v) FROM mask_only.sparse_append") == "9"
+    sparse_file = root / "sparse-append-field.parquet"
+    writer(f"COPY (SELECT 20::BIGINT AS id) TO {literal(sparse_file)} (FORMAT PARQUET)")
+    writer(
+        f"CALL ducklake_add_data_files('mask_only','sparse_append',{literal(sparse_file)},allow_missing=>true)"
+    )
+    assert writer("SELECT min(v) FROM mask_only.sparse_append") == "7"
+    assert writer("SELECT count(*) FROM mask_only.sparse_append WHERE n IS NULL") == "1"
 
     # The row-validation conflict fence survives a table rename overlay.
     writer("CREATE TABLE mask_only.rename_constraint(id BIGINT)")
