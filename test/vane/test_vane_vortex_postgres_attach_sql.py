@@ -1698,6 +1698,24 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT sum(id) FROM rewrite_layout.sorted_evolved") == "5"
     assert writer("SELECT sum(score) FROM rewrite_layout.sorted_evolved") == "8"
 
+    # Sorting adjacent historical files must preserve each row's stable identity,
+    # even when a newly added default changes the output order.
+    writer("CREATE TABLE rewrite_layout.sorted_compact(id BIGINT, value BIGINT)")
+    writer("CALL ducklake_set_option('rewrite_layout','experimental_data_file_format','vortex',table_name=>'sorted_compact')")
+    writer("INSERT INTO rewrite_layout.sorted_compact VALUES (1,1)")
+    writer("INSERT INTO rewrite_layout.sorted_compact VALUES (2,2)")
+    old_first = writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=1")
+    old_second = writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=2")
+    assert old_first != old_second
+    writer("ALTER TABLE rewrite_layout.sorted_compact ADD COLUMN extra BIGINT DEFAULT 0")
+    writer("ALTER TABLE rewrite_layout.sorted_compact ADD COLUMN factor BIGINT DEFAULT -1")
+    writer("ALTER TABLE rewrite_layout.sorted_compact SET SORTED BY (value * factor, id)")
+    writer("CALL ducklake_merge_adjacent_files('rewrite_layout','sorted_compact')")
+    assert writer("SELECT count(DISTINCT filename) FROM rewrite_layout.sorted_compact") == "1"
+    assert writer("SELECT id FROM rewrite_layout.sorted_compact ORDER BY file_row_number LIMIT 1") == "2"
+    assert writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=1") == old_first
+    assert writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=2") == old_second
+
     # A historical STRUCT member rename preserves its field identity. Sorting
     # must not replace a renamed member with NULL via a name-based STRUCT cast.
     writer("CREATE TABLE rewrite_layout.sorted_struct(id BIGINT, s STRUCT(a INTEGER, keep INTEGER))")
