@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::{FutureExt, future::BoxFuture};
 use once_cell::sync::{Lazy, OnceCell};
@@ -14,6 +15,7 @@ use vortex::array::buffer::BufferHandle;
 use vortex::buffer::{Alignment, ByteBufferMut};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::io::{CoalesceConfig, ReadAuthorization, VortexReadAt};
+use vortex::layout::segments::SegmentId;
 
 use super::broker::MAX_RANGE;
 
@@ -159,13 +161,27 @@ pub(super) struct FreshRead {
     authorize: Arc<ReadAuthorization>,
     vector_reads: AtomicBool,
     vector_bytes_remaining: Arc<AtomicUsize>,
+    vector_cache_remaining: Arc<AtomicUsize>,
+    vector_segments: Mutex<BTreeMap<SegmentId, (BufferHandle, u64)>>,
 }
 
-pub(super) struct VectorReadGuard<'a>(&'a AtomicBool);
+pub(super) struct VectorReadGuard<'a>(&'a FreshRead);
 
 impl Drop for VectorReadGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.vector_reads.store(false, Ordering::Release);
+        // No filesystem work occurs while holding this lock. Return the query's cache
+        // reservation once preflight and scoring are finished, even on interruption.
+        let mut segments = self
+            .0
+            .vector_segments
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let bytes: usize = segments.values().map(|(buffer, _)| buffer.len()).sum();
+        segments.clear();
+        self.0
+            .vector_cache_remaining
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
@@ -174,18 +190,66 @@ impl FreshRead {
         opened: OpenFresh,
         authorize: Arc<ReadAuthorization>,
         vector_bytes_remaining: Arc<AtomicUsize>,
+        vector_cache_remaining: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             opened: Arc::new(opened),
             authorize,
             vector_reads: AtomicBool::new(false),
             vector_bytes_remaining,
+            vector_cache_remaining,
+            vector_segments: Mutex::new(BTreeMap::new()),
         }
     }
 
     pub fn vector_reads(&self) -> VectorReadGuard<'_> {
         self.vector_reads.store(true, Ordering::Release);
-        VectorReadGuard(&self.vector_reads)
+        VectorReadGuard(self)
+    }
+
+    pub fn authorize_cached_segment(&self) -> BoxFuture<'static, VortexResult<()>> {
+        (self.authorize)()
+    }
+
+    pub fn cached_vector_segment(
+        &self,
+        id: SegmentId,
+    ) -> VortexResult<Option<(BufferHandle, u64)>> {
+        if !self.vector_reads.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let segments = self
+            .vector_segments
+            .lock()
+            .map_err(|_| vortex_err!("DuckLake F vector segment cache failed"))?;
+        Ok(segments.get(&id).cloned())
+    }
+
+    pub fn remember_vector_segment(
+        &self,
+        id: SegmentId,
+        buffer: BufferHandle,
+        decode_bytes: u64,
+    ) -> VortexResult<()> {
+        if !self.vector_reads.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut segments = self
+            .vector_segments
+            .lock()
+            .map_err(|_| vortex_err!("DuckLake F vector segment cache failed"))?;
+        if !self.vector_reads.load(Ordering::Acquire) || segments.contains_key(&id) {
+            return Ok(());
+        }
+        self.vector_cache_remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(buffer.len())
+            })
+            .map_err(|_| {
+                vortex_err!("DUCKLAKE_F_VECTOR_BYTES: vector segment cache exceeds its byte budget")
+            })?;
+        segments.insert(id, (buffer, decode_bytes));
+        Ok(())
     }
 }
 
@@ -379,7 +443,31 @@ mod tests {
         std::fs::write(&path, [0; 16])?;
         let file = OpenFresh::open(path, 16, reservation.clone()).await?;
         let authorize: Arc<ReadAuthorization> = Arc::new(|| async { Ok(()) }.boxed());
-        let reader = FreshRead::new(file, authorize, Arc::new(AtomicUsize::new(16)));
+        let cache_budget = Arc::new(AtomicUsize::new(16));
+        let reader = FreshRead::new(
+            file,
+            authorize,
+            Arc::new(AtomicUsize::new(16)),
+            cache_budget.clone(),
+        );
+        {
+            let _reads = reader.vector_reads();
+            let segment = SegmentId::from(1_u32);
+            let buffer = BufferHandle::new_host(vortex::buffer::ByteBuffer::from(vec![0_u8; 8]));
+            reader.remember_vector_segment(segment, buffer, 3)?;
+            assert_eq!(cache_budget.load(Ordering::Relaxed), 8);
+            let (cached, decode_bytes) = reader
+                .cached_vector_segment(segment)?
+                .expect("vector segment cached");
+            assert_eq!(cached.len(), 8);
+            assert_eq!(decode_bytes, 3);
+        }
+        assert_eq!(cache_budget.load(Ordering::Relaxed), 16);
+        assert!(
+            reader
+                .cached_vector_segment(SegmentId::from(1_u32))?
+                .is_none()
+        );
         drop(reservation);
         assert_eq!(slots.available_permits(), 1);
 
@@ -419,15 +507,18 @@ mod tests {
         let budget = Arc::new(AtomicUsize::new(8));
         let authorize: Arc<ReadAuthorization> = Arc::new(|| async { Ok(()) }.boxed());
         let reservation = FreshReservation::reserve(2).await?;
+        let cache = Arc::new(AtomicUsize::new(8));
         let first = FreshRead::new(
             OpenFresh::open(first, 16, reservation.clone()).await?,
             authorize.clone(),
             budget.clone(),
+            cache.clone(),
         );
         let second = FreshRead::new(
             OpenFresh::open(second, 16, reservation).await?,
             authorize,
             budget,
+            cache,
         );
         {
             let _reads = first.vector_reads();
