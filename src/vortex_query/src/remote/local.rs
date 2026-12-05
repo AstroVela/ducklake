@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures::{FutureExt, future::BoxFuture};
-use once_cell::sync::OnceCell;
+use once_cell::sync::{Lazy, OnceCell};
 use rustix::fs::{Mode, OFlags, open};
 use tokio::runtime::Runtime;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::{Alignment, ByteBufferMut};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
@@ -18,6 +18,33 @@ use vortex::io::{CoalesceConfig, ReadAuthorization, VortexReadAt};
 use super::broker::MAX_RANGE;
 
 const LOCAL_IO_WORKERS: usize = 2;
+const MAX_LOCAL_F_DESCRIPTORS: usize = 32;
+static F_DESCRIPTORS: Lazy<Arc<Semaphore>> =
+    Lazy::new(|| Arc::new(Semaphore::new(MAX_LOCAL_F_DESCRIPTORS)));
+
+/// Reserve an entire mixed inventory before opening any descriptor. The lease is shared
+/// with each held file and outstanding syscall, not with just the open operation.
+pub(super) struct FreshReservation {
+    _slots: OwnedSemaphorePermit,
+}
+
+impl FreshReservation {
+    pub async fn reserve(count: usize) -> VortexResult<Arc<Self>> {
+        Self::acquire(F_DESCRIPTORS.clone(), count).await
+    }
+
+    async fn acquire(slots: Arc<Semaphore>, count: usize) -> VortexResult<Arc<Self>> {
+        vortex_ensure!(
+            (1..=MAX_LOCAL_F_DESCRIPTORS).contains(&count),
+            "Invalid DuckLake F descriptor budget"
+        );
+        let slots = slots
+            .acquire_many_owned(count as u32)
+            .await
+            .map_err(|error| vortex_err!("DuckLake F descriptor admission failed: {error}"))?;
+        Ok(Arc::new(Self { _slots: slots }))
+    }
+}
 
 struct LocalIoPool {
     runtime: Runtime,
@@ -61,10 +88,15 @@ async fn local_io<T: Send + 'static>(
 pub(super) struct OpenFresh {
     file: File,
     size: u64,
+    _reservation: Arc<FreshReservation>,
 }
 
 impl OpenFresh {
-    pub async fn open(path: PathBuf, size: u64) -> VortexResult<Self> {
+    pub async fn open(
+        path: PathBuf,
+        size: u64,
+        reservation: Arc<FreshReservation>,
+    ) -> VortexResult<Self> {
         vortex_ensure!(
             path.is_absolute(),
             "DuckLake F requires an absolute local source"
@@ -82,15 +114,18 @@ impl OpenFresh {
                 metadata.is_file() && metadata.len() == size,
                 "DuckLake F file disagrees with the ReadView size or type"
             );
-            Ok(Self { file, size })
+            Ok(Self {
+                file,
+                size,
+                _reservation: reservation,
+            })
         })
         .await
     }
 }
 
 pub(super) struct FreshRead {
-    file: Arc<File>,
-    size: u64,
+    opened: Arc<OpenFresh>,
     authorize: Arc<ReadAuthorization>,
     vector_reads: AtomicBool,
     vector_bytes_remaining: Arc<AtomicUsize>,
@@ -111,8 +146,7 @@ impl FreshRead {
         vector_bytes_remaining: Arc<AtomicUsize>,
     ) -> Self {
         Self {
-            file: Arc::new(opened.file),
-            size: opened.size,
+            opened: Arc::new(opened),
             authorize,
             vector_reads: AtomicBool::new(false),
             vector_bytes_remaining,
@@ -143,7 +177,7 @@ impl VortexReadAt for FreshRead {
     }
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-        let size = self.size;
+        let size = self.opened.size;
         let authorize = (self.authorize)();
         async move {
             authorize.await?;
@@ -158,8 +192,8 @@ impl VortexReadAt for FreshRead {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
-        let file = self.file.clone();
-        let size = self.size;
+        let opened = self.opened.clone();
+        let size = opened.size;
         let authorize = self.authorize.clone();
         let vector_budget = self
             .vector_reads
@@ -187,7 +221,7 @@ impl VortexReadAt for FreshRead {
             }
             let buffer = local_io(move || {
                 let mut buffer = ByteBufferMut::zeroed_aligned(length, alignment);
-                file.read_exact_at(buffer.as_mut_slice(), offset)?;
+                opened.file.read_exact_at(buffer.as_mut_slice(), offset)?;
                 Ok(buffer.freeze())
             })
             .await?;
@@ -290,6 +324,41 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn descriptor_reservation_is_atomic_and_lives_with_the_file() -> VortexResult<()> {
+        let slots = Arc::new(Semaphore::new(3));
+        let reservation = FreshReservation::acquire(slots.clone(), 2).await?;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("fresh");
+        std::fs::write(&path, [0; 16])?;
+        let file = OpenFresh::open(path, 16, reservation.clone()).await?;
+        let authorize: Arc<ReadAuthorization> = Arc::new(|| async { Ok(()) }.boxed());
+        let reader = FreshRead::new(file, authorize, Arc::new(AtomicUsize::new(16)));
+        drop(reservation);
+        assert_eq!(slots.available_permits(), 1);
+
+        let start = Instant::now();
+        let check = |_: &str| {
+            if start.elapsed() >= Duration::from_millis(100) {
+                Err(vortex_err!("cancelled descriptor admission"))
+            } else {
+                Ok(())
+            }
+        };
+        let result =
+            super::super::interruptible(None, &check, FreshReservation::acquire(slots.clone(), 2))
+                .await;
+        assert!(result.is_err());
+        assert_eq!(slots.available_permits(), 1);
+        drop(reader);
+        assert_eq!(slots.available_permits(), 3);
+        let all = FreshReservation::acquire(slots.clone(), 3).await?;
+        assert_eq!(slots.available_permits(), 0);
+        drop(all);
+        assert_eq!(slots.available_permits(), 3);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn vector_read_budget_is_shared_across_fresh_files() -> VortexResult<()> {
         let directory = tempfile::tempdir()?;
         let first = directory.path().join("first");
@@ -298,12 +367,17 @@ mod tests {
         std::fs::write(&second, [0; 16])?;
         let budget = Arc::new(AtomicUsize::new(8));
         let authorize: Arc<ReadAuthorization> = Arc::new(|| async { Ok(()) }.boxed());
+        let reservation = FreshReservation::reserve(2).await?;
         let first = FreshRead::new(
-            OpenFresh::open(first, 16).await?,
+            OpenFresh::open(first, 16, reservation.clone()).await?,
             authorize.clone(),
             budget.clone(),
         );
-        let second = FreshRead::new(OpenFresh::open(second, 16).await?, authorize, budget);
+        let second = FreshRead::new(
+            OpenFresh::open(second, 16, reservation).await?,
+            authorize,
+            budget,
+        );
         {
             let _reads = first.vector_reads();
             first.read_at(0, 5, Alignment::none()).await?;

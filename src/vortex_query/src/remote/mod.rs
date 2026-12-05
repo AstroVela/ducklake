@@ -55,7 +55,7 @@ use crate::source::{
     BusinessFields, BusinessRow, Capture, PhysicalSource, decode_business, decode_vectors,
     physical_name,
 };
-use local::{FreshRead, OpenFresh};
+use local::{FreshRead, FreshReservation, OpenFresh};
 
 const SOURCE_FILE_ID: u64 = 1;
 const MAX_SOURCE_ROWS: u64 = 100_000;
@@ -517,10 +517,15 @@ pub(crate) fn search(
             if capture.files.len() == 1 {
                 return Ok(local);
             }
+            let reservation = FreshReservation::reserve(capture.files.len()).await?;
             for entry in &capture.files {
                 check("remote_open_f")?;
-                if let Ok(file) =
-                    OpenFresh::open(PathBuf::from(&entry.file.uri), entry.file.size).await
+                if let Ok(file) = OpenFresh::open(
+                    PathBuf::from(&entry.file.uri),
+                    entry.file.size,
+                    reservation.clone(),
+                )
+                .await
                 {
                     local.insert(entry.file.id, file);
                 }
