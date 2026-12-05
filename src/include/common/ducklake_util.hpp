@@ -56,6 +56,8 @@ public:
 
 	//! Returns true if the given column name conflicts with inlined data system columns
 	static bool IsInlinedSystemColumn(const string &name);
+	//! File-level virtual fields use a name disjoint from all user columns.
+	static string InternalFileColumnName(const ColumnList &columns, const string &base);
 
 	static string OptionalIdxOrNull(const optional_idx &v);
 

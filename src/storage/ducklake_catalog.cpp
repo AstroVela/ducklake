@@ -407,8 +407,11 @@ DuckLakeCatalogSet &DuckLakeCatalog::GetSchemaForValidatedAlter(DuckLakeTransact
 		throw InternalException("Validated DuckLake ALTER requires a complete metadata scope");
 	}
 	auto entry = GetSchemaCacheEntry(transaction, snapshot);
-	transaction.PinValidatedAlterSchema(entry);
-	return entry->catalog_set;
+	// Re-read under the current complete metadata scope before reusing the
+	// immutable version. Every local DDL entry at this version can share one
+	// transaction-owned parent instead of retaining a whole catalog per ALTER.
+	auto owner = transaction.PinValidatedAlterSchema(snapshot.schema_version, std::move(entry));
+	return owner->catalog_set;
 }
 
 void DuckLakeCatalog::PinSchemaForQuery(DuckLakeTransaction &transaction, shared_ptr<DuckLakeSchemaCacheEntry> entry) {
