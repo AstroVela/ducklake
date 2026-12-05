@@ -1594,6 +1594,89 @@ def check_postgres_write_retry(reader, writer):
     writer("CALL ducklake_set_option('lake','require_commit_message',false)")
 
 
+def check_retained_inline_rewrite(writer, services, backend, root):
+    directory = root / "rewrite-layout-data"
+    schema = "rewrite_layout_meta"
+    attach(writer, services.dsn, "rewrite_layout", directory, schema)
+    writer("CREATE TABLE rewrite_layout.items(id BIGINT)")
+    writer(
+        "CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'items')"
+    )
+    writer("INSERT INTO rewrite_layout.items VALUES (10000)")
+    writer("INSERT INTO rewrite_layout.items SELECT range FROM range(20)")
+    writer("ALTER TABLE rewrite_layout.items ADD COLUMN cost BIGINT DEFAULT 7")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'items')")
+    writer("INSERT INTO rewrite_layout.items VALUES (20000,9)")
+    with backend.connect() as postgres:
+        tables = postgres.execute(
+            f"SELECT table_name FROM {schema}.ducklake_inlined_data_tables "
+            "ORDER BY schema_version"
+        ).fetchall()
+        assert len(tables) == 2, tables
+        counts = [
+            postgres.execute(
+                pg_sql.SQL("SELECT count(*) AS n FROM {}").format(
+                    pg_sql.Identifier(schema, entry["table_name"])
+                )
+            ).fetchone()["n"]
+            for entry in tables
+        ]
+        assert counts == [0, 1], counts
+    writer("DELETE FROM rewrite_layout.items WHERE id < 19")
+    writer(
+        "CALL ducklake_rewrite_data_files('rewrite_layout','items',delete_threshold=>0.5)"
+    )
+    assert writer("SELECT count(*) FROM rewrite_layout.items") == "3"
+    assert writer("SELECT max(cost) FROM rewrite_layout.items") == "9"
+    assert writer("SELECT sum(cost) FROM rewrite_layout.items") == "23"
+    writer("DETACH rewrite_layout")
+
+
+def check_mask_only_flush(reader, writer, services, backend, root):
+    directory = root / "mask-only-data"
+    schema = "mask_only_meta"
+    attach(writer, services.dsn, "mask_only", directory, schema)
+    writer("CREATE TABLE mask_only.items(id BIGINT)")
+    writer("INSERT INTO mask_only.items SELECT range FROM range(20)")
+    writer("INSERT INTO mask_only.items SELECT 100+range FROM range(20)")
+    writer("DELETE FROM mask_only.items WHERE id IN (0,100)")
+    writer(
+        "CALL ducklake_set_option('mask_only','data_inlining_row_limit',16,table_name=>'items')"
+    )
+    writer("DELETE FROM mask_only.items WHERE id IN (1,101)")
+    with backend.connect() as postgres:
+        assert (
+            postgres.execute(
+                f"SELECT count(*) AS n FROM {schema}.ducklake_inlined_data_tables"
+            ).fetchone()["n"]
+            == 0
+        )
+    initial = set(directory.rglob("*.parquet"))
+    masks = sorted(directory.rglob("*-delete.parquet"))
+    assert len(masks) == 2, masks
+
+    flush = "CALL ducklake_flush_inlined_data('mask_only',table_name=>'items')"
+    # In each attempt one existing mask is unreadable. Completed outputs from other files must be reclaimed.
+    for mask in masks:
+        held = mask.with_suffix(".held")
+        mask.rename(held)
+        try:
+            writer(flush, mask.name)
+            assert set(directory.rglob("*.parquet")) == initial - {mask}
+        finally:
+            held.rename(mask)
+
+    attach(reader, services.dsn, "mask_only", directory, schema)
+    reader("FAIL FLUSH FINALIZE mask_only")
+    reader(flush, "Injected PostgreSQL flush finalization failure")
+    assert set(directory.rglob("*.parquet")) == initial
+    assert writer("SELECT count(*) FROM mask_only.items") == "36"
+    reader("DETACH mask_only")
+    writer(flush)
+    assert writer("SELECT count(*) FROM mask_only.items") == "36"
+    writer("DETACH mask_only")
+
+
 def check_postgres_config_visibility(reader, writer, services, backend, root):
     directory = root / "config-data"
     schema = "config_meta"
@@ -1602,13 +1685,19 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     writer("RESET SESSION immediate_transaction_mode")
     for table in ("settings_a", "settings_b", "settings_c"):
         writer(f"CREATE TABLE config_writer.{table}(id BIGINT)")
-    writer("CALL ducklake_set_option('config_writer','auto_compact',false,schema=>'main')")
+    writer(
+        "CALL ducklake_set_option('config_writer','auto_compact',false,schema=>'main')"
+    )
     writer(
         "FROM postgres_configure_pool(catalog_name='__ducklake_metadata_config_writer', "
         "acquire_mode='wait', max_connections=1, wait_timeout_millis=350)"
     )
     attach(
-        writer, services.dsn, "config_visible", directory, schema,
+        writer,
+        services.dsn,
+        "config_visible",
+        directory,
+        schema,
         metadata_catalog="config_visible_meta",
     )
     writer(
@@ -1724,18 +1813,20 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     reader("PRAGMA disable_verify_serializer")
 
     writer("INSERT INTO config_writer.settings_b VALUES (43)")
-    compact = (
-        "SELECT count(*) FROM ducklake_merge_adjacent_files('config_reader','settings_b')"
-    )
+    compact = "SELECT count(*) FROM ducklake_merge_adjacent_files('config_reader','settings_b')"
     assert reader(compact) == "0"
     reader(f"PREPARE config_compact AS {compact}")
-    writer("CALL ducklake_set_option('config_writer','auto_compact',true,schema=>'main')")
+    writer(
+        "CALL ducklake_set_option('config_writer','auto_compact',true,schema=>'main')"
+    )
     assert reader("EXECUTE config_compact") == "1"
     reader("DEALLOCATE config_compact")
 
     writer("CREATE TABLE config_writer.staged_existing(id BIGINT, old_payload VARCHAR)")
     writer("BEGIN")
-    writer("ALTER TABLE config_writer.staged_existing RENAME COLUMN old_payload TO payload")
+    writer(
+        "ALTER TABLE config_writer.staged_existing RENAME COLUMN old_payload TO payload"
+    )
     writer("INSERT INTO config_writer.staged_existing VALUES (1,'existing')")
     writer(
         "CALL ducklake_set_option('config_writer','data_inlining_row_limit',0,table_name=>'staged_existing')"
@@ -1748,9 +1839,7 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         "CALL ducklake_set_option('config_writer','data_inlining_row_limit',16,table_name=>'staged_existing')"
     )
     writer("INSERT INTO config_writer.staged_existing VALUES (2,'resumed',42)")
-    assert (
-        reader("SELECT extra FROM config_reader.staged_existing WHERE id=2") == "42"
-    )
+    assert reader("SELECT extra FROM config_reader.staged_existing WHERE id=2") == "42"
 
     writer("BEGIN")
     writer("CREATE TABLE config_writer.staged_new(id BIGINT, payload VARCHAR)")
@@ -1764,7 +1853,10 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         "('config_reader','data_inlining_row_limit',16,table_name=>'prepared_option')"
     )
     writer("ALTER TABLE config_writer.prepared_option ADD COLUMN row_id BIGINT")
-    reader("EXECUTE config_enable", "conflicts with a reserved DuckLake internal column name")
+    reader(
+        "EXECUTE config_enable",
+        "conflicts with a reserved DuckLake internal column name",
+    )
     reader("DEALLOCATE config_enable")
 
     writer("BEGIN")
@@ -1792,7 +1884,10 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         reader("BEGIN TRANSACTION READ ONLY")
         reader(statement, "through a read-only attachment or transaction")
         reader("ROLLBACK")
-    for cleanup_function in ("ducklake_delete_orphaned_files", "ducklake_cleanup_old_files"):
+    for cleanup_function in (
+        "ducklake_delete_orphaned_files",
+        "ducklake_cleanup_old_files",
+    ):
         reader("BEGIN")
         assert reader("SELECT count(*) FROM config_reader.settings_b") == "2"
         reader(
@@ -1908,7 +2003,9 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         ).fetchone()["id"]
     reader("BEGIN")
     assert reader("SELECT id FROM config_limited.settings_b WHERE id=42") == "42"
-    reader("CALL ducklake_expire_snapshots('config_limited',dry_run=>true,versions=>[1])")
+    reader(
+        "CALL ducklake_expire_snapshots('config_limited',dry_run=>true,versions=>[1])"
+    )
     assert reader("SELECT id FROM config_limited.settings_b WHERE id=42") == "42"
     reader("ROLLBACK")
     with backend.connect() as postgres:
@@ -1984,7 +2081,9 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     )
     assert writer("SELECT count(*) FROM config_writer.staged_existing") == "2"
     with backend.connect() as postgres:
-        postgres.execute(f"ALTER TABLE {schema}.ducklake_snapshot ENABLE ROW LEVEL SECURITY")
+        postgres.execute(
+            f"ALTER TABLE {schema}.ducklake_snapshot ENABLE ROW LEVEL SECURITY"
+        )
         postgres.execute(
             f"CREATE POLICY hide_snapshot ON {schema}.ducklake_snapshot FOR SELECT "
             "TO r6_limited_options USING (snapshot_id <> 1)"
@@ -2681,6 +2780,8 @@ def exercise(args, services):
                 )
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
+                check_retained_inline_rewrite(writer, services, backend, root)
+                check_mask_only_flush(reader, writer, services, backend, root)
                 check_postgres_config_visibility(
                     reader, writer, services, backend, root
                 )

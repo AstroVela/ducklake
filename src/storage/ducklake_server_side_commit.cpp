@@ -728,9 +728,6 @@ DuckLakeCommitContext DuckLakeServerSideCommit::BuildContext(idx_t &committed_sn
 		}
 		return schema;
 	};
-	ctx.get_inlined_table_names = [this](TableIndex table_id) {
-		return LookupInlinedTableNames(table_id);
-	};
 	ctx.get_exact_data_file_row_count = [this](TableIndex table_id) -> optional_idx {
 		// The inlined-file-deletion table is deterministically named but created lazily.
 		// Probe its existence; if absent, the SQL omits the inlined-deletion subterm.
@@ -753,18 +750,21 @@ DuckLakeCommitContext DuckLakeServerSideCommit::BuildContext(idx_t &committed_sn
 		}
 		return optional_idx();
 	};
-	ctx.get_net_inlined_row_count = [this](TableIndex table_id) -> idx_t {
-		idx_t total = 0;
+	ctx.get_inline_stats_input = [this](TableIndex table_id, DuckLakeSnapshot snapshot) {
+		DuckLakeInlineStatsInput input;
 		for (auto &name : LookupInlinedTableNames(table_id)) {
 			auto sql =
-			    SubstitutePlaceholders(DuckLakeMetadataManager::GetNetInlinedRowCountSql(name), transaction_snapshot);
+			    SubstitutePlaceholders(DuckLakeMetadataManager::GetNetInlinedRowCountSql(name), snapshot);
 			auto result = RunQuery(sql, "read net inlined row count");
 			for (auto &row : *result) {
-				total += row.GetValue<idx_t>(0);
+				auto count = row.GetValue<idx_t>(0);
+				if (count > 0) {
+					input.tables.push_back({name, count});
+				}
 				break;
 			}
 		}
-		return total;
+		return input;
 	};
 	ctx.set_catalog_version = [&committed_schema_version](idx_t v) {
 		committed_schema_version = v;

@@ -31,9 +31,9 @@
 #endif
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "common/vane_postgres_interrupt.hpp"
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
-#include "common/vane_postgres_interrupt.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "storage/ducklake_vortex_optimizer.hpp"
 #include "storage/ducklake_vortex_write.hpp"
@@ -910,10 +910,8 @@ Connection &DuckLakeTransaction::GetConnection() {
 		                                           Value::BOOLEAN(false));
 		if (ducklake_catalog.HasPostgresMetadata()) {
 			auto &metadata = *connection->context;
-#ifdef DUCKLAKE_ENABLE_VORTEX
 			metadata.registered_state->Insert(VanePostgresInterruptOwner::Key(),
 			                                 make_shared_ptr<VanePostgresInterruptOwner>(context));
-#endif
 			// The first metadata ATTACH may be what loads the PostgreSQL extension.
 			if (ducklake_catalog.IsInitialized()) {
 				ConfigurePostgresMetadataReads(metadata);
@@ -1572,10 +1570,19 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	// A PostgreSQL reader can retain an older registry snapshot while relation lookup sees a DROP.
 	// Retain superseded inline relations until snapshot cleanup removes their logical table.
 	context.skip_drop_empty_inlined = ducklake_catalog.HasPostgresMetadata();
-	const bool postgres_maintenance =
-	    ducklake_catalog.HasPostgresMetadata() &&
-	    (!state->flushed_inlined_tables.empty() || !transaction_changes.tables_merge_adjacent.empty() ||
-	     !transaction_changes.tables_rewrite_delete.empty());
+	bool postgres_maintenance = false;
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		postgres_maintenance = !state->flushed_inlined_tables.empty() || !transaction_changes.tables_merge_adjacent.empty() ||
+		                       !transaction_changes.tables_rewrite_delete.empty();
+		// A flush can stage masks even when the table has never contained inline data rows.
+		for (auto &entry : state->local_changes.Changes()) {
+			for (auto &deletes : entry.GetTableChanges().new_delete_files) {
+				for (auto &file : deletes.second) {
+					postgres_maintenance |= file.source == DeleteFileSource::FLUSH;
+				}
+			}
+		}
+	}
 	auto require_complete_maintenance_metadata = [&]() {
 		if (postgres_maintenance) {
 			auto maintenance = PreparePostgresMaintenance("commit DuckLake file maintenance", false);
@@ -1716,16 +1723,38 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		}
 		return schema;
 	};
-	context.get_inlined_table_names = [&](TableIndex table_id) {
-		vector<string> names;
-		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
+	context.get_inline_stats_input = [&](TableIndex table_id, DuckLakeSnapshot snapshot) {
+		DuckLakeInlineStatsInput input;
+		auto entry = ducklake_catalog.GetEntryById(*this, snapshot, table_id);
 		if (!entry) {
-			return names;
+			return input;
 		}
-		for (auto &t : entry->Cast<DuckLakeTableEntry>().GetInlinedDataTables(*this, transaction_snapshot)) {
-			names.push_back(t.table_name);
+		auto &table = entry->Cast<DuckLakeTableEntry>();
+		for (auto &layout : table.GetInlinedDataTables(*this, snapshot)) {
+			auto count = metadata_manager->GetNetInlinedRowCount(layout.table_name, snapshot);
+			if (count == 0) {
+				continue;
+			}
+			if (ducklake_catalog.HasPostgresMetadata() && layout.schema_version != snapshot.schema_version) {
+				auto begin = metadata_manager->GetBeginSnapshotForSchemaVersion(table_id, layout.schema_version);
+				DuckLakeSnapshot layout_snapshot(begin, layout.schema_version, 0, 0);
+				auto layout_entry = ducklake_catalog.GetEntryById(*this, layout_snapshot, table_id);
+				if (!layout_entry) {
+					input.comparable = false;
+					return input;
+				}
+				auto &historical_table = layout_entry->Cast<DuckLakeTableEntry>();
+				for (auto &field : table.GetFieldData().GetFieldIds()) {
+					auto prior = historical_table.GetFieldId(field->GetFieldIndex());
+					if (!prior || prior->Name() != field->Name() || prior->Type() != field->Type()) {
+						input.comparable = false;
+						return input;
+					}
+				}
+			}
+			input.tables.push_back({layout.table_name, count});
 		}
-		return names;
+		return input;
 	};
 	context.get_exact_data_file_row_count = [&](TableIndex table_id) -> optional_idx {
 		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
@@ -1733,13 +1762,6 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			return optional_idx();
 		}
 		return entry->Cast<DuckLakeTableEntry>().GetExactDataFileRowCount(*this);
-	};
-	context.get_net_inlined_row_count = [&](TableIndex table_id) -> idx_t {
-		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
-		if (!entry) {
-			return 0;
-		}
-		return entry->Cast<DuckLakeTableEntry>().GetNetInlinedRowCount(*this);
 	};
 	context.build_stats_map = [&](vector<DuckLakeGlobalStatsInfo> &stats) {
 		auto &schema = ducklake_catalog.GetSchemaForSnapshot(*this, GetSnapshot());
