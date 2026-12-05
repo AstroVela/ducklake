@@ -15,7 +15,7 @@ use vortex::array::arrays::constant::Constant;
 use vortex::array::serde::{ArrayChildren, SerializedArray};
 use vortex::array::session::ArraySessionExt;
 use vortex::array::validity::Validity;
-use vortex::array::{ArrayRef, VTable, VortexSessionExecute, arrays::PrimitiveArray};
+use vortex::array::{ArrayRef, IntoArray, VTable, VortexSessionExecute, arrays::PrimitiveArray};
 use vortex::dtype::{DType, PType};
 use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt};
 use vortex::encodings::pco::{Pco, PcoMetadata};
@@ -312,6 +312,7 @@ struct InspectionDecoder<'a> {
     budget: &'a DecodeBudget,
     validation_bytes: Cell<u64>,
     declared_bytes: Cell<u64>,
+    replaced_bytes: Cell<u64>,
 }
 
 impl InspectionDecoder<'_> {
@@ -356,12 +357,12 @@ impl InspectionDecoder<'_> {
         Ok(decoded)
     }
 
-    fn reserve_validation(&self, array: &ArrayRef) -> VortexResult<()> {
+    fn reserve_validation(&self, array: &ArrayRef) -> VortexResult<u64> {
         let bytes = typed_numeric_bytes(array, self.session)?;
         let total = add_decode_bytes(self.validation_bytes.get(), bytes)?;
         self.budget.charge(bytes)?;
         self.validation_bytes.set(total);
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -378,7 +379,26 @@ impl ArrayChildren for InspectionChildren<'_, '_> {
         if validation_child(self.encoding, self.parent.nbuffers(), index, dtype) {
             // The parent has not received the child yet and thus cannot run
             // its validator until the complete numeric backing is admitted.
-            self.decoder.reserve_validation(&child)?;
+            let bytes = self.decoder.reserve_validation(&child)?;
+            if bytes != 0
+                && matches!(dtype, DType::Primitive(_, _))
+                && matches!(
+                    self.encoding,
+                    "vortex.list" | "vortex.listview" | "vortex.chunked"
+                )
+            {
+                // List validates sortedness and min/max with separate aggregate
+                // executions. Decode the inspection-only shape once, sharing
+                // the primitive buffer between both checks. The real layout
+                // still receives the original serialized segment, so keep its
+                // original encoded work in the final projection charge.
+                self.decoder
+                    .replaced_bytes
+                    .set(add_decode_bytes(self.decoder.replaced_bytes.get(), bytes)?);
+                return Ok(child
+                    .execute::<PrimitiveArray>(&mut self.decoder.session.create_execution_ctx())?
+                    .into_array());
+            }
         }
         Ok(child)
     }
@@ -440,13 +460,17 @@ fn declared_decode_bytes(
         budget,
         validation_bytes: Cell::new(0),
         declared_bytes: Cell::new(0),
+        replaced_bytes: Cell::new(0),
     };
     let decoded = decoder.decode(&array, flat.dtype(), length)?;
     // The plugin gave every child its actual dtype/length. All projection
     // payloads are admitted at that width, once, before returning the segment.
-    let mut bytes = typed_numeric_bytes(&decoded, session)?
-        .max(decoder.declared_bytes.get())
-        .max(lower);
+    let mut bytes = add_decode_bytes(
+        typed_numeric_bytes(&decoded, session)?,
+        decoder.replaced_bytes.get(),
+    )?
+    .max(decoder.declared_bytes.get())
+    .max(lower);
     let backing = if inspect_vector {
         vector_backing_bytes(&decoded)?
     } else {
@@ -815,6 +839,7 @@ mod tests {
             budget: &depleted,
             validation_bytes: Cell::new(0),
             declared_bytes: Cell::new(0),
+            replaced_bytes: Cell::new(0),
         };
         let children = InspectionChildren {
             parent: &serialized,
@@ -834,6 +859,57 @@ mod tests {
         );
         assert_eq!(decoder.validation_bytes.get(), 0);
         assert_eq!(depleted.remaining.load(Ordering::Relaxed), 11);
+        Ok(())
+    }
+
+    #[test]
+    fn list_validation_reuses_a_single_decoded_offsets_buffer() -> VortexResult<()> {
+        use vortex::array::arrays::ListArray;
+        use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
+        let session = VortexSession::default();
+        let array_context = ArrayContext::empty();
+        let offsets = bitpack_encode(
+            &PrimitiveArray::from_iter([0_u32, 2, 4]),
+            3,
+            None,
+            &mut session.create_execution_ctx(),
+        )?
+        .into_array();
+        let elements = PrimitiveArray::from_iter([1_f32, 2., 3., 4.]).into_array();
+        let list = ListArray::new(elements, offsets, Validity::NonNullable).into_array();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in list.serialize(&array_context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            2,
+            list.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(array_context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let budget = DecodeBudget {
+            remaining: AtomicU64::new(12),
+        };
+        let decoder = InspectionDecoder {
+            context: flat.array_ctx(),
+            session: &session,
+            budget: &budget,
+            validation_bytes: Cell::new(0),
+            declared_bytes: Cell::new(0),
+            replaced_bytes: Cell::new(0),
+        };
+        let inspected = decoder.decode(&serialized, flat.dtype(), 2)?;
+        assert_eq!(decoder.validation_bytes.get(), 12);
+        assert_eq!(budget.remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(decoder.replaced_bytes.get(), 12);
+        assert!(inspected.children_iter().any(|child| {
+            child.encoding_id().as_ref() == "vortex.primitive" && child.dtype().is_int()
+        }));
+        assert_eq!(
+            declared_decode_bytes(serialized, &flat, &session, &DecodeBudget::new(), false)?.0,
+            12
+        );
         Ok(())
     }
 
