@@ -15,13 +15,9 @@
       ]
     },
     {
-      "reason": "Deletion vectors do not support per-position snapshot tracking, breaking tests that rely on precise time travel across multiple deletes",
+      "reason": "These tests assert one snapshot-bearing positional mask or its exact file metadata rather than versioned flat Puffin masks",
       "paths": [
         "test/sql/delete/multi_deletes.test",
-        "test/sql/table_changes/ducklake_table_deletions_compacted.test",
-        "test/sql/table_changes/ducklake_table_deletions_large.test",
-        "test/sql/table_changes/ducklake_table_deletions_partial_files.test",
-        "test/sql/table_changes/ducklake_table_deletions_projection_order.test",
         "test/sql/rewrite_data_files/last_snapshot_multiple_inserts.test",
         "test/sql/rewrite_data_files/test_last_snapshot_merge_rewrite.test",
         "test/sql/rewrite_data_files/test_last_snapshot_rewrite.test",

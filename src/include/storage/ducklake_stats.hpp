@@ -55,6 +55,8 @@ struct DuckLakeColumnStats {
 	unique_ptr<DuckLakeColumnExtraStats> extra_stats;
 
 public:
+	//! Unknown bounds, including unknown extra statistics for non-scalar types.
+	static DuckLakeColumnStats Unknown(const LogicalType &type);
 	static DuckLakeColumnStats FromGlobalStats(const LogicalType &type, const DuckLakeGlobalColumnStatsInfo &col);
 	unique_ptr<BaseStatistics> ToStats() const;
 	void MergeStats(const DuckLakeColumnStats &new_stats);
@@ -74,6 +76,8 @@ struct DuckLakeTableStats {
 	map<FieldIndex, DuckLakeColumnStats> column_stats;
 
 	void MergeStats(FieldIndex col_id, const DuckLakeColumnStats &file_stats);
+	//! Merge another row inventory without treating absent physical fields as absent logical values.
+	void MergeDataStats(const map<FieldIndex, DuckLakeColumnStats> &incoming, idx_t incoming_rows);
 
 	void MergeFileStats(const DuckLakeDataFile &file);
 };

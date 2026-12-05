@@ -57,9 +57,6 @@ public:
 	//! Scan a puffin deletion vector file and return the deleted row positions
 	static DeleteFileScanResult ScanDeletionVectorFile(ClientContext &context, const DuckLakeFileData &delete_file,
 	                                                   optional_idx source_rows = optional_idx());
-
-private:
-	void InitializeVortexDeletionScan(ClientContext &context, const DuckLakeDeleteScanEntry &delete_scan);
 };
 
 } // namespace duckdb

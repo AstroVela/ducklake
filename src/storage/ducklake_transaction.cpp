@@ -721,6 +721,13 @@ void LocalTableChanges::AddDeletesToMap(ClientContext &context, vector<DuckLakeD
 				// If a file already exists we remove it
 				auto &fs = FileSystem::GetFileSystem(context);
 				for (auto &old_file : existing_entry->second) {
+					// GetFilesExtended can overlay a staged mask path while
+					// retaining the original committed mask ID. Its durable
+					// cleanup descriptor must survive every local replacement.
+					if (file.overwritten_delete_file.delete_file_id.IsValid() &&
+					    file.overwritten_delete_file.delete_file_id == old_file.overwritten_delete_file.delete_file_id) {
+						file.overwritten_delete_file.path = old_file.overwritten_delete_file.path;
+					}
 					fs.RemoveFile(old_file.file_name);
 				}
 				existing_entry->second.clear();
@@ -1676,6 +1683,20 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	};
 	context.get_snapshot = [&]() {
 		return GetSnapshot();
+	};
+	context.prepare_physical_rewrite_markers = [&]() {
+		if (!ducklake_catalog.HasPostgresMetadata() && !ducklake_catalog.MetadataType().empty() &&
+		    ducklake_catalog.MetadataType() != "duckdb") {
+			return false;
+		}
+#ifdef DUCKLAKE_ENABLE_VORTEX
+		if (DuckLakeVortexRewriteState::Get(*this->context.lock())) {
+			// Indexed maintenance publishes its own source and generation transition.
+			return false;
+		}
+#endif
+		metadata_manager->EnsurePhysicalRewriteMarkers();
+		return true;
 	};
 	context.execute_commit_batch = [&](DuckLakeSnapshot snapshot, string &query) {
 		auto result = metadata_manager->Execute(snapshot, query);
