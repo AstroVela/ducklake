@@ -3,6 +3,7 @@
 from itertools import pairwise
 from re import fullmatch
 
+from psycopg import sql
 from psycopg.types.json import Jsonb
 from vortex_bound_catalog import BoundCatalog
 from vortex_postgres_metadata import canonical_uuid, integer, text
@@ -228,6 +229,48 @@ class AttachedCatalog(BoundCatalog):
                 (receipt["revision"], table_id),
             )
             return receipt
+
+    def check_publication_source(self, c, source, table_uuid):
+        super().check_publication_source(c, source, table_uuid)
+        identity = self.stored_unit(c, source, table_uuid)["identity"]
+        file = identity["native_file"]
+        # Native compaction updates the source row. Hold it until the R6 head
+        # commits so a prepared generation cannot replace the head after its
+        # native file has left the current DuckLake snapshot.
+        live = c.execute(
+            sql.SQL(
+                "SELECT 1 FROM {}.ducklake_data_file "
+                "WHERE data_file_id=%s AND table_id=%s AND begin_snapshot=%s "
+                "AND record_count=%s AND file_size_bytes=%s AND file_format='vortex' "
+                "AND end_snapshot IS NULL FOR SHARE"
+            ).format(sql.Identifier(identity["metadata_schema"])),
+            (
+                file["id"],
+                identity["table_id"],
+                file["begin_snapshot"],
+                file["rows"],
+                file["size"],
+            ),
+        ).fetchone()
+        require(live, "DUCKLAKE_BASE_REPLACED")
+
+    def expire_native(self, table_uuid, source, token):
+        with self.metadata._write_transaction(token) as (c, _):
+            binding = self.stored_unit(c, source, table_uuid)
+            require(binding["kind"] == "source", "UNIT_BINDING_MISMATCH")
+            identity = binding["identity"]
+            schema = sql.Identifier(identity["metadata_schema"])
+            file_id = identity["native_file"]["id"]
+            retained = c.execute(
+                sql.SQL(
+                    "SELECT EXISTS(SELECT 1 FROM {}.ducklake_data_file WHERE data_file_id=%s) "
+                    "OR EXISTS(SELECT 1 FROM {}.ducklake_files_scheduled_for_deletion "
+                    "WHERE data_file_id=%s) AS retained"
+                ).format(schema, schema),
+                (file_id, file_id),
+            ).fetchone()["retained"]
+            require(not retained, "DUCKLAKE_NATIVE_SOURCE_RETAINED")
+            self.backend.release_native_ref(c, source)
 
     def capture_attachment(self, session, name, capture, reader, opened_files):
         self.index_name(name)
