@@ -357,7 +357,11 @@ optional_ptr<CatalogEntry> DuckLakeCatalog::GetEntryForSchemaVersion(DuckLakeTra
                                                                       TableIndex table_id, idx_t schema_version) {
 	auto &metadata_manager = transaction.GetMetadataManager();
 	auto begin = metadata_manager.GetBeginSnapshotForSchemaVersion(table_id, schema_version);
-	DuckLakeSnapshot snapshot(begin, schema_version, 0, 0);
+	return GetEntryForPhysicalSnapshot(transaction, DuckLakeSnapshot(begin, schema_version, 0, 0), table_id);
+}
+
+optional_ptr<CatalogEntry> DuckLakeCatalog::GetEntryForPhysicalSnapshot(DuckLakeTransaction &transaction,
+                                                                       DuckLakeSnapshot snapshot, TableIndex table_id) {
 	auto entry = GetSchemaCacheEntry(transaction, snapshot, true);
 	PinSchemaForQuery(transaction, entry);
 	return entry->catalog_set.GetEntryById(table_id);
