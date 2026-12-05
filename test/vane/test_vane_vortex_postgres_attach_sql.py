@@ -4107,7 +4107,7 @@ def check_mixed(
 
 def check_historical_inline_defaults(args, writer, services, server, store, data, root):
     vector = row(1170)["embedding"]
-    for mode in ("value", "null", "oversized", "promoted"):
+    for mode in ("value", "null", "oversized", "promoted", "transitive"):
         catalog = f"inline_initial_{mode}"
         directory = root / f"{catalog}-data"
         schema = f"{catalog}_meta"
@@ -4124,6 +4124,19 @@ def check_historical_inline_defaults(args, writer, services, server, store, data
                    f"(9000,{vector}::SMALLINT[],{literal(category)},{literal(value)}),"
                    f"(-9010,{second_vector}::SMALLINT[],{literal(category)},'second promoted')")
             writer(f"ALTER TABLE {catalog}.items ALTER COLUMN id SET DATA TYPE BIGINT")
+            writer(f"ALTER TABLE {catalog}.items ALTER COLUMN embedding SET DATA TYPE FLOAT[]")
+        elif mode == "transitive":
+            value = "transitive tail"
+            boolean_vector = [component % 2 == 0 for component in range(16)]
+            expected_transitive_vector = [float(component) for component in boolean_vector]
+            writer(f"CREATE TABLE {catalog}.items(id BOOLEAN, embedding BOOLEAN[], category VARCHAR, payload VARCHAR)")
+            writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
+            writer(f"INSERT INTO {catalog}.items VALUES (true,{boolean_vector}::BOOLEAN[],{literal(category)},{literal(value)})")
+            # The final type need not be the common type of the original and
+            # final representations; every intermediate DDL step was valid.
+            writer(f"ALTER TABLE {catalog}.items ALTER COLUMN id SET DATA TYPE INTEGER")
+            writer(f"ALTER TABLE {catalog}.items ALTER COLUMN id SET DATA TYPE BIGINT")
+            writer(f"ALTER TABLE {catalog}.items ALTER COLUMN embedding SET DATA TYPE INTEGER[]")
             writer(f"ALTER TABLE {catalog}.items ALTER COLUMN embedding SET DATA TYPE FLOAT[]")
         else:
             writer(f"CREATE TABLE {catalog}.items(embedding FLOAT[])")
@@ -4189,11 +4202,13 @@ def check_historical_inline_defaults(args, writer, services, server, store, data
                 expected_id, expected_category, predicate = None, None, "id IS NULL"
             else:
                 search = native_search(catalog, category=category)
-                expected_id, expected_category, predicate = 9000, category, f"category={literal(category)}"
+                expected_id = 1 if mode == "transitive" else 9000
+                expected_category, predicate = category, f"category={literal(category)}"
             hits = json.loads(writer(search))["hits"]
             assert len(hits) == 1 and hits[0]["id"] == expected_id
             assert hits[0]["category"] == expected_category and hits[0]["payload"] == value
-            assert hits[0]["embedding"] == vector
+            expected_vector = expected_transitive_vector if mode == "transitive" else vector
+            assert hits[0]["embedding"] == expected_vector
             ordinary = json.loads(writer(
                 f"SELECT to_json(struct_pack(id:=id,category:=category,payload:=payload)) "
                 f"FROM {catalog}.items WHERE {predicate}"
