@@ -409,8 +409,10 @@ shared_ptr<BaseFileReader> DuckLakeMultiFileReader::TryCreateInlinedDataReader(c
 		schema_version = version_entry->second.GetValue<idx_t>();
 	}
 	reference<DuckLakeTableEntry> schema_table = read_info.table;
-	if (schema_version.IsValid()) {
-		// read the table at the specified version
+	if (schema_version.IsValid() && read_info.scan_type != DuckLakeScanType::SCAN_FOR_FLUSH) {
+		// A flush already bound and pinned the complete physical schema under its maintenance
+		// guard. Do not replace it with a schema from an ordinary query's cache at execution.
+		// Other scans must resolve the schema of this particular inline relation.
 		auto transaction = read_info.GetTransaction();
 		auto &catalog = transaction->GetCatalog();
 		auto entry = catalog.GetEntryForSchemaVersion(*transaction, read_info.table.GetTableId(), schema_version.GetIndex());

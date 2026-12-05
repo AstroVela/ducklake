@@ -2110,6 +2110,32 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         with backend.connect() as postgres:
             postgres.execute(f"ALTER TABLE {schema}.ducklake_column DISABLE ROW LEVEL SECURITY")
 
+    writer("CREATE TABLE config_writer.layout_flush(id BIGINT, amount BIGINT DEFAULT 7)")
+    writer("CALL ducklake_set_option('config_writer','data_inlining_row_limit',16,table_name=>'layout_flush')")
+    writer("INSERT INTO config_writer.layout_flush VALUES (1,29)")
+    reader("DESCRIBE config_limited.layout_flush")
+    with backend.connect() as postgres:
+        layout = postgres.execute(
+            f"SELECT t.table_id,d.table_name FROM {schema}.ducklake_table t "
+            f"JOIN {schema}.ducklake_inlined_data_tables d USING(table_id) "
+            "WHERE t.table_name='layout_flush' AND t.end_snapshot IS NULL"
+        ).fetchone()
+        physical = pg_sql.Identifier(schema, layout["table_name"])
+        postgres.execute(pg_sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON {} TO r6_limited_options").format(physical))
+        postgres.execute(f"ALTER TABLE {schema}.ducklake_column ENABLE ROW LEVEL SECURITY")
+        postgres.execute(
+            f"CREATE POLICY layout_columns ON {schema}.ducklake_column FOR SELECT "
+            f"TO r6_limited_options USING (table_id <> {layout['table_id']} OR column_name <> 'amount')"
+        )
+    try:
+        # The ordinary physical-layout cache is independent of the table schema cache.
+        assert reader("SELECT id FROM config_limited.layout_flush") == "1"
+    finally:
+        with backend.connect() as postgres:
+            postgres.execute(f"ALTER TABLE {schema}.ducklake_column DISABLE ROW LEVEL SECURITY")
+    reader("CALL ducklake_flush_inlined_data('config_limited',table_name=>'layout_flush')")
+    assert writer("SELECT amount FROM config_writer.layout_flush") == "29"
+
     writer("CREATE TABLE config_writer.mapped_merge(id BIGINT, amount BIGINT)")
     for start in (0, 10):
         path = root / f"mapped-input-{start}.parquet"
