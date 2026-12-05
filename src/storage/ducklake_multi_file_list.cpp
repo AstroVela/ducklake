@@ -304,9 +304,6 @@ vector<DuckLakeFileListExtendedEntry> DuckLakeMultiFileList::GetFilesExtended() 
 	}
 	idx_t transaction_row_start = DuckLakeConstants::TRANSACTION_LOCAL_ROW_ID_START;
 	for (auto &file : transaction_local_files) {
-		if (file.begin_snapshot.IsValid() && file.begin_snapshot.GetIndex() > read_info.snapshot.snapshot_id) {
-			continue;
-		}
 		DuckLakeFileListExtendedEntry file_entry;
 		file_entry.file_id = DataFileIndex();
 		file_entry.delete_file_id = DataFileIndex();
@@ -383,24 +380,11 @@ void DuckLakeMultiFileList::GetFilesForTable() const {
 	}
 	idx_t transaction_row_start = DuckLakeConstants::TRANSACTION_LOCAL_ROW_ID_START;
 	for (auto &file : transaction_local_files) {
-		if (file.begin_snapshot.IsValid() && file.begin_snapshot.GetIndex() > read_info.snapshot.snapshot_id) {
-			continue;
-		}
 		DuckLakeFileListEntry file_entry;
 		file_entry.file = GetFileData(file);
 		file_entry.row_id_start = transaction_row_start;
 		file_entry.delete_file = GetDeleteData(file);
 		file_entry.mapping_id = file.mapping_id;
-		// A staged inline flush moves committed row versions into a local
-		// physical file. It retains the insertion bounds of those versions.
-		if (file.begin_snapshot.IsValid()) {
-			file_entry.snapshot_id = file.begin_snapshot;
-			file_entry.row_id_start = file.flush_row_id_start;
-			if (file.max_partial_file_snapshot.IsValid() &&
-			    file.max_partial_file_snapshot.GetIndex() > read_info.snapshot.snapshot_id) {
-				file_entry.snapshot_filter_max = read_info.snapshot.snapshot_id;
-			}
-		}
 		transaction_row_start += file.row_count;
 		files.emplace_back(std::move(file_entry));
 	}

@@ -5787,18 +5787,6 @@ void DuckLakeMetadataManager::DeleteInlinedData(const DuckLakeInlinedTableInfo &
 	}
 }
 
-void DuckLakeMetadataManager::DeleteFlushedInlinedData(const DuckLakeInlinedTableInfo &inlined_table,
-                                                       idx_t flush_snapshot_id) {
-	auto result = transaction.Query(StringUtil::Format(R"(
-		DELETE FROM {METADATA_CATALOG}.%s WHERE begin_snapshot <= %d
-)",
-	                                                   SQLIdentifier(inlined_table.table_name), flush_snapshot_id));
-	if (result->HasError()) {
-		result->GetErrorObject().Throw("Failed to delete flushed inlined data in DuckLake from table " +
-		                               inlined_table.table_name + ": ");
-	}
-}
-
 bool DuckLakeMetadataManager::MayRetirePostgresInlinedTables(const vector<FlushedInlinedTableInfo> &flushed_tables) {
 	if (flushed_tables.empty()) {
 		return false;

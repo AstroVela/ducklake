@@ -149,7 +149,15 @@ vector<DuckLakeDataFile> LocalTableChanges::GetTransactionLocalFiles(TableIndex 
 	if (entry == changes.end()) {
 		return vector<DuckLakeDataFile>();
 	}
-	return entry->second.new_data_files;
+	vector<DuckLakeDataFile> files;
+	for (auto &file : entry->second.new_data_files) {
+		// SQL reads keep the original inline representation until the
+		// physical flush is published with its metadata transaction.
+		if (!file.begin_snapshot.IsValid()) {
+			files.push_back(file);
+		}
+	}
+	return files;
 }
 
 bool LocalTableChanges::HasFlushedDataFile(TableIndex table_id, const string &path) const {
@@ -567,7 +575,8 @@ bool LocalTableChanges::HasLocalDeleteForFile(TableIndex table_id, const string 
 	}
 	auto &table_changes = entry->second;
 	auto file_entry = table_changes.new_delete_files.find(path);
-	return file_entry != table_changes.new_delete_files.end() && !file_entry->second.empty();
+	return file_entry != table_changes.new_delete_files.end() && !file_entry->second.empty() &&
+	       file_entry->second.back().source == DeleteFileSource::REGULAR;
 }
 
 void LocalTableChanges::GetLocalDeleteForFile(TableIndex table_id, const string &path, DuckLakeFileData &result) const {
@@ -582,6 +591,11 @@ void LocalTableChanges::GetLocalDeleteForFile(TableIndex table_id, const string 
 		return;
 	}
 	auto &delete_file = file_entry->second.back();
+	if (delete_file.source == DeleteFileSource::FLUSH) {
+		// A staged physical mask is not a logical delete. The original
+		// committed mask and inline positions remain visible until commit.
+		return;
+	}
 	result.path = delete_file.file_name;
 	result.file_size_bytes = delete_file.file_size_bytes;
 	result.footer_size = delete_file.footer_size;
@@ -2036,14 +2050,19 @@ void DuckLakeTransaction::DeleteInlinedData(const DuckLakeInlinedTableInfo &inli
 	metadata_manager.DeleteInlinedData(inlined_table);
 }
 
-void DuckLakeTransaction::DeleteFlushedInlinedData(const DuckLakeInlinedTableInfo &inlined_table,
-                                                   idx_t flush_snapshot_id) {
-	AcquirePostgresInlineSnapshot(true);
-	auto &metadata_manager = GetMetadataManager();
-	metadata_manager.DeleteFlushedInlinedData(inlined_table, flush_snapshot_id);
+bool DuckLakeTransaction::HasStagedInlineFlush(const string &table_name) const {
+	for (auto &flush : state->flushed_inlined_tables) {
+		if (flush.inlined_table.table_name == table_name) {
+			return true;
+		}
+	}
+	return false;
 }
 
-void DuckLakeTransaction::MarkInlinedDataForDeletion(DuckLakeInlinedTableInfo inlined_table, idx_t flush_snapshot_id) {
+void DuckLakeTransaction::StageInlinedDataFlush(DuckLakeInlinedTableInfo inlined_table, idx_t flush_snapshot_id) {
+	if (HasStagedInlineFlush(inlined_table.table_name)) {
+		throw TransactionException("DuckLake inline layout already has a staged flush");
+	}
 	state->flushed_inlined_tables.push_back({std::move(inlined_table), flush_snapshot_id});
 }
 
@@ -2497,6 +2516,9 @@ bool DuckLakeTransaction::GetRequiresNewInlinedTable() const {
 void DuckLakeTransaction::AddNewInlinedDeletes(TableIndex table_id, const string &table_name, set<idx_t> new_deletes) {
 	if (new_deletes.empty()) {
 		return;
+	}
+	if (HasStagedInlineFlush(table_name)) {
+		throw TransactionException("Cannot delete rows of a staged inline flush; commit the flush first");
 	}
 	state->local_changes.AddNewInlinedDeletes(table_id, table_name, std::move(new_deletes));
 }

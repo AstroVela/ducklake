@@ -255,8 +255,7 @@ WHERE begin_snapshot <= {SNAPSHOT_ID} AND end_snapshot IS NOT NULL
 
 	transaction.AppendFiles(global_state.table.GetTableId(), std::move(global_state.written_files));
 	cleanup.paths.clear();
-	transaction.DeleteFlushedInlinedData(inlined_table, snapshot.snapshot_id);
-	transaction.MarkInlinedDataForDeletion(inlined_table, snapshot.snapshot_id);
+	transaction.StageInlinedDataFlush(inlined_table, snapshot.snapshot_id);
 	return SinkFinalizeType::READY;
 }
 
@@ -345,7 +344,7 @@ public:
 		if (transaction.GetMetadataManager().HasPostgresInlineRowsForFlush(layout.table_name, snapshot)) {
 			throw TransactionException("DuckLake inline layout changed before retirement; retry the flush");
 		}
-		transaction.MarkInlinedDataForDeletion(layout, snapshot.snapshot_id);
+		transaction.StageInlinedDataFlush(layout, snapshot.snapshot_id);
 		chunk.SetCardinality(1);
 		chunk.SetValue(0, 0, Value(table.schema.name));
 		chunk.SetValue(1, 0, Value(table.name));
@@ -863,6 +862,9 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 			auto snapshot = transaction.GetSnapshot();
 			auto inlined_tables = table.GetInlinedDataTables(transaction, snapshot);
 			for (auto &inlined_table : inlined_tables) {
+				if (transaction.HasStagedInlineFlush(inlined_table.table_name)) {
+					continue;
+				}
 				// Do not bind a data flush against an empty layout. Retire a superseded
 				// registration at execution, retaining the physical relation for old MVCC readers.
 				if (ducklake_catalog.HasPostgresMetadata() &&

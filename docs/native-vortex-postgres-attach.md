@@ -43,9 +43,13 @@ prior position. New positions refer to the publication snapshot using a
 reserved marker in the physical snapshot column; the metadata commit
 resolves the file's partial maximum to the actual snapshot. Readers and
 subsequent physical flushes resolve the marker before applying a time-travel
-range. Retrying a commit does not rewrite an immutable delete file or move
-new deletions into an earlier snapshot. A staged inline flush also retains
-its original insertion bounds when read by the writer before commit. Table
+range. This layout is used by the current deployment; mixed old-version
+readers are not supported. Retrying a commit does not rewrite an immutable delete file or move
+new deletions into an earlier snapshot. A staged inline flush retains the
+original rows and masks as the sole SQL-visible representation until the
+metadata commit atomically publishes their replacement files. Ordinary,
+historical and change-feed scans therefore observe the same logical rows
+before and after a physical flush. Table
 renames move the full staged DDL chain to the final name, preserving earlier
 constraint validation and its conflict fence.
 
