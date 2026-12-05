@@ -269,7 +269,7 @@ TailColumns InlineColumns(AttachedTable &attached, const DuckLakeInlinedTableInf
 			projection.embedding_type = type;
 		}
 		// Use the same identifier spelling as the inline table DDL.
-		projection.names.push_back(SQLIdentifier(source_field->name));
+		projection.names.push_back(StringUtil::Format("%s", SQLIdentifier(source_field->name)));
 	}
 	return projection;
 }
