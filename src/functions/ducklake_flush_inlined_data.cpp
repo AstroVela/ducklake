@@ -132,7 +132,7 @@ struct UncommittedFlushFiles {
 	vector<string> paths;
 };
 
-static void ScanFlushedIdentities(ClientContext &context, const DuckLakeDataFile &file,
+static void ScanFlushedIdentities(ClientContext &context, const DuckLakeDataFile &file, const ColumnList &columns,
                                   const std::function<void(idx_t, int64_t, int64_t)> &visit) {
 	if (file.format == DataFileFormat::VORTEX) {
 		DuckLakeVortex::ScanFlushIdentities(context, file, visit);
@@ -144,8 +144,8 @@ static void ScanFlushedIdentities(ClientContext &context, const DuckLakeDataFile
 	source.footer_size = file.footer_size;
 	source.encryption_key = file.encryption_key;
 	ParquetFileScanner scanner(context, source);
-	auto row_index = scanner.FindColumn("_ducklake_internal_row_id");
-	auto begin_index = scanner.FindColumn("_ducklake_internal_snapshot_id");
+	auto row_index = scanner.FindColumn(DuckLakeUtil::InternalFileColumnName(columns, "_ducklake_internal_row_id"));
+	auto begin_index = scanner.FindColumn(DuckLakeUtil::InternalFileColumnName(columns, "_ducklake_internal_snapshot_id"));
 	if (!row_index.IsValid() || !begin_index.IsValid() ||
 	    scanner.GetTypes()[row_index.GetIndex()] != LogicalType::BIGINT ||
 	    scanner.GetTypes()[begin_index.GetIndex()] != LogicalType::BIGINT) {
@@ -210,7 +210,7 @@ WHERE begin_snapshot <= {SNAPSHOT_ID} AND end_snapshot IS NOT NULL
 		}
 		if (!deleted.empty()) {
 			for (auto &file : global_state.written_files) {
-				ScanFlushedIdentities(context, file, [&](idx_t position, int64_t row, int64_t begin) {
+				auto visit = [&](idx_t position, int64_t row, int64_t begin) {
 					if (position >= file.row_count) {
 						throw InvalidInputException("Flushed DuckLake row position exceeds its file");
 					}
@@ -219,7 +219,8 @@ WHERE begin_snapshot <= {SNAPSHOT_ID} AND end_snapshot IS NOT NULL
 						deletes_per_file[file.file_name].insert({NumericCast<int64_t>(position), entry->second});
 						deleted.erase(entry);
 					}
-				});
+				};
+				ScanFlushedIdentities(context, file, global_state.table.GetColumns(), visit);
 			}
 			if (!deleted.empty()) {
 				throw InvalidInputException("Flushed DuckLake file omitted a deleted row identity");

@@ -1740,6 +1740,24 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=1") == old_first
     assert writer("SELECT rowid FROM rewrite_layout.sorted_compact WHERE id=2") == old_second
 
+    # File-level system IDs must not collide with an ordinary user column on
+    # a non-inlined table, including names that collide with a generated suffix.
+    for format in ("parquet", "vortex"):
+        table = f"reserved_columns_{format}"
+        writer(f"CREATE TABLE rewrite_layout.{table}(id BIGINT,_ducklake_internal_row_id BIGINT,"
+               "_ducklake_internal_row_id_ BIGINT,_ducklake_internal_snapshot_id BIGINT)")
+        if format == "vortex":
+            writer(f"CALL ducklake_set_option('rewrite_layout','experimental_data_file_format','vortex',table_name=>'{table}')")
+        writer(f"INSERT INTO rewrite_layout.{table} VALUES (1,101,1001,201)")
+        writer(f"INSERT INTO rewrite_layout.{table} VALUES (2,102,1002,202)")
+        before = [writer(f"SELECT rowid FROM rewrite_layout.{table} WHERE id={value}") for value in (1, 2)]
+        writer(f"CALL ducklake_merge_adjacent_files('rewrite_layout','{table}')")
+        assert writer(f"SELECT count(DISTINCT filename) FROM rewrite_layout.{table}") == "1"
+        assert writer(f"SELECT sum(_ducklake_internal_row_id) FROM rewrite_layout.{table}") == "203"
+        assert writer(f"SELECT sum(_ducklake_internal_row_id_) FROM rewrite_layout.{table}") == "2003"
+        assert writer(f"SELECT sum(_ducklake_internal_snapshot_id) FROM rewrite_layout.{table}") == "403"
+        assert [writer(f"SELECT rowid FROM rewrite_layout.{table} WHERE id={value}") for value in (1, 2)] == before
+
     # When the current sort is reset, earlier sorted files still carry
     # physical row IDs that need not be contiguous in scan order.
     writer("CREATE TABLE rewrite_layout.sorted_reset(id BIGINT)")
@@ -2201,6 +2219,16 @@ def check_read_committed_inline_snapshot(reader, writer, services, root):
     )
     writer("ROLLBACK")
     assert writer("SELECT count(*) FROM inline_writer.pending_inline_delete") == "2"
+    for mutation in (
+        "DELETE FROM inline_writer.pending_inline_delete WHERE id=1",
+        "DELETE FROM inline_writer.pending_inline_delete WHERE id IN (1,2)",
+        "DROP TABLE inline_writer.pending_inline_delete",
+    ):
+        writer("BEGIN")
+        writer("CALL ducklake_flush_inlined_data('inline_writer',table_name=>'pending_inline_delete')")
+        writer(mutation, "staged inline flush")
+        writer("ROLLBACK")
+        assert writer("SELECT count(*) FROM inline_writer.pending_inline_delete") == "2"
     writer("DELETE FROM inline_writer.pending_inline_delete WHERE id=1")
     writer("CALL ducklake_flush_inlined_data('inline_writer',table_name=>'pending_inline_delete')")
     assert reader(f"SELECT count(*) FROM inline_reader.pending_inline_delete AT (VERSION => {before_delete})") == "2"
@@ -2807,6 +2835,7 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         with backend.connect() as postgres:
             postgres.execute(f"ALTER TABLE {schema}.ducklake_column DISABLE ROW LEVEL SECURITY")
     reader("BEGIN")
+    reader("COMMENT ON TABLE config_limited.constraint_schema IS 'validated descriptor'")
     reader("ALTER TABLE config_limited.constraint_schema ALTER COLUMN amount SET NOT NULL")
     assert reader("SELECT amount FROM config_limited.constraint_schema") == "29"
     reader("ALTER TABLE config_limited.constraint_schema RENAME COLUMN amount TO total")

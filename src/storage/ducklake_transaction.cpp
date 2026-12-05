@@ -152,6 +152,20 @@ vector<DuckLakeDataFile> LocalTableChanges::GetTransactionLocalFiles(TableIndex 
 	return entry->second.new_data_files;
 }
 
+bool LocalTableChanges::HasFlushedDataFile(TableIndex table_id, const string &path) const {
+	lock_guard<mutex> guard(lock);
+	auto entry = changes.find(table_id);
+	if (entry == changes.end()) {
+		return false;
+	}
+	for (auto &file : entry->second.new_data_files) {
+		if (file.begin_snapshot.IsValid() && (path.empty() || file.file_name == path)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 shared_ptr<DuckLakeInlinedData> LocalTableChanges::GetTransactionLocalInlinedData(ClientContext &context,
                                                                                   TableIndex table_id) const {
 	lock_guard<mutex> guard(lock);
@@ -186,6 +200,9 @@ void LocalTableChanges::DropTransactionLocalFile(ClientContext &context, TableIn
 	for (idx_t i = 0; i < table_files.size(); i++) {
 		auto &file = table_files[i];
 		if (file.file_name == path) {
+			if (file.begin_snapshot.IsValid()) {
+				throw TransactionException("Cannot delete a staged inline flush file; commit the flush first");
+			}
 			for (auto &del_file : file.delete_files) {
 				fs.RemoveFile(del_file.file_name);
 			}
@@ -1585,7 +1602,8 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			}
 		}
 		postgres_maintenance = postgres_inline_flush || !transaction_changes.tables_merge_adjacent.empty() ||
-		                       !transaction_changes.tables_rewrite_delete.empty() || !state->GetRowValidatedTables().empty();
+		                       !transaction_changes.tables_rewrite_delete.empty() ||
+		                       !state->validated_ddl_schemas.empty() || !state->GetRowValidatedTables().empty();
 	}
 	unique_ptr<PostgresMaintenanceScope> commit_maintenance;
 	auto require_complete_maintenance_metadata = [&]() {
@@ -2248,10 +2266,10 @@ shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeTransaction::GetPostgresMaintenance
 	return entry;
 }
 
-void DuckLakeTransaction::PinValidatedAlterSchema(shared_ptr<DuckLakeSchemaCacheEntry> entry) {
+shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeTransaction::PinValidatedAlterSchema(
+    idx_t schema_version, shared_ptr<DuckLakeSchemaCacheEntry> entry) {
 	D_ASSERT(entry);
-	auto *key = entry.get();
-	state->validated_ddl_schemas.emplace(key, std::move(entry));
+	return state->validated_ddl_schemas.emplace(schema_version, std::move(entry)).first->second;
 }
 
 shared_ptr<DuckLakeNameMap> DuckLakeTransaction::GetPostgresMaintenanceMapping(MappingIndex mapping_id,
@@ -2569,6 +2587,9 @@ void DuckLakeTransaction::DropSchema(DuckLakeSchemaEntry &schema) {
 }
 
 void DuckLakeTransaction::DropTable(DuckLakeTableEntry &table) {
+	if (state->local_changes.HasFlushedDataFile(table.GetTableId())) {
+		throw TransactionException("Cannot drop a table with a staged inline flush; commit the flush first");
+	}
 	catalog_version = ducklake_catalog.GetNewUncommittedCatalogVersion();
 	auto &new_tables = state->new_tables;
 	auto table_id = table.GetTableId();

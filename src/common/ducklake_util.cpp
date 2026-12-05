@@ -340,6 +340,14 @@ bool DuckLakeUtil::IsInlinedSystemColumn(const string &name) {
 	       StringUtil::CIEquals(name, "_ducklake_internal_row_id");
 }
 
+string DuckLakeUtil::InternalFileColumnName(const ColumnList &columns, const string &base) {
+	string name = base;
+	while (columns.ColumnExists(name)) {
+		name += "_";
+	}
+	return name;
+}
+
 void DuckLakeUtil::ValidateNoInlinedSystemColumns(const ColumnList &columns, const string &table_name) {
 	for (auto &col : columns.Logical()) {
 		if (IsInlinedSystemColumn(col.Name())) {
