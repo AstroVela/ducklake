@@ -34,7 +34,7 @@ use vortex::array::{
 use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::dtype::{FieldNames, Nullability};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
-use vortex::expr::{Expression, byte_length, eq, get_item, list_length, lit, pack, root, select};
+use vortex::expr::{Expression, byte_length, eq, get_item, lit, pack, root, select};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::runtime::{single::block_on, tokio::TokioRuntime};
 use vortex::io::session::RuntimeSessionExt;
@@ -55,7 +55,7 @@ use crate::build_generation;
 use crate::mixed::{Candidate, MixedHit, RowRef, TopK};
 use crate::source::{
     BusinessFields, BusinessRow, Capture, PhysicalSource, decode_business, decode_vectors,
-    physical_name,
+    physical_name, validate_vector_shapes,
 };
 use decode_budget::{DecodeBudget, guard_file};
 use local::{FreshRead, FreshReservation, OpenFresh};
@@ -964,22 +964,11 @@ async fn score_fresh_file(
         file.row_count() <= 8192 && offsets.iter().all(|&offset| offset < file.row_count()),
         "DuckLake F vector projection exceeds its row budget"
     );
-    let lengths =
-        take_file_projection(file, list_length(get_item(field.as_str(), root())), offsets).await?;
-    let mut context = session.create_execution_ctx();
-    let lengths = lengths.execute::<PrimitiveArray>(&mut context)?;
-    let valid = lengths
-        .validity()?
-        .execute_mask(lengths.len(), &mut context)?;
-    vortex_ensure!(valid.all_true(), "Index vectors cannot contain NULL lists");
-    vortex_ensure!(
-        lengths.len() == offsets.len()
-            && lengths
-                .as_slice::<u64>()
-                .iter()
-                .all(|&length| length == query.len() as u64),
-        "Index vector dimension mismatch"
-    );
+    // Keep the encoded list shape rather than asking the pinned list_length
+    // executor to canonicalize a lazy Chunked<List> on the validation path.
+    let shapes = take_file(file, std::slice::from_ref(field), offsets).await?;
+    validate_vector_shapes(&shapes, query.len() as u32, session)?;
+    drop(shapes);
     score_file(
         file,
         file_id,

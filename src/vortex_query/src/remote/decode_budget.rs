@@ -12,13 +12,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message;
+use vortex::array::arrays::chunked::ChunkedArrayExt;
 use vortex::array::arrays::constant::Constant;
 use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex::array::arrays::list::ListArraySlotsExt;
 use vortex::array::arrays::listview::ListViewArraySlotsExt;
 use vortex::array::arrays::varbin::VarBin;
 use vortex::array::arrays::varbinview::BinaryView;
-use vortex::array::arrays::{BoolArray, FixedSizeList, List, ListView};
+use vortex::array::arrays::{BoolArray, Chunked, FixedSizeList, List, ListView};
 use vortex::array::serde::{ArrayChildren, SerializedArray};
 use vortex::array::session::ArraySessionExt;
 use vortex::array::validity::Validity;
@@ -221,6 +222,15 @@ fn row_buffer_bytes(rows: u64, width: usize) -> VortexResult<u64> {
     })
 }
 
+// BufferMut grows geometrically: a partial slice or variable-size builder
+// can allocate twice the old capacity while the old backing is still live.
+// The geometrically increasing capacities sum to at most four times the
+// final used payload. Like the other bounds, this counts buffer payload work,
+// not the allocator's fixed alignment overhead.
+fn growing_buffer_bytes(payload: u64) -> VortexResult<u64> {
+    row_buffer_bytes(payload, 4)
+}
+
 fn bitmap_bytes(rows: usize) -> u64 {
     (rows as u64).div_ceil(8)
 }
@@ -415,6 +425,38 @@ fn component_filter_bytes(elements: &ArrayRef, list_rows: usize) -> VortexResult
     Ok(bytes)
 }
 
+fn chunked_filter_work_bytes(array: &ArrayRef) -> VortexResult<u64> {
+    let Some(chunked) = array.as_opt::<Chunked>() else {
+        return Ok(0);
+    };
+    let rows = array.len();
+    let chunks = chunked.nchunks();
+    // Chunked dispatches before its primitive children. Below 80% density,
+    // it materializes one usize index per selected component and a u64
+    // per-chunk take buffer (including its growing scratch and cloned values).
+    let selected = rows - rows / 5;
+    let sparse = row_buffer_bytes(selected as u64, size_of::<usize>() + 3 * size_of::<u64>())?;
+    // At >=80% density, there can be at most one range per excluded slot
+    // plus the last range; splits at chunk boundaries add at most one per
+    // chunk. Both the original and per-chunk vectors can grow geometrically.
+    let ranges = rows
+        .div_ceil(5)
+        .checked_add(chunks)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| {
+            vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: chunk selection size overflow")
+        })?;
+    let dense = add_decode_bytes(
+        row_buffer_bytes(ranges as u64, 4 * size_of::<(usize, usize)>())?,
+        bitmap_bytes(rows),
+    )?;
+    let descriptors = row_buffer_bytes(
+        chunks as u64,
+        size_of::<ArrayRef>() + 4 * size_of::<usize>(),
+    )?;
+    add_decode_bytes(sparse.max(dense), descriptors)
+}
+
 fn list_projection_bytes(array: &ArrayRef) -> VortexResult<u64> {
     let rows = array.len();
     let rows_u64 = rows as u64;
@@ -465,7 +507,10 @@ fn offset_copy_bytes(array: &ArrayRef, payload: u64, offset_width: usize) -> Vor
     let offsets = rows
         .checked_add(1)
         .ok_or_else(|| vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: text offset count overflow"))?;
-    let mut bytes = add_decode_bytes(payload, row_buffer_bytes(offsets, offset_width)?)?;
+    let mut bytes = add_decode_bytes(
+        growing_buffer_bytes(payload)?,
+        row_buffer_bytes(offsets, offset_width)?,
+    )?;
     bytes = add_decode_bytes(bytes, row_mask_workspace(array.len())?)?;
     if matches!(array.validity()?, Validity::Array(_)) {
         bytes = add_decode_bytes(bytes, bitmap_bytes(array.len()))?;
@@ -639,6 +684,7 @@ fn typed_decode_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult
     bytes = add_decode_bytes(bytes, varbin_projection_bytes(array)?)?;
     bytes = add_decode_bytes(bytes, text_codec_filter_bytes(array)?)?;
     bytes = add_decode_bytes(bytes, patch_filter_work_bytes(array)?)?;
+    bytes = add_decode_bytes(bytes, chunked_filter_work_bytes(array)?)?;
     bytes = add_decode_bytes(bytes, list_projection_bytes(array)?)?;
     if let DType::Primitive(ptype, _) = array.dtype() {
         let logical = (array.len() as u64)
@@ -659,10 +705,14 @@ fn typed_decode_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult
                 let metadata = <Pco as VTable>::serialize(pco, session)?
                     .ok_or_else(|| vortex_err!("Missing Vortex Pco page metadata"))?;
                 let pages = compressed_bytes("vortex.pco", &metadata, Some(array.dtype()))?;
+                // The pinned page decoder starts with the logical slice's
+                // capacity and appends complete boundary pages. Reserve
+                // growth for reader-generated slices as well as serialized ones.
+                let page_work = growing_buffer_bytes(pages)?;
                 if nullable_expansion {
-                    add_decode_bytes(logical, pages)?
+                    add_decode_bytes(logical, page_work)?
                 } else {
-                    logical.max(pages)
+                    logical.max(page_work)
                 }
             } else if let Some(rle) = array.as_opt::<RLE>() {
                 // FastLanes RLE writes complete 1024-value chunks and
@@ -1774,6 +1824,73 @@ mod tests {
     }
 
     #[test]
+    fn chunked_float_components_admit_chunk_filter_indices() -> VortexResult<()> {
+        use vortex::array::arrays::{ChunkedArray, ListArray};
+        use vortex::mask::Mask;
+        let session = VortexSession::default();
+        let elements = ChunkedArray::from_iter([
+            PrimitiveArray::from_iter((0..8).map(|i| i as f32)).into_array(),
+            PrimitiveArray::from_iter((8..16).map(|i| i as f32)).into_array(),
+        ])
+        .into_array();
+        let work = chunked_filter_work_bytes(&elements)?;
+        // The 75%-selected path needs both global and chunk-local indices.
+        assert!(work >= 12 * (size_of::<usize>() + size_of::<u64>()) as u64);
+        let offsets = PrimitiveArray::from_iter([0_u32, 4, 8, 12, 16]).into_array();
+        let list = ListArray::new(elements, offsets, Validity::NonNullable).into_array();
+        let array_context = ArrayContext::empty();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in list.serialize(&array_context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            4,
+            list.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(array_context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let budget = DecodeBudget::new();
+        let (charged, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
+        assert!(charged >= work + list_projection_bytes(&list)? + 16 * 4);
+        budget.charge(charged)?;
+        let selected = list
+            .filter(Mask::from_iter([true, false, true, true]))?
+            .execute::<vortex::array::arrays::ListViewArray>(
+            &mut session.create_execution_ctx(),
+        )?;
+        let values = selected
+            .elements()
+            .clone()
+            .execute::<PrimitiveArray>(&mut session.create_execution_ctx())?;
+        assert_eq!(
+            values.as_slice::<f32>(),
+            &[0., 1., 2., 3., 8., 9., 10., 11., 12., 13., 14., 15.]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sliced_pco_admits_full_page_growth() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let primitive = PrimitiveArray::from_iter((0..64).map(|i| i as f32));
+        let encoded = Pco::from_primitive(primitive.as_view(), 1, 16, &mut ctx)?.into_array();
+        // Ordinary unaligned slice touches complete first/last Pco pages.
+        let sliced = encoded.slice(1..63)?;
+        let pco = sliced.as_opt::<Pco>().unwrap();
+        let metadata = <Pco as VTable>::serialize(pco, &session)?.unwrap();
+        let pages = compressed_bytes("vortex.pco", &metadata, Some(sliced.dtype()))?;
+        assert!(typed_decode_bytes(&sliced, &session)? >= growing_buffer_bytes(pages)?);
+        let decoded = sliced.execute::<PrimitiveArray>(&mut ctx)?;
+        assert_eq!(
+            decoded.as_slice::<f32>(),
+            &primitive.as_slice::<f32>()[1..63]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn numeric_pages_count_toward_segment_expansion() -> VortexResult<()> {
         use vortex::encodings::pco::{PcoChunkInfo, PcoPageInfo};
         let metadata = PcoMetadata {
@@ -2135,7 +2252,7 @@ mod tests {
             budget.remaining.load(Ordering::Relaxed),
             MAX_QUERY_DECODE_BYTES - shape
         );
-        assert_eq!(bytes, 5 * 4 + shape);
+        assert_eq!(bytes, 5 * 4 + shape + chunked_filter_work_bytes(&source)?);
         Ok(())
     }
 
@@ -2208,7 +2325,10 @@ mod tests {
         // noncontiguous filter used by the ranked length projection.
         assert_eq!(
             bytes,
-            16 + 4 * 8 + 3 * size_of::<BinaryView>() as u64 + row_mask_workspace(3)?
+            growing_buffer_bytes(16)?
+                + 4 * 8
+                + 3 * size_of::<BinaryView>() as u64
+                + row_mask_workspace(3)?
         );
         budget.charge(bytes)?;
         assert_eq!(
@@ -2512,7 +2632,10 @@ mod tests {
         let budget = DecodeBudget::new();
         let (compressed, backing) =
             declared_decode_bytes(serialized, &flat, &session, &budget, true)?;
-        assert_eq!(compressed, 64 * 4 + list_projection_bytes(&list)?);
+        assert_eq!(
+            compressed,
+            growing_buffer_bytes(64 * 4)? + list_projection_bytes(&list)?
+        );
         assert_eq!(backing, 64 * 4);
         assert_eq!(
             budget.remaining.load(Ordering::Relaxed),
