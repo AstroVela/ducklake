@@ -430,7 +430,24 @@ fn reader_validation_passes(encoding: &str, parent_dtype: &DType, index: usize) 
 // lookup can decompress a whole numeric page just like a full execute. Bound
 // the largest attached B/F projection path, including range slicing, rather
 // than charging only one canonicalization of each original child.
-fn reader_projection_passes(encoding: &str, buffers: usize, index: usize, child_len: usize) -> u64 {
+fn boundary_search_passes(child_len: usize) -> u64 {
+    if child_len == 0 {
+        return 1;
+    }
+    let log = usize::BITS - (child_len - 1).leading_zeros();
+    // Two boundary searches, each with a possible exact-hit refinement,
+    // plus the full shape execution used by filter/take.
+    4 * (u64::from(log) + 1) + 1
+}
+
+fn reader_projection_passes(
+    encoding: &str,
+    buffers: usize,
+    index: usize,
+    dtype: &DType,
+    child_len: usize,
+) -> u64 {
+    let externalized_patches = vortex::array::arrays::patched::use_experimental_patches();
     match encoding {
         // B converts List -> ListView -> exact List: three reset boundary
         // reads, one sizes calculation, two rebuild boundaries, one returned
@@ -445,13 +462,26 @@ fn reader_projection_passes(encoding: &str, buffers: usize, index: usize, child_
         // OnPair canonicalization looks up both boundaries. Its List filter
         // can first materialize all offsets and then read those endpoints.
         "vortex.onpair" if index == 2 => 3,
-        // A partial RunEnd interval performs two right-boundary binary
-        // searches. Each search can require a second search after an exact
-        // hit; a filter or take can then execute the ends once more.
-        "vortex.runend" if index == 0 && child_len != 0 => {
-            let log = usize::BITS - (child_len - 1).leading_zeros();
-            4 * (u64::from(log) + 1) + 1
+        // Both run ends and ordinary patch indices resolve range boundaries
+        // by point lookup. The optional per-chunk patch offsets have a fixed
+        // number of boundary reads plus one bulk execution.
+        "vortex.runend" | "vortex.sparse" if index == 0 => boundary_search_passes(child_len),
+        "vortex.alp" if index == 1 && !externalized_patches => boundary_search_passes(child_len),
+        "vortex.alp" if index == 3 && !externalized_patches => 9,
+        "vortex.alprd" if index == 2 => boundary_search_passes(child_len),
+        "fastlanes.bitpacked"
+            if !externalized_patches && matches!(dtype, DType::Primitive(..)) && index == 0 =>
+        {
+            boundary_search_passes(child_len)
         }
+        "fastlanes.bitpacked"
+            if !externalized_patches && matches!(dtype, DType::Primitive(..)) && index == 2 =>
+        {
+            9
+        }
+        // A transposed Patched scalar locates its lane with two offsets;
+        // the patch indices within that lane are materialized once.
+        "vortex.patched" if index == 1 => 3,
         _ => 1,
     }
 }
@@ -480,6 +510,15 @@ impl InspectionDecoder<'_> {
         let declared = compressed_bytes(encoding.as_ref(), array.metadata(), Some(dtype))?;
         self.declared_bytes
             .set(add_decode_bytes(self.declared_bytes.get(), declared)?);
+        if encoding.as_ref() == "vortex.chunked" {
+            // Both deserializers collect a new usize boundary vector even
+            // when the serialized offsets are already primitive. Searches
+            // then reuse this vector rather than repeatedly decoding it.
+            let bytes = row_buffer_bytes(array.nchildren() as u64, size_of::<usize>())?;
+            self.reserve_validation_bytes(bytes)?;
+            self.reader_validation_bytes
+                .set(add_decode_bytes(self.reader_validation_bytes.get(), bytes)?);
+        }
         let plugin = self
             .session
             .arrays()
@@ -516,10 +555,15 @@ impl InspectionDecoder<'_> {
 
     fn reserve_validation(&self, array: &ArrayRef) -> VortexResult<u64> {
         let bytes = typed_decode_bytes(array, self.session)?;
+        self.reserve_validation_bytes(bytes)?;
+        Ok(bytes)
+    }
+
+    fn reserve_validation_bytes(&self, bytes: u64) -> VortexResult<()> {
         let total = add_decode_bytes(self.validation_bytes.get(), bytes)?;
         self.budget.charge(bytes)?;
         self.validation_bytes.set(total);
-        Ok(bytes)
+        Ok(())
     }
 }
 
@@ -544,7 +588,7 @@ impl ArrayChildren for InspectionChildren<'_, '_> {
             dtype,
         );
         let projection_passes =
-            reader_projection_passes(self.encoding, self.parent.nbuffers(), index, len);
+            reader_projection_passes(self.encoding, self.parent.nbuffers(), index, dtype, len);
         if validates || projection_passes > 1 {
             // The parent has not received the child yet and thus cannot run
             // its validator until the complete numeric backing is admitted.
@@ -1328,6 +1372,80 @@ mod tests {
             total,
             typed_decode_bytes(&source, &session)? + onpair_work_bytes(&source)? + shape * 2 + 14
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_range_boundaries_admit_their_encoded_indices() -> VortexResult<()> {
+        use vortex::encodings::sparse::Sparse;
+        use vortex::scalar::Scalar;
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let raw_indices = PrimitiveArray::from_iter([1_u32, 4, 7]);
+        let indices = Pco::from_primitive(raw_indices.as_view(), 1, 16, &mut ctx)?.into_array();
+        let index_bytes = typed_decode_bytes(&indices, &session)?;
+        let source = Sparse::try_new(
+            indices,
+            PrimitiveArray::from_iter([10_i64, 20, 30]).into_array(),
+            10,
+            Scalar::from(0_i64),
+        )?
+        .into_array();
+        let context = ArrayContext::empty();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in source.serialize(&context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            10,
+            source.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let budget = DecodeBudget::new();
+        let (bytes, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
+        assert_eq!(
+            budget.remaining.load(Ordering::Relaxed),
+            MAX_QUERY_DECODE_BYTES - index_bytes
+        );
+        assert_eq!(
+            bytes,
+            10 * 8 + index_bytes * (1 + boundary_search_passes(3))
+        );
+        let values = source.slice(2..8)?.execute::<PrimitiveArray>(&mut ctx)?;
+        assert_eq!(values.as_slice::<i64>(), &[0, 0, 20, 0, 0, 30]);
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_deserialization_admits_its_cached_boundaries() -> VortexResult<()> {
+        use vortex::array::arrays::ChunkedArray;
+        let session = VortexSession::default();
+        let first = PrimitiveArray::from_iter([1_u32, 2]).into_array();
+        let second = PrimitiveArray::from_iter([3_u32, 4, 5]).into_array();
+        let dtype = first.dtype().clone();
+        let source = ChunkedArray::try_new([first, second], dtype)?.into_array();
+        let context = ArrayContext::empty();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in source.serialize(&context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            5,
+            source.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let budget = DecodeBudget::new();
+        let (bytes, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
+        let shape = (3 * size_of::<usize>()) as u64;
+        assert_eq!(
+            budget.remaining.load(Ordering::Relaxed),
+            MAX_QUERY_DECODE_BYTES - shape
+        );
+        assert_eq!(bytes, 5 * 4 + shape);
         Ok(())
     }
 
