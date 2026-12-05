@@ -52,6 +52,10 @@ historical and change-feed scans therefore observe the same logical rows
 before and after a physical flush. Table
 renames move the full staged DDL chain to the final name, preserving earlier
 constraint validation and its conflict fence.
+Partition publication records the last active definition and preserves any
+intermediate definition used by a staged physical file. Bucket pruning only
+interprets files whose partition ID matches the logical snapshot's partition
+definition; older layouts and historical inline flush files remain visible.
 
 ## Publication
 
