@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message;
+use vortex::array::arrays::BoolArray;
 use vortex::array::arrays::constant::Constant;
 use vortex::array::arrays::varbinview::BinaryView;
 use vortex::array::serde::{ArrayChildren, SerializedArray};
@@ -19,6 +20,9 @@ use vortex::array::session::ArraySessionExt;
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, IntoArray, VTable, VortexSessionExecute, arrays::PrimitiveArray};
 use vortex::dtype::{DType, PType};
+use vortex::encodings::fastlanes::{
+    Delta, DeltaArraySlotsExt, RLE, RLEArraySlotsExt, TransposedBool, TransposedBoolArrayExt,
+};
 use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt};
 use vortex::encodings::pco::{Pco, PcoMetadata};
 use vortex::encodings::zstd::{Zstd, ZstdMetadata};
@@ -208,6 +212,10 @@ fn row_buffer_bytes(rows: u64, width: usize) -> VortexResult<u64> {
     })
 }
 
+fn bitmap_bytes(rows: usize) -> u64 {
+    (rows as u64).div_ceil(8)
+}
+
 // Zstd's text frames contain length-prefixed bytes, not canonical views.
 // Reconstructing the complete touched frames creates one view per valid
 // value. Mixed validity also constructs dense views and valid-row indices.
@@ -263,6 +271,22 @@ fn typed_decode_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult
             row_buffer_bytes(array.len() as u64, size_of::<BinaryView>())?,
         )?;
     }
+    if matches!(array.dtype(), DType::Bool(_)) && encoding.as_ref() != "vortex.bool" {
+        // Encoded validity is itself data. TransposedBool writes the whole
+        // padded backing bitmap before returning its logical slice.
+        let rows = array
+            .as_opt::<TransposedBool>()
+            .map_or(array.len(), |bits| bits.transposed().len());
+        bytes = add_decode_bytes(bytes, bitmap_bytes(rows))?;
+    }
+    if encoding.as_ref() == "vortex.runend"
+        && matches!(array.dtype(), DType::Primitive(..) | DType::Bool(_))
+        && matches!(array.validity()?, Validity::Array(_))
+    {
+        // Mixed-null RunEnd writes a separate dense validity bitmap instead
+        // of reusing the bitmap of the shorter run values.
+        bytes = add_decode_bytes(bytes, bitmap_bytes(array.len()))?;
+    }
     if let DType::Primitive(ptype, _) = array.dtype() {
         let logical = (array.len() as u64)
             .checked_mul(ptype.byte_width() as u64)
@@ -287,6 +311,17 @@ fn typed_decode_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult
                 } else {
                     logical.max(pages)
                 }
+            } else if let Some(rle) = array.as_opt::<RLE>() {
+                // FastLanes RLE writes complete 1024-value chunks and
+                // collects their offsets into a new u64 vector.
+                let padded =
+                    row_buffer_bytes(rle.indices().len() as u64, ptype.byte_width())?.max(logical);
+                let offsets =
+                    row_buffer_bytes(rle.values_idx_offsets().len() as u64, size_of::<u64>())?;
+                add_decode_bytes(padded, offsets)?
+            } else if let Some(delta) = array.as_opt::<Delta>() {
+                // Delta likewise decodes its full padded deltas backing.
+                row_buffer_bytes(delta.deltas().len() as u64, ptype.byte_width())?.max(logical)
             } else {
                 logical
             };
@@ -336,12 +371,24 @@ fn vector_backing_bytes(array: &ArrayRef) -> VortexResult<usize> {
 // These are the child slots that the pinned Vortex deserializers may
 // execute while reconstructing an array. A value payload is only admitted
 // for the subsequent projection; shape validation is actual preflight work.
-fn validation_child(encoding: &str, buffers: usize, index: usize, dtype: &DType) -> bool {
+fn validation_child(
+    encoding: &str,
+    buffers: usize,
+    index: usize,
+    parent_dtype: &DType,
+    dtype: &DType,
+) -> bool {
     let patch_conversion = vortex::array::arrays::patched::use_experimental_patches();
     match encoding {
         "vortex.list" => index == 1,
         "vortex.listview" => index == 1 || index == 2,
-        "vortex.varbin" | "vortex.chunked" | "vortex.runend" | "vortex.sparse" => index == 0,
+        "vortex.varbin" => {
+            index == 0
+                || (index == 1
+                    && matches!(parent_dtype, DType::Utf8(_))
+                    && matches!(dtype, DType::Bool(_)))
+        }
+        "vortex.chunked" | "vortex.runend" | "vortex.sparse" => index == 0,
         "vortex.fsst" => (buffers == 3 && index == 1) || (buffers == 2 && index == 0),
         "vortex.alp" => index == 1 || (patch_conversion && index == 2),
         "vortex.alprd" => index == 2,
@@ -383,7 +430,7 @@ fn reader_validation_passes(encoding: &str, parent_dtype: &DType, index: usize) 
 // lookup can decompress a whole numeric page just like a full execute. Bound
 // the largest attached B/F projection path, including range slicing, rather
 // than charging only one canonicalization of each original child.
-fn reader_projection_passes(encoding: &str, buffers: usize, index: usize) -> u64 {
+fn reader_projection_passes(encoding: &str, buffers: usize, index: usize, child_len: usize) -> u64 {
     match encoding {
         // B converts List -> ListView -> exact List: three reset boundary
         // reads, one sizes calculation, two rebuild boundaries, one returned
@@ -398,6 +445,13 @@ fn reader_projection_passes(encoding: &str, buffers: usize, index: usize) -> u64
         // OnPair canonicalization looks up both boundaries. Its List filter
         // can first materialize all offsets and then read those endpoints.
         "vortex.onpair" if index == 2 => 3,
+        // A partial RunEnd interval performs two right-boundary binary
+        // searches. Each search can require a second search after an exact
+        // hit; a filter or take can then execute the ends once more.
+        "vortex.runend" if index == 0 && child_len != 0 => {
+            let log = usize::BITS - (child_len - 1).leading_zeros();
+            4 * (u64::from(log) + 1) + 1
+        }
         _ => 1,
     }
 }
@@ -480,10 +534,17 @@ impl ArrayChildren for InspectionChildren<'_, '_> {
     fn get(&self, index: usize, dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
         vortex_ensure!(index < self.len(), "Invalid Vortex array child index");
         let replaced_before = self.decoder.replaced_bytes.get();
+        let projection_before = self.decoder.reader_projection_bytes.get();
         let child = self.decoder.decode(&self.parent.child(index), dtype, len)?;
-        let validates = validation_child(self.encoding, self.parent.nbuffers(), index, dtype);
+        let validates = validation_child(
+            self.encoding,
+            self.parent.nbuffers(),
+            index,
+            self.parent_dtype,
+            dtype,
+        );
         let projection_passes =
-            reader_projection_passes(self.encoding, self.parent.nbuffers(), index);
+            reader_projection_passes(self.encoding, self.parent.nbuffers(), index, len);
         if validates || projection_passes > 1 {
             // The parent has not received the child yet and thus cannot run
             // its validator until the complete numeric backing is admitted.
@@ -497,8 +558,14 @@ impl ArrayChildren for InspectionChildren<'_, '_> {
             // receives that original encoded subtree, not our primitive view.
             let original =
                 add_decode_bytes(bytes, self.decoder.replaced_bytes.get() - replaced_before)?;
+            // A parent scalar read of a cascaded shape can trigger the
+            // child's own searches (e.g. RunEnd-valued List offsets).
+            let original_work = add_decode_bytes(
+                original,
+                self.decoder.reader_projection_bytes.get() - projection_before,
+            )?;
             if validates {
-                let real_work = original
+                let real_work = original_work
                     .checked_mul(reader_validation_passes(
                         self.encoding,
                         self.parent_dtype,
@@ -512,23 +579,28 @@ impl ArrayChildren for InspectionChildren<'_, '_> {
                     real_work,
                 )?);
             }
-            let extra_work = original.checked_mul(projection_passes - 1).ok_or_else(|| {
-                vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: projection sizes overflow")
-            })?;
+            let extra_work = original_work
+                .checked_mul(projection_passes - 1)
+                .ok_or_else(|| {
+                    vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: projection sizes overflow")
+                })?;
             self.decoder.reader_projection_bytes.set(add_decode_bytes(
                 self.decoder.reader_projection_bytes.get(),
                 extra_work,
             )?);
-            if validates && bytes != 0 && matches!(dtype, DType::Primitive(_, _)) {
+            if validates && bytes != 0 && matches!(dtype, DType::Primitive(_, _) | DType::Bool(_)) {
                 // Reuse one admitted primitive shape for all inspection
                 // validation operations, including repeated scalar reads of
                 // compressed offsets. Retain its original projection charge.
                 self.decoder
                     .replaced_bytes
                     .set(add_decode_bytes(self.decoder.replaced_bytes.get(), bytes)?);
-                return Ok(child
-                    .execute::<PrimitiveArray>(&mut self.decoder.session.create_execution_ctx())?
-                    .into_array());
+                let mut ctx = self.decoder.session.create_execution_ctx();
+                return if matches!(dtype, DType::Bool(_)) {
+                    Ok(child.execute::<BoolArray>(&mut ctx)?.into_array())
+                } else {
+                    Ok(child.execute::<PrimitiveArray>(&mut ctx)?.into_array())
+                };
             }
         }
         Ok(child)
@@ -1255,6 +1327,145 @@ mod tests {
         assert_eq!(
             total,
             typed_decode_bytes(&source, &session)? + onpair_work_bytes(&source)? + shape * 2 + 14
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn padded_fastlanes_numeric_outputs_are_admitted() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let floats = PrimitiveArray::from_iter((0..1025).map(|i| (i / 128) as f32));
+        let rle = RLE::encode(floats.as_view(), &mut ctx)?;
+        assert_eq!(rle.indices().len(), 2048);
+        assert_eq!(rle.values_idx_offsets().len(), 2);
+        assert_eq!(
+            typed_decode_bytes(&rle.into_array(), &session)?,
+            2048 * 4 + 2 * 8
+        );
+        let integers = PrimitiveArray::from_iter(0_i32..1025);
+        let delta = Delta::try_from_primitive_array(&integers, &mut ctx)?;
+        assert_eq!(delta.deltas().len(), 2048);
+        assert_eq!(typed_decode_bytes(&delta.into_array(), &session)?, 2048 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn runend_bitmap_outputs_and_utf8_validation_are_admitted() -> VortexResult<()> {
+        use vortex::array::arrays::VarBinArray;
+        use vortex::buffer::ByteBuffer;
+        use vortex::dtype::Nullability;
+        use vortex::encodings::runend::RunEnd;
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let ends = PrimitiveArray::from_iter([3_u32, 7, 10]).into_array();
+        let primitive = RunEnd::try_new(
+            ends.clone(),
+            PrimitiveArray::from_option_iter([Some(1_i32), None, Some(2)]).into_array(),
+            &mut ctx,
+        )?
+        .into_array();
+        assert_eq!(typed_decode_bytes(&primitive, &session)?, 10 * 4 + 2);
+        let nullable_bool = RunEnd::try_new(
+            ends.clone(),
+            BoolArray::from_iter([Some(true), None, Some(false)]).into_array(),
+            &mut ctx,
+        )?
+        .into_array();
+        assert_eq!(typed_decode_bytes(&nullable_bool, &session)?, 4);
+        let validity = RunEnd::try_new(
+            ends,
+            BoolArray::from_iter([true, false, true]).into_array(),
+            &mut ctx,
+        )?
+        .into_array();
+        assert_eq!(typed_decode_bytes(&validity, &session)?, 2);
+        let text = VarBinArray::try_new(
+            PrimitiveArray::from_iter(0_u32..=10).into_array(),
+            ByteBuffer::from(b"abcdefghij".to_vec()),
+            DType::Utf8(Nullability::Nullable),
+            Validity::Array(validity),
+        )?
+        .into_array();
+        let context = ArrayContext::empty();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in text.serialize(&context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            10,
+            text.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let budget = DecodeBudget::new();
+        let (bytes, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
+        // The inspection validates UTF-8 using the admitted bitmap. The
+        // real reader validates again, then projection can decode it once.
+        assert_eq!(
+            budget.remaining.load(Ordering::Relaxed),
+            MAX_QUERY_DECODE_BYTES - 2
+        );
+        assert_eq!(bytes, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn cascaded_runend_endpoint_searches_are_admitted_per_shape_read() -> VortexResult<()> {
+        use vortex::array::arrays::ListArray;
+        use vortex::encodings::runend::RunEnd;
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let raw_ends = PrimitiveArray::from_iter([1_u32, 2, 3]);
+        let ends = Pco::from_primitive(raw_ends.as_view(), 1, 16, &mut ctx)?.into_array();
+        let endpoint_bytes = typed_decode_bytes(&ends, &session)?;
+        let offsets = RunEnd::try_new(
+            ends,
+            PrimitiveArray::from_iter([0_u32, 2, 4]).into_array(),
+            &mut ctx,
+        )?
+        .into_array();
+        let list = ListArray::new(
+            PrimitiveArray::from_iter([1_f32, 2., 3., 4.]).into_array(),
+            offsets,
+            Validity::NonNullable,
+        )
+        .into_array();
+        let context = ArrayContext::empty();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in list.serialize(&context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            2,
+            list.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let budget = DecodeBudget::new();
+        let decoder = InspectionDecoder {
+            context: flat.array_ctx(),
+            session: &session,
+            budget: &budget,
+            validation_bytes: Cell::new(0),
+            declared_bytes: Cell::new(0),
+            replaced_bytes: Cell::new(0),
+            reader_validation_bytes: Cell::new(0),
+            reader_projection_bytes: Cell::new(0),
+        };
+        decoder.decode(&serialized, flat.dtype(), 2)?;
+        let endpoint_extra = endpoint_bytes * 12; // two right searches, three comparisons each bound twice
+        let original_offsets = 3 * 4 + endpoint_bytes + endpoint_extra;
+        assert_eq!(decoder.validation_bytes.get(), 3 * 4 + endpoint_bytes);
+        assert_eq!(
+            decoder.reader_projection_bytes.get(),
+            endpoint_extra + 8 * original_offsets
+        );
+        assert_eq!(
+            decoder.reader_validation_bytes.get(),
+            2 * endpoint_bytes + 2 * original_offsets
         );
         Ok(())
     }
