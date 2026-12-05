@@ -217,26 +217,70 @@ fn bitmap_bytes(rows: usize) -> u64 {
     (rows as u64).div_ceil(8)
 }
 
-// An offset-backed text filter can run before byte_length. Unlike a view
-// filter it copies the selected value bytes; reserve the worst case of the
-// complete backing as well as the result offsets, views and validity.
-fn varbin_projection_bytes(array: &ArrayRef) -> VortexResult<u64> {
-    let Some(varbin) = array.as_opt::<VarBin>() else {
-        return Ok(0);
-    };
+// Offset-backed filters may run before the ranked byte_length projection.
+// They copy the selected values, offsets and validity rather than sharing
+// views of their backing. Admit those buffers for raw text and codec slots.
+fn offset_copy_bytes(array: &ArrayRef, payload: u64, offset_width: usize) -> VortexResult<u64> {
     let rows = array.len() as u64;
     let offsets = rows
         .checked_add(1)
         .ok_or_else(|| vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: text offset count overflow"))?;
-    let mut bytes = add_decode_bytes(
-        varbin.bytes().len() as u64,
-        row_buffer_bytes(offsets, size_of::<u64>())?,
-    )?;
-    bytes = add_decode_bytes(bytes, row_buffer_bytes(rows, size_of::<BinaryView>())?)?;
+    let mut bytes = add_decode_bytes(payload, row_buffer_bytes(offsets, offset_width)?)?;
     if matches!(array.validity()?, Validity::Array(_)) {
         bytes = add_decode_bytes(bytes, bitmap_bytes(array.len()))?;
     }
     Ok(bytes)
+}
+
+fn varbin_projection_bytes(array: &ArrayRef) -> VortexResult<u64> {
+    let Some(varbin) = array.as_opt::<VarBin>() else {
+        return Ok(0);
+    };
+    let bytes = offset_copy_bytes(array, varbin.bytes().len() as u64, size_of::<u64>())?;
+    add_decode_bytes(
+        bytes,
+        row_buffer_bytes(array.len() as u64, size_of::<BinaryView>())?,
+    )
+}
+
+fn text_codec_filter_bytes(array: &ArrayRef) -> VortexResult<u64> {
+    if let Some(fsst) = array.as_opt::<FSST>() {
+        // FSST reconstructs a VarBin over its raw codes buffer (not a child)
+        // and filters that before producing the decoded text views.
+        let bytes = offset_copy_bytes(array, fsst.codes_bytes().len() as u64, size_of::<u64>())?;
+        return add_decode_bytes(
+            bytes,
+            row_buffer_bytes(
+                array.len() as u64,
+                fsst.uncompressed_lengths().dtype().as_ptype().byte_width(),
+            )?,
+        );
+    }
+    if let Some(onpair) = array.as_opt::<OnPair>() {
+        // Its List filter expands the row mask into the code span and
+        // gathers a fresh primitive code array, even at the native width.
+        let codes = onpair.codes();
+        let code_bytes =
+            row_buffer_bytes(codes.len() as u64, codes.dtype().as_ptype().byte_width())?;
+        let mut bytes = offset_copy_bytes(
+            array,
+            code_bytes,
+            onpair.codes_offsets().dtype().as_ptype().byte_width(),
+        )?;
+        bytes = add_decode_bytes(bytes, bitmap_bytes(codes.len()))?;
+        return add_decode_bytes(
+            bytes,
+            row_buffer_bytes(
+                array.len() as u64,
+                onpair
+                    .uncompressed_lengths()
+                    .dtype()
+                    .as_ptype()
+                    .byte_width(),
+            )?,
+        );
+    }
+    Ok(0)
 }
 
 // Zstd's text frames contain length-prefixed bytes, not canonical views.
@@ -311,6 +355,7 @@ fn typed_decode_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult
         bytes = add_decode_bytes(bytes, bitmap_bytes(array.len()))?;
     }
     bytes = add_decode_bytes(bytes, varbin_projection_bytes(array)?)?;
+    bytes = add_decode_bytes(bytes, text_codec_filter_bytes(array)?)?;
     if let DType::Primitive(ptype, _) = array.dtype() {
         let logical = (array.len() as u64)
             .checked_mul(ptype.byte_width() as u64)
@@ -486,6 +531,10 @@ fn reader_projection_passes(
         // OnPair canonicalization looks up both boundaries. Its List filter
         // can first materialize all offsets and then read those endpoints.
         "vortex.onpair" if index == 2 => 3,
+        // Locate frames/pages using the original validity, reconstruct the
+        // dense output with its slice, and consume that retained mask once
+        // more during materialization.
+        "vortex.pco" | "vortex.zstd" if index == 0 && matches!(dtype, DType::Bool(_)) => 3,
         // Both run ends and ordinary patch indices resolve range boundaries
         // by point lookup. The optional per-chunk patch offsets have a fixed
         // number of boundary reads plus one bulk execution.
@@ -1550,6 +1599,95 @@ mod tests {
             .filter(selected)?
             .execute::<VarBinViewArray>(&mut session.create_execution_ctx())?;
         assert_eq!(filtered.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_text_filters_admit_their_rebuilt_code_slots() -> VortexResult<()> {
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::encodings::fsst::{fsst_compress, fsst_train_compressor};
+        use vortex::mask::Mask;
+        use vortex_onpair::{DEFAULT_CONFIG, onpair_compress};
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let strings = ["north station", "middle station", "south station"];
+        let text = VarBinViewArray::from_iter_str(strings).into_array();
+        let compressor = fsst_train_compressor(&text, &mut ctx)?;
+        let fsst = fsst_compress(&text, &compressor, &mut ctx)?.into_array();
+        let onpair = onpair_compress(&text, DEFAULT_CONFIG, &mut ctx)?;
+        for array in [fsst, onpair] {
+            let copied = text_codec_filter_bytes(&array)?;
+            assert!(copied > 0);
+            let full_work = typed_decode_bytes(&array, &session)?;
+            assert!(full_work >= copied + 3 * size_of::<BinaryView>() as u64);
+            let context = ArrayContext::empty();
+            let mut bytes = ByteBufferMut::empty();
+            for buffer in array.serialize(&context, &session, &SerializeOptions::default())? {
+                bytes.extend_from_slice(buffer.as_ref());
+            }
+            let flat = FlatLayout::new(
+                3,
+                array.dtype().clone(),
+                SegmentId::from(0_u32),
+                ReadContext::new(context.to_ids()),
+            );
+            let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+            let budget = DecodeBudget::new();
+            let (bytes, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
+            assert!(bytes >= full_work + strings.iter().map(|s| s.len() as u64).sum::<u64>());
+            budget.charge(bytes)?;
+            let selected: Mask = [true, false, true].into_iter().collect();
+            let filtered = array
+                .filter(selected)?
+                .execute::<VarBinViewArray>(&mut ctx)?;
+            assert_eq!(filtered.len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_nullable_numeric_pages_admit_repeated_encoded_validity() -> VortexResult<()> {
+        use vortex::buffer::Buffer;
+        use vortex::encodings::runend::RunEnd;
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let validity = RunEnd::try_new(
+            PrimitiveArray::from_iter([3_u32, 7, 10]).into_array(),
+            BoolArray::from_iter([true, false, true]).into_array(),
+            &mut ctx,
+        )?
+        .into_array();
+        let mask_work = typed_decode_bytes(&validity, &session)?;
+        let primitive =
+            PrimitiveArray::new(Buffer::from_iter(0_i64..10), Validity::Array(validity));
+        let pco = Pco::from_primitive(primitive.as_view(), 1, 8, &mut ctx)?.into_array();
+        let zstd = Zstd::from_primitive(&primitive, 1, 8, &mut ctx)?.into_array();
+        for array in [pco, zstd] {
+            let full_work = typed_decode_bytes(&array, &session)?;
+            let context = ArrayContext::empty();
+            let mut bytes = ByteBufferMut::empty();
+            for buffer in array.serialize(&context, &session, &SerializeOptions::default())? {
+                bytes.extend_from_slice(buffer.as_ref());
+            }
+            let flat = FlatLayout::new(
+                10,
+                array.dtype().clone(),
+                SegmentId::from(0_u32),
+                ReadContext::new(context.to_ids()),
+            );
+            let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+            let budget = DecodeBudget::new();
+            let (bytes, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
+            assert_eq!(bytes, full_work + 2 * mask_work);
+            let decoded = array.execute::<PrimitiveArray>(&mut ctx)?;
+            assert_eq!(
+                decoded
+                    .validity()?
+                    .execute_mask(decoded.len(), &mut ctx)?
+                    .true_count(),
+                6
+            );
+        }
         Ok(())
     }
 
