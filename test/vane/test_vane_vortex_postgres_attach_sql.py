@@ -653,9 +653,7 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     )
 
     with backend.connect() as postgres:
-        table = pg_sql.Identifier(name, "ducklake_rls_probe")
-        postgres.execute(pg_sql.SQL("CREATE TABLE {} (id bigint)").format(table))
-        postgres.execute(pg_sql.SQL("GRANT SELECT ON {} TO r6_namespace").format(table))
+        table = pg_sql.Identifier(name, "ducklake_column")
         postgres.execute(
             pg_sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(table)
         )
@@ -2290,12 +2288,45 @@ def search_checks(
     assert len(store.ranges) == cold
     with server.bound.backend.connect() as c:
         c.execute(f"GRANT SELECT ON native_meta.{deletion_table} TO no_delete_access")
+        c.execute("CREATE TABLE native_meta.ducklake_jobs(job_id BIGINT)")
+        c.execute("ALTER TABLE native_meta.ducklake_jobs ENABLE ROW LEVEL SECURITY")
+        c.execute("GRANT SELECT ON native_meta.ducklake_jobs TO no_delete_access")
+        c.execute(
+            "CREATE POLICY jobs_reader ON native_meta.ducklake_jobs "
+            "FOR SELECT TO no_delete_access USING (true)"
+        )
+        c.execute("ALTER TABLE native_meta.ducklake_column ENABLE ROW LEVEL SECURITY")
+        c.execute(
+            "CREATE POLICY visible_columns ON native_meta.ducklake_column "
+            "FOR SELECT TO no_delete_access USING (column_name <> 'payload')"
+        )
+    # Ordinary and verified capture schemas must not share an ObjectCache entry.
+    attach(
+        reader,
+        services.dsn.replace("user=r6", "user=no_delete_access"),
+        "metadata_refresh",
+        source_dir,
+        "native_meta",
+        read_only=True,
+    )
+    assert reader("SELECT count(*) FROM metadata_refresh.items") == str(
+        capture["file"]["rows"] - 1
+    )
+    reader(native_search("metadata_refresh"), "require unfiltered DuckLake metadata")
+    with server.bound.backend.connect() as c:
+        c.execute("ALTER TABLE native_meta.ducklake_column DISABLE ROW LEVEL SECURITY")
+    # The same ordinary attachment now has complete metadata; its native read must work
+    # without recreating the connection or being affected by an unrelated business table.
+    assert json.loads(reader(native_search("metadata_refresh")))["hits"] == expected_after
+    assert len(store.ranges) == cold
+    with server.bound.backend.connect() as c:
+        c.execute("DROP TABLE native_meta.ducklake_jobs")
         c.execute(f"ALTER TABLE native_meta.{deletion_table} ENABLE ROW LEVEL SECURITY")
         c.execute(
             f"CREATE POLICY hide_deletions ON native_meta.{deletion_table} "
             "FOR SELECT TO no_delete_access USING (false)"
         )
-    reader(native_search("restricted"), "require unfiltered DuckLake metadata")
+    reader(native_search("restricted"), "row-level security policy")
     assert len(store.ranges) == cold
     reader(native_search(index="unregistered"), "UNBOUND_DUCKLAKE_INDEX")
     require_no_pins(server.bound.backend)

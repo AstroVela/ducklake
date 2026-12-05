@@ -229,6 +229,9 @@ public:
 
 	DuckLakeSnapshot GetSnapshot();
 #ifdef DUCKLAKE_ENABLE_VORTEX
+	//! Attached reads share schemas only with other verified, unfiltered captures.
+	void MarkPostgresCaptureVerified();
+	bool IsPostgresCaptureVerified() const;
 	DuckLakeSnapshot RefreshVortexRewriteSnapshot();
 	bool IsVortexReadCapture() const {
 		return vortex_read_capture;
@@ -391,6 +394,7 @@ private:
 	case_insensitive_map_t<unique_ptr<DuckLakeCatalogSet>> &GetNewMacroMap(CatalogType type);
 
 private:
+	shared_ptr<ClientContext> ExistingMetadataContext() const;
 	DuckLakeCatalog &ducklake_catalog;
 	DatabaseInstance &db;
 	unique_ptr<DuckLakeMetadataManager> metadata_manager;

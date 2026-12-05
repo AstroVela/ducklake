@@ -1956,6 +1956,11 @@ struct PostgresMaintenanceState final : ClientContextState {
 	idx_t depth = 0;
 	unordered_map<string, shared_ptr<DuckLakeSchemaCacheEntry>> schemas;
 };
+#ifdef DUCKLAKE_ENABLE_VORTEX
+struct PostgresCaptureVerifiedState final : ClientContextState {
+	static constexpr const char *KEY = "ducklake_postgres_capture_verified";
+};
+#endif
 } // namespace
 
 DuckLakeTransaction::PostgresMaintenanceScope::PostgresMaintenanceScope(
@@ -1984,18 +1989,35 @@ DuckLakeTransaction::PostgresMaintenanceScope::~PostgresMaintenanceScope() {
 	}
 }
 
+shared_ptr<ClientContext> DuckLakeTransaction::ExistingMetadataContext() const {
+	lock_guard<mutex> guard(connection_lock);
+	return connection ? connection->context : nullptr;
+}
+
+#ifdef DUCKLAKE_ENABLE_VORTEX
+void DuckLakeTransaction::MarkPostgresCaptureVerified() {
+	GetConnection().context->registered_state->GetOrCreate<PostgresCaptureVerifiedState>(
+	    PostgresCaptureVerifiedState::KEY);
+}
+
+bool DuckLakeTransaction::IsPostgresCaptureVerified() const {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
+		return false;
+	}
+	auto metadata = ExistingMetadataContext();
+	return metadata && metadata->registered_state->Get<PostgresCaptureVerifiedState>(PostgresCaptureVerifiedState::KEY);
+}
+#endif
+
 bool DuckLakeTransaction::IsPostgresMaintenanceActive() const {
 	if (!ducklake_catalog.HasPostgresMetadata()) {
 		return false;
 	}
-	shared_ptr<PostgresMaintenanceState> state;
-	{
-		lock_guard<mutex> guard(connection_lock);
-		if (!connection) {
-			return false;
-		}
-		state = connection->context->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	auto metadata = ExistingMetadataContext();
+	if (!metadata) {
+		return false;
 	}
+	auto state = metadata->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
 	if (!state) {
 		return false;
 	}
@@ -2008,14 +2030,11 @@ shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeTransaction::GetPostgresMaintenance
 	if (!ducklake_catalog.HasPostgresMetadata()) {
 		return nullptr;
 	}
-	shared_ptr<PostgresMaintenanceState> state;
-	{
-		lock_guard<mutex> guard(connection_lock);
-		if (!connection) {
-			return nullptr;
-		}
-		state = connection->context->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	auto metadata = ExistingMetadataContext();
+	if (!metadata) {
+		return nullptr;
 	}
+	auto state = metadata->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
 	if (!state) {
 		return nullptr;
 	}

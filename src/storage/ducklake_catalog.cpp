@@ -368,6 +368,12 @@ shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeCatalog::GetSchemaCacheEntry(DuckLa
                                                                           bool physical_layout) {
 	auto &cache = GetObjectCacheInstance();
 	auto key = SchemaCacheKey(snapshot.schema_version);
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	if (transaction.IsPostgresCaptureVerified()) {
+		// Never consume a possibly filtered schema from a previous ordinary SQL statement.
+		key += ":postgres-capture";
+	}
+#endif
 	if (physical_layout) {
 		// Historical table schemas can start before the global catalog version represented by the layout.
 		key += StringUtil::Format(":layout:%llu", snapshot.snapshot_id);
@@ -1156,7 +1162,13 @@ void DuckLakeCatalog::InvalidateTableStatsCache(idx_t next_file_id, TableIndex t
 }
 
 void DuckLakeCatalog::InvalidateSchemaCache(idx_t schema_version) {
-	GetObjectCacheInstance().Delete(SchemaCacheKey(schema_version));
+	auto key = SchemaCacheKey(schema_version);
+	GetObjectCacheInstance().Delete(key);
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	if (HasPostgresMetadata()) {
+		GetObjectCacheInstance().Delete(key + ":postgres-capture");
+	}
+#endif
 }
 
 string DuckLakeCatalog::SchemaPinStateKey() const {
