@@ -291,7 +291,7 @@ fn validation_child(encoding: &str, buffers: usize, index: usize, dtype: &DType)
         "vortex.listview" => index == 1 || index == 2,
         "vortex.varbin" | "vortex.chunked" | "vortex.runend" | "vortex.sparse" => index == 0,
         "vortex.fsst" => (buffers == 3 && index == 1) || (buffers == 2 && index == 0),
-        "vortex.alp" => index == 1 || index == 3 || (patch_conversion && index == 2),
+        "vortex.alp" => index == 1 || (patch_conversion && index == 2),
         "vortex.alprd" => index == 2,
         "fastlanes.bitpacked" => {
             // A patchless BitPacked node may instead have a boolean validity child.
@@ -299,6 +299,31 @@ fn validation_child(encoding: &str, buffers: usize, index: usize, dtype: &DType)
                 && (index == 0 || (patch_conversion && index == 1))
         }
         _ => false,
+    }
+}
+
+// The real FlatReader deserializes the original encoded segment again.
+// Account for its validators independently of the projection executor, which
+// still holds the encoded children. List checks sortedness and extrema;
+// FSST checks its last offset in both deserialize and validate; RunEnd may
+// inspect both endpoints. Upper bounds allow complete numeric page decoding.
+fn reader_validation_passes(encoding: &str, parent_dtype: &DType, index: usize) -> u64 {
+    match encoding {
+        "vortex.list" | "vortex.fsst" | "vortex.runend" => 2,
+        // Binary VarBin itself has no UTF-8 validation; legacy FSST's
+        // enclosing validator accounts for its original offsets separately.
+        "vortex.varbin" if !matches!(parent_dtype, DType::Utf8(_)) => 0,
+        "vortex.alp"
+            if index == 1 && vortex::array::arrays::patched::use_experimental_patches() =>
+        {
+            2
+        }
+        "fastlanes.bitpacked"
+            if index == 0 && vortex::array::arrays::patched::use_experimental_patches() =>
+        {
+            2
+        }
+        _ => 1,
     }
 }
 
@@ -313,6 +338,7 @@ struct InspectionDecoder<'a> {
     validation_bytes: Cell<u64>,
     declared_bytes: Cell<u64>,
     replaced_bytes: Cell<u64>,
+    reader_validation_bytes: Cell<u64>,
 }
 
 impl InspectionDecoder<'_> {
@@ -335,6 +361,7 @@ impl InspectionDecoder<'_> {
             .collect::<VortexResult<Vec<_>>>()?;
         let children = InspectionChildren {
             parent: array,
+            parent_dtype: dtype,
             encoding: encoding.as_ref(),
             decoder: self,
         };
@@ -368,6 +395,7 @@ impl InspectionDecoder<'_> {
 
 struct InspectionChildren<'a, 'b> {
     parent: &'a SerializedArray,
+    parent_dtype: &'a DType,
     encoding: &'a str,
     decoder: &'a InspectionDecoder<'b>,
 }
@@ -375,23 +403,34 @@ struct InspectionChildren<'a, 'b> {
 impl ArrayChildren for InspectionChildren<'_, '_> {
     fn get(&self, index: usize, dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
         vortex_ensure!(index < self.len(), "Invalid Vortex array child index");
+        let replaced_before = self.decoder.replaced_bytes.get();
         let child = self.decoder.decode(&self.parent.child(index), dtype, len)?;
         if validation_child(self.encoding, self.parent.nbuffers(), index, dtype) {
             // The parent has not received the child yet and thus cannot run
             // its validator until the complete numeric backing is admitted.
             let bytes = self.decoder.reserve_validation(&child)?;
-            if bytes != 0
-                && matches!(dtype, DType::Primitive(_, _))
-                && matches!(
+            // A child can contain a shape already canonicalized by its own
+            // decoder (e.g. the VarBin codes in legacy FSST). The real reader
+            // receives that original encoded subtree, not our primitive view.
+            let original =
+                add_decode_bytes(bytes, self.decoder.replaced_bytes.get() - replaced_before)?;
+            let real_work = original
+                .checked_mul(reader_validation_passes(
                     self.encoding,
-                    "vortex.list" | "vortex.listview" | "vortex.chunked"
-                )
-            {
-                // List validates sortedness and min/max with separate aggregate
-                // executions. Decode the inspection-only shape once, sharing
-                // the primitive buffer between both checks. The real layout
-                // still receives the original serialized segment, so keep its
-                // original encoded work in the final projection charge.
+                    self.parent_dtype,
+                    index,
+                ))
+                .ok_or_else(|| {
+                    vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: validation sizes overflow")
+                })?;
+            self.decoder.reader_validation_bytes.set(add_decode_bytes(
+                self.decoder.reader_validation_bytes.get(),
+                real_work,
+            )?);
+            if bytes != 0 && matches!(dtype, DType::Primitive(_, _)) {
+                // Reuse one admitted primitive shape for all inspection
+                // validation operations, including repeated scalar reads of
+                // compressed offsets. Retain its original projection charge.
                 self.decoder
                     .replaced_bytes
                     .set(add_decode_bytes(self.decoder.replaced_bytes.get(), bytes)?);
@@ -461,6 +500,7 @@ fn declared_decode_bytes(
         validation_bytes: Cell::new(0),
         declared_bytes: Cell::new(0),
         replaced_bytes: Cell::new(0),
+        reader_validation_bytes: Cell::new(0),
     };
     let decoded = decoder.decode(&array, flat.dtype(), length)?;
     // The plugin gave every child its actual dtype/length. All projection
@@ -471,6 +511,7 @@ fn declared_decode_bytes(
     )?
     .max(decoder.declared_bytes.get())
     .max(lower);
+    bytes = add_decode_bytes(bytes, decoder.reader_validation_bytes.get())?;
     let backing = if inspect_vector {
         vector_backing_bytes(&decoded)?
     } else {
@@ -823,9 +864,10 @@ mod tests {
         let budget = DecodeBudget::new();
         let (bytes, _) =
             declared_decode_bytes(serialized.clone(), &flat, &session, &budget, false)?;
-        // Both 3-element U32 shape arrays are admitted before the validator;
-        // the subsequent projection is returned as a separate charge.
-        assert_eq!(bytes, 24);
+        // Both 3-element U32 shape arrays are admitted before inspection.
+        // The real reader validates them once more, then scoring can decode
+        // both again; these two operations are part of the returned charge.
+        assert_eq!(bytes, 48);
         assert_eq!(
             budget.remaining.load(Ordering::Relaxed),
             MAX_QUERY_DECODE_BYTES - 24
@@ -840,9 +882,11 @@ mod tests {
             validation_bytes: Cell::new(0),
             declared_bytes: Cell::new(0),
             replaced_bytes: Cell::new(0),
+            reader_validation_bytes: Cell::new(0),
         };
         let children = InspectionChildren {
             parent: &serialized,
+            parent_dtype: flat.dtype(),
             encoding: "vortex.listview",
             decoder: &decoder,
         };
@@ -898,17 +942,90 @@ mod tests {
             validation_bytes: Cell::new(0),
             declared_bytes: Cell::new(0),
             replaced_bytes: Cell::new(0),
+            reader_validation_bytes: Cell::new(0),
         };
         let inspected = decoder.decode(&serialized, flat.dtype(), 2)?;
         assert_eq!(decoder.validation_bytes.get(), 12);
         assert_eq!(budget.remaining.load(Ordering::Relaxed), 0);
         assert_eq!(decoder.replaced_bytes.get(), 12);
+        assert_eq!(decoder.reader_validation_bytes.get(), 24);
         assert!(inspected.children_iter().any(|child| {
             child.encoding_id().as_ref() == "vortex.primitive" && child.dtype().is_int()
         }));
         assert_eq!(
             declared_decode_bytes(serialized, &flat, &session, &DecodeBudget::new(), false)?.0,
-            12
+            36
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fsst_validation_reuses_offsets_and_reserves_real_reader_work() -> VortexResult<()> {
+        use vortex::array::arrays::varbin::{VarBinArrayExt, VarBinArraySlotsExt};
+        use vortex::array::arrays::{VarBinArray, VarBinViewArray};
+        use vortex::encodings::fsst::{FSSTArrayExt, fsst_compress, fsst_train_compressor};
+        let session = VortexSession::default();
+        let array_context = ArrayContext::empty();
+        let mut ctx = session.create_execution_ctx();
+        let strings = VarBinViewArray::from_iter_str(["alpha", "beta", "gamma"]).into_array();
+        let compressor = fsst_train_compressor(&strings, &mut ctx)?;
+        let fsst = fsst_compress(&strings, &compressor, &mut ctx)?;
+        let original_codes = fsst.codes();
+        let offsets = original_codes
+            .offsets()
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        let pco = Pco::from_primitive(offsets.as_view(), 1, 16, &mut ctx)?.into_array();
+        let work = typed_numeric_bytes(&pco, &session)?;
+        assert!(work > 0);
+        let codes = VarBinArray::try_new(
+            pco,
+            original_codes.bytes_handle().clone().try_to_host_sync()?,
+            original_codes.dtype().clone(),
+            original_codes.validity()?,
+        )?;
+        let source = FSST::try_new_with_symbol_table(
+            fsst.dtype().clone(),
+            fsst.symbol_table(),
+            codes,
+            fsst.uncompressed_lengths().clone(),
+            &mut ctx,
+        )?
+        .into_array();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in source.serialize(&array_context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            source.len() as u64,
+            source.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(array_context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let budget = DecodeBudget::new();
+        let decoder = InspectionDecoder {
+            context: flat.array_ctx(),
+            session: &session,
+            budget: &budget,
+            validation_bytes: Cell::new(0),
+            declared_bytes: Cell::new(0),
+            replaced_bytes: Cell::new(0),
+            reader_validation_bytes: Cell::new(0),
+        };
+        let inspected = decoder.decode(&serialized, flat.dtype(), source.len())?;
+        let inspected_fsst = inspected.as_opt::<FSST>().unwrap();
+        assert_eq!(
+            inspected_fsst.codes_offsets().encoding_id().as_ref(),
+            "vortex.primitive"
+        );
+        assert_eq!(decoder.replaced_bytes.get(), work);
+        assert_eq!(decoder.validation_bytes.get(), work);
+        assert_eq!(decoder.reader_validation_bytes.get(), work * 2);
+        let expected = typed_numeric_bytes(&source, &session)? + work * 2 + 14;
+        assert_eq!(
+            declared_decode_bytes(serialized, &flat, &session, &DecodeBudget::new(), false)?.0,
+            expected
         );
         Ok(())
     }
