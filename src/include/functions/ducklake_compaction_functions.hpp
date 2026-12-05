@@ -107,6 +107,8 @@ private:
 	DuckLakeMergeAdjacentOptions options;
 	//! Physical table layouts already resolved and pinned for this table's source groups.
 	map<idx_t, reference<DuckLakeTableEntry>> source_layouts;
+	//! Name mappings verified once for this table in the guarded query.
+	set<MappingIndex> prepared_mappings;
 
 	CompactionType type;
 };
