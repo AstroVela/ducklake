@@ -229,6 +229,8 @@ public:
 	//! Load and retain schema within the unfiltered metadata scope, never through the ordinary ObjectCache.
 	shared_ptr<DuckLakeSchemaCacheEntry> GetPostgresMaintenanceSchema(
 	    const string &key, const std::function<shared_ptr<DuckLakeSchemaCacheEntry>()> &load);
+	void PinValidatedAlterSchema(shared_ptr<DuckLakeSchemaCacheEntry> entry);
+	shared_ptr<DuckLakeNameMap> GetPostgresMaintenanceMapping(MappingIndex mapping_id, TableIndex table_id);
 
 	DuckLakeSnapshot GetSnapshot();
 #ifdef DUCKLAKE_ENABLE_VORTEX

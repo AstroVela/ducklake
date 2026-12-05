@@ -2187,6 +2187,25 @@ def check_read_committed_inline_snapshot(reader, writer, services, root):
     reader("COMMIT")
     assert reader(count) == "25"
 
+    # The deleted row still belongs to the earlier snapshot. Do not allow a
+    # physical flush to remove it before the logical deletion has a commit ID.
+    writer("CREATE TABLE inline_writer.pending_inline_delete(id BIGINT)")
+    writer("CALL ducklake_set_option('inline_writer','data_inlining_row_limit',8,table_name=>'pending_inline_delete')")
+    writer("INSERT INTO inline_writer.pending_inline_delete VALUES (1),(2)")
+    before_delete = writer("SELECT id FROM ducklake_current_snapshot('inline_writer')")
+    writer("BEGIN")
+    writer("DELETE FROM inline_writer.pending_inline_delete WHERE id=1")
+    writer(
+        "CALL ducklake_flush_inlined_data('inline_writer',table_name=>'pending_inline_delete')",
+        "pending inline row deletes",
+    )
+    writer("ROLLBACK")
+    assert writer("SELECT count(*) FROM inline_writer.pending_inline_delete") == "2"
+    writer("DELETE FROM inline_writer.pending_inline_delete WHERE id=1")
+    writer("CALL ducklake_flush_inlined_data('inline_writer',table_name=>'pending_inline_delete')")
+    assert reader(f"SELECT count(*) FROM inline_reader.pending_inline_delete AT (VERSION => {before_delete})") == "2"
+    assert reader("SELECT count(*) FROM inline_reader.pending_inline_delete") == "1"
+
     # The same issue applies to a delete file spanning the pinned snapshot.
     writer("CREATE TABLE inline_writer.masked(id BIGINT)")
     writer("CALL ducklake_set_option('inline_writer','data_inlining_row_limit',16,table_name=>'masked')")
@@ -2751,6 +2770,10 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
             "CALL ducklake_merge_adjacent_files('config_limited','mapped_merge')",
             "row-level security policy",
         )
+        reader(
+            "ALTER TABLE config_limited.mapped_merge ALTER COLUMN amount SET NOT NULL",
+            "row-level security policy",
+        )
         assert writer("SELECT sum(amount) FROM config_writer.mapped_merge") == "2190"
     finally:
         with backend.connect() as postgres:
@@ -2763,6 +2786,44 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
             f"JOIN {schema}.ducklake_table t USING (table_id) "
             "WHERE t.table_name='mapped_merge' AND d.end_snapshot IS NULL"
         ).fetchone()["n"] == 1
+
+    # A complete guarded lookup must supersede the ordinary schema cached
+    # during a previous policy-visible read. The resulting DDL entry lives
+    # beyond the validating statement, including later local ALTERs.
+    writer("CREATE TABLE config_writer.constraint_schema(id BIGINT, amount BIGINT)")
+    writer("INSERT INTO config_writer.constraint_schema VALUES (1,29)")
+    with backend.connect() as postgres:
+        table_id = postgres.execute(
+            f"SELECT table_id FROM {schema}.ducklake_table WHERE table_name='constraint_schema' AND end_snapshot IS NULL"
+        ).fetchone()["table_id"]
+        postgres.execute(f"ALTER TABLE {schema}.ducklake_column ENABLE ROW LEVEL SECURITY")
+        postgres.execute(
+            f"CREATE POLICY constraint_columns ON {schema}.ducklake_column FOR SELECT "
+            f"TO r6_limited_options USING (table_id <> {table_id} OR column_name <> 'amount')"
+        )
+    try:
+        assert reader("SELECT id FROM config_limited.constraint_schema") == "1"
+    finally:
+        with backend.connect() as postgres:
+            postgres.execute(f"ALTER TABLE {schema}.ducklake_column DISABLE ROW LEVEL SECURITY")
+    reader("BEGIN")
+    reader("ALTER TABLE config_limited.constraint_schema ALTER COLUMN amount SET NOT NULL")
+    assert reader("SELECT amount FROM config_limited.constraint_schema") == "29"
+    reader("ALTER TABLE config_limited.constraint_schema RENAME COLUMN amount TO total")
+    reader("COMMIT")
+    assert writer("SELECT total FROM config_writer.constraint_schema") == "29"
+    writer("INSERT INTO config_writer.constraint_schema VALUES (2,NULL)", "NOT NULL constraint")
+
+    # A mapping created in this same DuckLake transaction is already owned by
+    # the transaction and must not be looked up in the committed metadata.
+    mapped_local = root / "mapped-local-input.parquet"
+    writer(f"COPY (SELECT 1::BIGINT AS id, 29::BIGINT AS amount) TO {literal(mapped_local)} (FORMAT PARQUET)")
+    writer("BEGIN")
+    writer("CREATE TABLE config_writer.mapped_local(id BIGINT, amount BIGINT)")
+    writer(f"CALL ducklake_add_data_files('config_writer','mapped_local',{literal(mapped_local)})")
+    writer("ALTER TABLE config_writer.mapped_local ALTER COLUMN amount SET NOT NULL")
+    writer("COMMIT")
+    assert writer("SELECT amount FROM config_writer.mapped_local") == "29"
 
     # A table-local schema version can be shared by a different table's later
     # file layout. Whole-catalog compaction must not reuse the later catalog for
