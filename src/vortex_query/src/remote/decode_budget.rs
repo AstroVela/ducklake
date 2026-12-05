@@ -21,11 +21,14 @@ use vortex::array::session::ArraySessionExt;
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, IntoArray, VTable, VortexSessionExecute, arrays::PrimitiveArray};
 use vortex::dtype::{DType, PType};
+use vortex::encodings::alp::{ALP, ALPArrayExt, ALPRD, ALPRDArrayExt};
 use vortex::encodings::fastlanes::{
-    Delta, DeltaArraySlotsExt, RLE, RLEArraySlotsExt, TransposedBool, TransposedBoolArrayExt,
+    BitPacked, BitPackedArrayExt, Delta, DeltaArraySlotsExt, RLE, RLEArraySlotsExt, TransposedBool,
+    TransposedBoolArrayExt,
 };
 use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt};
 use vortex::encodings::pco::{Pco, PcoMetadata};
+use vortex::encodings::sparse::{Sparse, SparseExt};
 use vortex::encodings::zstd::{Zstd, ZstdMetadata};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::file::VortexFile;
@@ -283,6 +286,45 @@ fn text_codec_filter_bytes(array: &ArrayRef) -> VortexResult<u64> {
     Ok(0)
 }
 
+fn patch_filter_work_bytes(array: &ArrayRef) -> VortexResult<u64> {
+    // These codecs share Patches::filter. Even a sparse patch array can
+    // reserve mask indices and two result index vectors for the complete
+    // selected component mask, independently of its number of patches.
+    let patches = if let Some(alp) = array.as_opt::<ALP>() {
+        alp.patches()
+    } else if let Some(alprd) = array.as_opt::<ALPRD>() {
+        alprd.left_parts_patches()
+    } else if let Some(packed) = array.as_opt::<BitPacked>() {
+        packed.patches()
+    } else {
+        array.as_opt::<Sparse>().map(|sparse| sparse.patches())
+    };
+    let Some(patches) = patches else {
+        return Ok(0);
+    };
+    let mut bytes = row_buffer_bytes(
+        array.len() as u64,
+        size_of::<u64>() + 2 * size_of::<usize>(),
+    )?;
+    // The selected patch values themselves are gathered through a second
+    // mask. Reserve their bitmap and result slots separately.
+    let values = patches.values();
+    bytes = add_decode_bytes(bytes, bitmap_bytes(values.len()))?;
+    let slots = match values.dtype() {
+        DType::Primitive(ptype, _) => row_buffer_bytes(values.len() as u64, ptype.byte_width())?,
+        DType::Bool(_) => bitmap_bytes(values.len()),
+        DType::Utf8(_) | DType::Binary(_) => {
+            row_buffer_bytes(values.len() as u64, size_of::<BinaryView>())?
+        }
+        _ => 0,
+    };
+    bytes = add_decode_bytes(bytes, slots)?;
+    if matches!(values.validity()?, Validity::Array(_)) {
+        bytes = add_decode_bytes(bytes, bitmap_bytes(values.len()))?;
+    }
+    Ok(bytes)
+}
+
 // Zstd's text frames contain length-prefixed bytes, not canonical views.
 // Reconstructing the complete touched frames creates one view per valid
 // value. Mixed validity also constructs dense views and valid-row indices.
@@ -356,6 +398,7 @@ fn typed_decode_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult
     }
     bytes = add_decode_bytes(bytes, varbin_projection_bytes(array)?)?;
     bytes = add_decode_bytes(bytes, text_codec_filter_bytes(array)?)?;
+    bytes = add_decode_bytes(bytes, patch_filter_work_bytes(array)?)?;
     if let DType::Primitive(ptype, _) = array.dtype() {
         let logical = (array.len() as u64)
             .checked_mul(ptype.byte_width() as u64)
@@ -518,10 +561,9 @@ fn reader_projection_passes(
 ) -> u64 {
     let externalized_patches = vortex::array::arrays::patched::use_experimental_patches();
     match encoding {
-        // B converts List -> ListView -> exact List: three reset boundary
-        // reads, one sizes calculation, two rebuild boundaries, one returned
-        // offsets execute. A partial FlatReader range can validate twice more.
-        // F's length preflight (two) and scoring (five) are within this bound.
+        // F's width preflight and the shared B/F selected-vector path read
+        // the original List shape for filtering, range slicing and decoding.
+        // Allow the complete original shape on each such operation.
         "vortex.list" if index == 1 => 9,
         // B validates sizes, finds referenced element bounds, and rebuilds
         // the exact list offsets, with room for a selected range's shape.
@@ -1483,7 +1525,9 @@ mod tests {
         );
         assert_eq!(
             bytes,
-            10 * 8 + index_bytes * (1 + boundary_search_passes(3))
+            10 * 8
+                + index_bytes * (1 + boundary_search_passes(3))
+                + patch_filter_work_bytes(&source)?
         );
         let values = source.slice(2..8)?.execute::<PrimitiveArray>(&mut ctx)?;
         assert_eq!(values.as_slice::<i64>(), &[0, 0, 20, 0, 0, 30]);
@@ -1688,6 +1732,46 @@ mod tests {
                 6
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn patched_numeric_filter_admits_component_index_workspace() -> VortexResult<()> {
+        use vortex::encodings::alp::alp_encode;
+        use vortex::mask::Mask;
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let values = PrimitiveArray::from_iter((0..100).map(|row| {
+            if row % 4 == 3 {
+                std::f64::consts::PI
+            } else {
+                1.0
+            }
+        }));
+        let alp = alp_encode(values.as_view(), None, &mut ctx)?.into_array();
+        let work = patch_filter_work_bytes(&alp)?;
+        assert!(work >= 100 * (size_of::<u64>() + 2 * size_of::<usize>()) as u64);
+        if !vortex::array::arrays::patched::use_experimental_patches() {
+            let context = ArrayContext::empty();
+            let mut bytes = ByteBufferMut::empty();
+            for buffer in alp.serialize(&context, &session, &SerializeOptions::default())? {
+                bytes.extend_from_slice(buffer.as_ref());
+            }
+            let flat = FlatLayout::new(
+                100,
+                alp.dtype().clone(),
+                SegmentId::from(0_u32),
+                ReadContext::new(context.to_ids()),
+            );
+            let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+            let budget = DecodeBudget::new();
+            let (bytes, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
+            assert!(bytes >= work + 100 * 8);
+            budget.charge(bytes)?;
+        }
+        let selected: Mask = (0..100).map(|row| row % 3 != 0).collect();
+        let decoded = alp.filter(selected)?.execute::<PrimitiveArray>(&mut ctx)?;
+        assert_eq!(decoded.len(), 66);
         Ok(())
     }
 

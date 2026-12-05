@@ -54,8 +54,8 @@ pub(crate) use broker::{Broker, MAX_OPEN_REQUEST};
 use crate::build_generation;
 use crate::mixed::{Candidate, MixedHit, RowRef, TopK};
 use crate::source::{
-    BusinessFields, BusinessRow, Capture, PhysicalSource, decode_business, decode_selected_vectors,
-    decode_vectors, physical_name,
+    BusinessFields, BusinessRow, Capture, PhysicalSource, decode_business, decode_vectors,
+    physical_name,
 };
 use decode_budget::{DecodeBudget, guard_file};
 use local::{FreshRead, FreshReservation, OpenFresh};
@@ -665,7 +665,7 @@ pub(crate) fn search(
             offsets.sort_unstable();
             check("remote_b_vectors")?;
             let vectors = score_file(
-                &base, base_id, &offsets, &fields[0], query, &session, &mut top,
+                &base, base_id, &offsets, &fields[0], query, &session, &mut top, None,
             )
             .await?;
             Some(ScoredVectors { offsets, vectors })
@@ -892,23 +892,56 @@ async fn score_file(
     query: &[f32],
     session: &VortexSession,
     top: &mut TopK,
+    mut backing_bytes: Option<&mut usize>,
 ) -> VortexResult<Vec<f32>> {
     if offsets.is_empty() {
         return Ok(Vec::new());
     }
-    let array = take_file(file, std::slice::from_ref(field), offsets).await?;
-    let vectors = decode_vectors(&array, query.len() as u32, session)?;
-    for (&row_offset, vector) in offsets.iter().zip(vectors.chunks_exact(query.len())) {
-        top.offer_vector(
-            RowRef::File {
-                file_id,
-                row_offset,
-            },
-            query,
-            vector,
-            false,
+    // Keep the scan ordered and independent of gaps in the eligible offsets. No
+    // candidate causes another execution of the same compressed backing slice.
+    let projection = select(FieldNames::from_iter([field.as_str()]), root());
+    let mut stream = file
+        .scan()?
+        .with_projection(projection.bind(file.dtype())?)
+        .with_row_indices(StrictSortedBuffer::try_new(Buffer::copy_from(offsets))?)
+        .with_ordered(true)
+        .with_concurrency(1)
+        .into_array_stream()?;
+    let count = offsets
+        .len()
+        .checked_mul(query.len())
+        .ok_or_else(|| vortex_err!("DuckLake vector result length overflow"))?;
+    let mut vectors = Vec::with_capacity(count);
+    let mut row = 0;
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        let decoded = decode_vectors(
+            &batch,
+            query.len() as u32,
+            session,
+            backing_bytes.as_deref_mut(),
         )?;
+        for vector in decoded.chunks_exact(query.len()) {
+            let offset = *offsets
+                .get(row)
+                .ok_or_else(|| vortex_err!("DuckLake file returned too many vectors"))?;
+            top.offer_vector(
+                RowRef::File {
+                    file_id,
+                    row_offset: offset,
+                },
+                query,
+                vector,
+                false,
+            )?;
+            row += 1;
+        }
+        vectors.extend(decoded);
     }
+    vortex_ensure!(
+        row == offsets.len(),
+        "DuckLake file returned an unexpected vector count"
+    );
     Ok(vectors)
 }
 
@@ -947,43 +980,17 @@ async fn score_fresh_file(
                 .all(|&length| length == query.len() as u64),
         "Index vector dimension mismatch"
     );
-    // Keep the scan ordered and independent of gaps in the eligible offsets. No
-    // candidate causes another execution of the same compressed backing slice.
-    let projection = select(FieldNames::from_iter([field.as_str()]), root());
-    let mut stream = file
-        .scan()?
-        .with_projection(projection.bind(file.dtype())?)
-        .with_row_indices(StrictSortedBuffer::try_new(Buffer::copy_from(offsets))?)
-        .with_ordered(true)
-        .with_concurrency(1)
-        .into_array_stream()?;
-    let mut vectors = Vec::with_capacity(offsets.len() * query.len());
-    let mut row = 0;
-    while let Some(batch) = stream.next().await {
-        let batch = batch?;
-        let decoded = decode_selected_vectors(&batch, query.len() as u32, session, backing_bytes)?;
-        for vector in decoded.chunks_exact(query.len()) {
-            let offset = *offsets
-                .get(row)
-                .ok_or_else(|| vortex_err!("DuckLake F returned too many vectors"))?;
-            top.offer_vector(
-                RowRef::File {
-                    file_id,
-                    row_offset: offset,
-                },
-                query,
-                vector,
-                false,
-            )?;
-            row += 1;
-        }
-        vectors.extend(decoded);
-    }
-    vortex_ensure!(
-        row == offsets.len(),
-        "DuckLake F returned an unexpected vector count"
-    );
-    Ok(vectors)
+    score_file(
+        file,
+        file_id,
+        offsets,
+        field,
+        query,
+        session,
+        top,
+        Some(backing_bytes),
+    )
+    .await
 }
 
 struct ScoredVectors {
