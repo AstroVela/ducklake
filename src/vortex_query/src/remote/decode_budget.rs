@@ -1,9 +1,9 @@
 //! Bound compressed-array decompression before a layout executes a projection.
 //!
-//! A byte_length projection alone does not bound working memory: Zstd may decode
-//! entire frames even when only a few strings are selected. The flat segment
-//! contains the serialized encoding tree, so admission can check the declared
-//! frame sizes before Vortex's decoder sees the array.
+//! A byte_length projection alone does not bound working memory: compressed
+//! frames, numeric pages and shared text dictionaries can be decoded in full
+//! even when only a few values are selected. Admit the complete touched segment
+//! before handing it to Vortex's projection executor.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,19 +11,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message;
 use vortex::array::serde::SerializedArray;
+use vortex::array::{ArrayRef, VortexSessionExecute, arrays::PrimitiveArray};
+use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt};
+use vortex::encodings::pco::PcoMetadata;
 use vortex::encodings::zstd::ZstdMetadata;
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::file::VortexFile;
 use vortex::layout::layouts::flat::{Flat, FlatLayout};
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
-use vortex::session::registry::ReadContext;
+use vortex::session::{VortexSession, registry::ReadContext};
+use vortex_onpair::{OnPair, OnPairArraySlotsExt};
 
 use super::local::FreshRead;
 
 // The final ranked text budget is separate. A touched compressed segment may not
 // expand beyond 16 MiB, and repeated reads share the query's 64 MiB decode-work
 // budget. Checking the complete touched segment is conservative even if only a
-// subset of its frames will be decoded; no admission depends on canonicalizing it.
+// subset of its frames or dictionary entries will be decoded. Text admission
+// may execute only the bounded numeric length arrays, never the compressed text.
 const MAX_SEGMENT_DECODE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_QUERY_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -67,6 +72,22 @@ fn compressed_bytes(encoding: &str, metadata: &[u8]) -> VortexResult<u64> {
                     vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed frame sizes overflow")
                 })
             }),
+        // Pco may decode a complete page even for a small slice. Every supported
+        // Pco primitive occupies at most eight bytes; use that conservative width
+        // before the array is deserialized (including Pco-encoded length children).
+        "vortex.pco" => PcoMetadata::decode(metadata)
+            .map_err(|error| vortex_err!("Invalid Vortex Pco metadata: {error}"))?
+            .chunks
+            .into_iter()
+            .flat_map(|chunk| chunk.pages)
+            .try_fold(0_u64, |sum, page| {
+                sum.checked_add(u64::from(page.n_values) * 8)
+                    .ok_or_else(|| {
+                        vortex_err!(
+                            "DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed page sizes overflow"
+                        )
+                    })
+            }),
         // The pinned production Vortex build does not register this experimental
         // wrapper, and an opaque inner encoding has no bounded-decoding contract.
         "vortex.zstd_buffers" => Err(vortex_err!(
@@ -76,23 +97,90 @@ fn compressed_bytes(encoding: &str, metadata: &[u8]) -> VortexResult<u64> {
     }
 }
 
-fn declared_decode_bytes(array: SerializedArray, context: &ReadContext) -> VortexResult<u64> {
+fn add_decode_bytes(current: u64, additional: u64) -> VortexResult<u64> {
+    let bytes = current
+        .checked_add(additional)
+        .ok_or_else(|| vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed sizes overflow"))?;
+    vortex_ensure!(
+        bytes <= MAX_SEGMENT_DECODE_BYTES,
+        "DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed segment exceeds its decode limit"
+    );
+    Ok(bytes)
+}
+
+fn sum_text_lengths(lengths: &ArrayRef, session: &VortexSession) -> VortexResult<u64> {
+    // A full dictionary has at most the attachment's physical row limit.
+    // Do not materialize larger intermediate length arrays in this route.
+    vortex_ensure!(
+        lengths.len() <= 100_000,
+        "DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed text length inventory exceeds its row limit"
+    );
+    let values = lengths
+        .clone()
+        .execute::<PrimitiveArray>(&mut session.create_execution_ctx())?;
+    vortex::array::match_each_integer_ptype!(values.ptype(), |P| {
+        values
+            .as_slice::<P>()
+            .iter()
+            .try_fold(0_u64, |sum, &length| {
+                let length = u64::try_from(length)
+                    .map_err(|_| vortex_err!("Invalid compressed Vortex text length"))?;
+                add_decode_bytes(sum, length)
+            })
+    })
+}
+
+fn text_decode_bytes(
+    array: ArrayRef,
+    session: &VortexSession,
+    mut bytes: u64,
+) -> VortexResult<u64> {
     let mut stack = vec![array];
+    while let Some(array) = stack.pop() {
+        // Dict execution can decode all dictionary values before selecting codes.
+        // Traverse every child, including the shared compressed text dictionary.
+        let lengths = if let Some(fsst) = array.as_opt::<FSST>() {
+            Some(fsst.uncompressed_lengths().clone())
+        } else {
+            array
+                .as_opt::<OnPair>()
+                .map(|onpair| onpair.uncompressed_lengths().clone())
+        };
+        if let Some(lengths) = lengths {
+            bytes = add_decode_bytes(bytes, sum_text_lengths(&lengths, session)?)?;
+        }
+        stack.extend(array.children_iter().cloned());
+    }
+    Ok(bytes)
+}
+
+fn declared_decode_bytes(
+    array: SerializedArray,
+    flat: &FlatLayout,
+    session: &VortexSession,
+) -> VortexResult<u64> {
+    let context: &ReadContext = flat.array_ctx();
+    let mut stack = vec![array.clone()];
     let mut bytes = 0_u64;
+    let mut compressed_text = false;
     while let Some(array) = stack.pop() {
         let encoding = context
             .resolve(array.encoding_id())
             .ok_or_else(|| vortex_err!("Unknown Vortex array encoding"))?;
-        bytes = bytes
-            .checked_add(compressed_bytes(encoding.as_ref(), array.metadata())?)
-            .ok_or_else(|| {
-                vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed sizes overflow")
-            })?;
-        vortex_ensure!(
-            bytes <= MAX_SEGMENT_DECODE_BYTES,
-            "DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed segment exceeds its decode limit"
-        );
+        bytes = add_decode_bytes(
+            bytes,
+            compressed_bytes(encoding.as_ref(), array.metadata())?,
+        )?;
+        compressed_text |= matches!(encoding.as_ref(), "vortex.fsst" | "vortex.onpair");
         stack.extend((0..array.nchildren()).map(|index| array.child(index)));
+    }
+    // Numeric frame/page bounds are checked before deserialization or execution
+    // of any length child. The text codecs allocate from these logical lengths.
+    if compressed_text {
+        let length = usize::try_from(flat.row_count())
+            .map_err(|_| vortex_err!("Invalid Vortex flat segment length"))?;
+        let decoded = array.decode(flat.dtype(), length, context, session)?;
+        bytes = text_decode_bytes(decoded, session, bytes)?;
     }
     Ok(bytes)
 }
@@ -102,6 +190,7 @@ struct BoundedSegments {
     layouts: Arc<BTreeMap<SegmentId, Vec<FlatLayout>>>,
     budget: Arc<DecodeBudget>,
     fresh: Option<Arc<FreshRead>>,
+    session: VortexSession,
 }
 
 impl SegmentSource for BoundedSegments {
@@ -130,6 +219,7 @@ impl SegmentSource for BoundedSegments {
             }
         }
         let segment = self.inner.request(id);
+        let session = self.session.clone();
         Box::pin(async move {
             let segment = segment.await?;
             let mut bytes = 0;
@@ -142,7 +232,7 @@ impl SegmentSource for BoundedSegments {
                 };
                 // A segment can appear in multiple layout references. Check every
                 // reference, but charge the maximum expansion of this one read.
-                bytes = bytes.max(declared_decode_bytes(array, flat.array_ctx())?);
+                bytes = bytes.max(declared_decode_bytes(array, &flat, &session)?);
             }
             budget.charge(bytes)?;
             if let Some(reader) = fresh {
@@ -171,12 +261,14 @@ pub(super) fn guard_file(
         }
     }
     let inner = file.segment_source();
+    let session = file.session().clone();
     Ok(file
         .with_segment_source(Arc::new(BoundedSegments {
             inner,
             layouts: Arc::new(layouts),
             budget,
             fresh,
+            session,
         }))
         .with_caching())
 }
@@ -194,7 +286,6 @@ mod tests {
     use vortex::buffer::ByteBufferMut;
     use vortex::encodings::zstd::ZstdFrameMetadata;
     use vortex::io::ReadAuthorization;
-    use vortex::session::VortexSession;
 
     struct CountingSource {
         buffer: BufferHandle,
@@ -252,6 +343,7 @@ mod tests {
             layouts: Arc::new(BTreeMap::from([(id, vec![flat])])),
             budget: Arc::new(DecodeBudget::new()),
             fresh: Some(reader.clone()),
+            session,
         };
         {
             let _reads = reader.vector_reads();
@@ -264,6 +356,61 @@ mod tests {
         assert_eq!(cache.load(Ordering::Relaxed), segment.len());
         source.request(id).await?;
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_dictionary_admits_all_text_values() -> VortexResult<()> {
+        use vortex::array::arrays::{DictArray, VarBinViewArray};
+        use vortex::encodings::fsst::{fsst_compress, fsst_train_compressor};
+        use vortex_onpair::{DEFAULT_CONFIG, onpair_compress};
+        let session = VortexSession::default();
+        let input = [
+            "small common text",
+            "another compact dictionary value",
+            "third value",
+        ];
+        let expected = input.iter().map(|value| value.len() as u64).sum::<u64>();
+        let strings = VarBinViewArray::from_iter_str(input).into_array();
+        let mut context = session.create_execution_ctx();
+        let compressor = fsst_train_compressor(&strings, &mut context)?;
+        let fsst = fsst_compress(&strings, &compressor, &mut context)?.into_array();
+        let onpair = onpair_compress(&strings, DEFAULT_CONFIG, &mut context)?;
+        for values in [fsst, onpair] {
+            let codes = PrimitiveArray::from_iter([0_u32]).into_array();
+            let dictionary = DictArray::try_new(codes, values)?.into_array();
+            let array_context = ArrayContext::empty();
+            let mut bytes = ByteBufferMut::empty();
+            for buffer in
+                dictionary.serialize(&array_context, &session, &SerializeOptions::default())?
+            {
+                bytes.extend_from_slice(buffer.as_ref());
+            }
+            let flat = FlatLayout::new(
+                1,
+                dictionary.dtype().clone(),
+                SegmentId::from(0_u32),
+                ReadContext::new(array_context.to_ids()),
+            );
+            let array = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+            assert_eq!(declared_decode_bytes(array, &flat, &session)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_pages_count_toward_segment_expansion() -> VortexResult<()> {
+        use vortex::encodings::pco::{PcoChunkInfo, PcoPageInfo};
+        let metadata = PcoMetadata {
+            header: vec![],
+            chunks: vec![PcoChunkInfo {
+                pages: vec![PcoPageInfo { n_values: 10 }, PcoPageInfo { n_values: 20 }],
+            }],
+        };
+        assert_eq!(
+            compressed_bytes("vortex.pco", &metadata.encode_to_vec())?,
+            240
+        );
         Ok(())
     }
 

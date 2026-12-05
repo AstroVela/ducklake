@@ -26,3 +26,4 @@ uuid = { version = "1", features = ["v4"] }
 vortex = { git = "https://github.com/AstroVela/vortex.git", rev = "7e87d3488bba5ad8e98e78fcc58829fabaf1a4f6", features = ["tokio"] }
 vortex-index = { git = "https://github.com/AstroVela/vortex.git", rev = "7e87d3488bba5ad8e98e78fcc58829fabaf1a4f6", features = ["file", "local-store", "range-io"] }
 vortex-index-spfresh = { git = "https://github.com/AstroVela/vortex.git", rev = "7e87d3488bba5ad8e98e78fcc58829fabaf1a4f6", features = ["native", "tiered-cache"] }
+vortex-onpair = { git = "https://github.com/AstroVela/vortex.git", rev = "7e87d3488bba5ad8e98e78fcc58829fabaf1a4f6" }
