@@ -727,8 +727,12 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 		                       col.GetName());
 	}
 
-	if (transaction.GetCatalog().UsesPostgresReadCommitted() ||
+	if (transaction.GetCatalog().HasPostgresMetadata() ||
 	    transaction.HasTransactionLocalInserts(GetTableId())) {
+		// A constraint changes the visible schema for every reader. Validate
+		// the actual rows under a complete metadata view, never a filtered
+		// ordinary scan or the unversioned global statistics.
+		auto validation = transaction.PreparePostgresMaintenance("validate DuckLake NOT NULL constraint", false);
 		VerifyNoNullValues(context, transaction, *this, col);
 		table_info.constraints.push_back(make_uniq<NotNullConstraint>(col.Logical()));
 		auto new_entry =

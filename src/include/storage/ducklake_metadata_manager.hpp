@@ -226,6 +226,7 @@ public:
 	virtual idx_t GetBeginSnapshotForSchemaVersion(TableIndex table_id, idx_t schema_version);
 	virtual optional_idx GetExactDataFileRowCount(TableIndex table_id, DuckLakeSnapshot snapshot);
 	vector<DuckLakeInlinedTableInfo> ReadInlinedTableRegistry(TableIndex table_id, DuckLakeSnapshot snapshot);
+	void RequireActivePostgresInlineLayout(TableIndex table_id, const string &name, DuckLakeSnapshot snapshot);
 	virtual idx_t GetNetInlinedRowCount(const string &inlined_table_name, DuckLakeSnapshot snapshot);
 	//! Check whether a PostgreSQL layout has a physical row to flush, including ended rows.
 	bool HasPostgresInlineRowsForFlush(const string &table_name, DuckLakeSnapshot snapshot);

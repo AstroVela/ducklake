@@ -594,6 +594,19 @@ vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadInlinedTableRegist
 	return ParseInlinedTableRegistry(*result);
 }
 
+void DuckLakeMetadataManager::RequireActivePostgresInlineLayout(TableIndex table_id, const string &name,
+                                                                DuckLakeSnapshot snapshot) {
+	if (!transaction.GetCatalog().HasPostgresMetadata()) {
+		return;
+	}
+	auto layouts = ReadInlinedTableRegistry(table_id, snapshot);
+	if (std::none_of(layouts.begin(), layouts.end(), [&](const DuckLakeInlinedTableInfo &layout) {
+		    return layout.table_name == name;
+	    })) {
+		throw TransactionException("DuckLake inline layout changed before flush; retry the flush");
+	}
+}
+
 bool DuckLakeMetadataManager::HasPostgresInlineRowsForFlush(const string &table_name, DuckLakeSnapshot snapshot) {
 	auto &catalog = transaction.GetCatalog();
 	auto relation = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()) + "." +

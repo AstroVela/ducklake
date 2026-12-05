@@ -1982,6 +1982,11 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     assert len(masks) == 2, masks
 
     flush = "CALL ducklake_flush_inlined_data('mask_only',table_name=>'items')"
+    writer("BEGIN")
+    writer("EXPLAIN SELECT * FROM ducklake_flush_inlined_data('mask_only',table_name=>'items')")
+    assert set(directory.rglob("*.parquet")) == initial
+    writer("COMMIT")
+    assert set(directory.rglob("*.parquet")) == initial
     # In each attempt one existing mask is unreadable. Completed outputs from other files must be reclaimed.
     for mask in masks:
         held = mask.with_suffix(".held")
@@ -2053,6 +2058,22 @@ def check_mask_only_flush(reader, writer, services, backend, root):
                 writer(f"DELETE FROM mask_only.{table} WHERE id=15")
             assert writer(f"SELECT count(*) FROM mask_only.{table} WHERE id=15") == "0"
             assert writer(f"SELECT count(*) FROM mask_only.{table}") == str(visible - 1)
+
+    # A physical rewrite may replay across a logical schema change, but its
+    # new exact column statistics must not be associated with a reused name.
+    writer("CREATE TABLE mask_only.rewrite_schema_retry(v BIGINT)")
+    writer("INSERT INTO mask_only.rewrite_schema_retry SELECT range FROM range(20)")
+    writer("DELETE FROM mask_only.rewrite_schema_retry WHERE v<19")
+    writer("CALL ducklake_set_option('mask_only','data_inlining_row_limit',8,table_name=>'rewrite_schema_retry')")
+    reader("BEGIN")
+    assert reader("SELECT count(*) FROM ducklake_rewrite_data_files('mask_only','rewrite_schema_retry',delete_threshold=>0.5)") == "1"
+    writer("ALTER TABLE mask_only.rewrite_schema_retry RENAME COLUMN v TO original_v")
+    writer("ALTER TABLE mask_only.rewrite_schema_retry ADD COLUMN v BIGINT")
+    writer("INSERT INTO mask_only.rewrite_schema_retry VALUES (1000,3)")
+    reader("COMMIT")
+    assert writer("SELECT max(original_v) FROM mask_only.rewrite_schema_retry") == "1000"
+    assert writer("SELECT max(v) FROM mask_only.rewrite_schema_retry") == "3"
+    assert writer("SELECT count(*) FROM mask_only.rewrite_schema_retry") == "2"
     reader("DETACH mask_only")
     writer("DETACH mask_only")
 
@@ -2121,6 +2142,17 @@ def check_read_committed_inline_snapshot(reader, writer, services, root):
     scan = "SELECT sum(id) FROM inline_reader.items"
     count = "SELECT count(*) FROM inline_reader.items"
     conflict = "DuckLake inline representation is in use by another PostgreSQL transaction"
+
+    # Binding or explaining maintenance takes no exclusive lease, even for
+    # a real nonempty inline layout in a still-open transaction.
+    writer("CREATE TABLE inline_writer.empty_table(id BIGINT)")
+    writer("BEGIN")
+    writer("EXPLAIN SELECT * FROM ducklake_flush_inlined_data('inline_writer',table_name=>'items')")
+    writer("EXPLAIN SELECT * FROM ducklake_flush_inlined_data('inline_writer',table_name=>'empty_table')")
+    assert reader(count) == "22"
+    assert reader(scan) == "253"
+    writer("COMMIT")
+    assert reader(count) == "22"
 
     # A read-committed metadata transaction must keep its file and inline
     # representation together even across separate data reads.
@@ -2581,6 +2613,20 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
     assert writer("SELECT count(*) FROM config_writer.settings_a") == "0"
     writer("CALL ducklake_set_option('config_writer','require_commit_message',false)")
 
+    writer("CREATE TABLE config_writer.constraint_guard_file(id BIGINT)")
+    writer("INSERT INTO config_writer.constraint_guard_file VALUES (NULL)")
+    writer("CREATE TABLE config_writer.constraint_guard_inline(id BIGINT)")
+    writer("CALL ducklake_set_option('config_writer','data_inlining_row_limit',8,table_name=>'constraint_guard_inline')")
+    writer("INSERT INTO config_writer.constraint_guard_inline VALUES (NULL)")
+    with backend.connect() as postgres:
+        inline_name = postgres.execute(
+            f"SELECT d.table_name FROM {schema}.ducklake_inlined_data_tables d "
+            f"JOIN {schema}.ducklake_table t USING (table_id) "
+            "WHERE t.table_name='constraint_guard_inline' AND t.end_snapshot IS NULL"
+        ).fetchone()["table_name"]
+        constraint_inline = pg_sql.Identifier(schema, inline_name)
+        postgres.execute(pg_sql.SQL("GRANT SELECT ON {} TO r6_limited_options").format(constraint_inline))
+    attach(reader, limited, "config_constraint", directory, schema, isolation="read committed")
     with backend.connect() as postgres:
         postgres.execute(
             f"ALTER TABLE {schema}.ducklake_metadata DISABLE ROW LEVEL SECURITY"
@@ -2611,10 +2657,25 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         "('config_limited',cleanup_all=>true,dry_run=>true)",
         "row-level security policy",
     )
+    reader(
+        "ALTER TABLE config_constraint.constraint_guard_file ALTER COLUMN id SET NOT NULL",
+        "row-level security policy",
+    )
+    assert writer("SELECT count(*) FROM config_writer.constraint_guard_file WHERE id IS NULL") == "1"
     with backend.connect() as postgres:
         postgres.execute(
             f"ALTER TABLE {schema}.ducklake_data_file DISABLE ROW LEVEL SECURITY"
         )
+        postgres.execute(pg_sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(constraint_inline))
+        postgres.execute(pg_sql.SQL("CREATE POLICY constraint_read ON {} FOR SELECT TO r6_limited_options USING (true)").format(constraint_inline))
+    reader(
+        "ALTER TABLE config_constraint.constraint_guard_inline ALTER COLUMN id SET NOT NULL",
+        "row-level security policy",
+    )
+    assert writer("SELECT count(*) FROM config_writer.constraint_guard_inline WHERE id IS NULL") == "1"
+    with backend.connect() as postgres:
+        postgres.execute(pg_sql.SQL("ALTER TABLE {} DISABLE ROW LEVEL SECURITY").format(constraint_inline))
+    reader("DETACH config_constraint")
 
     # Maintenance must verify the catalog under its own metadata settings, even if a regular
     # query has already populated a schema cache entry for the same version.

@@ -360,23 +360,30 @@ void DuckLakeTransactionState::CheckForConflicts(const TransactionChangeInformat
 	// SET NOT NULL depends on the admitted row contents, not merely the
 	// schema version. A retry cannot replay that validation over later
 	// inserts or updates; row-independent ALTERs can still commit over an append.
+	for (auto &table_id : GetRowValidatedTables()) {
+		ConflictCheck(table_id, other_changes.inserted_tables, "set not null", "inserted into it");
+		ConflictCheck(table_id, other_changes.tables_inserted_inlined, "set not null", "inserted inlined data into it");
+	}
+	for (auto &view_id : changes.altered_views) {
+		ConflictCheck(view_id, other_changes.altered_views, "alter view", "altered it");
+	}
+}
+
+set<TableIndex> DuckLakeTransactionState::GetRowValidatedTables() const {
+	set<TableIndex> tables;
 	for (auto &schema : new_tables) {
 		for (auto &entry : schema.second->GetEntries()) {
 			if (entry.second->type != CatalogType::TABLE_ENTRY) {
 				continue;
 			}
 			auto table_id = entry.second->Cast<DuckLakeTableEntry>().GetTableId();
-			const bool appended = other_changes.inserted_tables.count(table_id) ||
-			                      other_changes.tables_inserted_inlined.count(table_id);
-			if (!appended || !changes.altered_tables.count(table_id)) {
+			if (table_id.IsTransactionLocal() || dropped_tables.count(table_id)) {
 				continue;
 			}
 			auto *alter = entry.second.get();
 			while (true) {
 				if (alter->Cast<DuckLakeTableEntry>().GetLocalChange().type == LocalChangeType::SET_NULL) {
-					ConflictCheck(table_id, other_changes.inserted_tables, "set not null", "inserted into it");
-					ConflictCheck(table_id, other_changes.tables_inserted_inlined, "set not null",
-					              "inserted inlined data into it");
+					tables.insert(table_id);
 					break;
 				}
 				if (!alter->HasChild()) {
@@ -386,9 +393,7 @@ void DuckLakeTransactionState::CheckForConflicts(const TransactionChangeInformat
 			}
 		}
 	}
-	for (auto &view_id : changes.altered_views) {
-		ConflictCheck(view_id, other_changes.altered_views, "alter view", "altered it");
-	}
+	return tables;
 }
 
 namespace {
@@ -916,7 +921,7 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
                                                                 const CompactionInformation &rewrite_changes,
                                                                 const set<DataFileIndex> &removed_source_ids,
                                                                 const DuckLakeCommitContext &context) {
-	auto columns = context.get_table_column_schema(table_id);
+	auto columns = context.get_table_column_schema(table_id, snapshot);
 	if (columns.empty()) {
 		return; // no schema visible at the commit snapshot
 	}
@@ -926,7 +931,7 @@ void DuckLakeTransactionState::RecomputeGlobalStatsAfterRewrite(string &batch_qu
 		return;
 	}
 
-	auto visible_data_rows = context.get_exact_data_file_row_count(table_id);
+	auto visible_data_rows = context.get_exact_data_file_row_count(table_id, snapshot);
 	if (!visible_data_rows.IsValid()) {
 		return;
 	}
