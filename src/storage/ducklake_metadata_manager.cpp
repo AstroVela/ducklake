@@ -1801,7 +1801,7 @@ static bool CollectBucketEqualityValues(ClientContext &context, const TableFilte
 string DuckLakeMetadataManager::BuildBucketPartitionPruningClause(DuckLakeTableEntry &table,
                                                                   const FilterPushdownInfo &filter_info) {
 	auto partition_data = table.GetPartitionData();
-	if (!partition_data) {
+	if (!partition_data || partition_data->partition_id >= DuckLakeConstants::TRANSACTION_LOCAL_ID_START) {
 		return string();
 	}
 	auto context_ptr = transaction.context.lock();
@@ -1838,10 +1838,13 @@ string DuckLakeMetadataManager::BuildBucketPartitionPruningClause(DuckLakeTableE
 			}
 			in_list += StringUtil::Format("%s", SQLString(v));
 		}
+		// Historical files (including inline flushes) keep their original
+		// partition specification. Only current-spec files can be pruned.
 		string clause = StringUtil::Format(
-		    "data.data_file_id IN (SELECT data_file_id FROM {METADATA_CATALOG}.ducklake_file_partition_value "
-		    "WHERE table_id = %d AND partition_key_index = %d AND partition_value IN (%s))",
-		    table_id.index, field.partition_key_index, in_list);
+		    "(data.partition_id IS DISTINCT FROM %llu OR data.data_file_id IN "
+		    "(SELECT data_file_id FROM {METADATA_CATALOG}.ducklake_file_partition_value "
+		    "WHERE table_id = %d AND partition_key_index = %d AND partition_value IN (%s)))",
+		    partition_data->partition_id, table_id.index, field.partition_key_index, in_list);
 
 		if (!result.empty()) {
 			result += " AND ";
@@ -4711,98 +4714,88 @@ WHERE snapshot_id = (
 	return snapshot;
 }
 
-static unordered_map<idx_t, DuckLakePartitionInfo>
-GetNewPartitions(const vector<DuckLakePartitionInfo> &old_partitions,
-                 const vector<DuckLakePartitionInfo> &new_partitions) {
-	unordered_map<idx_t, DuckLakePartitionInfo> new_partition_map;
-
-	for (auto &partition : new_partitions) {
-		new_partition_map[partition.table_id.index] = partition;
-	}
-
-	unordered_set<idx_t> old_partition_set;
-	for (auto &partition : old_partitions) {
-		old_partition_set.insert(partition.table_id.index);
-		if (new_partition_map.find(partition.table_id.index) != new_partition_map.end()) {
-			if (new_partition_map[partition.table_id.index] == partition) {
-				// If a new partition already exists in an old partition, it's a nop, we can remove it
-				new_partition_map.erase(partition.table_id.index);
-			}
-		}
-	}
-
-	vector<idx_t> partition_ids_to_erase;
-	for (auto &partition : new_partitions) {
-		if (old_partition_set.find(partition.table_id.index) == old_partition_set.end() && partition.fields.empty()) {
-			// If a map does not exist on the old partition and the partition has no fields, this is an reset over
-			// and empty partition definition, hence also a nop
-			partition_ids_to_erase.push_back(partition.table_id.index);
-		}
-	}
-	for (auto &id : partition_ids_to_erase) {
-		new_partition_map.erase(id);
-	}
-	return new_partition_map;
-}
-
 string DuckLakeMetadataManager::WriteNewPartitionKeys(const vector<DuckLakePartitionInfo> &existing_partitions,
-                                                      const vector<DuckLakePartitionInfo> &new_partitions) {
+                                                      const vector<DuckLakePartitionInfo> &new_partitions,
+                                                      const set<idx_t> &referenced_partitions) {
 	if (new_partitions.empty()) {
 		return {};
 	}
 
-	string old_partition_table_ids;
-	string new_partition_values;
-	string insert_partition_cols;
-
-	auto new_partition_map = GetNewPartitions(existing_partitions, new_partitions);
-	if (new_partition_map.empty()) {
-		return {};
+	// Logical schema visibility uses only the final definition in a table's
+	// DDL chain. Files written between ALTERs still refer to their own
+	// physical partition IDs, so retain those definitions without making
+	// them active at any logical snapshot.
+	map<idx_t, idx_t> final_by_table;
+	for (idx_t i = 0; i < new_partitions.size(); i++) {
+		final_by_table[new_partitions[i].table_id.index] = i;
 	}
-	for (auto &new_partition : new_partition_map) {
-		// set old partition data as no longer valid
+	map<idx_t, const DuckLakePartitionInfo *> previous;
+	for (auto &partition : existing_partitions) {
+		previous.emplace(partition.table_id.index, &partition);
+	}
+
+	set<idx_t> replace_active;
+	for (auto &entry : final_by_table) {
+		auto &final = new_partitions[entry.second];
+		auto old = previous.find(entry.first);
+		bool unchanged = old == previous.end() ? final.fields.empty() : final == *old->second;
+		bool referenced = final.id.IsValid() && referenced_partitions.count(final.id.GetIndex());
+		if (!unchanged || referenced) {
+			replace_active.insert(entry.first);
+		}
+	}
+
+	string old_partition_table_ids;
+	for (auto table_id : replace_active) {
 		if (!old_partition_table_ids.empty()) {
 			old_partition_table_ids += ", ";
 		}
-		old_partition_table_ids += to_string(new_partition.second.table_id.index);
-		if (!new_partition.second.id.IsValid()) {
-			// dropping partition data - we don't need to do anything
-			return {};
+		old_partition_table_ids += to_string(table_id);
+	}
+
+	string new_partition_values;
+	string insert_partition_cols;
+	for (idx_t i = 0; i < new_partitions.size(); i++) {
+		auto &partition = new_partitions[i];
+		if (!partition.id.IsValid()) {
+			continue;
 		}
-		auto partition_id = new_partition.second.id.GetIndex();
+		auto partition_id = partition.id.GetIndex();
+		bool is_final = final_by_table.at(partition.table_id.index) == i;
+		if ((is_final && !replace_active.count(partition.table_id.index)) ||
+		    (!is_final && !referenced_partitions.count(partition_id))) {
+			continue;
+		}
 		if (!new_partition_values.empty()) {
 			new_partition_values += ", ";
 		}
-		new_partition_values +=
-		    StringUtil::Format(R"((%d, %d, {SNAPSHOT_ID}, NULL))", partition_id, new_partition.second.table_id.index);
-		for (auto &field : new_partition.second.fields) {
+		new_partition_values += StringUtil::Format("(%d, %d, {SNAPSHOT_ID}, %s)", partition_id,
+		                                           partition.table_id.index, is_final ? "NULL" : "{SNAPSHOT_ID}");
+		for (auto &field : partition.fields) {
 			if (!insert_partition_cols.empty()) {
 				insert_partition_cols += ", ";
 			}
 			insert_partition_cols +=
-			    StringUtil::Format("(%d, %d, %d, %d, %s)", partition_id, new_partition.second.table_id.index,
+			    StringUtil::Format("(%d, %d, %d, %d, %s)", partition_id, partition.table_id.index,
 			                       field.partition_key_index, field.field_id.index, SQLString(field.transform));
 		}
 	}
 
-	// update old partition information for any tables that have been altered
-	auto update_partition_query = StringUtil::Format(R"(
+	string batch_query;
+	if (!old_partition_table_ids.empty()) {
+		batch_query += StringUtil::Format(R"(
 UPDATE {METADATA_CATALOG}.ducklake_partition_info
 SET end_snapshot = {SNAPSHOT_ID}
-WHERE table_id IN (%s) AND end_snapshot IS NULL
-;)",
-	                                                 old_partition_table_ids);
-	string batch_query = update_partition_query;
-
+WHERE table_id IN (%s) AND end_snapshot IS NULL;
+)", old_partition_table_ids);
+	}
 	if (!new_partition_values.empty()) {
-		new_partition_values =
+		batch_query +=
 		    "INSERT INTO {METADATA_CATALOG}.ducklake_partition_info VALUES " + new_partition_values + ";";
-		batch_query += new_partition_values;
 	}
 	if (!insert_partition_cols.empty()) {
-		insert_partition_cols =
+		batch_query +=
 		    "INSERT INTO {METADATA_CATALOG}.ducklake_partition_column VALUES " + insert_partition_cols + ";";
-		batch_query += insert_partition_cols;
 	}
 	return batch_query;
 }
