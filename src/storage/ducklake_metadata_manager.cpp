@@ -702,9 +702,13 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
 		result->GetErrorObject().Throw("Failed to resolve DuckLake T source schema: ");
 	}
 	vector<DuckLakeColumnInfo> columns;
+	set<FieldIndex> seen;
 	for (auto &row : *result) {
 		DuckLakeColumnInfo column;
 		column.id = FieldIndex(row.GetValue<idx_t>(0));
+		if (!seen.insert(column.id).second) {
+			throw InvalidInputException("Ambiguous DuckLake T source schema");
+		}
 		column.name = row.GetValue<string>(1);
 		column.type = row.GetValue<string>(2);
 		if (!row.IsNull(3)) {
@@ -716,9 +720,9 @@ vector<DuckLakeColumnInfo> DuckLakeMetadataManager::ReadVortexInlineColumns(Tabl
 		}
 		columns.push_back(std::move(column));
 	}
-	if (columns.size() != fields.size()) {
-		throw InvalidInputException("Missing or ambiguous DuckLake T source schema");
-	}
+	// Fields added after this physical inline layout have no column here.
+	// The caller projects their current field's initial default, just as
+	// the ordinary DuckLake reader does for missing physical fields.
 	return columns;
 }
 
@@ -4942,14 +4946,19 @@ string DuckLakeMetadataManager::UpdateGlobalTableStatsSql(const DuckLakeGlobalSt
 		batch_query +=
 		    StringUtil::Format("INSERT INTO {METADATA_CATALOG}.ducklake_table_stats VALUES (%d, %d, %d, %d);",
 		                       stats.table_id.index, stats.record_count, stats.next_row_id, stats.table_size_bytes);
-		batch_query += StringUtil::Format("INSERT INTO {METADATA_CATALOG}.ducklake_table_column_stats VALUES %s;",
-		                                  column_stats_values);
+		if (!column_stats_values.empty()) {
+			batch_query += StringUtil::Format("INSERT INTO {METADATA_CATALOG}.ducklake_table_column_stats VALUES %s;",
+			                                  column_stats_values);
+		}
 	} else {
 		// stats have been initialized - update them
 		batch_query += StringUtil::Format(
 		    "UPDATE {METADATA_CATALOG}.ducklake_table_stats SET record_count=%d, file_size_bytes=%d, "
 		    "next_row_id=%d WHERE table_id=%d;",
 		    stats.record_count, stats.table_size_bytes, stats.next_row_id, stats.table_id.index);
+		if (column_stats_values.empty()) {
+			return batch_query;
+		}
 		// Use ANSI CAST(... AS BOOLEAN) instead of the PostgreSQL-flavored
 		// `::boolean` operator. Both DuckDB and Postgres accept ANSI CAST,
 		// and SQLite's parser rejects `::` outright (SQLITE_ERROR:
@@ -5495,18 +5504,19 @@ VALUES %s;
 		}
 	}
 
-	// All retained mask versions of a surviving source participate in the
-	// change feed, even when one or more intermediate snapshots have expired.
-	// Reclaim the history with its source, not independently of its successors.
+	// A range change scan needs every mask whose visibility ends at or
+	// after its start, including the cumulative predecessor at that exact
+	// boundary. Preserve gaps between retained snapshots, but masks ending
+	// strictly before the earliest retained snapshot cannot be read again.
 	result = transaction.Query(R"(
 SELECT delete_file_id, table_id, path, path_is_relative
 FROM {METADATA_CATALOG}.ducklake_delete_file masks
 WHERE NOT EXISTS (
     SELECT 1 FROM {METADATA_CATALOG}.ducklake_data_file data
     WHERE data.data_file_id = masks.data_file_id
-);)");
+) OR masks.end_snapshot < (SELECT MIN(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot);)");
 	if (result->HasError()) {
-		result->GetErrorObject().Throw("Failed to identify expired DuckLake delete mask sources: ");
+		result->GetErrorObject().Throw("Failed to identify expired DuckLake delete masks: ");
 	}
 	vector<DuckLakeFileForCleanup> cleanup_deletes;
 	for (auto &row : *result) {

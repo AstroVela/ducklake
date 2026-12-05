@@ -1673,6 +1673,28 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT max(cost) FROM rewrite_layout.items") == "9"
     assert writer("SELECT sum(cost) FROM rewrite_layout.items") == "23"
 
+    # Rewriting the remaining live file can tighten logical bounds even
+    # while a superseded inline layout still holds an ended historical row.
+    # A subsequent physical flush must not widen those exact bounds.
+    writer("CREATE TABLE rewrite_layout.flush_live_bounds(v BIGINT)")
+    writer("CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',8,table_name=>'flush_live_bounds')")
+    writer("INSERT INTO rewrite_layout.flush_live_bounds VALUES (-100)")
+    with backend.connect() as postgres:
+        old_version = postgres.execute(f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot").fetchone()["n"]
+    writer("DELETE FROM rewrite_layout.flush_live_bounds WHERE v=-100")
+    writer("ALTER TABLE rewrite_layout.flush_live_bounds ADD COLUMN k BIGINT DEFAULT 0")
+    writer("ALTER TABLE rewrite_layout.flush_live_bounds SET SORTED BY (k)")
+    writer("INSERT INTO rewrite_layout.flush_live_bounds VALUES (20,5)")
+    writer("INSERT INTO rewrite_layout.flush_live_bounds SELECT 100+range,range FROM range(20)")
+    writer("DELETE FROM rewrite_layout.flush_live_bounds WHERE v>=100 AND v<119")
+    writer("CALL ducklake_rewrite_data_files('rewrite_layout','flush_live_bounds',delete_threshold=>0.5)")
+    assert writer("SELECT min(v) FROM rewrite_layout.flush_live_bounds") == "20"
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'flush_live_bounds')")
+    assert writer("SELECT count(*) FROM rewrite_layout.flush_live_bounds") == "2"
+    assert writer("SELECT min(v) FROM rewrite_layout.flush_live_bounds") == "20"
+    assert writer("SELECT max(v) FROM rewrite_layout.flush_live_bounds") == "119"
+    assert writer(f"SELECT min(v) FROM rewrite_layout.flush_live_bounds AT (VERSION=>{old_version})") == "-100"
+
     # PostgreSQL stores UBIGINT in text columns, whose physical order is not numeric order.
     writer("CREATE TABLE rewrite_layout.amounts(id BIGINT, amount UBIGINT)")
     writer(
@@ -2456,6 +2478,21 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     assert writer("SELECT min(v) FROM mask_only.sparse_append") == "7"
     assert writer("SELECT count(*) FROM mask_only.sparse_append WHERE n IS NULL") == "1"
 
+    # An initial inline insertion can be removed before publication.
+    # The empty staged object must not generate an empty VALUES clause or
+    # prevent unrelated work in the same SQL transaction from committing.
+    writer("CREATE TABLE mask_only.empty_inline_stats(id BIGINT)")
+    writer("CALL ducklake_set_option('mask_only','data_inlining_row_limit',8,table_name=>'empty_inline_stats')")
+    writer("BEGIN")
+    writer("INSERT INTO mask_only.empty_inline_stats VALUES (1)")
+    writer("DELETE FROM mask_only.empty_inline_stats WHERE id=1")
+    writer("INSERT INTO mask_only.delete_retry_neighbor VALUES (77)")
+    writer("COMMIT")
+    assert writer("SELECT count(*) FROM mask_only.empty_inline_stats") == "0"
+    assert writer("SELECT count(*) FROM mask_only.delete_retry_neighbor WHERE id=77") == "1"
+    writer("INSERT INTO mask_only.empty_inline_stats VALUES (2)")
+    assert writer("SELECT sum(id) FROM mask_only.empty_inline_stats") == "2"
+
     # The row-validation conflict fence survives a table rename overlay.
     writer("CREATE TABLE mask_only.rename_constraint(id BIGINT)")
     writer("INSERT INTO mask_only.rename_constraint VALUES (1)")
@@ -2478,6 +2515,58 @@ def check_mask_only_flush(reader, writer, services, backend, root):
         ).fetchone()["n"] == 0
     reader("DETACH mask_only")
     writer("DETACH mask_only")
+
+    # Expiring a historical prefix should reclaim obsolete cumulative masks
+    # even while the source file remains live. In contrast, intermediate
+    # expired snapshots between retained change-feed endpoints need their masks.
+    for puffin in (False, True):
+        catalog = f"mask_gc_{int(puffin)}"
+        gc_schema = f"{catalog}_meta"
+        gc_directory = root / catalog
+        attach(writer, services.dsn, catalog, gc_directory, gc_schema)
+        writer(f"CREATE TABLE {catalog}.items(id BIGINT)")
+        writer(f"CALL ducklake_set_option('{catalog}','write_deletion_vectors',{str(puffin).lower()},table_name=>'items')")
+        writer(f"INSERT INTO {catalog}.items SELECT range FROM range(20)")
+        versions = []
+        for offset in range(4):
+            writer(f"DELETE FROM {catalog}.items WHERE id={offset}")
+            with backend.connect() as postgres:
+                versions.append(postgres.execute(
+                    f"SELECT max(snapshot_id) AS n FROM {gc_schema}.ducklake_snapshot"
+                ).fetchone()["n"])
+        writer(f"CALL ducklake_expire_snapshots('{catalog}',versions=>[{versions[1]},{versions[2]}])")
+        changes = f"ducklake_table_deletions('{catalog}','main','items'"
+        assert writer(f"SELECT list(id ORDER BY id) FROM {changes},{versions[0]},{versions[3]})") == "[0, 1, 2, 3]"
+        with backend.connect() as postgres:
+            before = postgres.execute(
+                f"SELECT begin_snapshot,end_snapshot,path FROM {gc_schema}.ducklake_delete_file ORDER BY begin_snapshot"
+            ).fetchall()
+            if puffin:
+                assert [m["begin_snapshot"] for m in before] == versions
+            else:
+                # Positional Parquet masks carry their own row snapshots and
+                # use one cumulative physical record beginning at the first delete.
+                assert len(before) == 1 and before[0]["begin_snapshot"] == versions[0]
+                assert before[0]["end_snapshot"] is None
+            expired = postgres.execute(
+                f"SELECT snapshot_id FROM {gc_schema}.ducklake_snapshot WHERE snapshot_id<{versions[-1]} ORDER BY snapshot_id"
+            ).fetchall()
+        old_paths = [next(gc_directory.rglob(Path(m["path"]).name)) for m in before]
+        expired_ids = ",".join(str(snapshot["snapshot_id"]) for snapshot in expired)
+        writer(f"CALL ducklake_expire_snapshots('{catalog}',versions=>[{expired_ids}])")
+        with backend.connect() as postgres:
+            retained = postgres.execute(
+                f"SELECT begin_snapshot,end_snapshot,path FROM {gc_schema}.ducklake_delete_file ORDER BY begin_snapshot"
+            ).fetchall()
+            assert retained == (before[-2:] if puffin else before), retained
+            if puffin:
+                assert retained[0]["end_snapshot"] == versions[-1]
+        writer(f"CALL ducklake_cleanup_old_files('{catalog}',cleanup_all=>true)")
+        for mask, path in zip(before, old_paths, strict=True):
+            assert path.exists() == (mask in retained), path
+        assert writer(f"SELECT count(*) FROM {catalog}.items") == "16"
+        assert writer(f"SELECT list(id ORDER BY id) FROM {changes},{versions[-1]},{versions[-1]})") == "[3]"
+        writer(f"DETACH {catalog}")
 
 
 def check_lazy_inline_schema_history(reader, writer, services, backend, root):
@@ -4021,6 +4110,89 @@ def check_mixed(
         }
 
 
+def check_historical_inline_defaults(args, writer, services, server, store, data, root):
+    vector = row(1170)["embedding"]
+    for mode in ("value", "null", "oversized", "promoted"):
+        catalog = f"inline_initial_{mode}"
+        directory = root / f"{catalog}-data"
+        schema = f"{catalog}_meta"
+        attach(writer, services.dsn, catalog, directory, schema)
+        category = f"legacy-{mode}"
+        if mode == "promoted":
+            value = "promoted tail"
+            writer(f"CREATE TABLE {catalog}.items(id INTEGER, embedding SMALLINT[], category VARCHAR, payload VARCHAR)")
+            writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
+            writer(f"INSERT INTO {catalog}.items VALUES (9000,{vector}::SMALLINT[],{literal(category)},{literal(value)})")
+            writer(f"ALTER TABLE {catalog}.items ALTER COLUMN id SET DATA TYPE BIGINT")
+            writer(f"ALTER TABLE {catalog}.items ALTER COLUMN embedding SET DATA TYPE FLOAT[]")
+        else:
+            writer(f"CREATE TABLE {catalog}.items(embedding FLOAT[])")
+            writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
+            writer(f"INSERT INTO {catalog}.items VALUES ({vector}::FLOAT[])")
+            if mode == "null":
+                writer(f"ALTER TABLE {catalog}.items ADD COLUMN id BIGINT")
+                writer(f"ALTER TABLE {catalog}.items ADD COLUMN category VARCHAR")
+            else:
+                writer(f"ALTER TABLE {catalog}.items ADD COLUMN id BIGINT DEFAULT 9000")
+                writer(f"ALTER TABLE {catalog}.items ADD COLUMN category VARCHAR DEFAULT {literal(category)}")
+            value = None
+            if mode == "value":
+                value = "original '猫"
+            elif mode == "oversized":
+                value = "x" * (1024 * 1024 + 1)
+            default = "" if value is None else f" DEFAULT {literal(value)}"
+            writer(f"ALTER TABLE {catalog}.items ADD COLUMN payload VARCHAR{default}")
+        # The schema's current defaults can differ from the initial defaults
+        # which apply to the historical inline layout.
+        writer(f"ALTER TABLE {catalog}.items ALTER COLUMN id SET DEFAULT 9001")
+        writer(f"ALTER TABLE {catalog}.items ALTER COLUMN category SET DEFAULT 'later-category'")
+        writer(f"ALTER TABLE {catalog}.items ALTER COLUMN payload SET DEFAULT 'later-payload'")
+        writer(f"CALL ducklake_set_option('{catalog}','experimental_data_file_format','vortex',table_name=>'items')")
+        writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',0,table_name=>'items')")
+        writer(
+            f"INSERT INTO {catalog}.items(id,embedding,category,payload) "
+            f"SELECT id,embedding,category,payload FROM read_json({literal(data)},"
+            "columns={id:'BIGINT',embedding:'FLOAT[]',category:'VARCHAR',payload:'VARCHAR'}) "
+            "ORDER BY id LIMIT 128"
+        )
+        capture = describe(writer, catalog)
+        assert capture["file"]["rows"] == 128
+        publication = root / f"{catalog}-publication"
+        publication.mkdir()
+        with patch.object(store, "query_only", False):
+            publish(server.attached, capture, args.pack, publication)
+        # A B-only selection must not materialize any old inline payload,
+        # even if its initial default exceeds the selected payload limit.
+        assert len(json.loads(writer(native_search(catalog)))["hits"]) == 5
+        if mode == "oversized":
+            writer(native_search(catalog, category=category), "exceeds its byte budget")
+        else:
+            if mode == "null":
+                search = (
+                    "SELECT to_json(r) FROM ducklake_vortex_search_diagnostics("
+                    f"'{catalog}','main','items','knn',{vector}::FLOAT[],1) r"
+                )
+                expected_id, expected_category, predicate = None, None, "id IS NULL"
+            else:
+                search = native_search(catalog, category=category)
+                expected_id, expected_category, predicate = 9000, category, f"category={literal(category)}"
+            hits = json.loads(writer(search))["hits"]
+            assert len(hits) == 1 and hits[0]["id"] == expected_id
+            assert hits[0]["category"] == expected_category and hits[0]["payload"] == value
+            assert hits[0]["embedding"] == vector
+            ordinary = json.loads(writer(
+                f"SELECT to_json(struct_pack(id:=id,category:=category,payload:=payload)) "
+                f"FROM {catalog}.items WHERE {predicate}"
+            ))
+            assert ordinary == {key: hits[0][key] for key in ("id", "category", "payload")}
+        if mode == "value":
+            writer(f"CALL ducklake_set_option('{catalog}','data_inlining_row_limit',16,table_name=>'items')")
+            writer(f"INSERT INTO {catalog}.items(embedding) VALUES ({vector}::FLOAT[])")
+            later = json.loads(writer(native_search(catalog, category="later-category")))["hits"]
+            assert len(later) == 1 and later[0]["id"] == 9001 and later[0]["payload"] == "later-payload"
+        writer(f"DETACH {catalog}")
+
+
 def check_f_descriptor_delivery(args, writer, services, server, store, data, root, socket):
     alias = "descriptor_join"
     directory = root / "descriptor-join-data"
@@ -4269,6 +4441,8 @@ def exercise(args, services):
                 check_f_descriptor_delivery(
                     args, writer, services, server, store, data, root, path
                 )
+                check_historical_inline_defaults(args, writer, services, server, store, data, root)
+                require_no_pins(backend)
                 return report
         finally:
             server.shutdown()
