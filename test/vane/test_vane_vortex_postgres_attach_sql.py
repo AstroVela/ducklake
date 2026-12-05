@@ -1643,6 +1643,23 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT min(amount) FROM rewrite_layout.amounts") == "2"
     assert writer("SELECT max(amount) FROM rewrite_layout.amounts") == "10"
     assert writer("SELECT sum(amount) FROM rewrite_layout.amounts") == "22"
+
+    # A retained, empty physical layout predates the current sort key. It must not
+    # participate in the flush plan for the current nonempty layout.
+    writer("CREATE TABLE rewrite_layout.sorted_layout(i BIGINT)")
+    writer(
+        "CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_layout')"
+    )
+    writer("INSERT INTO rewrite_layout.sorted_layout VALUES (1)")
+    for column in ("c1", "c2", "c3"):
+        writer(f"ALTER TABLE rewrite_layout.sorted_layout ADD COLUMN {column} BIGINT DEFAULT 0")
+    writer("INSERT INTO rewrite_layout.sorted_layout VALUES (2,3,4,5)")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_layout')")
+    writer("ALTER TABLE rewrite_layout.sorted_layout SET SORTED BY (c3)")
+    writer("INSERT INTO rewrite_layout.sorted_layout VALUES (3,4,5,6)")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_layout')")
+    assert writer("SELECT count(*) FROM rewrite_layout.sorted_layout") == "3"
+    assert writer("SELECT sum(c3) FROM rewrite_layout.sorted_layout") == "11"
     writer("DETACH rewrite_layout")
 
 
@@ -2785,6 +2802,50 @@ def check_mixed(
         }
 
 
+def check_f_descriptor_delivery(args, writer, services, server, store, data, root, socket):
+    alias = "descriptor_join"
+    directory = root / "descriptor-join-data"
+    schema = "descriptor_join_meta"
+    attach(writer, services.dsn, alias, directory, schema)
+    create_table(writer, alias, data, 128)
+    capture = describe(writer, alias)
+    publication = root / "descriptor-join-publication"
+    publication.mkdir()
+    with patch.object(store, "query_only", False):
+        publish(server.attached, capture, args.pack, publication)
+
+    vector = row(1170)["embedding"]
+    for file in range(16):
+        start = 1000 + file * 20
+        writer(
+            f"INSERT INTO {alias}.items SELECT i,{vector}::FLOAT[],"
+            f"CASE WHEN i%2=0 THEN {literal(CATEGORY)} ELSE 'green' END,'fresh' "
+            f"FROM range({start},{start+20})t(i)"
+        )
+    with sql_client(
+        args.driver, socket, root / "descriptor-join-cache", args.postgres_extension
+    ) as reader:
+        attach(reader, services.dsn, alias, directory, schema)
+        reader("SET threads=1")
+        reader("SET disabled_optimizers='common_subplan'")
+        report = json.loads(reader(native_search(alias)))
+        assert json.loads(report["diagnostics"])["routes"]["f_files"] == 16
+        first = (
+            f"ducklake_vortex_search('{alias}','main','items','knn',"
+            f"{vector}::FLOAT[],5, category:={literal(CATEGORY)})"
+        )
+        second = (
+            f"ducklake_vortex_search('{alias}','main','items','knn',"
+            f"{vector}::FLOAT[],5, category:='green')"
+        )
+        # Each scan reserves 17 descriptors during materialization, so it must not hold
+        # the reservation for a subsequent EOF while the other input is being scanned.
+        assert (
+            reader(f"SELECT count(*) FROM {first} a POSITIONAL JOIN {second} b") == "5"
+        )
+    require_no_pins(server.bound.backend)
+
+
 def exercise(args, services):
     store = AuditedObjects(services.root_client, services.bucket, "attached-b/")
     backend = Backend(services.dsn, "r6_attached_b", store)
@@ -2983,6 +3044,9 @@ def exercise(args, services):
                 check_later_read_commit_error(args, services, backend, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 check_capture_with_local_flush(writer, services, data, root)
+                check_f_descriptor_delivery(
+                    args, writer, services, server, store, data, root, path
+                )
                 return report
         finally:
             server.shutdown()

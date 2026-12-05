@@ -240,6 +240,8 @@ public:
 	virtual optional_idx GetExactDataFileRowCount(TableIndex table_id, DuckLakeSnapshot snapshot);
 	vector<DuckLakeInlinedTableInfo> ReadInlinedTableRegistry(TableIndex table_id, DuckLakeSnapshot snapshot);
 	virtual idx_t GetNetInlinedRowCount(const string &inlined_table_name, DuckLakeSnapshot snapshot);
+	//! Check whether a PostgreSQL layout has a physical row to flush, including ended rows.
+	bool HasPostgresInlineRowsForFlush(const string &table_name, DuckLakeSnapshot snapshot);
 	//! SQL builders for stats-refresh metadata lookups; caller substitutes placeholders + executes.
 	static string GetExactDataFileRowCountSql(TableIndex table_id, const string &inlined_deletion_table);
 	static string GetNetInlinedRowCountSql(const string &inlined_table_name);
