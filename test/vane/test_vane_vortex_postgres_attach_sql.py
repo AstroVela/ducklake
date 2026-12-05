@@ -1638,6 +1638,23 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT min(amount) FROM rewrite_layout.amounts") == "2"
     assert writer("SELECT max(amount) FROM rewrite_layout.amounts") == "10"
     assert writer("SELECT sum(amount) FROM rewrite_layout.amounts") == "22"
+
+    # A retained, empty physical layout predates the current sort key. It must not
+    # participate in the flush plan for the current nonempty layout.
+    writer("CREATE TABLE rewrite_layout.sorted_layout(i BIGINT)")
+    writer(
+        "CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'sorted_layout')"
+    )
+    writer("INSERT INTO rewrite_layout.sorted_layout VALUES (1)")
+    for column in ("c1", "c2", "c3"):
+        writer(f"ALTER TABLE rewrite_layout.sorted_layout ADD COLUMN {column} BIGINT DEFAULT 0")
+    writer("INSERT INTO rewrite_layout.sorted_layout VALUES (2,3,4,5)")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_layout')")
+    writer("ALTER TABLE rewrite_layout.sorted_layout SET SORTED BY (c3)")
+    writer("INSERT INTO rewrite_layout.sorted_layout VALUES (3,4,5,6)")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_layout')")
+    assert writer("SELECT count(*) FROM rewrite_layout.sorted_layout") == "3"
+    assert writer("SELECT sum(c3) FROM rewrite_layout.sorted_layout") == "11"
     writer("DETACH rewrite_layout")
 
 
