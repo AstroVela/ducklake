@@ -393,18 +393,21 @@ index 0000000..2f3b23a
 +
 +} // namespace duckdb
 diff --git a/src/postgres_aws.cpp b/src/postgres_aws.cpp
-index cb2de72..dcc7c97 100644
+index cb2de72..cb21011 100644
 --- a/src/postgres_aws.cpp
 +++ b/src/postgres_aws.cpp
-@@ -6,6 +6,7 @@
+@@ -5,7 +5,10 @@
+ 
  #include "dbconnector/defer.hpp"
  
++#include "duckdb/main/client_config.hpp"
++#include "duckdb/main/settings.hpp"
  #include "duckdb/parser/keyword_helper.hpp"
 +#include "duckdb/common/types/uuid.hpp"
  #include "postgres_secrets.hpp"
  #include "postgres_utils.hpp"
  
-@@ -55,9 +56,8 @@ static unique_ptr<SecretEntry> GetRdsSecret(SecretManager &secret_manager, Conne
+@@ -55,10 +58,12 @@ static unique_ptr<SecretEntry> GetRdsSecret(SecretManager &secret_manager, Conne
  	return secret_entry;
  }
  
@@ -413,9 +416,13 @@ index cb2de72..dcc7c97 100644
                                                const PostgresAwsRdsTokenConfig &token_config) {
 -	DatabaseInstance &db = attached_db.GetDatabase();
  	Connection conn(db);
++	// This private connection must not start a transaction in an attached catalog while refreshing its credentials.
++	auto &client_config = ClientConfig::GetConfig(*conn.context);
++	client_config.user_settings.SetUserSetting(ImmediateTransactionModeSetting::SettingIndex, Value::BOOLEAN(false));
  	RunQuery(conn, "LOAD aws");
  	RunQuery(conn, "BEGIN TRANSACTION");
-@@ -67,7 +67,7 @@ std::string PostgresAws::GenerateRdsAuthToken(AttachedDatabase &attached_db,
+ 	auto deferred_rollback = dbconnector::Defer([&conn] { conn.Query("ROLLBACK"); });
+@@ -67,7 +72,7 @@ std::string PostgresAws::GenerateRdsAuthToken(AttachedDatabase &attached_db,
  	auto template_secret = GetRdsSecret(secret_manager, conn, token_config.rds_secret_name);
  	const auto &kv_template_secret = dynamic_cast<const KeyValueSecret &>(*template_secret->secret);
  

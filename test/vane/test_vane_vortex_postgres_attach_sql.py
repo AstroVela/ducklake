@@ -1620,6 +1620,22 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     assert writer("SELECT count(*) FROM rewrite_layout.items") == "3"
     assert writer("SELECT max(cost) FROM rewrite_layout.items") == "9"
     assert writer("SELECT sum(cost) FROM rewrite_layout.items") == "23"
+
+    # PostgreSQL stores UBIGINT in text columns, whose physical order is not numeric order.
+    writer("CREATE TABLE rewrite_layout.amounts(id BIGINT, amount UBIGINT)")
+    writer(
+        "CALL ducklake_set_option('rewrite_layout','data_inlining_row_limit',16,table_name=>'amounts')"
+    )
+    writer("INSERT INTO rewrite_layout.amounts VALUES (10000,5)")
+    writer("INSERT INTO rewrite_layout.amounts SELECT range,5 FROM range(20)")
+    writer("ALTER TABLE rewrite_layout.amounts ADD COLUMN cost BIGINT DEFAULT 7")
+    writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'amounts')")
+    writer("INSERT INTO rewrite_layout.amounts VALUES (20000,2,7),(20001,10,7)")
+    writer("DELETE FROM rewrite_layout.amounts WHERE id < 19")
+    writer("CALL ducklake_rewrite_data_files('rewrite_layout','amounts',delete_threshold=>0.5)")
+    assert writer("SELECT min(amount) FROM rewrite_layout.amounts") == "2"
+    assert writer("SELECT max(amount) FROM rewrite_layout.amounts") == "10"
+    assert writer("SELECT sum(amount) FROM rewrite_layout.amounts") == "22"
     writer("DETACH rewrite_layout")
 
 
@@ -2060,6 +2076,24 @@ def check_postgres_config_visibility(reader, writer, services, backend, root):
         postgres.execute(
             f"ALTER TABLE {schema}.ducklake_data_file DISABLE ROW LEVEL SECURITY"
         )
+
+    # Maintenance must verify the catalog under its own metadata settings, even if a regular
+    # query has already populated a schema cache entry for the same version.
+    assert reader("SELECT id FROM config_limited.settings_b WHERE id=42") == "42"
+    with backend.connect() as postgres:
+        postgres.execute(f"ALTER TABLE {schema}.ducklake_column ENABLE ROW LEVEL SECURITY")
+        postgres.execute(
+            f"CREATE POLICY maintenance_columns ON {schema}.ducklake_column FOR SELECT "
+            "TO r6_limited_options USING (true)"
+        )
+    try:
+        reader(
+            "CALL ducklake_merge_adjacent_files('config_limited','settings_b')",
+            "row-level security policy",
+        )
+    finally:
+        with backend.connect() as postgres:
+            postgres.execute(f"ALTER TABLE {schema}.ducklake_column DISABLE ROW LEVEL SECURITY")
 
     writer("CREATE TABLE config_writer.stats_rewrite(id BIGINT)")
     writer("INSERT INTO config_writer.stats_rewrite SELECT range FROM range(20)")
