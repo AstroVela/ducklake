@@ -64,10 +64,11 @@ void VerifyAttachedMetadata(DuckLakeTransaction &transaction) {
 	for (auto relation : relations) {
 		if (!names.empty()) {
 			names += ", ";
-			qualified += ", ";
+			qualified += " UNION ALL ";
 		}
 		names += DuckLakeUtil::PostgresStringLiteral(relation);
-		qualified += schema_identifier + "." + DuckLakeUtil::SQLIdentifierToString(relation);
+		qualified += "(SELECT 1 FROM " + schema_identifier + "." + DuckLakeUtil::SQLIdentifierToString(relation) +
+		             " LIMIT 0)";
 	}
 	auto sql = Value(StringUtil::Format(R"(
 WITH cached_relations AS (
@@ -75,7 +76,7 @@ WITH cached_relations AS (
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
     WHERE n.nspname=%s AND c.relname IN (%s)
-), lock_probe AS (SELECT 1 FROM %s LIMIT 0)
+), lock_probe AS (%s)
 SELECT pg_catalog.current_setting('transaction_isolation'),
        EXISTS (SELECT 1 FROM cached_relations c WHERE c.relrowsecurity AND pg_catalog.row_security_active(c.oid)),
        COALESCE((SELECT pg_catalog.string_agg(
