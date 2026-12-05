@@ -149,7 +149,15 @@ vector<DuckLakeDataFile> LocalTableChanges::GetTransactionLocalFiles(TableIndex 
 	if (entry == changes.end()) {
 		return vector<DuckLakeDataFile>();
 	}
-	return entry->second.new_data_files;
+	vector<DuckLakeDataFile> files;
+	for (auto &file : entry->second.new_data_files) {
+		// SQL reads keep the original inline representation until the
+		// physical flush is published with its metadata transaction.
+		if (!file.begin_snapshot.IsValid()) {
+			files.push_back(file);
+		}
+	}
+	return files;
 }
 
 bool LocalTableChanges::HasFlushedDataFile(TableIndex table_id, const string &path) const {
@@ -567,7 +575,8 @@ bool LocalTableChanges::HasLocalDeleteForFile(TableIndex table_id, const string 
 	}
 	auto &table_changes = entry->second;
 	auto file_entry = table_changes.new_delete_files.find(path);
-	return file_entry != table_changes.new_delete_files.end() && !file_entry->second.empty();
+	return file_entry != table_changes.new_delete_files.end() && !file_entry->second.empty() &&
+	       file_entry->second.back().source == DeleteFileSource::REGULAR;
 }
 
 void LocalTableChanges::GetLocalDeleteForFile(TableIndex table_id, const string &path, DuckLakeFileData &result) const {
@@ -582,11 +591,17 @@ void LocalTableChanges::GetLocalDeleteForFile(TableIndex table_id, const string 
 		return;
 	}
 	auto &delete_file = file_entry->second.back();
+	if (delete_file.source == DeleteFileSource::FLUSH) {
+		// A staged physical mask is not a logical delete. The original
+		// committed mask and inline positions remain visible until commit.
+		return;
+	}
 	result.path = delete_file.file_name;
 	result.file_size_bytes = delete_file.file_size_bytes;
 	result.footer_size = delete_file.footer_size;
 	result.encryption_key = delete_file.encryption_key;
 	result.format = delete_file.format;
+	result.delete_snapshot_max = delete_file.max_snapshot;
 }
 
 bool LocalTableChanges::HasLocalInlinedFileDeletes(TableIndex table_id) const {
@@ -967,6 +982,7 @@ bool DuckLakeTransaction::HasMetadataChanges() const {
 }
 
 void GetTransactionTableChanges(reference<CatalogEntry> table_entry, TransactionChangeInformation &changes) {
+	auto &final_table = table_entry.get().Cast<DuckLakeTableEntry>();
 	while (true) {
 		auto &table = table_entry.get().Cast<DuckLakeTableEntry>();
 		switch (table.GetLocalChange().type) {
@@ -1002,9 +1018,13 @@ void GetTransactionTableChanges(reference<CatalogEntry> table_entry, Transaction
 		case LocalChangeType::NONE:
 		case LocalChangeType::CREATED:
 		case LocalChangeType::RENAMED: {
-			// write any new tables that we created
+			// Intermediate names in the chain never become visible. A rename
+			// also conflicts with another change of this committed identity.
 			auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-			changes.created_tables[schema.name].insert(table);
+			changes.created_tables[schema.name].insert(final_table);
+			if (table.GetLocalChange().type == LocalChangeType::RENAMED && !table.GetTableId().IsTransactionLocal()) {
+				changes.altered_tables.insert(table.GetTableId());
+			}
 			break;
 		}
 		default:
@@ -1018,6 +1038,7 @@ void GetTransactionTableChanges(reference<CatalogEntry> table_entry, Transaction
 }
 
 void GetTransactionViewChanges(reference<CatalogEntry> view_entry, TransactionChangeInformation &changes) {
+	auto &final_view = view_entry.get().Cast<DuckLakeViewEntry>();
 	while (true) {
 		auto &view = view_entry.get().Cast<DuckLakeViewEntry>();
 		switch (view.GetLocalChange().type) {
@@ -1033,9 +1054,12 @@ void GetTransactionViewChanges(reference<CatalogEntry> view_entry, TransactionCh
 		case LocalChangeType::NONE:
 		case LocalChangeType::CREATED:
 		case LocalChangeType::RENAMED: {
-			// write any new view that we created
+			// Only the last name in this transaction's change chain is new.
 			auto &schema = view.ParentSchema().Cast<DuckLakeSchemaEntry>();
-			changes.created_tables[schema.name].insert(view);
+			changes.created_tables[schema.name].insert(final_view);
+			if (view.GetLocalChange().type == LocalChangeType::RENAMED && !view.GetViewId().IsTransactionLocal()) {
+				changes.altered_views.insert(view.GetViewId());
+			}
 			break;
 		}
 		default:
@@ -1475,6 +1499,13 @@ DuckLakeDeleteFileInfo DuckLakeTransaction::GetNewDeleteFile(TableIndex table_id
 	delete_file.encryption_key = file.encryption_key;
 	delete_file.begin_snapshot = file.begin_snapshot;
 	delete_file.max_snapshot = file.max_snapshot;
+	auto resolve_publication = [&](optional_idx &snapshot) {
+		if (snapshot.IsValid() && snapshot.GetIndex() == DuckLakeConstants::PENDING_DELETE_SNAPSHOT) {
+			snapshot = commit_state.commit_snapshot.snapshot_id;
+		}
+	};
+	resolve_publication(delete_file.begin_snapshot);
+	resolve_publication(delete_file.max_snapshot);
 	return delete_file;
 }
 
@@ -2019,14 +2050,19 @@ void DuckLakeTransaction::DeleteInlinedData(const DuckLakeInlinedTableInfo &inli
 	metadata_manager.DeleteInlinedData(inlined_table);
 }
 
-void DuckLakeTransaction::DeleteFlushedInlinedData(const DuckLakeInlinedTableInfo &inlined_table,
-                                                   idx_t flush_snapshot_id) {
-	AcquirePostgresInlineSnapshot(true);
-	auto &metadata_manager = GetMetadataManager();
-	metadata_manager.DeleteFlushedInlinedData(inlined_table, flush_snapshot_id);
+bool DuckLakeTransaction::HasStagedInlineFlush(const string &table_name) const {
+	for (auto &flush : state->flushed_inlined_tables) {
+		if (flush.inlined_table.table_name == table_name) {
+			return true;
+		}
+	}
+	return false;
 }
 
-void DuckLakeTransaction::MarkInlinedDataForDeletion(DuckLakeInlinedTableInfo inlined_table, idx_t flush_snapshot_id) {
+void DuckLakeTransaction::StageInlinedDataFlush(DuckLakeInlinedTableInfo inlined_table, idx_t flush_snapshot_id) {
+	if (HasStagedInlineFlush(inlined_table.table_name)) {
+		throw TransactionException("DuckLake inline layout already has a staged flush");
+	}
 	state->flushed_inlined_tables.push_back({std::move(inlined_table), flush_snapshot_id});
 }
 
@@ -2481,6 +2517,9 @@ void DuckLakeTransaction::AddNewInlinedDeletes(TableIndex table_id, const string
 	if (new_deletes.empty()) {
 		return;
 	}
+	if (HasStagedInlineFlush(table_name)) {
+		throw TransactionException("Cannot delete rows of a staged inline flush; commit the flush first");
+	}
 	state->local_changes.AddNewInlinedDeletes(table_id, table_name, std::move(new_deletes));
 }
 
@@ -2781,18 +2820,16 @@ void DuckLakeTransaction::AlterEntry(CatalogEntry &entry, unique_ptr<CatalogEntr
 static void HandleRenameOldEntry(DuckLakeCatalogSet &entries, const string &old_name, const string &new_name,
                                  TableIndex id, bool entry_is_transaction_local, set<TableIndex> &renamed_set,
                                  const set<TableIndex> &dropped_set) {
-	if (id.IsTransactionLocal()) {
-		// entry was created in this same transaction
+	if (entry_is_transaction_local && !StringUtil::CIEquals(old_name, new_name)) {
+		// A rename changes the catalog key, not the identity or history of
+		// earlier overlays. Preserve their entire transaction-owned chain.
 		auto dropped = entries.DropEntry(old_name);
 		auto new_entry_ptr = entries.GetEntry(new_name);
-		if (new_entry_ptr && dropped) {
-			new_entry_ptr->SetChild(std::move(dropped));
-		}
-	} else if (entry_is_transaction_local) {
-		// entry existed before this transaction and has already been renamed earlier in this txn
-		entries.DropEntry(old_name);
-	} else {
-		// first rename of a committed entry
+		D_ASSERT(new_entry_ptr && dropped && !new_entry_ptr->HasChild());
+		new_entry_ptr->SetChild(std::move(dropped));
+	}
+	// A case-only rename already links the previous overlay in CreateEntry.
+	if (!id.IsTransactionLocal()) {
 		// Invariant: an id cannot be both renamed and dropped in the same transaction.
 		D_ASSERT(dropped_set.find(id) == dropped_set.end());
 		renamed_set.insert(id);

@@ -255,8 +255,7 @@ WHERE begin_snapshot <= {SNAPSHOT_ID} AND end_snapshot IS NOT NULL
 
 	transaction.AppendFiles(global_state.table.GetTableId(), std::move(global_state.written_files));
 	cleanup.paths.clear();
-	transaction.DeleteFlushedInlinedData(inlined_table, snapshot.snapshot_id);
-	transaction.MarkInlinedDataForDeletion(inlined_table, snapshot.snapshot_id);
+	transaction.StageInlinedDataFlush(inlined_table, snapshot.snapshot_id);
 	return SinkFinalizeType::READY;
 }
 
@@ -345,7 +344,7 @@ public:
 		if (transaction.GetMetadataManager().HasPostgresInlineRowsForFlush(layout.table_name, snapshot)) {
 			throw TransactionException("DuckLake inline layout changed before retirement; retry the flush");
 		}
-		transaction.MarkInlinedDataForDeletion(layout, snapshot.snapshot_id);
+		transaction.StageInlinedDataFlush(layout, snapshot.snapshot_id);
 		chunk.SetCardinality(1);
 		chunk.SetValue(0, 0, Value(table.schema.name));
 		chunk.SetValue(1, 0, Value(table.name));
@@ -529,6 +528,7 @@ struct FileDeleteInfo {
 	string existing_delete_path;
 	bool existing_delete_path_is_relative = false;
 	idx_t existing_delete_begin_snapshot = 0;
+	optional_idx existing_delete_snapshot_max;
 	string existing_delete_encryption_key;
 	DeleteFileFormat existing_delete_format = DeleteFileFormat::PARQUET;
 };
@@ -567,7 +567,7 @@ OR EXISTS (
 SELECT del.file_id, data.path, data.path_is_relative, del.row_id, del.begin_snapshot,
        existing_del.delete_file_id, existing_del.path as del_path, existing_del.path_is_relative as del_path_is_relative,
        existing_del.begin_snapshot as del_begin_snapshot, existing_del.encryption_key as del_encryption_key,
-       existing_del.format as del_format
+       existing_del.format as del_format, existing_del.partial_max as del_partial_max
 FROM {METADATA_CATALOG}.%s del
 JOIN {METADATA_CATALOG}.ducklake_data_file data ON del.file_id = data.data_file_id
 LEFT JOIN (
@@ -632,6 +632,9 @@ LEFT JOIN (
 						file_info.existing_delete_format =
 						    DeleteFileFormatFromString(chunk->GetValue(10, row_idx).GetValue<string>());
 					}
+				if (!chunk->GetValue(11, row_idx).IsNull()) {
+					file_info.existing_delete_snapshot_max = chunk->GetValue(11, row_idx).GetValue<idx_t>();
+				}
 				}
 			}
 
@@ -677,6 +680,7 @@ LEFT JOIN (
 			                                     : file_info.existing_delete_path;
 			existing_delete_file_data.encryption_key = file_info.existing_delete_encryption_key;
 			existing_delete_file_data.format = file_info.existing_delete_format;
+			existing_delete_file_data.delete_snapshot_max = file_info.existing_delete_snapshot_max;
 
 			auto existing_deletions = DuckLakeDeleteFilter::ScanDeleteFile(context, existing_delete_file_data);
 
@@ -858,6 +862,9 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 			auto snapshot = transaction.GetSnapshot();
 			auto inlined_tables = table.GetInlinedDataTables(transaction, snapshot);
 			for (auto &inlined_table : inlined_tables) {
+				if (transaction.HasStagedInlineFlush(inlined_table.table_name)) {
+					continue;
+				}
 				// Do not bind a data flush against an empty layout. Retire a superseded
 				// registration at execution, retaining the physical relation for old MVCC readers.
 				if (ducklake_catalog.HasPostgresMetadata() &&
