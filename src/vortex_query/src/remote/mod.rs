@@ -442,7 +442,6 @@ pub(crate) struct Search {
 
 pub(crate) struct ReadLease {
     pub broker: Arc<Broker>,
-    _fresh: Vec<Arc<FreshRead>>,
 }
 
 async fn interruptible<T>(
@@ -785,9 +784,10 @@ pub(crate) fn search(
         Ok(Search {
             diagnostics,
             hits,
+            // All B/F values are materialized now; local descriptors no longer participate
+            // in delivery. Retain only the remote authorization and pins through SQL delivery.
             lease: ReadLease {
                 broker: broker.clone(),
-                _fresh: fresh.into_iter().map(|(_, reader)| reader).collect(),
             },
         })
     };

@@ -697,8 +697,15 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 				continue;
 			}
 			auto &table = table_ref.get();
-			auto inlined_tables = table.GetInlinedDataTables(transaction, transaction.GetSnapshot());
+			auto snapshot = transaction.GetSnapshot();
+			auto inlined_tables = table.GetInlinedDataTables(transaction, snapshot);
 			for (auto &inlined_table : inlined_tables) {
+				// PostgreSQL keeps empty old layouts for readers with earlier registry snapshots.
+				// Do not bind a flush (including current sort expressions) against an empty layout.
+				if (ducklake_catalog.HasPostgresMetadata() &&
+				    !transaction.GetMetadataManager().HasPostgresInlineRowsForFlush(inlined_table.table_name, snapshot)) {
+					continue;
+				}
 				DuckLakeDataFlusher compactor(context, ducklake_catalog, transaction, *input.binder, table.GetTableId(),
 				                              inlined_table);
 				flushes.push_back(compactor.GenerateFlushCommand());
