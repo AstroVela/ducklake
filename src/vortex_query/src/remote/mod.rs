@@ -539,7 +539,8 @@ pub(crate) fn search(
     let broker = Broker::connect(&node.socket)?;
     let pending = async {
         let vector_bytes = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
-        let vector_cache = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
+        let vector_segments = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
+        let vector_backing = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
         let mut local: BTreeMap<_, _> = files
             .into_iter()
             .map(|(id, file)| {
@@ -549,7 +550,8 @@ pub(crate) fn search(
                         file,
                         broker.authorization(),
                         vector_bytes.clone(),
-                        vector_cache.clone(),
+                        vector_segments.clone(),
+                        vector_backing.clone(),
                     )),
                 )
             })

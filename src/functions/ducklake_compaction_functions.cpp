@@ -495,11 +495,12 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique
 
 unique_ptr<LogicalOperator>
 DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry> source_files) {
-	// get the table entry at the specified snapshot
+	// The source group's version is table-local. A version-only catalog cache may
+	// have been loaded at a different table's source snapshot and omit historical columns.
 	auto snapshot_id = source_files[0].file.begin_snapshot;
 	DuckLakeSnapshot snapshot(snapshot_id, source_files[0].schema_version, 0, 0);
 
-	auto entry = catalog.GetEntryById(transaction, snapshot, table_id);
+	auto entry = catalog.GetEntryForPhysicalSnapshot(transaction, snapshot, table_id);
 	if (!entry) {
 		throw InternalException("DuckLakeCompactor: failed to find table entry for given snapshot id");
 	}
@@ -700,7 +701,8 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 
 	auto sort_data = latest_table.GetSortData();
 	if (sort_data) {
-		root = DuckLakeCompactor::InsertSort(binder, root, latest_table, sort_data);
+		auto layout_sort = DuckLakeSort::ForLayout(*sort_data, latest_table, table);
+		root = DuckLakeCompactor::InsertSort(binder, root, table, &layout_sort);
 	}
 
 	// generate the LogicalCopyToFile

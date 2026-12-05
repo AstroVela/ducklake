@@ -14,7 +14,7 @@
 
 namespace duckdb {
 
-class ColumnList;
+class DuckLakeTableEntry;
 
 struct DuckLakeSortField {
 	idx_t sort_key_index = 0;
@@ -28,9 +28,11 @@ struct DuckLakeSort {
 	idx_t sort_id = 0;
 	vector<DuckLakeSortField> fields;
 
-	//! Build a SQL ORDER BY clause from the sort fields, mapping inlined columns
-	static string BuildSortOrderSQL(const DuckLakeSort &sort_data, const ColumnList &current_columns,
-	                                const ColumnList &inlined_columns);
+	//! Bind current sort expressions to a historical physical layout by immutable field ID.
+	static DuckLakeSort ForLayout(const DuckLakeSort &sort_data, const DuckLakeTableEntry &current,
+	                              const DuckLakeTableEntry &layout);
+	//! Render the already-mapped logical order for the inline delete-position query.
+	static string BuildSortOrderSQL(const DuckLakeSort &sort_data);
 };
 
 } // namespace duckdb

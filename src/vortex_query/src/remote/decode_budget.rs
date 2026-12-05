@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message;
+use vortex::array::arrays::constant::Constant;
 use vortex::array::serde::SerializedArray;
 use vortex::array::{ArrayRef, VortexSessionExecute, arrays::PrimitiveArray};
+use vortex::dtype::{DType, PType};
 use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt};
 use vortex::encodings::pco::PcoMetadata;
 use vortex::encodings::zstd::ZstdMetadata;
@@ -154,11 +156,47 @@ fn text_decode_bytes(
     Ok(bytes)
 }
 
+// Inspect the original, unfiltered array tree. A List filter can hide a large
+// backing in its logical length while retaining the full child for execution.
+// Include nullable slots and the complete original float backing, not only the
+// valid Pco values or the rows matched by the category predicate.
+fn vector_backing_bytes(array: &ArrayRef) -> VortexResult<usize> {
+    let float = |dtype: &DType| matches!(dtype, DType::Primitive(PType::F32, _));
+    let own = match array.dtype() {
+        dtype if float(dtype) => array.len(),
+        DType::List(element, _) if float(element) => array
+            .as_opt::<Constant>()
+            .map_or(0, |constant| constant.scalar().as_list().len()),
+        DType::FixedSizeList(element, size, _) if float(element) => array
+            .len()
+            .checked_mul(*size as usize)
+            .ok_or_else(|| vortex_err!("DuckLake F vector backing length overflow"))?,
+        _ => 0,
+    };
+    let own = own
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| vortex_err!("DuckLake F vector backing byte overflow"))?;
+    let children = array.children_iter().try_fold(0_usize, |sum, child| {
+        sum.checked_add(vector_backing_bytes(child)?)
+            .ok_or_else(|| vortex_err!("DuckLake F vector backing byte overflow"))
+    })?;
+    // For a primitive encoding, the parent and its children describe the same
+    // logical values. Take their maximum; sibling fields are distinct work.
+    let bytes = own.max(children);
+    vortex_ensure!(
+        bytes <= super::MAX_F_VECTOR_READ_BYTES,
+        "DUCKLAKE_F_VECTOR_BYTES: original vector backing exceeds its decoded byte budget"
+    );
+    Ok(bytes)
+}
+
 fn declared_decode_bytes(
     array: SerializedArray,
     flat: &FlatLayout,
     session: &VortexSession,
-) -> VortexResult<u64> {
+    budget: &DecodeBudget,
+    inspect_vector: bool,
+) -> VortexResult<(u64, usize)> {
     let context: &ReadContext = flat.array_ctx();
     let mut stack = vec![array.clone()];
     let mut bytes = 0_u64;
@@ -174,20 +212,29 @@ fn declared_decode_bytes(
         compressed_text |= matches!(encoding.as_ref(), "vortex.fsst" | "vortex.onpair");
         stack.extend((0..array.nchildren()).map(|index| array.child(index)));
     }
-    // Numeric frame/page bounds are checked before deserialization or execution
-    // of any length child. The text codecs allocate from these logical lengths.
-    if compressed_text {
+    let mut backing = 0;
+    // Deserialization may execute numeric offset children, and text inspection
+    // executes the length children. Reserve that work before doing it, separately
+    // from admission of the eventual projection (which deserializes again).
+    if compressed_text || inspect_vector {
+        budget.charge(bytes)?;
         let length = usize::try_from(flat.row_count())
             .map_err(|_| vortex_err!("Invalid Vortex flat segment length"))?;
         let decoded = array.decode(flat.dtype(), length, context, session)?;
-        bytes = text_decode_bytes(decoded, session, bytes)?;
+        if inspect_vector {
+            backing = vector_backing_bytes(&decoded)?;
+        }
+        if compressed_text {
+            bytes = text_decode_bytes(decoded, session, bytes)?;
+        }
     }
-    Ok(bytes)
+    Ok((bytes, backing))
 }
 
 struct BoundedSegments {
     inner: Arc<dyn SegmentSource>,
     layouts: Arc<BTreeMap<SegmentId, Vec<FlatLayout>>>,
+    lengths: Arc<BTreeMap<SegmentId, usize>>,
     budget: Arc<DecodeBudget>,
     fresh: Option<Arc<FreshRead>>,
     session: VortexSession,
@@ -218,11 +265,23 @@ impl SegmentSource for BoundedSegments {
                 Ok(None) => {}
             }
         }
+        let inspect_vector = if let Some(reader) = &fresh {
+            let Some(&length) = self.lengths.get(&id) else {
+                return Box::pin(async { Err(vortex_err!("Missing Vortex segment length")) });
+            };
+            match reader.admit_vector_segment(id, length) {
+                Ok(active) => active,
+                Err(error) => return Box::pin(async move { Err(error) }),
+            }
+        } else {
+            false
+        };
         let segment = self.inner.request(id);
         let session = self.session.clone();
         Box::pin(async move {
             let segment = segment.await?;
             let mut bytes = 0;
+            let mut backing = 0;
             for flat in layouts {
                 let array = match flat.array_tree() {
                     Some(tree) => {
@@ -232,11 +291,14 @@ impl SegmentSource for BoundedSegments {
                 };
                 // A segment can appear in multiple layout references. Check every
                 // reference, but charge the maximum expansion of this one read.
-                bytes = bytes.max(declared_decode_bytes(array, &flat, &session)?);
+                let (compressed, vector) =
+                    declared_decode_bytes(array, &flat, &session, &budget, inspect_vector)?;
+                bytes = bytes.max(compressed);
+                backing = backing.max(vector);
             }
             budget.charge(bytes)?;
             if let Some(reader) = fresh {
-                reader.remember_vector_segment(id, segment.clone(), bytes)?;
+                reader.remember_vector_segment(id, segment.clone(), bytes, backing)?;
             }
             Ok(segment)
         })
@@ -260,12 +322,24 @@ pub(super) fn guard_file(
             stack.extend(layout.children()?);
         }
     }
+    let lengths = layouts
+        .keys()
+        .map(|&id| {
+            let spec = file
+                .footer()
+                .segment_map()
+                .get(*id as usize)
+                .ok_or_else(|| vortex_err!("Missing Vortex segment length"))?;
+            Ok((id, spec.length as usize))
+        })
+        .collect::<VortexResult<BTreeMap<_, _>>>()?;
     let inner = file.segment_source();
     let session = file.session().clone();
     Ok(file
         .with_segment_source(Arc::new(BoundedSegments {
             inner,
             layouts: Arc::new(layouts),
+            lengths: Arc::new(lengths),
             budget,
             fresh,
             session,
@@ -333,6 +407,7 @@ mod tests {
             authorize,
             Arc::new(AtomicUsize::new(segment.len())),
             cache.clone(),
+            Arc::new(AtomicUsize::new(16)),
         ));
         let calls = Arc::new(AtomicUsize::new(0));
         let source = BoundedSegments {
@@ -340,7 +415,14 @@ mod tests {
                 buffer: segment.clone(),
                 calls: calls.clone(),
             }),
-            layouts: Arc::new(BTreeMap::from([(id, vec![flat])])),
+            layouts: Arc::new(BTreeMap::from([
+                (id, vec![flat.clone()]),
+                (SegmentId::from(2_u32), vec![flat]),
+            ])),
+            lengths: Arc::new(BTreeMap::from([
+                (id, segment.len()),
+                (SegmentId::from(2_u32), segment.len()),
+            ])),
             budget: Arc::new(DecodeBudget::new()),
             fresh: Some(reader.clone()),
             session,
@@ -352,8 +434,12 @@ mod tests {
             assert_eq!(calls.load(Ordering::Relaxed), 1);
             assert_eq!(auths.load(Ordering::Relaxed), 1);
             assert_eq!(cache.load(Ordering::Relaxed), 0);
+            // No source request or allocation is permitted for another segment
+            // when its declared length cannot be admitted.
+            assert!(source.request(SegmentId::from(2_u32)).await.is_err());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
         }
-        assert_eq!(cache.load(Ordering::Relaxed), segment.len());
+        assert_eq!(cache.load(Ordering::Relaxed), 0);
         source.request(id).await?;
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         Ok(())
@@ -393,8 +479,38 @@ mod tests {
                 ReadContext::new(array_context.to_ids()),
             );
             let array = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
-            assert_eq!(declared_decode_bytes(array, &flat, &session)?, expected);
+            assert_eq!(
+                declared_decode_bytes(array, &flat, &session, &DecodeBudget::new(), false)?.0,
+                expected
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn original_list_backing_counts_nullable_and_unselected_values() -> VortexResult<()> {
+        use vortex::array::arrays::ListArray;
+        use vortex::array::validity::Validity;
+        let session = VortexSession::default();
+        let array_context = ArrayContext::empty();
+        let elements =
+            PrimitiveArray::from_iter([Some(1_f32), None, None, Some(2_f32)]).into_array();
+        let offsets = PrimitiveArray::from_iter([0_u32, 1, 3, 4]).into_array();
+        let list = ListArray::new(elements, offsets, Validity::NonNullable).into_array();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in list.serialize(&array_context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let flat = FlatLayout::new(
+            3,
+            list.dtype().clone(),
+            SegmentId::from(0_u32),
+            ReadContext::new(array_context.to_ids()),
+        );
+        let serialized = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
+        let (_, backing) =
+            declared_decode_bytes(serialized, &flat, &session, &DecodeBudget::new(), true)?;
+        assert_eq!(backing, 16);
         Ok(())
     }
 
