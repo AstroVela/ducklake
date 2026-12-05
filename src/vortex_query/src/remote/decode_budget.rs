@@ -249,7 +249,7 @@ fn typed_decode_bytes(array: &ArrayRef, session: &VortexSession) -> VortexResult
     if let Some(zstd) = array.as_opt::<Zstd>() {
         let metadata = <Zstd as VTable>::serialize(zstd, session)?
             .ok_or_else(|| vortex_err!("Missing Vortex Zstd frame metadata"))?;
-        let metadata = ZstdMetadata::decode(&metadata)
+        let metadata = ZstdMetadata::decode(metadata.as_slice())
             .map_err(|error| vortex_err!("Invalid Vortex Zstd metadata: {error}"))?;
         bytes = add_decode_bytes(bytes, zstd_frame_bytes(&metadata)?)?;
         if is_text {
