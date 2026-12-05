@@ -54,8 +54,8 @@ pub(crate) use broker::{Broker, MAX_OPEN_REQUEST};
 use crate::build_generation;
 use crate::mixed::{Candidate, MixedHit, RowRef, TopK};
 use crate::source::{
-    BusinessFields, BusinessRow, Capture, PhysicalSource, decode_business, decode_vectors,
-    physical_name,
+    BusinessFields, BusinessRow, Capture, PhysicalSource, decode_business, decode_selected_vectors,
+    decode_vectors, physical_name,
 };
 use decode_budget::{DecodeBudget, guard_file};
 use local::{FreshRead, FreshReservation, OpenFresh};
@@ -539,6 +539,7 @@ pub(crate) fn search(
     let broker = Broker::connect(&node.socket)?;
     let pending = async {
         let vector_bytes = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
+        let vector_cache = Arc::new(AtomicUsize::new(MAX_F_VECTOR_READ_BYTES));
         let mut local: BTreeMap<_, _> = files
             .into_iter()
             .map(|(id, file)| {
@@ -548,6 +549,7 @@ pub(crate) fn search(
                         file,
                         broker.authorization(),
                         vector_bytes.clone(),
+                        vector_cache.clone(),
                     )),
                 )
             })
@@ -596,7 +598,7 @@ pub(crate) fn search(
             .open_read(file_reader)
             .await?;
         let base = match &decode_budget {
-            Some(budget) => guard_file(base, budget.clone())?,
+            Some(budget) => guard_file(base, budget.clone(), None)?,
             None => base,
         };
         vortex_ensure!(
@@ -688,6 +690,7 @@ pub(crate) fn search(
             let source = guard_file(
                 source,
                 decode_budget.as_ref().expect("attached F budget").clone(),
+                Some(reader.clone()),
             )?;
             vortex_ensure!(
                 source.row_count() == entry.file.rows,
@@ -972,7 +975,7 @@ async fn score_fresh_file(
         let mut row = 0;
         while let Some(batch) = stream.next().await {
             let batch = batch?;
-            let decoded = decode_vectors(&batch, query.len() as u32, session)?;
+            let decoded = decode_selected_vectors(&batch, query.len() as u32, session)?;
             for vector in decoded.chunks_exact(query.len()) {
                 let offset = *run
                     .get(row)

@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message;
 use vortex::array::serde::SerializedArray;
-use vortex::encodings::zstd::{ZstdBuffersMetadata, ZstdMetadata};
+use vortex::encodings::zstd::ZstdMetadata;
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::file::VortexFile;
 use vortex::layout::layouts::flat::{Flat, FlatLayout};
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex::session::registry::ReadContext;
+
+use super::local::FreshRead;
 
 // The final ranked text budget is separate. A touched compressed segment may not
 // expand beyond 16 MiB, and repeated reads share the query's 64 MiB decode-work
@@ -55,27 +57,23 @@ impl DecodeBudget {
 }
 
 fn compressed_bytes(encoding: &str, metadata: &[u8]) -> VortexResult<u64> {
-    let sizes: Box<dyn Iterator<Item = u64>> = match encoding {
-        "vortex.zstd" => Box::new(
-            ZstdMetadata::decode(metadata)
-                .map_err(|error| vortex_err!("Invalid Vortex Zstd metadata: {error}"))?
-                .frames
-                .into_iter()
-                .map(|frame| frame.uncompressed_size),
-        ),
-        "vortex.zstd_buffers" => Box::new(
-            ZstdBuffersMetadata::decode(metadata)
-                .map_err(|error| vortex_err!("Invalid Vortex Zstd buffer metadata: {error}"))?
-                .uncompressed_sizes
-                .into_iter(),
-        ),
-        _ => return Ok(0),
-    };
-    sizes.into_iter().try_fold(0_u64, |sum, size| {
-        sum.checked_add(size).ok_or_else(|| {
-            vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed frame sizes overflow")
-        })
-    })
+    match encoding {
+        "vortex.zstd" => ZstdMetadata::decode(metadata)
+            .map_err(|error| vortex_err!("Invalid Vortex Zstd metadata: {error}"))?
+            .frames
+            .into_iter()
+            .try_fold(0_u64, |sum, frame| {
+                sum.checked_add(frame.uncompressed_size).ok_or_else(|| {
+                    vortex_err!("DUCKLAKE_SEGMENT_DECODE_BUDGET: compressed frame sizes overflow")
+                })
+            }),
+        // The pinned production Vortex build does not register this experimental
+        // wrapper, and an opaque inner encoding has no bounded-decoding contract.
+        "vortex.zstd_buffers" => Err(vortex_err!(
+            "Unsupported experimental Vortex compressed-buffer encoding"
+        )),
+        _ => Ok(0),
+    }
 }
 
 fn declared_decode_bytes(array: SerializedArray, context: &ReadContext) -> VortexResult<u64> {
@@ -103,6 +101,7 @@ struct BoundedSegments {
     inner: Arc<dyn SegmentSource>,
     layouts: Arc<BTreeMap<SegmentId, Vec<FlatLayout>>>,
     budget: Arc<DecodeBudget>,
+    fresh: Option<Arc<FreshRead>>,
 }
 
 impl SegmentSource for BoundedSegments {
@@ -114,8 +113,23 @@ impl SegmentSource for BoundedSegments {
                 ))
             });
         };
-        let segment = self.inner.request(id);
         let budget = self.budget.clone();
+        let fresh = self.fresh.clone();
+        if let Some(reader) = &fresh {
+            match reader.cached_vector_segment(id) {
+                Ok(Some((buffer, decode_bytes))) => {
+                    let authorize = reader.authorize_cached_segment();
+                    return Box::pin(async move {
+                        authorize.await?;
+                        budget.charge(decode_bytes)?;
+                        Ok(buffer)
+                    });
+                }
+                Err(error) => return Box::pin(async move { Err(error) }),
+                Ok(None) => {}
+            }
+        }
+        let segment = self.inner.request(id);
         Box::pin(async move {
             let segment = segment.await?;
             let mut bytes = 0;
@@ -131,12 +145,19 @@ impl SegmentSource for BoundedSegments {
                 bytes = bytes.max(declared_decode_bytes(array, flat.array_ctx())?);
             }
             budget.charge(bytes)?;
+            if let Some(reader) = fresh {
+                reader.remember_vector_segment(id, segment.clone(), bytes)?;
+            }
             Ok(segment)
         })
     }
 }
 
-pub(super) fn guard_file(file: VortexFile, budget: Arc<DecodeBudget>) -> VortexResult<VortexFile> {
+pub(super) fn guard_file(
+    file: VortexFile,
+    budget: Arc<DecodeBudget>,
+    fresh: Option<Arc<FreshRead>>,
+) -> VortexResult<VortexFile> {
     let mut stack = vec![file.footer().layout().clone()];
     let mut layouts = BTreeMap::<SegmentId, Vec<FlatLayout>>::new();
     while let Some(layout) = stack.pop() {
@@ -155,14 +176,101 @@ pub(super) fn guard_file(file: VortexFile, budget: Arc<DecodeBudget>) -> VortexR
             inner,
             layouts: Arc::new(layouts),
             budget,
+            fresh,
         }))
         .with_caching())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::local::{FreshReservation, OpenFresh};
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use vortex::VortexSessionDefault;
+    use vortex::array::{
+        ArrayContext, IntoArray, arrays::PrimitiveArray, buffer::BufferHandle,
+        serde::SerializeOptions,
+    };
+    use vortex::buffer::ByteBufferMut;
     use vortex::encodings::zstd::ZstdFrameMetadata;
+    use vortex::io::ReadAuthorization;
+    use vortex::session::VortexSession;
+
+    struct CountingSource {
+        buffer: BufferHandle,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl SegmentSource for CountingSource {
+        fn request(&self, _id: SegmentId) -> SegmentFuture {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let buffer = self.buffer.clone();
+            Box::pin(async move { Ok(buffer) })
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fresh_vector_preflight_and_scoring_share_one_segment_read() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let array_context = ArrayContext::empty();
+        let array = PrimitiveArray::from_iter([1_i32, 2, 3, 4]).into_array();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in array.serialize(&array_context, &session, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let segment = BufferHandle::new_host(bytes.freeze());
+        let id = SegmentId::from(1_u32);
+        let flat = FlatLayout::new(
+            4,
+            array.dtype().clone(),
+            id,
+            ReadContext::new(array_context.to_ids()),
+        );
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("fresh");
+        std::fs::write(&path, [0_u8; 16])?;
+        let reservation = FreshReservation::reserve(1).await?;
+        let auths = Arc::new(AtomicUsize::new(0));
+        let auth_marker = auths.clone();
+        let authorize: Arc<ReadAuthorization> = Arc::new(move || {
+            auth_marker.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        });
+        let cache = Arc::new(AtomicUsize::new(segment.len()));
+        let reader = Arc::new(FreshRead::new(
+            OpenFresh::open(path, 16, reservation).await?,
+            authorize,
+            Arc::new(AtomicUsize::new(segment.len())),
+            cache.clone(),
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = BoundedSegments {
+            inner: Arc::new(CountingSource {
+                buffer: segment.clone(),
+                calls: calls.clone(),
+            }),
+            layouts: Arc::new(BTreeMap::from([(id, vec![flat])])),
+            budget: Arc::new(DecodeBudget::new()),
+            fresh: Some(reader.clone()),
+        };
+        {
+            let _reads = reader.vector_reads();
+            source.request(id).await?;
+            source.request(id).await?;
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(auths.load(Ordering::Relaxed), 1);
+            assert_eq!(cache.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(cache.load(Ordering::Relaxed), segment.len());
+        source.request(id).await?;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn experimental_compressed_wrapper_is_not_admitted() {
+        assert!(compressed_bytes("vortex.zstd_buffers", &[]).is_err());
+    }
 
     #[test]
     fn frame_metadata_is_admitted_before_decompression() -> VortexResult<()> {
