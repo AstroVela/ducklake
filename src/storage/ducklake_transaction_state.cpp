@@ -365,6 +365,7 @@ void DuckLakeTransactionState::CheckForConflicts(const TransactionChangeInformat
 		ConflictCheck(table_id, other_changes.tables_inserted_inlined, "set not null", "inserted inlined data into it");
 	}
 	for (auto &view_id : changes.altered_views) {
+		ConflictCheck(view_id, other_changes.dropped_views, "alter view", "dropped it");
 		ConflictCheck(view_id, other_changes.altered_views, "alter view", "altered it");
 	}
 }
@@ -1238,6 +1239,7 @@ void DuckLakeTransactionState::GetNewTableInfo(DuckLakeCommitState &commit_state
 
 	// traverse in reverse order
 	bool column_schema_change = false;
+	bool sort_key_changed = false;
 	for (idx_t table_idx = tables.size(); table_idx > 0; table_idx--) {
 		auto &table = tables[table_idx - 1].get();
 		auto local_change = table.GetLocalChange();
@@ -1253,8 +1255,7 @@ void DuckLakeTransactionState::GetNewTableInfo(DuckLakeCommitState &commit_state
 			break;
 		}
 		case LocalChangeType::SET_SORT_KEY: {
-			auto sort_key = DuckLakeTransaction::GetNewSortKey(commit_state, table);
-			result.new_sort_keys.push_back(std::move(sort_key));
+			sort_key_changed = true;
 			transaction_changes.altered_tables.insert(table_id);
 			break;
 		}
@@ -1292,6 +1293,12 @@ void DuckLakeTransactionState::GetNewTableInfo(DuckLakeCommitState &commit_state
 		case LocalChangeType::DROP_NULL:
 		case LocalChangeType::RENAME_COLUMN:
 		case LocalChangeType::SET_DEFAULT: {
+			// Coalescing a field's final descriptor must not discard the
+			// physical layout and sort-expression effects of a rename.
+			if (local_change.type == LocalChangeType::RENAME_COLUMN) {
+				column_schema_change = true;
+				sort_key_changed |= bool(table.GetSortData());
+			}
 			auto &remaining = field_alter_remaining[local_change.field_index];
 			remaining--;
 			// This is an older thus superseded entry for a field that is altered for multiple times in this
@@ -1314,14 +1321,6 @@ void DuckLakeTransactionState::GetNewTableInfo(DuckLakeCommitState &commit_state
 
 			transaction_changes.altered_tables.insert(table_id);
 			transaction_changes.altered_tables_with_schema_version_changes.insert(table_id);
-			if (local_change.type == LocalChangeType::RENAME_COLUMN) {
-				column_schema_change = true;
-				// persist updated sort expressions (column name was updated in the table entry)
-				if (table.GetSortData()) {
-					auto sort_key = DuckLakeTransaction::GetNewSortKey(commit_state, table);
-					result.new_sort_keys.push_back(std::move(sort_key));
-				}
-			}
 			break;
 		}
 		case LocalChangeType::REMOVE_COLUMN:
@@ -1379,6 +1378,11 @@ void DuckLakeTransactionState::GetNewTableInfo(DuckLakeCommitState &commit_state
 		default:
 			throw NotImplementedException("Unsupported transaction local change");
 		}
+	}
+	if (sort_key_changed) {
+		// Only the final table entry owns the definitive expressions, even
+		// when a later alteration of the same field superseded its rename.
+		result.new_sort_keys.push_back(DuckLakeTransaction::GetNewSortKey(commit_state, tables.front().get()));
 	}
 	if (column_schema_change) {
 		// we changed the column definitions of an existing table - we need to create a new inlined data table

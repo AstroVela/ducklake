@@ -1835,11 +1835,22 @@ def check_retained_inline_rewrite(writer, services, backend, root):
         with backend.connect() as postgres:
             both = postgres.execute(f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot").fetchone()["n"]
         writer(f"DELETE FROM rewrite_layout.{table} WHERE id=1")
+        with backend.connect() as postgres:
+            deleted = postgres.execute(f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot").fetchone()["n"]
         writer("BEGIN")
         writer(f"CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'{table}')")
         assert writer(f"SELECT sum(id) FROM rewrite_layout.{table} AT (VERSION => {first})") == "1"
         assert writer(f"SELECT sum(id) FROM rewrite_layout.{table} AT (VERSION => {both})") == "3"
         assert writer(f"SELECT sum(id) FROM rewrite_layout.{table}") == "2"
+        assert writer(
+            "SELECT sum(id) FROM ducklake_table_insertions("
+            f"'rewrite_layout','main','{table}',{first},{first})"
+        ) == "1"
+        assert writer(
+            "SELECT sum(id) FROM ducklake_table_deletions("
+            f"'rewrite_layout','main','{table}',{deleted},{deleted})"
+        ) == "1"
+        assert writer(f"SELECT count(*) FROM ducklake_flush_inlined_data('rewrite_layout',table_name=>'{table}')") == "0"
         writer("COMMIT")
         assert writer(f"SELECT sum(id) FROM rewrite_layout.{table} AT (VERSION => {first})") == "1"
 
@@ -1875,6 +1886,17 @@ def check_retained_inline_rewrite(writer, services, backend, root):
     writer("ALTER TABLE rewrite_layout.sorted_capture SET SORTED BY (list_sum(list_transform(vals, lambda x: x + weight)))")
     writer("CALL ducklake_flush_inlined_data('rewrite_layout',table_name=>'sorted_capture')")
     assert writer("SELECT id FROM rewrite_layout.sorted_capture ORDER BY file_row_number LIMIT 1") == "2"
+
+    # Coalescing a later alteration of a renamed field must still publish
+    # the rewritten sort expression and its field-layout change.
+    writer("CREATE TABLE rewrite_layout.sorted_chain(id BIGINT, vals INTEGER[], a BIGINT)")
+    writer("ALTER TABLE rewrite_layout.sorted_chain SET SORTED BY (list_sum(list_transform(vals, lambda x: x+a)))")
+    writer("BEGIN")
+    writer("ALTER TABLE rewrite_layout.sorted_chain RENAME COLUMN a TO weight")
+    writer("ALTER TABLE rewrite_layout.sorted_chain ALTER COLUMN weight SET DEFAULT 0")
+    writer("COMMIT")
+    writer("INSERT INTO rewrite_layout.sorted_chain VALUES (1,[1],100),(2,[2],0)")
+    assert writer("SELECT id FROM rewrite_layout.sorted_chain ORDER BY file_row_number LIMIT 1") == "2"
 
     writer("CREATE TABLE rewrite_layout.sorted_json(id BIGINT, doc JSON)")
     writer("ALTER TABLE rewrite_layout.sorted_json SET SORTED BY (json_type(doc -> 'k'))")
@@ -2010,6 +2032,8 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     writer(
         "CALL ducklake_set_option('mask_only','data_inlining_row_limit',16,table_name=>'items')"
     )
+    with backend.connect() as postgres:
+        before_inline = postgres.execute(f"SELECT max(snapshot_id) AS n FROM {schema}.ducklake_snapshot").fetchone()["n"]
     writer("DELETE FROM mask_only.items WHERE id IN (1,101)")
     with backend.connect() as postgres:
         assert (
@@ -2023,6 +2047,16 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     assert len(masks) == 2, masks
 
     flush = "CALL ducklake_flush_inlined_data('mask_only',table_name=>'items')"
+    # A staged file-mask-only flush is also invisible as a physical change
+    # until commit, including to an older snapshot in the writer itself.
+    writer("BEGIN")
+    writer(flush)
+    assert writer(
+        f"SELECT count(*) FROM mask_only.items AT (VERSION => {before_inline}) WHERE id IN (1,101)"
+    ) == "2"
+    assert writer("SELECT count(*) FROM mask_only.items") == "36"
+    writer("ROLLBACK")
+    assert set(directory.rglob("*.parquet")) == initial
     writer("BEGIN")
     writer("EXPLAIN SELECT * FROM ducklake_flush_inlined_data('mask_only',table_name=>'items')")
     assert set(directory.rglob("*.parquet")) == initial
@@ -2161,6 +2195,17 @@ def check_mask_only_flush(reader, writer, services, backend, root):
     writer("INSERT INTO mask_only.rename_constraint VALUES (NULL)")
     reader("COMMIT", "Transaction conflict")
     assert writer("SELECT count(*) FROM mask_only.rename_constraint WHERE id IS NULL") == "1"
+
+    writer("CREATE VIEW mask_only.rename_view AS SELECT 1 AS id")
+    reader("BEGIN")
+    reader("ALTER VIEW mask_only.rename_view RENAME TO rename_view_new")
+    writer("DROP VIEW mask_only.rename_view")
+    reader("COMMIT", "Transaction conflict")
+    with backend.connect() as postgres:
+        assert postgres.execute(
+            f"SELECT count(*) AS n FROM {schema}.ducklake_view "
+            "WHERE view_name IN ('rename_view','rename_view_new') AND end_snapshot IS NULL"
+        ).fetchone()["n"] == 0
     reader("DETACH mask_only")
     writer("DETACH mask_only")
 
