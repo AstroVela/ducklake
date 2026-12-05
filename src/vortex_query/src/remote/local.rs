@@ -156,13 +156,20 @@ impl Drop for OpenFresh {
     }
 }
 
+#[derive(Default)]
+struct VectorSegments {
+    admitted: BTreeMap<SegmentId, usize>,
+    cached: BTreeMap<SegmentId, (BufferHandle, u64)>,
+}
+
 pub(super) struct FreshRead {
     opened: Arc<OpenFresh>,
     authorize: Arc<ReadAuthorization>,
     vector_reads: AtomicBool,
     vector_bytes_remaining: Arc<AtomicUsize>,
-    vector_cache_remaining: Arc<AtomicUsize>,
-    vector_segments: Mutex<BTreeMap<SegmentId, (BufferHandle, u64)>>,
+    vector_segment_remaining: Arc<AtomicUsize>,
+    vector_backing_remaining: Arc<AtomicUsize>,
+    vector_segments: Mutex<VectorSegments>,
 }
 
 pub(super) struct VectorReadGuard<'a>(&'a FreshRead);
@@ -170,18 +177,15 @@ pub(super) struct VectorReadGuard<'a>(&'a FreshRead);
 impl Drop for VectorReadGuard<'_> {
     fn drop(&mut self) {
         self.0.vector_reads.store(false, Ordering::Release);
-        // No filesystem work occurs while holding this lock. Return the query's cache
-        // reservation once preflight and scoring are finished, even on interruption.
+        // Release the cached buffers, not the cumulative query admission. A
+        // physical segment and its original backing remain charged once read.
         let mut segments = self
             .0
             .vector_segments
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let bytes: usize = segments.values().map(|(buffer, _)| buffer.len()).sum();
-        segments.clear();
-        self.0
-            .vector_cache_remaining
-            .fetch_add(bytes, Ordering::Relaxed);
+        segments.admitted.clear();
+        segments.cached.clear();
     }
 }
 
@@ -190,15 +194,17 @@ impl FreshRead {
         opened: OpenFresh,
         authorize: Arc<ReadAuthorization>,
         vector_bytes_remaining: Arc<AtomicUsize>,
-        vector_cache_remaining: Arc<AtomicUsize>,
+        vector_segment_remaining: Arc<AtomicUsize>,
+        vector_backing_remaining: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             opened: Arc::new(opened),
             authorize,
             vector_reads: AtomicBool::new(false),
             vector_bytes_remaining,
-            vector_cache_remaining,
-            vector_segments: Mutex::new(BTreeMap::new()),
+            vector_segment_remaining,
+            vector_backing_remaining,
+            vector_segments: Mutex::new(VectorSegments::default()),
         }
     }
 
@@ -222,7 +228,40 @@ impl FreshRead {
             .vector_segments
             .lock()
             .map_err(|_| vortex_err!("DuckLake F vector segment cache failed"))?;
-        Ok(segments.get(&id).cloned())
+        Ok(segments.cached.get(&id).cloned())
+    }
+
+    // Reserve logical segment bytes before the file source can allocate its
+    // complete request buffer. The separate read_at accounting still charges
+    // actual I/O (including any coalescing and alignment).
+    pub fn admit_vector_segment(&self, id: SegmentId, length: usize) -> VortexResult<bool> {
+        if !self.vector_reads.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut segments = self
+            .vector_segments
+            .lock()
+            .map_err(|_| vortex_err!("DuckLake F vector segment cache failed"))?;
+        if !self.vector_reads.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if let Some(&previous) = segments.admitted.get(&id) {
+            vortex_ensure!(previous == length, "DuckLake F segment length changed");
+            return Ok(true);
+        }
+        vortex_ensure!(
+            length <= self.vector_bytes_remaining.load(Ordering::Relaxed),
+            "DUCKLAKE_F_VECTOR_BYTES: vector segment exceeds remaining read budget"
+        );
+        self.vector_segment_remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(length)
+            })
+            .map_err(|_| {
+                vortex_err!("DUCKLAKE_F_VECTOR_BYTES: vector segment exceeds its admission budget")
+            })?;
+        segments.admitted.insert(id, length);
+        Ok(true)
     }
 
     pub fn remember_vector_segment(
@@ -230,6 +269,7 @@ impl FreshRead {
         id: SegmentId,
         buffer: BufferHandle,
         decode_bytes: u64,
+        backing_bytes: usize,
     ) -> VortexResult<()> {
         if !self.vector_reads.load(Ordering::Acquire) {
             return Ok(());
@@ -238,17 +278,21 @@ impl FreshRead {
             .vector_segments
             .lock()
             .map_err(|_| vortex_err!("DuckLake F vector segment cache failed"))?;
-        if !self.vector_reads.load(Ordering::Acquire) || segments.contains_key(&id) {
+        if !self.vector_reads.load(Ordering::Acquire) || segments.cached.contains_key(&id) {
             return Ok(());
         }
-        self.vector_cache_remaining
+        vortex_ensure!(
+            segments.admitted.get(&id) == Some(&buffer.len()),
+            "DuckLake F vector segment was not admitted"
+        );
+        self.vector_backing_remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                remaining.checked_sub(buffer.len())
+                remaining.checked_sub(backing_bytes)
             })
             .map_err(|_| {
-                vortex_err!("DUCKLAKE_F_VECTOR_BYTES: vector segment cache exceeds its byte budget")
+                vortex_err!("DUCKLAKE_F_VECTOR_BYTES: original vector backing exceeds its decoded byte budget")
             })?;
-        segments.insert(id, (buffer, decode_bytes));
+        segments.cached.insert(id, (buffer, decode_bytes));
         Ok(())
     }
 }
@@ -449,12 +493,14 @@ mod tests {
             authorize,
             Arc::new(AtomicUsize::new(16)),
             cache_budget.clone(),
+            Arc::new(AtomicUsize::new(16)),
         );
         {
             let _reads = reader.vector_reads();
             let segment = SegmentId::from(1_u32);
             let buffer = BufferHandle::new_host(vortex::buffer::ByteBuffer::from(vec![0_u8; 8]));
-            reader.remember_vector_segment(segment, buffer, 3)?;
+            assert!(reader.admit_vector_segment(segment, 8)?);
+            reader.remember_vector_segment(segment, buffer, 3, 0)?;
             assert_eq!(cache_budget.load(Ordering::Relaxed), 8);
             let (cached, decode_bytes) = reader
                 .cached_vector_segment(segment)?
@@ -462,7 +508,7 @@ mod tests {
             assert_eq!(cached.len(), 8);
             assert_eq!(decode_bytes, 3);
         }
-        assert_eq!(cache_budget.load(Ordering::Relaxed), 16);
+        assert_eq!(cache_budget.load(Ordering::Relaxed), 8);
         assert!(
             reader
                 .cached_vector_segment(SegmentId::from(1_u32))?
@@ -513,12 +559,14 @@ mod tests {
             authorize.clone(),
             budget.clone(),
             cache.clone(),
+            Arc::new(AtomicUsize::new(8)),
         );
         let second = FreshRead::new(
             OpenFresh::open(second, 16, reservation).await?,
             authorize,
             budget,
             cache,
+            Arc::new(AtomicUsize::new(8)),
         );
         {
             let _reads = first.vector_reads();

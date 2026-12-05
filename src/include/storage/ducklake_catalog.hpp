@@ -248,6 +248,9 @@ public:
 	idx_t GetBeginSnapshotForTable(TableIndex table_id, DuckLakeTransaction &transaction);
 	optional_ptr<CatalogEntry> GetEntryForSchemaVersion(DuckLakeTransaction &transaction, TableIndex table_id,
 	                                                    idx_t schema_version);
+	//! Resolve a committed physical layout at its exact source snapshot, without local DDL or a version-only cache.
+	optional_ptr<CatalogEntry> GetEntryForPhysicalSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot,
+	                                                      TableIndex table_id);
 
 	static unique_ptr<DuckLakeStats> ConstructStatsMap(vector<DuckLakeGlobalStatsInfo> &global_stats,
 	                                                   DuckLakeCatalogSet &schema);
