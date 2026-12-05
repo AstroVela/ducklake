@@ -645,8 +645,8 @@ void DuckLakeDelete::FlushMergedDeletionVector(DuckLakeTransaction &transaction,
                                                DuckLakeDeleteData &existing_delete_data,
                                                const set<idx_t> &sorted_deletes,
                                                DuckLakeDeleteFile &delete_file) const {
-	// Deletion vectors don't support per-position snapshot tracking.
-	// Merge all positions (existing + new) into a flat set, like the old pre-snapshot code.
+	// A flat deletion vector represents the cumulative mask at its publication.
+	// Prior committed mask versions must remain available to earlier snapshots.
 	set<idx_t> all_deletes = sorted_deletes;
 	auto &existing_deletes = existing_delete_data.deleted_rows;
 	all_deletes.insert(existing_deletes.begin(), existing_deletes.end());
@@ -668,9 +668,9 @@ void DuckLakeDelete::FlushMergedDeletionVector(DuckLakeTransaction &transaction,
 
 	written_file.data_file_id = delete_file.data_file_id;
 	written_file.overwrites_existing_delete = delete_file.overwrites_existing_delete;
-	// track the old delete file for deletion from metadata
 	written_file.overwritten_delete_file.delete_file_id = data_file_info.delete_file_id;
 	written_file.overwritten_delete_file.path = data_file_info.delete_file.path;
+	written_file.overwritten_delete_file.retain_for_snapshots = data_file_info.delete_file_id.IsValid();
 
 	global_state.written_files.emplace(filename, std::move(written_file));
 }
@@ -690,6 +690,12 @@ void DuckLakeDelete::FlushDeleteWithSnapshots(DuckLakeTransaction &transaction, 
 
 	auto existing_snapshot = data_file_info.delete_file_begin_snapshot;
 	const auto new_delete_snapshot = DuckLakeConstants::PENDING_DELETE_SNAPSHOT;
+	if (!existing_delete_data.HasEmbeddedSnapshots() &&
+	    transaction.GetLocalChanges().HasLocalDeleteForFile(table.GetTableId(), filename)) {
+		// A staged flat mask already includes this transaction's new positions.
+		// Its cumulative version cannot be backdated to the committed mask.
+		existing_snapshot = new_delete_snapshot;
+	}
 
 	set<PositionWithSnapshot> sorted_deletes_with_snapshots;
 	// add existing deletes with their snapshot IDs
@@ -729,9 +735,10 @@ void DuckLakeDelete::FlushDeleteWithSnapshots(DuckLakeTransaction &transaction, 
 
 	written_file.data_file_id = delete_file.data_file_id;
 	written_file.overwrites_existing_delete = delete_file.overwrites_existing_delete;
-	// track the old delete file for deletion from metadata
 	written_file.overwritten_delete_file.delete_file_id = data_file_info.delete_file_id;
 	written_file.overwritten_delete_file.path = data_file_info.delete_file.path;
+	written_file.overwritten_delete_file.retain_for_snapshots =
+	    data_file_info.delete_file_id.IsValid() && written_file.begin_snapshot.GetIndex() == new_delete_snapshot;
 
 	global_state.written_files.emplace(filename, std::move(written_file));
 }

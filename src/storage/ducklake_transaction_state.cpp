@@ -679,10 +679,12 @@ DuckLakeTransactionState::GetNewDeleteFiles(const DuckLakeCommitState &commit_st
 		for (auto &file_entry : table_changes.new_delete_files) {
 			for (auto &file : file_entry.second) {
 				if (file.source == DeleteFileSource::FLUSH) {
+					// Consume only the interval represented by this published mask.
+					// Older rows can still be required before a retained predecessor ends.
 					flushed_inline_file_deletes += StringUtil::Format(
-					    "DELETE FROM {METADATA_CATALOG}.%s WHERE file_id=%llu AND begin_snapshot<=%llu;",
+					    "DELETE FROM {METADATA_CATALOG}.%s WHERE file_id=%llu AND begin_snapshot>=%llu AND begin_snapshot<=%llu;",
 					    DuckLakeMetadataManager::InlinedFileDeletionTableName(table_id), file.data_file_id.index,
-					    transaction_snapshot_id);
+					    file.begin_snapshot.GetIndex(), transaction_snapshot_id);
 				}
 				if (file.overwritten_delete_file.delete_file_id.IsValid()) {
 					// Apply the previous mask's retirement when the new mask commits.
@@ -1525,6 +1527,19 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 
 	EnsureCommitInfoProvided(commit_info);
 
+	// The execution plan can contain multiple maintenance operators bound before
+	// either one stages its result. Independently validate ownership at publication.
+	set<DataFileIndex> compaction_sources;
+	for (auto &entry : local_changes.Changes()) {
+		for (auto &compaction : entry.GetTableChanges().compactions) {
+			for (auto &source : compaction.source_files) {
+				if (!compaction_sources.insert(source.file.id).second) {
+					throw InvalidInputException("DuckLake compaction source staged more than once; commit compactions separately");
+				}
+			}
+		}
+	}
+
 	string batch_queries;
 	// drop entries
 	if (!dropped_tables.empty()) {
@@ -1715,9 +1730,13 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 
 		auto compaction_rewrite_delete_changes = GetCompactionChanges(commit_state, CompactionType::REWRITE_DELETES);
 		batch_queries += write_data_files_sql(compaction_rewrite_delete_changes.new_files);
-		// REWRITE_DELETES ignores resolved_paths; pass empty.
+		// Publication, historical source retirement and change-feed markers share
+		// this one metadata transaction.
+		const bool mark_physical = !compaction_rewrite_delete_changes.compacted_files.empty() &&
+		                           context.prepare_physical_rewrite_markers();
 		batch_queries += DuckLakeMetadataManager::WriteCompactions(
-		    compaction_rewrite_delete_changes.compacted_files, CompactionType::REWRITE_DELETES, vector<DuckLakePath>());
+		    compaction_rewrite_delete_changes.compacted_files, CompactionType::REWRITE_DELETES, vector<DuckLakePath>(),
+		    mark_physical);
 
 		// Rewriting deletes physically removes deleted rows, so the affected tables can become delete-free
 		// again. Recompute their EXACT global stats from the post-rewrite file set so MIN/MAX can once more be

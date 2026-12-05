@@ -1677,6 +1677,20 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	context.get_snapshot = [&]() {
 		return GetSnapshot();
 	};
+	context.prepare_physical_rewrite_markers = [&]() {
+		if (!ducklake_catalog.HasPostgresMetadata() && !ducklake_catalog.MetadataType().empty() &&
+		    ducklake_catalog.MetadataType() != "duckdb") {
+			return false;
+		}
+#ifdef DUCKLAKE_ENABLE_VORTEX
+		if (DuckLakeVortexRewriteState::Get(*this->context.lock())) {
+			// Indexed maintenance publishes its own source and generation transition.
+			return false;
+		}
+#endif
+		metadata_manager->EnsurePhysicalRewriteMarkers();
+		return true;
+	};
 	context.execute_commit_batch = [&](DuckLakeSnapshot snapshot, string &query) {
 		auto result = metadata_manager->Execute(snapshot, query);
 #ifdef DUCKLAKE_ENABLE_VORTEX
