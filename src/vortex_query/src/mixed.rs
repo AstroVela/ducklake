@@ -82,9 +82,9 @@ pub struct MixedRequest {
 }
 
 #[derive(Clone)]
-struct Candidate {
-    row_ref: RowRef,
-    distance: f32,
+pub(crate) struct Candidate {
+    pub row_ref: RowRef,
+    pub distance: f32,
 }
 
 impl PartialEq for Candidate {
@@ -106,13 +106,13 @@ impl Ord for Candidate {
     }
 }
 
-struct TopK {
+pub(crate) struct TopK {
     k: usize,
     heap: BinaryHeap<Candidate>,
 }
 
 impl TopK {
-    fn new(k: usize) -> Self {
+    pub(crate) fn new(k: usize) -> Self {
         Self {
             k,
             heap: BinaryHeap::with_capacity(k),
@@ -128,7 +128,7 @@ impl TopK {
         }
     }
 
-    fn offer_vector(
+    pub(crate) fn offer_vector(
         &mut self,
         row_ref: RowRef,
         query: &[f32],
@@ -142,6 +142,10 @@ impl TopK {
             vortex_bail!("Squared L2 distance overflow");
         }
         Ok(())
+    }
+
+    pub(crate) fn into_sorted(self) -> Vec<Candidate> {
+        self.heap.into_sorted_vec()
     }
 }
 
@@ -846,7 +850,7 @@ impl MixedView {
         for candidate in b.heap.into_iter().chain(f.heap).chain(t.heap) {
             merged.offer(candidate);
         }
-        let ranked = merged.heap.into_sorted_vec();
+        let ranked = merged.into_sorted();
         if dynamic.is_some() {
             let eligible_rows = allow
                 .as_ref()

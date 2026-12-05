@@ -2,6 +2,7 @@
 //! The provider indexes complete physical files. A mandatory query RowFilter
 //! applies DuckLake visibility, which is bound by the immutable capture digest.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
@@ -25,7 +26,7 @@ use vortex::array::arrays::VarBinViewArray;
 use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex::array::arrays::list::ListArrayExt;
 use vortex::array::arrays::list::ListArraySlotsExt;
-use vortex::array::arrays::listview::list_from_list_view;
+use vortex::array::arrays::listview::{ListViewArraySlotsExt, list_from_list_view};
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::validity::Validity;
 use vortex::buffer::Buffer;
@@ -312,7 +313,7 @@ impl PhysicalSource {
                 vortex_bail!("Category take changed row order");
             }
             let data = taken.data.execute::<StructArray>(&mut context)?;
-            let categories = strings(data.unmasked_field(0).clone(), &mut context)?;
+            let categories = strings(data.unmasked_field(0).clone(), &mut context, None)?;
             for ((rank, _), category) in group.into_iter().zip(categories) {
                 result[rank] = category;
             }
@@ -365,7 +366,13 @@ impl PhysicalSource {
             if taken.rows != selected {
                 vortex_bail!("Business take changed row order");
             }
-            let decoded = decode_business(&taken.data, self.capture.dimension, &self.session)?;
+            let decoded = decode_business(
+                &taken.data,
+                self.capture.dimension,
+                &self.session,
+                None,
+                None,
+            )?;
             for ((rank, _), row) in group.into_iter().zip(decoded) {
                 result[rank] = Some(row);
             }
@@ -392,20 +399,34 @@ pub(crate) fn decode_business(
     data: &ArrayRef,
     dimension: u32,
     session: &VortexSession,
+    mut text_budget: Option<&mut usize>,
+    scored_vectors: Option<&[f32]>,
 ) -> VortexResult<Vec<BusinessRow>> {
-    let vectors = decode_vectors(data, dimension, session)?;
+    let vectors = match scored_vectors {
+        Some(vectors) => Cow::Borrowed(vectors),
+        None => Cow::Owned(decode_vectors(data, dimension, session)?),
+    };
+    let id_field = usize::from(scored_vectors.is_none());
     let mut context = session.create_execution_ctx();
     let data = data.clone().execute::<StructArray>(&mut context)?;
     let ids = data
-        .unmasked_field(1)
+        .unmasked_field(id_field)
         .clone()
         .execute::<PrimitiveArray>(&mut context)?;
     if ids.ptype() != PType::I64 {
         vortex_bail!("Business id requires BIGINT");
     }
     let validity = ids.validity()?.execute_mask(ids.len(), &mut context)?;
-    let categories = strings(data.unmasked_field(2).clone(), &mut context)?;
-    let payloads = strings(data.unmasked_field(3).clone(), &mut context)?;
+    let categories = strings(
+        data.unmasked_field(id_field + 1).clone(),
+        &mut context,
+        text_budget.as_deref_mut(),
+    )?;
+    let payloads = strings(
+        data.unmasked_field(id_field + 2).clone(),
+        &mut context,
+        text_budget,
+    )?;
     Ok(vectors
         .chunks_exact(dimension as usize)
         .zip(categories)
@@ -422,7 +443,11 @@ pub(crate) fn decode_business(
         .collect())
 }
 
-fn strings(array: ArrayRef, context: &mut ExecutionCtx) -> VortexResult<Vec<Option<String>>> {
+fn strings(
+    array: ArrayRef,
+    context: &mut ExecutionCtx,
+    mut text_budget: Option<&mut usize>,
+) -> VortexResult<Vec<Option<String>>> {
     let values = array.execute::<VarBinViewArray>(context)?;
     let validity = values.validity()?.execute_mask(values.len(), context)?;
     validity
@@ -430,8 +455,16 @@ fn strings(array: ArrayRef, context: &mut ExecutionCtx) -> VortexResult<Vec<Opti
         .enumerate()
         .map(|(index, valid)| {
             if valid {
+                let bytes = values.bytes_at(index);
+                if let Some(remaining) = text_budget.as_deref_mut() {
+                    *remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                        vortex_err!(
+                            "DUCKLAKE_RANKED_BUSINESS_BUDGET: selected text exceeds its byte budget"
+                        )
+                    })?;
+                }
                 Ok(Some(
-                    std::str::from_utf8(&values.bytes_at(index))
+                    std::str::from_utf8(&bytes)
                         .map_err(|error| vortex_err!("Invalid business UTF-8: {error}"))?
                         .to_owned(),
                 ))
@@ -448,7 +481,7 @@ impl VectorAdapter {
     }
 }
 
-fn decode_vectors(
+pub(crate) fn decode_vectors(
     data: &ArrayRef,
     dimension: u32,
     session: &VortexSession,
@@ -459,28 +492,27 @@ fn decode_vectors(
         .unmasked_field(0)
         .clone()
         .execute::<ListViewArray>(&mut context)?;
-    let lists = list_from_list_view(list_view, &mut context)?;
-    if !lists
+    if !list_view
         .validity()?
-        .execute_mask(lists.len(), &mut context)?
+        .execute_mask(list_view.len(), &mut context)?
         .all_true()
     {
         vortex_bail!("Index vectors cannot contain NULL lists");
     }
-    let lists = lists.reset_offsets(false, &mut context)?;
-    let offsets = lists
-        .offsets()
+    let sizes = list_view
+        .sizes()
         .clone()
         .execute::<PrimitiveArray>(&mut context)?;
-    let valid_sizes = vortex::array::match_each_integer_ptype!(offsets.ptype(), |O| {
-        offsets
+    let valid_sizes = vortex::array::match_each_integer_ptype!(sizes.ptype(), |O| {
+        sizes
             .as_slice::<O>()
-            .windows(2)
-            .all(|pair| i128::from(pair[1]) - i128::from(pair[0]) == i128::from(dimension))
+            .iter()
+            .all(|size| i128::from(*size) == i128::from(dimension))
     });
     if !valid_sizes {
         vortex_bail!("Index vector dimension mismatch");
     }
+    let lists = list_from_list_view(list_view, &mut context)?.reset_offsets(false, &mut context)?;
     let elements = lists
         .elements()
         .clone()
@@ -499,6 +531,105 @@ fn decode_vectors(
         vortex_bail!("Index vectors must have finite components");
     }
     Ok(values[..count].to_vec())
+}
+
+// A fresh-file ListView can retain the complete backing of excluded rows. Admit
+// the backing before canonicalizing it, execute it only once per batch, and copy
+// selected slices directly without building a second ListArray or take indices.
+pub(crate) fn decode_selected_vectors(
+    data: &ArrayRef,
+    dimension: u32,
+    session: &VortexSession,
+    backing_bytes: &mut usize,
+) -> VortexResult<Vec<f32>> {
+    let mut context = session.create_execution_ctx();
+    let data = data.clone().execute::<StructArray>(&mut context)?;
+    let view = data
+        .unmasked_field(0)
+        .clone()
+        .execute::<ListViewArray>(&mut context)?;
+    if !view
+        .validity()?
+        .execute_mask(view.len(), &mut context)?
+        .all_true()
+    {
+        vortex_bail!("Index vectors cannot contain NULL lists");
+    }
+    let sizes = view
+        .sizes()
+        .clone()
+        .execute::<PrimitiveArray>(&mut context)?;
+    let valid_sizes = vortex::array::match_each_integer_ptype!(sizes.ptype(), |O| {
+        sizes
+            .as_slice::<O>()
+            .iter()
+            .all(|size| i128::from(*size) == i128::from(dimension))
+    });
+    if !valid_sizes || dimension == 0 {
+        vortex_bail!("Index vector dimension mismatch");
+    }
+    let offsets = view
+        .offsets()
+        .clone()
+        .execute::<PrimitiveArray>(&mut context)?;
+    let offsets = vortex::array::match_each_integer_ptype!(offsets.ptype(), |O| {
+        offsets
+            .as_slice::<O>()
+            .iter()
+            .map(|offset| {
+                usize::try_from(*offset).map_err(|_| vortex_err!("Invalid DuckLake F list offset"))
+            })
+            .collect::<VortexResult<Vec<_>>>()
+    })?;
+    let width = dimension as usize;
+    let count = view
+        .len()
+        .checked_mul(width)
+        .ok_or_else(|| vortex_err!("DuckLake F vector length overflow"))?;
+    if count > 16 * 1024 * 1024 / std::mem::size_of::<f32>() || offsets.len() != view.len() {
+        vortex_bail!("DUCKLAKE_F_VECTOR_BYTES: vector projection exceeds its decoded byte budget");
+    }
+    let elements = view.elements();
+    let bytes = elements
+        .len()
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| vortex_err!("DuckLake F vector backing length overflow"))?;
+    *backing_bytes = backing_bytes.checked_sub(bytes).ok_or_else(|| {
+        vortex_err!("DUCKLAKE_F_VECTOR_BYTES: vector backing exceeds its decoded byte budget")
+    })?;
+    let ranges = offsets
+        .iter()
+        .map(|&start| {
+            let end = start
+                .checked_add(width)
+                .filter(|&end| end <= elements.len())
+                .ok_or_else(|| vortex_err!("DuckLake F list offset exceeds its elements"))?;
+            Ok(start..end)
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    let elements = elements.clone().execute::<PrimitiveArray>(&mut context)?;
+    if elements.ptype() != PType::F32 {
+        vortex_bail!("Index vectors must have FLOAT components");
+    }
+    let valid_components = elements
+        .validity()?
+        .execute_mask(elements.len(), &mut context)?;
+    let elements = elements.as_slice::<f32>();
+    let mut values = Vec::with_capacity(count);
+    for range in ranges {
+        if range.clone().any(|offset| !valid_components.value(offset)) {
+            vortex_bail!("Index vectors cannot contain NULL components");
+        }
+        let selected = &elements[range];
+        if selected.iter().any(|value| !value.is_finite()) {
+            vortex_bail!("Index vectors must have finite components");
+        }
+        values.extend_from_slice(selected);
+    }
+    if values.len() != count {
+        vortex_bail!("DuckLake F vector projection returned an unexpected element count");
+    }
+    Ok(values)
 }
 
 impl VectorAdapter {
@@ -574,5 +705,29 @@ impl IndexSource for PhysicalSource {
         self.vector_rows
             .fetch_add(rows.len() as u64, Ordering::Relaxed);
         self.adapter().batch(rows.to_vec(), values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vortex::VortexSessionDefault;
+    use vortex::array::arrays::ConstantArray;
+    use vortex::scalar::Scalar;
+
+    #[test]
+    fn sparse_list_views_share_one_bounded_backing_decode() -> VortexResult<()> {
+        let backing = ConstantArray::new(Scalar::from(2.0_f32), 1000).into_array();
+        let offsets = PrimitiveArray::from_iter([0_u64, 984]).into_array();
+        let sizes = PrimitiveArray::from_iter([16_u64, 16]).into_array();
+        let views = ListViewArray::new(backing, offsets, sizes, Validity::NonNullable).into_array();
+        let data = StructArray::from_fields(&[("embedding", views)])?.into_array();
+        let session = VortexSession::default();
+        let mut budget = 4000;
+        let values = decode_selected_vectors(&data, 16, &session, &mut budget)?;
+        assert_eq!(values, vec![2.0_f32; 32]);
+        assert_eq!(budget, 0);
+        assert!(decode_selected_vectors(&data, 16, &session, &mut budget).is_err());
+        Ok(())
     }
 }

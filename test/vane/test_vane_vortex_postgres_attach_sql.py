@@ -71,10 +71,11 @@ def attach(
     sql(f"ATTACH {literal('ducklake:' + dsn)} AS {catalog} ({options})")
 
 
-def create_table(sql, catalog, data, count, *, data_format="vortex"):
-    sql(
-        f"CREATE TABLE {catalog}.items(id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR)"
-    )
+def create_table(sql, catalog, data, count, *, data_format="vortex", mixed_case=False):
+    columns = "id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR"
+    if mixed_case:
+        columns = "Id BIGINT, Embedding FLOAT[], Category VARCHAR, Payload VARCHAR"
+    sql(f"CREATE TABLE {catalog}.items({columns})")
     sql(
         f"CALL ducklake_set_option('{catalog}','experimental_data_file_format','{data_format}',table_name=>'items')"
     )
@@ -132,11 +133,13 @@ def publish(attached, capture, pack, root):
     return context
 
 
-def native_search(catalog="lake", index="knn", table="items"):
+def native_search(
+    catalog="lake", index="knn", category=CATEGORY, table="items", *, k=5
+):
     vector = row(1170)["embedding"]
     return (
         "SELECT to_json(r) FROM ducklake_vortex_search_diagnostics("
-        f"'{catalog}','main','{table}','{index}',{vector}::FLOAT[],5, category:={literal(CATEGORY)}) r"
+        f"'{catalog}','main','{table}','{index}',{vector}::FLOAT[],{k}, category:={literal(category)}) r"
     )
 
 
@@ -144,7 +147,8 @@ def native_oracle(sql, catalog):
     vector = row(1170)["embedding"]
     return json.loads(
         sql(
-            "SELECT to_json(list(t)) FROM (SELECT id,embedding,category,payload,"
+            "SELECT to_json(list(t)) FROM (SELECT id AS id, embedding AS embedding, "
+            "category AS category, payload AS payload,"
             f"list_sum(list_transform(list_zip(embedding,{vector}::FLOAT[]), "
             f"v -> (v[1]-v[2])^2)) AS distance FROM {catalog}.items "
             f"WHERE category={literal(CATEGORY)} ORDER BY distance,id LIMIT 5) t"
@@ -2661,12 +2665,7 @@ def search_checks(
     reader("BEGIN")
     reader(native_search(), "autocommit")
     reader("ROLLBACK")
-    writer(
-        "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],'new','tail' FROM range(5000,5100)t(i)"
-    )
     count = len(store.ranges)
-    reader(native_search(), "UNCOVERED_STATIC_B_ROWS")
-    assert len(store.ranges) == count
     require_no_pins(server.bound.backend)
     return {
         "status": "passed",
@@ -2679,6 +2678,467 @@ def search_checks(
         "origin_ranges": count,
         "warm_ranges": 0,
     }
+
+
+def append_mixed(writer):
+    vector = row(1170)["embedding"]
+    plus_one = [vector[0] + 1, *vector[1:]]
+    plus_two = [vector[0] + 2, *vector[1:]]
+    far = [vector[0] + 100, *vector[1:]]
+    writer(
+        "INSERT INTO lake.items SELECT i,"
+        f"CASE i WHEN 5000 THEN {plus_one} WHEN 5001 THEN {plus_two} ELSE {vector} END::FLOAT[],"
+        f"CASE WHEN i<5002 THEN {literal(CATEGORY)} ELSE 'green' END,'fresh-'||i FROM range(5000,5100)t(i)"
+    )
+    writer(
+        f"INSERT INTO lake.items VALUES (6000,{vector},{literal(CATEGORY)},'original-tail'),"
+        f"(6001,{plus_two},{literal(CATEGORY)},NULL),"
+        f"(6002,{vector},'masked',repeat('private',150000)),"
+        f"(6003,{far},{literal(CATEGORY)},repeat('private',150000)),"
+        f"(6099,{vector},'t-only','published via metadata')"
+    )
+
+
+def check_literal_inline_tail(reader, backend, table_id, snapshot_id):
+    literal_name = "r6_tail_{SNAPSHOT_ID}"
+    literal_table = pg_sql.Identifier("native_meta", literal_name)
+    decoy = pg_sql.Identifier("native_meta", f"r6_tail_{snapshot_id}")
+    with backend.connect() as postgres:
+        rows = postgres.execute(
+            "SELECT table_name FROM native_meta.ducklake_inlined_data_tables WHERE table_id=%s",
+            (table_id,),
+        ).fetchall()
+        assert len(rows) == 1, rows
+        original_name = rows[0]["table_name"]
+        with postgres.transaction():
+            postgres.execute(
+                pg_sql.SQL("ALTER TABLE {} RENAME TO {}").format(
+                    pg_sql.Identifier("native_meta", original_name),
+                    pg_sql.Identifier(literal_name),
+                )
+            )
+            postgres.execute(
+                pg_sql.SQL("CREATE TABLE {} (LIKE {})").format(decoy, literal_table)
+            )
+            postgres.execute(
+                "UPDATE native_meta.ducklake_inlined_data_tables SET table_name=%s "
+                "WHERE table_id=%s AND table_name=%s",
+                (literal_name, table_id, original_name),
+            )
+        try:
+            result = json.loads(reader(native_search(category="t-only")))
+            assert [(hit["id"], hit["payload"]) for hit in result["hits"]] == [
+                (6099, "published via metadata")
+            ]
+            # The initial table layout need not have a separate schema-version entry.
+            history = postgres.execute(
+                "SELECT begin_snapshot,schema_version,table_id FROM native_meta.ducklake_schema_versions "
+                "WHERE table_id=%s",
+                (table_id,),
+            ).fetchall()
+            assert history
+            postgres.execute(
+                "DELETE FROM native_meta.ducklake_schema_versions WHERE table_id=%s",
+                (table_id,),
+            )
+            try:
+                initial = json.loads(reader(native_search(category="t-only")))
+                assert initial["hits"] == result["hits"]
+            finally:
+                for entry in history:
+                    postgres.execute(
+                        "INSERT INTO native_meta.ducklake_schema_versions VALUES (%s,%s,%s)",
+                        (entry["begin_snapshot"], entry["schema_version"], entry["table_id"]),
+                    )
+        finally:
+            with postgres.transaction():
+                postgres.execute(pg_sql.SQL("DROP TABLE {}").format(decoy))
+                postgres.execute(
+                    pg_sql.SQL("ALTER TABLE {} RENAME TO {}").format(
+                        literal_table, pg_sql.Identifier(original_name)
+                    )
+                )
+                postgres.execute(
+                    "UPDATE native_meta.ducklake_inlined_data_tables SET table_name=%s "
+                    "WHERE table_id=%s AND table_name=%s",
+                    (original_name, table_id, literal_name),
+                )
+
+
+def check_tail_capture_budgets(reader, writer, services, store, source_dir):
+    dsn = make_conninfo(services.dsn, options="-c log_statement=all")
+    attach(reader, dsn, "tail_budget", source_dir, "native_meta", read_only=True)
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',2048,table_name=>'items')"
+    )
+
+    def reject_before_projection(error, probe, table="items"):
+        mark = len(store.ranges)
+        with (services.root / "postgres.log").open() as log:
+            log.seek(0, os.SEEK_END)
+            reader(native_search("tail_budget", table=table), error)
+            copies = [
+                entry
+                for entry in log
+                if "COPY (" in entry
+                and "ducklake_inlined_data_" in entry
+                and "ducklake_inlined_data_tables" not in entry
+            ]
+        assert len(store.ranges) == mark
+        assert not any(" AS col1" in entry for entry in copies), copies
+        assert any(probe in entry and "AS row_bytes" in entry for entry in copies), (
+            copies
+        )
+        return copies
+
+    for row_count, category, error, probe in (
+        (
+            65,
+            "repeat('x',65536)",
+            "DuckLake T exceeds its capture byte budget",
+            "octet_length(",
+        ),
+        (
+            1025,
+            "'short'",
+            "DuckLake T exceeds its row or vector byte budget",
+            "LIMIT 1025",
+        ),
+    ):
+        writer(
+            "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"
+            f"{category},'tail budget' FROM range(20000,{20000 + row_count})t(i)"
+        )
+        reject_before_projection(error, probe)
+        writer("DELETE FROM lake.items WHERE id >= 20000")
+
+    writer(
+        "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"
+        "repeat(chr(1),65536),'escaped tail category' FROM range(20000,20032)t(i)"
+    )
+    escaped = json.loads(reader(native_search("tail_budget", category="t-only")))
+    assert [hit["id"] for hit in escaped["hits"]] == [6099]
+    assert json.loads(escaped["diagnostics"])["routes"]["t_visible_rows"] >= 32
+    writer("DELETE FROM lake.items WHERE id >= 20000")
+
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'items')"
+    )
+
+    writer(
+        "CREATE TABLE lake.tail_history(id BIGINT, embedding FLOAT[], category VARCHAR, payload VARCHAR)"
+    )
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',2048,table_name=>'tail_history')"
+    )
+    vector = row(1170)["embedding"]
+    insert = (
+        "INSERT INTO lake.tail_history(id,embedding,category,payload) "
+        f"SELECT i,{vector}::FLOAT[],'short','tail budget' FROM range"
+    )
+    writer(f"{insert}(0,600)t(i)")
+    writer("ALTER TABLE lake.tail_history ADD COLUMN marker BIGINT")
+    writer(f"{insert}(600,1200)t(i)")
+    writer(
+        "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'tail_history')"
+    )
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',0,table_name=>'tail_history')"
+    )
+    writer(f"{insert}(1200,1328)t(i)")
+    copies = reject_before_projection(
+        "DuckLake T exceeds its row or vector byte budget",
+        "LIMIT 1025",
+        table="tail_history",
+    )
+    assert len(copies) >= 3, copies
+
+
+def check_renamed_inline_tail(args, writer, services, store, source_dir, root, socket):
+    writer(
+        "CREATE TABLE lake.tail_rename(id BIGINT, old_embedding FLOAT[], category VARCHAR, payload VARCHAR)"
+    )
+    writer("ALTER TABLE lake.tail_rename RENAME COLUMN old_embedding TO embedding")
+    writer(
+        "CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'tail_rename')"
+    )
+    vector = row(1170)["embedding"]
+    writer(
+        f"INSERT INTO lake.tail_rename SELECT i,{vector}::FLOAT[],'short','base' FROM range(128)t(i)"
+    )
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'tail_rename')"
+    )
+    writer(f"INSERT INTO lake.tail_rename VALUES (200,{vector},'short','after rename')")
+
+    writer("CREATE TABLE lake.tail_rename_companion(id BIGINT)")
+    writer(
+        "CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'tail_rename_companion')"
+    )
+    writer("BEGIN")
+    writer("ALTER TABLE lake.tail_rename RENAME COLUMN embedding TO old_embedding")
+    writer("INSERT INTO lake.tail_rename_companion VALUES (1)")
+    writer(
+        f"INSERT INTO lake.tail_rename VALUES (201,{vector},'short','during rename')"
+    )
+    writer("COMMIT")
+    writer("ALTER TABLE lake.tail_rename RENAME COLUMN old_embedding TO embedding")
+
+    with sql_client(
+        args.driver, socket, root / "tail-rename-cache", args.postgres_extension
+    ) as cold:
+        attach(cold, services.dsn, "lake", source_dir, "native_meta")
+        mark = len(store.ranges)
+        cold(native_search(table="tail_rename"), "UNBOUND_DUCKLAKE_INDEX")
+        assert len(store.ranges) == mark
+
+
+def check_f_projection_budgets(reader, writer):
+    vector = row(1170)["embedding"]
+    writer(
+        f"INSERT INTO lake.items SELECT i,{vector}::FLOAT[],'ranked-budget',repeat('payload',90000) "
+        "FROM range(30000,30032)t(i)"
+    )
+    reader(
+        native_search(category="ranked-budget", k=64), "DUCKLAKE_RANKED_BUSINESS_BUDGET"
+    )
+    writer("DELETE FROM lake.items WHERE id >= 30000")
+    writer(
+        "INSERT INTO lake.items SELECT i,CASE WHEN i=30000 THEN "
+        f"list_append({vector}::FLOAT[],1::FLOAT) ELSE {vector}::FLOAT[] END,'vector-width','probe' "
+        "FROM range(30000,30017)t(i)"
+    )
+    reader(native_search(category="vector-width"), "Index vector dimension mismatch")
+    writer("DELETE FROM lake.items WHERE id >= 30000")
+    writer(
+        "INSERT INTO lake.items SELECT i,CASE WHEN i=30008 THEN "
+        f"list_resize({vector}::FLOAT[],65536,0::FLOAT) ELSE {vector}::FLOAT[] END,"
+        "CASE WHEN i=30008 THEN 'skipped-width' ELSE 'bounded-width' END,'gap' "
+        "FROM range(30000,30017)t(i)"
+    )
+    bounded = json.loads(reader(native_search(category="bounded-width")))
+    assert len(bounded["hits"]) == 5 and all(hit["id"] != 30008 for hit in bounded["hits"])
+    reader(native_search(category="skipped-width"), "Index vector dimension mismatch")
+    writer("DELETE FROM lake.items WHERE id >= 30000")
+
+
+def check_mixed(
+    args, writer, services, backend, server, store, capture, source_dir, root, socket
+):
+    append_mixed(writer)
+    with backend.connect() as c:
+        index = c.execute("SELECT key FROM objects WHERE role='index'").fetchone()[
+            "key"
+        ]
+        written = c.execute(
+            "SELECT path,path_is_relative,record_count FROM native_meta.ducklake_data_file "
+            "WHERE table_id=%s AND data_file_id<>%s AND end_snapshot IS NULL",
+            (capture["table"]["table_id"], capture["file"]["id"]),
+        ).fetchall()
+    assert len(written) == 1 and written[0]["record_count"] == 100, written
+    with sql_client(
+        args.driver, socket, root / "disabled-fs-cache", args.postgres_extension
+    ) as policy:
+        policy(
+            f"ATTACH {literal('ducklake:postgres:' + services.dsn)} AS lake "
+            f"(DATA_PATH {literal(source_dir.resolve())}, METADATA_SCHEMA 'native_meta', OVERRIDE_DATA_PATH true)"
+        )
+        policy("SET disabled_filesystems='LocalFileSystem'")
+        mark = len(store.ranges)
+        policy(
+            native_search(),
+            "File system LocalFileSystem has been disabled by configuration",
+        )
+        assert len(store.ranges) == mark
+    fresh = Path(written[0]["path"])
+    if written[0]["path_is_relative"]:
+        fresh = Path(capture["file"]["uri"]).parent / fresh
+    moved = fresh.with_suffix(".held-fd")
+
+    with sql_client(
+        args.driver, socket, root / "admission-cache", args.postgres_extension
+    ) as admission_reader:
+        attach(admission_reader, services.dsn, "lake", source_dir, "native_meta")
+        oracle = native_oracle(admission_reader, "lake")
+        original_capture = server.attached.capture_attachment
+        admitted = []
+
+        def remove_at_admission(*args):
+            original_capture(*args)
+            fresh.rename(moved)
+            admitted.append(True)
+
+        try:
+            with patch.object(
+                server.attached, "capture_attachment", remove_at_admission
+            ):
+                held = json.loads(admission_reader(native_search()))
+            assert admitted and held["hits"] == oracle, held
+        finally:
+            if moved.exists():
+                moved.rename(fresh)
+        require_no_pins(backend)
+
+        fresh.rename(moved)
+        mark = len(store.ranges)
+        try:
+            admission_reader(native_search(), "DUCKLAKE_F_UNAVAILABLE")
+            assert len(store.ranges) == mark
+            require_no_pins(backend)
+        finally:
+            moved.rename(fresh)
+
+    completed = []
+
+    def mutate_after_candidate_capture(key, _):
+        if key != index:
+            return
+        store.on_range = None
+        with backend.connect() as c:
+            capture_row = c.execute(
+                "SELECT b.identity FROM bound_readers b JOIN readers r ON b.reader=r.id "
+                "WHERE NOT r.closed AND r.kind='attached_b'"
+            ).fetchone()["identity"]["query"]
+            assert len(capture_row["files"]) == 2 and capture_row["tail_rows"] == 5
+        writer("BEGIN")
+        writer("UPDATE lake.items SET payload='updated-tail' WHERE id=6000")
+        writer("DELETE FROM lake.items WHERE id=5000")
+        writer("COMMIT")
+        # Simulate the native path disappearing after the mixed query opened it.
+        fresh.rename(moved)
+        completed.append(capture_row["snapshot_id"])
+
+    with sql_client(
+        args.driver, socket, root / "mixed-cache", args.postgres_extension
+    ) as reader:
+        attach(reader, services.dsn, "lake", source_dir, "native_meta")
+        oracle = native_oracle(reader, "lake")
+        store.on_range = mutate_after_candidate_capture
+        try:
+            held = json.loads(reader(native_search()))
+        finally:
+            if moved.exists():
+                moved.rename(fresh)
+        report = json.loads(held["diagnostics"])
+        routes = report["routes"]
+        assert completed == [report["snapshot_id"]]
+        assert held["hits"] == oracle, held
+        assert [hit["id"] for hit in held["hits"][:4]] == [6000, 5000, 5001, 6001]
+        assert held["hits"][0]["payload"] == "original-tail"
+        assert routes == {
+            "b_eligible_rows": 962,
+            "b_candidates": 5,
+            "b_ranked_rows": 1,
+            "f_files": 1,
+            "f_visible_rows": 100,
+            "f_eligible_rows": 2,
+            "f_ranked_rows": 2,
+            "t_visible_rows": 5,
+            "t_eligible_rows": 3,
+            "t_ranked_rows": 2,
+        }, routes
+        assert any(hit["id"] < 5000 for hit in held["hits"])
+        require_no_pins(backend)
+        updated = json.loads(reader(native_search()))
+        updated_report = json.loads(updated["diagnostics"])
+        assert updated["hits"] == native_oracle(reader, "lake")
+        assert updated["hits"][0]["payload"] == "updated-tail"
+        assert all(hit["id"] != 5000 for hit in updated["hits"])
+        assert updated_report["snapshot_id"] > report["snapshot_id"]
+        assert updated_report["routes"]["f_visible_rows"] == 99
+        mark = len(store.ranges)
+        assert (
+            json.loads(reader(native_search())) == updated and len(store.ranges) == mark
+        )
+        attach(
+            reader,
+            services.dsn,
+            "mixed_history",
+            source_dir,
+            "native_meta",
+            report["snapshot_id"],
+        )
+        assert json.loads(reader(native_search("mixed_history"))) == held
+        t_only = json.loads(reader(native_search(category="t-only")))
+        assert [hit["id"] for hit in t_only["hits"]] == [6099]
+        check_literal_inline_tail(
+            reader, backend, capture["table"]["table_id"], updated_report["snapshot_id"]
+        )
+        vector = [200000.0] * 16
+        writer(
+            f"INSERT INTO lake.items VALUES (6999,{vector},repeat('x',65537),'long category')"
+        )
+        assert json.loads(reader(native_search()))["hits"] == updated["hits"]
+        assert (
+            reader(
+                "SELECT length(category) FROM ducklake_vortex_search("
+                f"'lake','main','items','knn',{vector}::FLOAT[],1)"
+            )
+            == "65537"
+        )
+        writer("DELETE FROM lake.items WHERE id=6999")
+        check_renamed_inline_tail(
+            args, writer, services, store, source_dir, root, socket
+        )
+        check_tail_capture_budgets(reader, writer, services, store, source_dir)
+        check_f_projection_budgets(reader, writer)
+        writer(
+            "INSERT INTO lake.items SELECT i,[i::FLOAT,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],'green','budget' "
+            "FROM range(10000,18193)t(i)"
+        )
+        mark = len(store.ranges)
+        reader(native_search(), "DUCKLAKE_F_BUDGET")
+        assert len(store.ranges) == mark
+        require_no_pins(backend)
+        return {
+            "before_delete": report,
+            "after_delete": updated_report,
+            "warm_ranges": 0,
+        }
+
+
+def check_f_descriptor_delivery(args, writer, services, server, store, data, root, socket):
+    alias = "descriptor_join"
+    directory = root / "descriptor-join-data"
+    schema = "descriptor_join_meta"
+    attach(writer, services.dsn, alias, directory, schema)
+    create_table(writer, alias, data, 128)
+    capture = describe(writer, alias)
+    publication = root / "descriptor-join-publication"
+    publication.mkdir()
+    with patch.object(store, "query_only", False):
+        publish(server.attached, capture, args.pack, publication)
+
+    vector = row(1170)["embedding"]
+    for file in range(16):
+        start = 1000 + file * 20
+        writer(
+            f"INSERT INTO {alias}.items SELECT i,{vector}::FLOAT[],"
+            f"CASE WHEN i%2=0 THEN {literal(CATEGORY)} ELSE 'green' END,'fresh' "
+            f"FROM range({start},{start+20})t(i)"
+        )
+    with sql_client(
+        args.driver, socket, root / "descriptor-join-cache", args.postgres_extension
+    ) as reader:
+        attach(reader, services.dsn, alias, directory, schema)
+        reader("SET threads=1")
+        reader("SET disabled_optimizers='common_subplan'")
+        report = json.loads(reader(native_search(alias)))
+        assert json.loads(report["diagnostics"])["routes"]["f_files"] == 16
+        first = (
+            f"ducklake_vortex_search('{alias}','main','items','knn',"
+            f"{vector}::FLOAT[],5, category:={literal(CATEGORY)})"
+        )
+        second = (
+            f"ducklake_vortex_search('{alias}','main','items','knn',"
+            f"{vector}::FLOAT[],5, category:='green')"
+        )
+        # Each scan reserves 17 descriptors during materialization, so it must not hold
+        # the reservation for a subsequent EOF while the other input is being scanned.
+        assert (
+            reader(f"SELECT count(*) FROM {first} a POSITIONAL JOIN {second} b") == "5"
+        )
+    require_no_pins(server.bound.backend)
 
 
 def exercise(args, services):
@@ -2721,9 +3181,7 @@ def exercise(args, services):
                 reader("SET GLOBAL pg_staleness_query_enabled=true")
                 writer("LOAD parquet")
                 attach(writer, services.dsn, "lake", source_dir, "native_meta")
-                create_table(writer, "lake", data, 3072)
-                inline_name = "r6_empty_{SNAPSHOT_ID}"
-                inline_table = pg_sql.Identifier("native_meta", inline_name)
+                create_table(writer, "lake", data, 3072, mixed_case=True)
                 with backend.connect() as c:
                     files = c.execute(
                         "SELECT file_format,record_count FROM native_meta.ducklake_data_file"
@@ -2733,51 +3191,25 @@ def exercise(args, services):
                         "SELECT table_id FROM native_meta.ducklake_table WHERE table_name='items'"
                     ).fetchone()
                     snapshot = c.execute(
-                        "SELECT snapshot_id,schema_version FROM native_meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1"
+                        "SELECT schema_version FROM native_meta.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1"
                     ).fetchone()
-                    decoy_table = pg_sql.Identifier(
-                        "native_meta", f"r6_empty_{snapshot['snapshot_id']}"
-                    )
                     c.execute(
-                        pg_sql.SQL(
-                            "CREATE TABLE {}(begin_snapshot bigint,end_snapshot bigint)"
-                        ).format(inline_table)
-                    )
-                    c.execute(
-                        pg_sql.SQL("CREATE TABLE {} (LIKE {})").format(
-                            decoy_table, inline_table
-                        )
+                        "CREATE TABLE native_meta.r6_empty_inline(begin_snapshot bigint,end_snapshot bigint)"
                     )
                     c.execute(
                         "INSERT INTO native_meta.ducklake_inlined_data_tables(table_id,table_name,schema_version) "
-                        "VALUES(%s,%s,%s)",
-                        (table["table_id"], inline_name, snapshot["schema_version"]),
+                        "VALUES(%s,'r6_empty_inline',%s)",
+                        (table["table_id"], snapshot["schema_version"]),
                     )
                 attach(reader, services.dsn, "lake", source_dir, "native_meta")
                 capture = describe(reader)
                 assert capture["file"]["rows"] == 3072
                 assert Path(capture["file"]["uri"]).is_absolute()
-                with backend.connect() as c:
-                    c.execute(
-                        pg_sql.SQL("INSERT INTO {} VALUES (%s, NULL)").format(
-                            inline_table
-                        ),
-                        (capture["snapshot_id"],),
-                    )
-                reader(
-                    "SELECT attachment FROM ducklake_vortex_remote_source('lake','main','items')",
-                    "UNCOVERED_STATIC_B_ROWS",
-                )
                 with backend.connect() as c, c.transaction():
                     c.execute(
-                        "DELETE FROM native_meta.ducklake_inlined_data_tables WHERE table_name=%s",
-                        (inline_name,),
+                        "DELETE FROM native_meta.ducklake_inlined_data_tables WHERE table_name='r6_empty_inline'"
                     )
-                    c.execute(
-                        pg_sql.SQL("DROP TABLE {}, {}").format(
-                            inline_table, decoy_table
-                        )
-                    )
+                    c.execute("DROP TABLE native_meta.r6_empty_inline")
                 assert describe(reader) == capture
                 reader("SET threads=2")
                 reader("SET disabled_optimizers='common_subplan'")
@@ -2858,6 +3290,18 @@ def exercise(args, services):
                     assert (
                         locked("SELECT current_setting('pg_use_ctid_scan')") == "true"
                     )
+                report["mixed"] = check_mixed(
+                    args,
+                    writer,
+                    services,
+                    backend,
+                    server,
+                    store,
+                    capture,
+                    source_dir,
+                    root,
+                    path,
+                )
                 check_unpublish(reader, writer, server, context)
                 check_postgres_write_retry(reader, writer)
                 check_retained_inline_rewrite(writer, services, backend, root)
@@ -2893,6 +3337,9 @@ def exercise(args, services):
                 check_later_read_commit_error(args, services, backend, data, root)
                 check_postgres_namespace(reader, writer, backend, services, data, root)
                 check_capture_with_local_flush(writer, services, data, root)
+                check_f_descriptor_delivery(
+                    args, writer, services, server, store, data, root, path
+                )
                 return report
         finally:
             server.shutdown()

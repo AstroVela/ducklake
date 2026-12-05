@@ -437,7 +437,7 @@ struct DuckLakeFileListExtendedEntry {
 };
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
-struct DuckLakeVortexStaticSource {
+struct DuckLakeVortexSnapshotFile {
 	DataFileIndex id;
 	DuckLakeFileData file;
 	idx_t begin_snapshot;

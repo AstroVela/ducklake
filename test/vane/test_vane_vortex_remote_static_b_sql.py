@@ -801,6 +801,8 @@ def exercise(args, services):
     )
     context = (name, table_uuid, table["schema_hash"])
     rows = [row(i) for i in range(10_240)]
+    for row_id, component in ((10000, -1.0), (10001, -2.0)):
+        rows[row_id].update(embedding=[component] + [0.0] * 15, category="native-score")
     for begin in (512, 0, *range(1024, len(rows), 512)):
         snapshot = metadata.mutate(
             name,
@@ -980,6 +982,12 @@ def search_checks(
         sql(f"SELECT id FROM ducklake_vortex_remote_search({filtered}) LIMIT 1")
         keep = [record for record in rows if record["id"] != target["id"]]
         assert query(args)[1] == expected(keep)
+        edge = search_args(context, [1.0000001192092896] + [0.0] * 15)
+        native_hits = query(edge + ", category:='native-score'")[1]
+        assert [(hit["id"], hit["distance"]) for hit in native_hits] == [
+            (10000, 4.0),
+            (10001, 9.0),
+        ]
         require_no_pins(bound.backend)
         count = len(store.ranges)
         sql(diagnoses + args.replace(schema_hash, "a" * 64) + ") d", "STALE_SCHEMA")

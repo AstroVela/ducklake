@@ -767,6 +767,7 @@ dependencies = [
  "bytes",
  "futures",
  "once_cell",
+ "prost",
  "ring",
  "rustix",
  "serde",
@@ -777,6 +778,7 @@ dependencies = [
  "vortex",
  "vortex-index",
  "vortex-index-spfresh",
+ "vortex-onpair",
 ]
 
 [[package]]

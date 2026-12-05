@@ -66,6 +66,8 @@ struct DuckLakeVortexRemoteQueryInput {
 	uint64_t schema_hash_len;
 	const uint8_t *attachment;
 	uint64_t attachment_len;
+	const uint8_t *tail;
+	uint64_t tail_len;
 	const float *query;
 	uint64_t dimension;
 	uint64_t k;
@@ -80,6 +82,13 @@ uint8_t ducklake_vortex_remote_authorize(DuckLakeVortexQueryOutput *output, Duck
                                          void *context);
 uint8_t ducklake_vortex_remote_close(DuckLakeVortexQueryOutput *output, DuckLakeVortexRemoteControl control,
                                      void *context);
+struct DuckLakeVortexInlineRef {
+	const uint8_t *source;
+	uint64_t source_len;
+	uint64_t row_id;
+};
+uint8_t ducklake_vortex_remote_inline_ref(const DuckLakeVortexQueryOutput *output, uint64_t index,
+                                          DuckLakeVortexInlineRef *address);
 struct DuckLakeVortexScratchInput {
 	const uint8_t *data_path;
 	uint64_t data_path_len;

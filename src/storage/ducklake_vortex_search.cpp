@@ -4,6 +4,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "common/ducklake_types.hpp"
 #include "common/ducklake_util.hpp"
 #include "common/ducklake_vortex_gc_io.hpp"
 #include "common/ducklake_vortex_json.hpp"
@@ -13,12 +14,26 @@
 #include "storage/ducklake_transaction.hpp"
 #include "storage/ducklake_vortex_index_catalog.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
+#include "mbedtls_wrapper.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 
 namespace duckdb {
+
+bool DuckLakeVortexSearch::UsesPostgresMetadata(Catalog &catalog) {
+	return catalog.GetCatalogType() == "ducklake" && catalog.Cast<DuckLakeCatalog>().HasPostgresMetadata();
+}
+
 namespace {
+using namespace duckdb_yyjson;
+using vortex_detail::ViewJSON;
+constexpr idx_t MAX_T_ROWS = 1024;
+constexpr idx_t MAX_T_BYTES = 4 * 1024 * 1024;
+// JSON decimal components and escaped category bytes can be wider than the admitted binary values.
+constexpr idx_t MAX_T_SERIALIZED_BYTES = 8 * MAX_T_BYTES;
+constexpr idx_t T_ROW_OVERHEAD_BYTES = 64;
 
 struct AttachedCaptureState final : ClientContextState {
 	DuckLakeVortexCollectionLock captures;
@@ -118,21 +133,31 @@ string AttachmentFilePath(ClientContext &context, const string &path) {
 	return absolute;
 }
 
-} // namespace
+struct AttachedTable {
+	DuckLakeCatalog &lake;
+	DuckLakeTransaction &transaction;
+	DuckLakeTableEntry &table;
+	DuckLakeSnapshot snapshot;
+	unique_ptr<DuckLakeVortexCollectionLock::Key> capture;
+	unique_ptr<AttachedMetadataScope> verification;
+	vector<DuckLakeInlinedTableInfo> inlined_tables;
 
-bool DuckLakeVortexSearch::UsesPostgresMetadata(Catalog &catalog) {
-	return catalog.GetCatalogType() == "ducklake" && catalog.Cast<DuckLakeCatalog>().HasPostgresMetadata();
-}
+	void CheckLocalChanges() const {
+		if (transaction.HasAnyLocalChanges(table.GetTableId())) {
+			throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached table has uncommitted changes");
+		}
+	}
+};
 
-string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
-                                               const string &table_name) try {
-	if (!UsesPostgresMetadata(catalog) || !context.transaction.IsAutoCommit()) {
-		throw InvalidInputException("Vortex attached static B requires PostgreSQL DuckLake metadata and autocommit");
+AttachedTable ResolveAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
+                                const string &table_name) {
+	if (!DuckLakeVortexSearch::UsesPostgresMetadata(catalog) || !context.transaction.IsAutoCommit()) {
+		throw InvalidInputException("Vortex attachments require PostgreSQL DuckLake metadata and autocommit");
 	}
 	auto &lake = catalog.Cast<DuckLakeCatalog>();
 	auto capture = LockAttachedCapture(context);
 	auto &transaction = DuckLakeTransaction::Get(context, lake);
-	AttachedMetadataScope verification(transaction);
+	auto verification = make_uniq<AttachedMetadataScope>(transaction);
 	auto snapshot = transaction.GetSnapshot();
 	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table_name, QueryErrorContext());
 	auto entry = lake.GetEntry(context, schema_name, lookup, OnEntryNotFound::THROW_EXCEPTION);
@@ -140,60 +165,286 @@ string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog 
 		throw InvalidInputException("Vortex attachments require a DuckLake base table");
 	}
 	auto &table = entry->Cast<DuckLakeTableEntry>();
-	auto &schema = table.schema.Cast<DuckLakeSchemaEntry>();
 	if (table.IsTransactionLocal()) {
-		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached table requires committed file-backed rows");
+		throw InvalidInputException("Vortex attachments require a committed table");
 	}
-	auto check_local_changes = [&] {
-		if (transaction.HasAnyLocalChanges(table.GetTableId())) {
-			throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached table has uncommitted changes");
-		}
-	};
-	check_local_changes();
-	auto &metadata = transaction.GetMetadataManager();
-	for (auto &inlined : metadata.ReadVortexInlineTableRegistry(table.GetTableId(), snapshot)) {
-		auto result = metadata.QueryVisibleVortexRelation(snapshot, inlined.table_name, "1 AS visible", " LIMIT 1");
-		if (result->HasError()) {
-			result->GetErrorObject().Throw("Failed to read DuckLake static Vortex inline visibility: ");
-		}
-		auto chunk = result->Fetch();
-		if (chunk && chunk->size()) {
-			throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached table requires committed file-backed rows");
-		}
-	}
-	auto source = metadata.GetVortexStaticSource(table, snapshot);
-	check_local_changes();
-	vortex_detail::ViewJSON json;
-	auto root = json.Object();
+	AttachedTable attached {lake, transaction, table, snapshot, std::move(capture), std::move(verification), {}};
+	attached.CheckLocalChanges();
+	attached.inlined_tables = transaction.GetMetadataManager().ReadVortexInlineTableRegistry(table.GetTableId(), snapshot);
+	return attached;
+}
+
+vector<FieldIndex> AttachmentTableJSON(ViewJSON &json, yyjson_mut_val *root, AttachedTable &attached) {
 	auto table_info = json.Object();
-	auto file_info = json.Object();
 	auto fields = json.Array();
-	auto deleted = json.Array();
+	auto &table = attached.table;
+	auto &schema = table.schema.Cast<DuckLakeSchemaEntry>();
 	json.Add(root, "table", table_info);
-	json.Add(root, "file", file_info);
-	json.Add(root, "deleted_offsets", deleted);
-	json.Number(root, "snapshot_id", snapshot.snapshot_id);
-	json.Text(table_info, "metadata_schema", lake.MetadataSchemaName());
+	json.Number(root, "snapshot_id", attached.snapshot.snapshot_id);
+	json.Text(table_info, "metadata_schema", attached.lake.MetadataSchemaName());
 	json.Text(table_info, "schema_uuid", schema.GetSchemaUUID());
 	json.Text(table_info, "table_uuid", table.GetTableUUID());
 	json.Number(table_info, "table_id", table.GetTableId().index);
 	json.Add(table_info, "field_ids", fields);
+	vector<FieldIndex> result;
 	for (auto name : {"id", "embedding", "category", "payload"}) {
-		auto field = DuckLakeVortexReadView::ResolveField(table, name).GetFieldIndex().index;
-		duckdb_yyjson::yyjson_mut_arr_append(fields, duckdb_yyjson::yyjson_mut_uint(json.doc.get(), field));
+		auto field = DuckLakeVortexReadView::ResolveField(table, name).GetFieldIndex();
+		yyjson_mut_arr_append(fields, yyjson_mut_uint(json.doc.get(), field.index));
+		result.push_back(field);
 	}
+	return result;
+}
+
+void AttachmentFileJSON(ClientContext &context, ViewJSON &json, yyjson_mut_val *entry, const DuckLakeVortexSnapshotFile &source) {
+	auto file_info = json.Object();
+	auto deleted = json.Array();
+	json.Add(entry, "file", file_info);
+	json.Add(entry, "deleted_offsets", deleted);
 	json.Number(file_info, "id", source.id.index);
 	json.Text(file_info, "uri", AttachmentFilePath(context, source.file.path));
 	json.Number(file_info, "rows", source.row_count);
 	json.Number(file_info, "size", source.file.file_size_bytes);
 	json.Number(file_info, "begin_snapshot", source.begin_snapshot);
 	for (auto offset : source.deleted_offsets) {
-		duckdb_yyjson::yyjson_mut_arr_append(deleted, duckdb_yyjson::yyjson_mut_uint(json.doc.get(), offset));
+		yyjson_mut_arr_append(deleted, yyjson_mut_uint(json.doc.get(), offset));
 	}
+}
+
+vector<string> InlineColumns(AttachedTable &attached, const DuckLakeInlinedTableInfo &source,
+                             const vector<FieldIndex> &fields) {
+	auto table_id = attached.table.GetTableId();
+	auto columns = attached.transaction.GetMetadataManager().ReadVortexInlineColumns(
+	    table_id, source.schema_version, attached.snapshot, fields);
+	vector<string> names;
+	for (auto field : fields) {
+		const auto source_field = std::find_if(columns.begin(), columns.end(),
+		                                       [field](const DuckLakeColumnInfo &column) { return column.id == field; });
+		auto query_field = attached.table.GetFieldId(field);
+		if (source_field == columns.end() || !query_field) {
+			throw InvalidInputException("DuckLake T source field changed: %llu", field.index);
+		}
+		auto type = DuckLakeTypes::FromString(source_field->type);
+		if (type.id() == LogicalTypeId::LIST && !source_field->children.empty()) {
+			type = LogicalType::LIST(DuckLakeTypes::FromString(source_field->children.front().type));
+		}
+		if (type != query_field->Type()) {
+			throw InvalidInputException("DuckLake T source field type changed: %llu", field.index);
+		}
+		// Use the same identifier spelling as the inline table DDL.
+		names.push_back(StringUtil::Format("%s", SQLIdentifier(source_field->name)));
+	}
+	return names;
+}
+
+string BoundedText(const string &column, idx_t bytes) {
+	return StringUtil::Format("CASE WHEN octet_length(%s)<=%d THEN %s END", column, bytes, column);
+}
+
+string OversizeText(const string &column, idx_t bytes) {
+	return StringUtil::Format("COALESCE(octet_length(%s)>%d, false)", column, bytes);
+}
+} // namespace
+
+string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
+                                                const string &table_name) try {
+	auto attached = ResolveAttachment(context, catalog, schema_name, table_name);
+	auto files = attached.transaction.GetMetadataManager().GetVortexSnapshotFiles(attached.table, attached.snapshot, 1);
+	if (files.front().row_count < 65) {
+		throw InvalidInputException("Publishing a static B source requires at least 65 rows");
+	}
+	ViewJSON json;
+	auto root = json.Object();
+	AttachmentTableJSON(json, root, attached);
+	AttachmentFileJSON(context, json, root, files.front());
+	attached.CheckLocalChanges();
 	if (context.IsInterrupted()) {
 		throw InterruptException();
 	}
 	return json.Finish(root);
+} catch (...) {
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
+	throw;
+}
+
+DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContext &context, Catalog &catalog,
+                                                                    const string &schema_name, const string &table_name,
+                                                                    idx_t dimension) try {
+	auto attached = ResolveAttachment(context, catalog, schema_name, table_name);
+	auto &metadata = attached.transaction.GetMetadataManager();
+	auto files = metadata.GetVortexSnapshotFiles(attached.table, attached.snapshot, 17);
+	ViewJSON json;
+	auto inventory = json.Object();
+	auto fields = AttachmentTableJSON(json, inventory, attached);
+	auto encoded_files = json.Array();
+	json.Add(inventory, "files", encoded_files);
+	auto &fs = FileSystem::GetFileSystem(context).Cast<OpenerFileSystem>();
+	for (const auto &file : files) {
+		fs.VerifyCanAccessFile(file.file.path);
+		auto entry = json.Object();
+		AttachmentFileJSON(context, json, entry, file);
+		yyjson_mut_arr_append(encoded_files, entry);
+	}
+
+	DuckLakeVortexAttachedQuery query {attached.transaction, attached.snapshot, {}, {}, {}};
+	struct TailSource {
+		string table_name;
+		vector<string> columns;
+		idx_t rows;
+	};
+	vector<TailSource> admitted;
+	const auto vector_bytes = dimension * sizeof(float);
+	idx_t admitted_rows = 0, bytes = 0;
+	for (auto &source : attached.inlined_tables) {
+		const auto remaining_rows = MAX_T_ROWS - admitted_rows;
+		const auto remaining_bytes = MAX_T_BYTES - bytes;
+		const auto visible =
+		    metadata.ReadVortexInlineStats(attached.snapshot, source.table_name, remaining_rows + 1, "0").rows;
+		if (visible == 0) {
+			continue;
+		}
+		if (visible > remaining_rows || visible * (T_ROW_OVERHEAD_BYTES + vector_bytes) > remaining_bytes) {
+			throw InvalidInputException("DuckLake T exceeds its row or vector byte budget");
+		}
+		auto names = InlineColumns(attached, source, fields);
+		// Admit the projected PostgreSQL bytes and the decoded vectors before fetching any candidate values.
+		auto row_bytes = StringUtil::Format("GREATEST(COALESCE(octet_length(%s), 0), %llu)::bigint"
+		                                   " + COALESCE(octet_length(%s), 0) + %llu",
+		                                   names[1], vector_bytes, names[2], T_ROW_OVERHEAD_BYTES);
+		auto stats = metadata.ReadVortexInlineStats(attached.snapshot, source.table_name, visible + 1, row_bytes);
+		if (stats.rows != visible) {
+			throw TransactionException("DuckLake T rows disagree with snapshot visibility");
+		}
+		if (stats.bytes > remaining_bytes) {
+			throw InvalidInputException("DuckLake T exceeds its capture byte budget");
+		}
+		bytes += stats.bytes;
+		admitted_rows += visible;
+		admitted.push_back({source.table_name, std::move(names), visible});
+	}
+
+	ViewJSON tail;
+	auto candidates = tail.Array();
+	idx_t count = 0, expected = 0;
+	for (auto &source : admitted) {
+		auto &names = source.columns;
+		expected += source.rows;
+		query.tail_business_columns.emplace(source.table_name,
+		                                    vector<string> {"row_id", names[0], BoundedText(names[3], 1024 * 1024),
+		                                                    OversizeText(names[3], 1024 * 1024)});
+		// PostgreSQL metadata stores the non-native FLOAT[] as serialized DuckDB list text.
+		auto result =
+		    metadata.ReadVortexInlineProjection(attached.snapshot, source.table_name,
+		                                        {"row_id", BoundedText(names[1], dimension * 32 + 2), names[2]},
+		                                        source.rows + 1);
+		if (result->HasError()) {
+			result->ThrowError();
+		}
+		auto data =
+		    metadata.TransformInlinedData(*result, {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::VARCHAR});
+		for (auto &chunk : data->data->Chunks()) {
+			for (idx_t row = 0; row < chunk.size(); row++) {
+				if (context.IsInterrupted()) {
+					throw InterruptException();
+				}
+				auto address = chunk.GetValue(0, row).GetValue<idx_t>();
+				auto embedding = chunk.GetValue(1, row).CastAs(context, LogicalType::LIST(LogicalType::FLOAT));
+				auto category = chunk.GetValue(2, row);
+				if (embedding.IsNull() || ListValue::GetChildren(embedding).size() != dimension || ++count > expected) {
+					throw InvalidInputException("DuckLake T has invalid vectors or visibility");
+				}
+				auto candidate = tail.Object();
+				auto components = tail.Array();
+				tail.Text(candidate, "source", source.table_name);
+				tail.Number(candidate, "row_id", address);
+				tail.NullableText(candidate, "category", category);
+				for (auto &value : ListValue::GetChildren(embedding)) {
+					if (value.IsNull() || !std::isfinite(value.GetValue<float>())) {
+						throw InvalidInputException("DuckLake T requires finite non-NULL vector components");
+					}
+					yyjson_mut_arr_append(components, yyjson_mut_real(tail.doc.get(), value.GetValue<float>()));
+				}
+				tail.Add(candidate, "embedding", components);
+				yyjson_mut_arr_append(candidates, candidate);
+			}
+		}
+		if (count != expected) {
+			throw TransactionException("DuckLake T rows disagree with snapshot visibility");
+		}
+	}
+	query.tail = tail.Finish(candidates);
+	if (query.tail.size() > MAX_T_SERIALIZED_BYTES) {
+		throw InvalidInputException("DuckLake T exceeds its serialized byte budget");
+	}
+	json.Number(inventory, "tail_rows", count);
+	json.Text(inventory, "tail_sha", vortex_detail::Hex(duckdb_mbedtls::MbedTlsWrapper::ComputeSha256Hash(query.tail)));
+	query.inventory = json.Finish(inventory);
+	attached.CheckLocalChanges();
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
+	return query;
+} catch (...) {
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
+	throw;
+}
+
+void DuckLakeVortexAttachedQuery::FetchTailBusiness(ClientContext &context, const DuckLakeVortexQueryOutput &result,
+                                                    vector<vector<Value>> &rows) const try {
+	map<string, map<idx_t, idx_t>> selected;
+	for (idx_t rank = 0; rank < rows.size(); rank++) {
+		DuckLakeVortexInlineRef address;
+		if (ducklake_vortex_remote_inline_ref(&result, rank, &address)) {
+			string source(reinterpret_cast<const char *>(address.source), address.source_len);
+			if (!selected[source].emplace(address.row_id, rank).second) {
+				throw InternalException("Duplicate DuckLake T ranked row");
+			}
+		}
+	}
+	if (selected.empty()) {
+		return;
+	}
+	auto capture = LockAttachedCapture(context);
+	AttachedMetadataScope verification(transaction);
+	auto &metadata = transaction.GetMetadataManager();
+	for (auto &group : selected) {
+		auto columns = tail_business_columns.find(group.first);
+		if (columns == tail_business_columns.end()) {
+			throw InternalException("DuckLake T ranked source is outside the ReadView");
+		}
+		vector<idx_t> ids;
+		for (const auto &row : group.second) {
+			ids.push_back(row.first);
+		}
+		auto projected =
+		    metadata.ReadVortexInlineProjection(snapshot, group.first, columns->second, ids.size() + 1, ids);
+		if (projected->HasError()) {
+			projected->ThrowError();
+		}
+		auto data = metadata.TransformInlinedData(
+		    *projected, {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::BOOLEAN});
+		for (auto &chunk : data->data->Chunks()) {
+			for (idx_t row = 0; row < chunk.size(); row++) {
+				auto rank = group.second.find(chunk.GetValue(0, row).GetValue<idx_t>());
+				if (rank == group.second.end() || chunk.GetValue(3, row).GetValue<bool>()) {
+					throw InvalidInputException(
+					    "DuckLake T ranked row disagrees with the ReadView or exceeds its byte budget");
+				}
+				rows[rank->second][0] = chunk.GetValue(1, row);
+				rows[rank->second][3] = chunk.GetValue(2, row);
+				group.second.erase(rank);
+			}
+		}
+		if (!group.second.empty()) {
+			throw TransactionException("Missing DuckLake T ranked row in the captured snapshot");
+		}
+	}
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
 } catch (...) {
 	if (context.IsInterrupted()) {
 		throw InterruptException();

@@ -1,6 +1,7 @@
 """Bind DuckLake's native PostgreSQL inventory to R6 publication and reader pins."""
 
 from itertools import pairwise
+from re import fullmatch
 
 from psycopg.types.json import Jsonb
 from vortex_bound_catalog import BoundCatalog
@@ -8,22 +9,17 @@ from vortex_postgres_metadata import canonical_uuid, integer, text
 from vortex_remote_backend import LIMITS, canonical, require, sha
 
 MAX_ID = 2**63 - 1
+MAX_F_FILES = 16
+MAX_F_ROWS = 8192
+MAX_T_ROWS = 1024
 
 
-def attachment_parts(capture):
-    require(
-        type(capture) is dict
-        and set(capture) == {"table", "snapshot_id", "file", "deleted_offsets"},
-        "BAD_DUCKLAKE_CAPTURE",
-    )
-    table, file = capture["table"], capture["file"]
+def table_identity(table):
     require(
         type(table) is dict
         and set(table)
-        == {"metadata_schema", "schema_uuid", "table_uuid", "table_id", "field_ids"}
-        and type(file) is dict
-        and set(file) == {"id", "uri", "rows", "size", "begin_snapshot"},
-        "BAD_DUCKLAKE_INVENTORY",
+        == {"metadata_schema", "schema_uuid", "table_uuid", "table_id", "field_ids"},
+        "BAD_DUCKLAKE_TABLE",
     )
     schema = text(table["metadata_schema"])
     require(
@@ -37,14 +33,20 @@ def attachment_parts(capture):
     for field in fields:
         integer(field, 0, MAX_ID, "BAD_DUCKLAKE_FIELDS")
     require(len(set(fields)) == 4, "BAD_DUCKLAKE_FIELDS")
+
+
+def file_identity(file, deleted, snapshot):
+    require(
+        type(file) is dict
+        and set(file) == {"id", "uri", "rows", "size", "begin_snapshot"},
+        "BAD_DUCKLAKE_FILE",
+    )
     integer(file["id"], 0, MAX_ID, "BAD_DUCKLAKE_FILE")
     uri = text(file["uri"])
     require(0 < len(uri) <= 65536 and b"\0" not in uri, "BAD_DUCKLAKE_FILE")
-    rows = integer(file["rows"], 65, LIMITS["rows"], "ROW_VECTOR_BUDGET")
+    rows = integer(file["rows"], 1, LIMITS["rows"], "ROW_VECTOR_BUDGET")
     integer(file["size"], 1, LIMITS["source"], "SOURCE_BUDGET")
-    snapshot = integer(capture["snapshot_id"], 0, MAX_ID, "BAD_SNAPSHOT")
     integer(file["begin_snapshot"], 0, snapshot, "BAD_DUCKLAKE_FILE")
-    deleted = capture["deleted_offsets"]
     require(
         type(deleted) is list
         and len(deleted) <= rows
@@ -52,18 +54,57 @@ def attachment_parts(capture):
         and all(a < b for a, b in pairwise(deleted)),
         "BAD_DUCKLAKE_DELETIONS",
     )
-    return table, file
+
+
+def query_inventory(capture):
+    require(
+        type(capture) is dict
+        and set(capture) == {"table", "snapshot_id", "files", "tail_rows", "tail_sha"},
+        "BAD_DUCKLAKE_CAPTURE",
+    )
+    table_identity(capture["table"])
+    snapshot = integer(capture["snapshot_id"], 0, MAX_ID, "BAD_SNAPSHOT")
+    integer(capture["tail_rows"], 0, MAX_T_ROWS, "DUCKLAKE_T_BUDGET")
+    require(
+        type(capture["tail_sha"]) is str
+        and fullmatch(r"[0-9a-f]{64}", capture["tail_sha"]),
+        "BAD_DUCKLAKE_TAIL",
+    )
+    files = capture["files"]
+    require(
+        type(files) is list and 1 <= len(files) <= MAX_F_FILES + 1, "DUCKLAKE_F_BUDGET"
+    )
+    for entry in files:
+        require(
+            type(entry) is dict and set(entry) == {"file", "deleted_offsets"},
+            "BAD_DUCKLAKE_INVENTORY",
+        )
+        file_identity(entry["file"], entry["deleted_offsets"], snapshot)
+    require(
+        all(a["file"]["id"] < b["file"]["id"] for a, b in pairwise(files)),
+        "BAD_DUCKLAKE_INVENTORY",
+    )
+    return {entry["file"]["id"]: entry for entry in files}
 
 
 def source_identity(capture, dimension):
-    table, file = attachment_parts(capture)
+    require(
+        type(capture) is dict
+        and set(capture) == {"table", "snapshot_id", "file", "deleted_offsets"},
+        "BAD_DUCKLAKE_CAPTURE",
+    )
+    table, file = capture["table"], capture["file"]
+    table_identity(table)
+    snapshot = integer(capture["snapshot_id"], 0, MAX_ID, "BAD_SNAPSHOT")
+    file_identity(file, capture["deleted_offsets"], snapshot)
+    require(file["rows"] >= 65, "ROW_VECTOR_BUDGET")
     integer(dimension, 1, 4096, "DIMENSION_MISMATCH")
     require(file["rows"] * dimension * 4 <= LIMITS["vector"], "ROW_VECTOR_BUDGET")
     return {
         **table,
         "dimension": dimension,
         "schema_hash": sha(canonical([table, dimension]).encode()),
-        "snapshot_id": capture["snapshot_id"],
+        "snapshot_id": snapshot,
         "native_file": file,
         "row_ids": list(range(file["rows"])),
         "row_digest": sha(canonical([table, file]).encode()),
@@ -188,9 +229,19 @@ class AttachedCatalog(BoundCatalog):
             )
             return receipt
 
-    def capture_attachment(self, session, name, capture, reader):
+    def capture_attachment(self, session, name, capture, reader, opened_files):
         self.index_name(name)
-        table, file = attachment_parts(capture)
+        files = query_inventory(capture)
+        require(
+            type(opened_files) is list
+            and len(opened_files) <= len(files)
+            and all(
+                type(file_id) is int and file_id in files for file_id in opened_files
+            )
+            and all(a < b for a, b in pairwise(opened_files)),
+            "BAD_DUCKLAKE_OPEN_FILES",
+        )
+        table = capture["table"]
         table_uuid = table["table_uuid"]
         with session.operation(self.backend, self.metadata) as (c, _):
             registered = self.registration(c, table_uuid)
@@ -206,12 +257,24 @@ class AttachedCatalog(BoundCatalog):
             require(head["request"] is not None, "EMPTY_INDEX")
             request = self.backend.request(c, head["request"])
             source = self.stored_unit(c, request["source"], table_uuid)["identity"]
+            base = source["native_file"]
+            covered = files.pop(base["id"], None)
             require(
-                source["native_file"] == file
+                covered
+                and covered["file"] == base
                 and source["snapshot_id"] <= capture["snapshot_id"],
-                "UNCOVERED_STATIC_B_ROWS",
+                "DUCKLAKE_BASE_OUTSIDE_SNAPSHOT",
             )
-            deleted = set(capture["deleted_offsets"])
+            f_rows = sum(entry["file"]["rows"] for entry in files.values())
+            f_size = sum(entry["file"]["size"] for entry in files.values())
+            require(
+                f_rows <= MAX_F_ROWS
+                and f_size <= LIMITS["source"]
+                and f_rows * source["dimension"] * 4 <= 16 * 1024**2,
+                "DUCKLAKE_F_BUDGET",
+            )
+            require(set(files).issubset(opened_files), "DUCKLAKE_F_UNAVAILABLE")
+            deleted = set(covered["deleted_offsets"])
             identity = {
                 "query": capture,
                 "source": source,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/ducklake_snapshot.hpp"
 #include "storage/ducklake_vortex_query_ffi.hpp"
 #include "storage/ducklake_vortex_read_view.hpp"
 
@@ -16,11 +17,24 @@ struct DuckLakeVortexSearchResult {
 	string diagnostics;
 };
 
+struct DuckLakeVortexAttachedQuery {
+	DuckLakeTransaction &transaction;
+	DuckLakeSnapshot snapshot;
+	string inventory;
+	string tail;
+	map<string, vector<string>> tail_business_columns;
+	void FetchTailBusiness(ClientContext &context, const DuckLakeVortexQueryOutput &result,
+	                       vector<vector<Value>> &rows) const;
+};
+
 class DuckLakeVortexSearch {
 public:
 	static bool UsesPostgresMetadata(Catalog &catalog);
 	static string DescribeAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
 	                                 const string &table_name);
+	static DuckLakeVortexAttachedQuery CaptureAttachment(ClientContext &context, Catalog &catalog,
+	                                                     const string &schema_name, const string &table_name,
+	                                                     idx_t dimension);
 	static vector<Value> CollectScratch(ClientContext &context, const string &catalog, const string &root,
 	                                    idx_t max_objects, idx_t max_bytes,
 	                                    const std::function<void(const string &)> &observe = nullptr);
