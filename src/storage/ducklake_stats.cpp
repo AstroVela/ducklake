@@ -73,6 +73,12 @@ DuckLakeColumnStats &DuckLakeColumnStats::operator=(const DuckLakeColumnStats &o
 	return *this;
 }
 
+DuckLakeColumnStats DuckLakeColumnStats::Unknown(const LogicalType &type) {
+	DuckLakeColumnStats stats(type);
+	stats.extra_stats.reset();
+	return stats;
+}
+
 DuckLakeColumnStats DuckLakeColumnStats::FromGlobalStats(const LogicalType &type,
                                                          const DuckLakeGlobalColumnStatsInfo &col) {
 	DuckLakeColumnStats stats(type);
@@ -92,14 +98,21 @@ DuckLakeColumnStats DuckLakeColumnStats::FromGlobalStats(const LogicalType &type
 	if (col.has_max) {
 		stats.max = col.max_val;
 	}
-	stats.any_valid = stats.has_min || stats.has_max || col.has_extra_stats;
+	// The global format stores no non-null value count. No bounds does not
+	// prove that every historical value is NULL: the field may be incomplete.
+	// Treat values as potentially present so a later append cannot invent bounds.
+	stats.any_valid = true;
 	if (col.has_extra_stats && stats.extra_stats) {
 		stats.extra_stats->Deserialize(col.extra_stats);
+	} else {
+		stats.extra_stats.reset();
 	}
 	return stats;
 }
 
 void DuckLakeColumnStats::MergeStats(const DuckLakeColumnStats &new_stats) {
+	const bool had_valid = AnyValid();
+	const bool incoming_valid = new_stats.AnyValid();
 	bool types_differ = type != new_stats.type;
 	if (types_differ) {
 		type = new_stats.type;
@@ -126,27 +139,30 @@ void DuckLakeColumnStats::MergeStats(const DuckLakeColumnStats &new_stats) {
 		}
 	}
 
-	if (!new_stats.AnyValid()) {
-		// all values in the source are NULL - don't update min/max
+	if (!incoming_valid) {
+		// Proven all-NULL source values do not affect previous bounds.
 		if (types_differ) {
 			has_min = false;
 			has_max = false;
+			extra_stats.reset();
 		}
 		return;
 	}
-	if (!AnyValid()) {
-		// all values in the current stats are null - copy the min/max
+	if (!had_valid) {
+		// Only a known all-NULL previous inventory can acquire new bounds.
 		min = new_stats.min;
 		has_min = new_stats.has_min;
 		max = new_stats.max;
 		has_max = new_stats.has_max;
+		extra_stats = new_stats.extra_stats ? new_stats.extra_stats->Copy() : nullptr;
 		any_valid = true;
 		return;
 	}
 	if (types_differ) {
-		// min/max from different types cannot be compared - invalidate them
+		// Bounds from different physical types may not share their ordering.
 		has_min = false;
 		has_max = false;
+		extra_stats.reset();
 	} else {
 		if (!new_stats.has_min) {
 			has_min = false;
@@ -183,12 +199,12 @@ void DuckLakeColumnStats::MergeStats(const DuckLakeColumnStats &new_stats) {
 		}
 	}
 
-	if (new_stats.extra_stats) {
-		if (extra_stats) {
-			extra_stats->Merge(*new_stats.extra_stats);
-		} else {
-			extra_stats = new_stats.extra_stats->Copy();
-		}
+	// Unknown extra statistics (e.g. an incomplete geometry extent) must
+	// remain unknown when either potentially non-null inventory lacks them.
+	if (extra_stats && new_stats.extra_stats) {
+		extra_stats->Merge(*new_stats.extra_stats);
+	} else {
+		extra_stats.reset();
 	}
 }
 
@@ -203,15 +219,38 @@ void DuckLakeTableStats::MergeStats(FieldIndex col_id, const DuckLakeColumnStats
 	current_stats.MergeStats(file_stats);
 }
 
+void DuckLakeTableStats::MergeDataStats(const map<FieldIndex, DuckLakeColumnStats> &incoming,
+                                       idx_t incoming_rows) {
+	if (!incoming_rows) {
+		return;
+	}
+	// A file without a field can still supply the logical initial default
+	// or NULL. It cannot preserve an existing exact global bound or null flag.
+	for (auto &entry : column_stats) {
+		if (incoming.find(entry.first) == incoming.end()) {
+			entry.second = DuckLakeColumnStats::Unknown(entry.second.type);
+		}
+	}
+	for (auto &entry : incoming) {
+		if (record_count && column_stats.find(entry.first) == column_stats.end()) {
+			// Earlier rows were not proven to have this field's statistics.
+			column_stats.emplace(entry.first, DuckLakeColumnStats::Unknown(entry.second.type));
+			continue;
+		}
+		MergeStats(entry.first, entry.second);
+	}
+}
+
 void DuckLakeTableStats::MergeFileStats(const DuckLakeDataFile &file) {
 	if (!file.max_partial_file_snapshot.IsValid()) {
+		MergeDataStats(file.column_stats, file.row_count);
 		record_count += file.row_count;
 		next_row_id += file.row_count;
 	}
+	// A physical inline flush moves already-accounted logical rows and can
+	// include ended historical rows. Keep its per-file statistics, but do
+	// not merge those physical extrema into the live table.
 	table_size_bytes += file.file_size_bytes;
-	for (auto &entry : file.column_stats) {
-		MergeStats(entry.first, entry.second);
-	}
 }
 
 unique_ptr<BaseStatistics> DuckLakeColumnStats::CreateNumericStats() const {
@@ -329,9 +368,9 @@ unique_ptr<BaseStatistics> DuckLakeColumnStats::ToStats() const {
 	case LogicalTypeId::VARCHAR:
 		return CreateStringStats();
 	case LogicalTypeId::GEOMETRY:
-		return CreateGeometryStats();
+		return extra_stats ? CreateGeometryStats() : nullptr;
 	case LogicalTypeId::VARIANT:
-		return CreateVariantStats();
+		return extra_stats ? CreateVariantStats() : nullptr;
 	default:
 		return nullptr;
 	}

@@ -128,10 +128,16 @@ bool DuckLakeInlinedDataReader::TryInitializeScan(ClientContext &context, Global
 			query_result = metadata_manager.ReadInlinedDataDeletions(*read_info->start_snapshot, read_info->snapshot,
 			                                                         table_name, columns_to_read);
 			break;
-		case DuckLakeScanType::SCAN_FOR_FLUSH:
+		case DuckLakeScanType::SCAN_FOR_FLUSH: {
+			// Plan inspection must not take a write lease. Acquire it before
+			// accessing the admitted physical relation, not after COPY completes.
+			auto maintenance = transaction->PreparePostgresMaintenance("read DuckLake inline rows for flush", false);
+			transaction->AcquirePostgresInlineSnapshot(true);
+			metadata_manager.RequireActivePostgresInlineLayout(read_info->table_id, table_name, read_info->snapshot);
 			query_result =
 			    metadata_manager.ReadAllInlinedDataForFlush(read_info->snapshot, table_name, columns_to_read);
 			break;
+		}
 		default:
 			throw InternalException("Unknown DuckLake scan type");
 		}

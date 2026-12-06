@@ -28,6 +28,9 @@
 #include "duckdb/common/types/blob.hpp"
 #include "functions/ducklake_compaction_functions.hpp"
 #include "storage/ducklake_sort_data.hpp"
+#include "common/ducklake_util.hpp"
+#include "common/parquet_file_scanner.hpp"
+#include "storage/ducklake_vortex.hpp"
 
 namespace duckdb {
 
@@ -51,11 +54,13 @@ static void AttachDeleteFilesToWrittenFiles(vector<DuckLakeDeleteFile> &delete_f
 //===--------------------------------------------------------------------===//
 DuckLakeFlushData::DuckLakeFlushData(PhysicalPlan &physical_plan, const vector<LogicalType> &types,
                                      DuckLakeTableEntry &table, DuckLakeInlinedTableInfo inlined_table_p,
-                                     string encryption_key_p, optional_idx partition_id, string sort_order_sql_p,
-                                     PhysicalOperator &child, DataFileFormat file_format_p)
+                                     string encryption_key_p, optional_idx partition_id,
+                                     string result_schema_p, string result_table_p, PhysicalOperator &child,
+                                     DataFileFormat file_format_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, types, 0), table(table),
       inlined_table(std::move(inlined_table_p)), encryption_key(std::move(encryption_key_p)),
-      partition_id(partition_id), sort_order_sql(std::move(sort_order_sql_p)), file_format(file_format_p) {
+      partition_id(partition_id), result_schema(std::move(result_schema_p)), result_table(std::move(result_table_p)),
+      file_format(file_format_p) {
 	children.push_back(child);
 }
 
@@ -86,8 +91,8 @@ SourceResultType DuckLakeFlushData::GetDataInternal(ExecutionContext &context, D
 
 	auto &gstate = this->sink_state->Cast<DuckLakeInsertGlobalState>();
 	chunk.SetCardinality(1);
-	chunk.SetValue(0, 0, Value(table.schema.name));
-	chunk.SetValue(1, 0, Value(table.name));
+	chunk.SetValue(0, 0, Value(result_schema));
+	chunk.SetValue(1, 0, Value(result_table));
 	chunk.SetValue(2, 0, Value::BIGINT(static_cast<int64_t>(gstate.rows_flushed)));
 	return SourceResultType::FINISHED;
 }
@@ -110,66 +115,119 @@ SinkResultType DuckLakeFlushData::Sink(ExecutionContext &context, DataChunk &chu
 //===--------------------------------------------------------------------===//
 using DeletesPerFile = unordered_map<string, set<PositionWithSnapshot>>;
 
+struct UncommittedFlushFiles {
+	explicit UncommittedFlushFiles(FileSystem &fs) : fs(fs) {
+	}
+	~UncommittedFlushFiles() {
+		for (auto &path : paths) {
+			try {
+				fs.TryRemoveFile(path);
+			} catch (...) {
+				// Keep the error that stopped the flush.
+			}
+		}
+	}
+
+	FileSystem &fs;
+	vector<string> paths;
+};
+
+static void ScanFlushedIdentities(ClientContext &context, const DuckLakeDataFile &file, const ColumnList &columns,
+                                  const std::function<void(idx_t, int64_t, int64_t)> &visit) {
+	if (file.format == DataFileFormat::VORTEX) {
+		DuckLakeVortex::ScanFlushIdentities(context, file, visit);
+		return;
+	}
+	DuckLakeFileData source;
+	source.path = file.file_name;
+	source.file_size_bytes = file.file_size_bytes;
+	source.footer_size = file.footer_size;
+	source.encryption_key = file.encryption_key;
+	ParquetFileScanner scanner(context, source);
+	auto row_index = scanner.FindColumn(DuckLakeUtil::InternalFileColumnName(columns, "_ducklake_internal_row_id"));
+	auto begin_index = scanner.FindColumn(DuckLakeUtil::InternalFileColumnName(columns, "_ducklake_internal_snapshot_id"));
+	if (!row_index.IsValid() || !begin_index.IsValid() ||
+	    scanner.GetTypes()[row_index.GetIndex()] != LogicalType::BIGINT ||
+	    scanner.GetTypes()[begin_index.GetIndex()] != LogicalType::BIGINT) {
+		throw InvalidInputException("Flushed Parquet file is missing its row identity columns");
+	}
+	scanner.SetColumnIds({row_index.GetIndex(), begin_index.GetIndex(), MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER});
+	DataChunk chunk;
+	chunk.Initialize(context, {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT});
+	idx_t count = 0;
+	while (scanner.Scan(chunk)) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		for (idx_t i = 0; i < chunk.size(); i++) {
+			auto row = chunk.GetValue(0, i);
+			auto begin = chunk.GetValue(1, i);
+			auto position = chunk.GetValue(2, i);
+			if (row.IsNull() || begin.IsNull() || position.IsNull() || position.GetValue<int64_t>() < 0) {
+				throw InvalidInputException("Invalid flushed Parquet row identity");
+			}
+			visit(position.GetValue<idx_t>(), row.GetValue<int64_t>(), begin.GetValue<int64_t>());
+			count++;
+		}
+	}
+	if (count != file.row_count) {
+		throw InvalidInputException("Flushed Parquet row identity count changed");
+	}
+}
+
 SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
                                              OperatorSinkFinalizeInput &input) const {
 	auto &global_state = input.global_state.Cast<DuckLakeInsertGlobalState>();
+	auto &fs = FileSystem::GetFileSystem(context);
+	UncommittedFlushFiles cleanup(fs);
+	for (auto &file : global_state.written_files) {
+		if (file.created_by_ducklake) {
+			cleanup.paths.push_back(file.file_name);
+		}
+	}
 	auto &transaction = DuckLakeTransaction::Get(context, global_state.table.catalog);
+	auto maintenance = transaction.PreparePostgresMaintenance("flush DuckLake inline rows", false);
+	transaction.AcquirePostgresInlineSnapshot(true);
 	auto snapshot = transaction.GetSnapshot();
 
 	if (!global_state.written_files.empty()) {
 		DeletesPerFile deletes_per_file;
-		auto partition_sql_exprs = table.GetPartitionSQLExpressions();
-
-		// Track cumulative row offset per partition so each file knows its range
-		unordered_map<string, idx_t> partition_row_offsets;
-
-		for (auto &file : global_state.written_files) {
-			// Build partition filter (empty string for non-partitioned tables)
-			string partition_filter;
-			if (!partition_sql_exprs.empty()) {
-				vector<Value> values;
-				for (auto &pv : file.partition_values) {
-					values.push_back(pv.partition_value);
-				}
-				partition_filter = DuckLakePartitionUtils::BuildPartitionFilter(partition_sql_exprs, values);
+		// Compute masks from the identities actually written, not from a second
+		// evaluation of user sorting/partition expressions in a different session.
+		map<pair<int64_t, int64_t>, int64_t> deleted;
+		auto result = transaction.Query(snapshot, StringUtil::Format(R"(
+SELECT row_id, begin_snapshot, end_snapshot FROM {METADATA_CATALOG}.%s
+WHERE begin_snapshot <= {SNAPSHOT_ID} AND end_snapshot IS NOT NULL
+)", DuckLakeUtil::SQLIdentifierToString(inlined_table.table_name)));
+		if (result->HasError()) {
+			result->GetErrorObject().Throw("Failed to read flushed DuckLake row identities: ");
+		}
+		for (auto &row : *result) {
+			auto key = make_pair(row.GetValue<int64_t>(0), row.GetValue<int64_t>(1));
+			if (!deleted.emplace(key, row.GetValue<int64_t>(2)).second) {
+				throw InvalidInputException("Duplicate DuckLake inline row identity");
 			}
-
-			idx_t file_offset = partition_row_offsets[partition_filter];
-			partition_row_offsets[partition_filter] += file.row_count;
-
-			// Query deleted rows within this file's row range, filtered to its partition
-			string extra_filter = partition_filter.empty() ? "" : " AND " + partition_filter;
-			// When the table has sort metadata, the file is written in sorted order.
-			// The ORDER BY must match the actual file order so delete positions are correct.
-			string order_by = "row_id ASC NULLS LAST, begin_snapshot ASC NULLS LAST";
-			if (!sort_order_sql.empty()) {
-				order_by = sort_order_sql + ", row_id ASC NULLS LAST, begin_snapshot ASC NULLS LAST";
+		}
+		if (!deleted.empty()) {
+			for (auto &file : global_state.written_files) {
+				auto visit = [&](idx_t position, int64_t row, int64_t begin) {
+					if (position >= file.row_count) {
+						throw InvalidInputException("Flushed DuckLake row position exceeds its file");
+					}
+					auto entry = deleted.find(make_pair(row, begin));
+					if (entry != deleted.end()) {
+						deletes_per_file[file.file_name].insert({NumericCast<int64_t>(position), entry->second});
+						deleted.erase(entry);
+					}
+				};
+				ScanFlushedIdentities(context, file, global_state.table.GetColumns(), visit);
 			}
-			auto deleted_rows_result =
-			    transaction.Query(snapshot, StringUtil::Format(R"(
-				WITH all_rows AS (
-					SELECT end_snapshot, ROW_NUMBER() OVER (ORDER BY %s) - 1 AS output_position
-					FROM {METADATA_CATALOG}.%s
-					WHERE {SNAPSHOT_ID} >= begin_snapshot%s
-				)
-				SELECT end_snapshot, output_position
-				FROM all_rows
-				WHERE end_snapshot IS NOT NULL
-				AND output_position >= %d AND output_position < %d;)",
-			                                                   order_by, inlined_table.table_name, extra_filter,
-			                                                   file_offset, file_offset + file.row_count));
-
-			for (auto &row : *deleted_rows_result) {
-				auto end_snap = row.GetValue<int64_t>(0);
-				auto output_position = row.GetValue<int64_t>(1);
-				int64_t pos_in_file = output_position - static_cast<int64_t>(file_offset);
-				PositionWithSnapshot pos_with_snap {pos_in_file, end_snap};
-				deletes_per_file[file.file_name].insert(pos_with_snap);
+			if (!deleted.empty()) {
+				throw InvalidInputException("Flushed DuckLake file omitted a deleted row identity");
 			}
 		}
 
 		if (!deletes_per_file.empty()) {
-			auto &fs = FileSystem::GetFileSystem(context);
 			vector<DuckLakeDeleteFile> delete_files;
 
 			for (auto &file_entry : deletes_per_file) {
@@ -182,7 +240,9 @@ SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, C
 				                                              file_entry.first,
 				                                              file_entry.second,
 				                                              DeleteFileSource::FLUSH};
-				delete_files.push_back(DuckLakeDeleteFileWriter::WriteDeleteFileWithSnapshots(context, file_input));
+				auto delete_file = DuckLakeDeleteFileWriter::WriteDeleteFileWithSnapshots(context, file_input);
+				cleanup.paths.push_back(delete_file.file_name);
+				delete_files.push_back(std::move(delete_file));
 			}
 			AttachDeleteFilesToWrittenFiles(delete_files, global_state.written_files);
 		}
@@ -194,8 +254,8 @@ SinkFinalizeType DuckLakeFlushData::Finalize(Pipeline &pipeline, Event &event, C
 	}
 
 	transaction.AppendFiles(global_state.table.GetTableId(), std::move(global_state.written_files));
-	transaction.DeleteFlushedInlinedData(inlined_table, snapshot.snapshot_id);
-	transaction.MarkInlinedDataForDeletion(inlined_table, snapshot.snapshot_id);
+	cleanup.paths.clear();
+	transaction.StageInlinedDataFlush(inlined_table, snapshot.snapshot_id);
 	return SinkFinalizeType::READY;
 }
 
@@ -212,10 +272,11 @@ string DuckLakeFlushData::GetName() const {
 class DuckLakeLogicalFlush : public LogicalExtensionOperator {
 public:
 	DuckLakeLogicalFlush(idx_t table_index, DuckLakeTableEntry &table, DuckLakeInlinedTableInfo inlined_table_p,
-	                     string encryption_key_p, optional_idx partition_id_p, string sort_order_sql_p)
+	                     string encryption_key_p, optional_idx partition_id_p, string result_schema_p,
+	                     string result_table_p)
 	    : table_index(table_index), table(table), inlined_table(std::move(inlined_table_p)),
 	      encryption_key(std::move(encryption_key_p)), partition_id(partition_id_p),
-	      sort_order_sql(std::move(sort_order_sql_p)) {
+	      result_schema(std::move(result_schema_p)), result_table(std::move(result_table_p)) {
 	}
 
 	idx_t table_index;
@@ -223,14 +284,15 @@ public:
 	DuckLakeInlinedTableInfo inlined_table;
 	string encryption_key;
 	optional_idx partition_id;
-	string sort_order_sql;
+	string result_schema;
+	string result_table;
 
 public:
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
 		auto file_format = DataFileFormatFromString(children[0]->Cast<LogicalCopyToFile>().file_extension);
 		auto &child = planner.CreatePlan(*children[0]);
 		return planner.Make<DuckLakeFlushData>(types, table, std::move(inlined_table), std::move(encryption_key),
-		                                       partition_id, std::move(sort_order_sql), child, file_format);
+		                                       partition_id, std::move(result_schema), std::move(result_table), child, file_format);
 	}
 
 	string GetName() const override {
@@ -253,13 +315,85 @@ public:
 	}
 };
 
+// Empty superseded PostgreSQL layouts need a registry retirement, not a data
+// scan or COPY plan. Stage it only when the flush operator executes, so binding
+// or preparing the statement cannot modify the registry.
+class DuckLakeRetireEmptyInline : public PhysicalOperator {
+public:
+	DuckLakeRetireEmptyInline(PhysicalPlan &plan, const vector<LogicalType> &types, DuckLakeTableEntry &table,
+	                          DuckLakeInlinedTableInfo layout)
+	    : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, types, 1), table(table), layout(std::move(layout)) {
+	}
+	bool IsSource() const override {
+		return true;
+	}
+	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
+		return make_uniq<DuckLakeFlushDataSourceState>();
+	}
+	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk, OperatorSourceInput &input) const override {
+		auto &state = input.global_state.Cast<DuckLakeFlushDataSourceState>();
+		if (state.returned_result) {
+			return SourceResultType::FINISHED;
+		}
+		state.returned_result = true;
+		auto &transaction = DuckLakeTransaction::Get(context.client, table.catalog);
+		auto maintenance = transaction.PreparePostgresMaintenance("retire empty DuckLake inline layout", false);
+		transaction.AcquirePostgresInlineSnapshot(true);
+		auto snapshot = transaction.GetSnapshot();
+		transaction.GetMetadataManager().RequireActivePostgresInlineLayout(table.GetTableId(), layout.table_name, snapshot);
+		if (transaction.GetMetadataManager().HasPostgresInlineRowsForFlush(layout.table_name, snapshot)) {
+			throw TransactionException("DuckLake inline layout changed before retirement; retry the flush");
+		}
+		transaction.StageInlinedDataFlush(layout, snapshot.snapshot_id);
+		chunk.SetCardinality(1);
+		chunk.SetValue(0, 0, Value(table.schema.name));
+		chunk.SetValue(1, 0, Value(table.name));
+		chunk.SetValue(2, 0, Value::BIGINT(0));
+		return SourceResultType::FINISHED;
+	}
+	string GetName() const override {
+		return "DUCKLAKE_RETIRE_EMPTY_INLINE";
+	}
+
+private:
+	DuckLakeTableEntry &table;
+	DuckLakeInlinedTableInfo layout;
+};
+
+class DuckLakeLogicalRetireEmptyInline : public LogicalExtensionOperator {
+public:
+	DuckLakeLogicalRetireEmptyInline(idx_t table_index, DuckLakeTableEntry &table, DuckLakeInlinedTableInfo layout)
+	    : table_index(table_index), table(table), layout(std::move(layout)) {
+	}
+	PhysicalOperator &CreatePlan(ClientContext &, PhysicalPlanGenerator &planner) override {
+		return planner.Make<DuckLakeRetireEmptyInline>(types, table, std::move(layout));
+	}
+	string GetName() const override {
+		return "DUCKLAKE_RETIRE_EMPTY_INLINE";
+	}
+	string GetExtensionName() const override {
+		return "ducklake";
+	}
+	vector<ColumnBinding> GetColumnBindings() override {
+		return {{table_index, 0}, {table_index, 1}, {table_index, 2}};
+	}
+	void ResolveTypes() override {
+		types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT};
+	}
+
+private:
+	idx_t table_index;
+	DuckLakeTableEntry &table;
+	DuckLakeInlinedTableInfo layout;
+};
+
 ////===--------------------------------------------------------------------===//
 //// Compaction Command Generator
 ////===--------------------------------------------------------------------===//
 class DuckLakeDataFlusher {
 public:
 	DuckLakeDataFlusher(ClientContext &context, DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
-	                    Binder &binder, TableIndex table_id, const DuckLakeInlinedTableInfo &inlined_table);
+	                    Binder &binder, DuckLakeTableEntry &latest_table, const DuckLakeInlinedTableInfo &inlined_table);
 
 	unique_ptr<LogicalOperator> GenerateFlushCommand();
 
@@ -268,24 +402,20 @@ private:
 	DuckLakeCatalog &catalog;
 	DuckLakeTransaction &transaction;
 	Binder &binder;
-	TableIndex table_id;
+	DuckLakeTableEntry &latest_table;
 	const DuckLakeInlinedTableInfo &inlined_table;
 };
 
 DuckLakeDataFlusher::DuckLakeDataFlusher(ClientContext &context, DuckLakeCatalog &catalog,
-                                         DuckLakeTransaction &transaction, Binder &binder, TableIndex table_id,
+                                         DuckLakeTransaction &transaction, Binder &binder, DuckLakeTableEntry &latest_table,
                                          const DuckLakeInlinedTableInfo &inlined_table_p)
-    : context(context), catalog(catalog), transaction(transaction), binder(binder), table_id(table_id),
+    : context(context), catalog(catalog), transaction(transaction), binder(binder), latest_table(latest_table),
       inlined_table(inlined_table_p) {
 }
 
 unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 	// get the table entry at the specified snapshot
-	DuckLakeSnapshot snapshot(
-	    catalog.GetBeginSnapshotForSchemaVersion(table_id, inlined_table.schema_version, transaction),
-	    inlined_table.schema_version, 0, 0);
-
-	auto entry = catalog.GetEntryById(transaction, snapshot, table_id);
+	auto entry = catalog.GetEntryForSchemaVersion(transaction, latest_table.GetTableId(), inlined_table.schema_version);
 	if (!entry) {
 		throw InternalException("DuckLakeCompactor: failed to find table entry for given snapshot id");
 	}
@@ -293,12 +423,11 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 
 	auto table_idx = binder.GenerateTableIndex();
 	unique_ptr<FunctionData> bind_data;
-	EntryLookupInfo info(CatalogType::TABLE_ENTRY, table.name);
-	auto scan_function = table.GetScanFunction(context, bind_data, info);
+	auto scan_function = table.GetMaintenanceScanFunction(context, bind_data, transaction, latest_table,
+	                                                      DuckLakeScanType::SCAN_FOR_FLUSH);
 
 	auto &multi_file_bind_data = bind_data->Cast<MultiFileBindData>();
 	auto &read_info = scan_function.function_info->Cast<DuckLakeFunctionInfo>();
-	read_info.scan_type = DuckLakeScanType::SCAN_FOR_FLUSH;
 	multi_file_bind_data.file_list = make_uniq<DuckLakeMultiFileList>(read_info, inlined_table);
 
 	optional_idx partition_id;
@@ -343,26 +472,11 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 		root = DuckLakeInsert::InsertCasts(binder, root);
 	}
 
-	// If flush should be ordered, add Order By (and projection) to logical plan
-	// Do not pull the sort setting at the time of the creation of the rows being flushed,
-	// and instead pull the latest sort setting
-	// First, see if there are transaction local changes to the table
-	// Then fall back to latest snapshot if no local changes
-	auto latest_entry = transaction.GetTransactionLocalEntry(CatalogType::TABLE_ENTRY, table.schema.name, table.name);
-	if (!latest_entry) {
-		auto latest_snapshot = transaction.GetSnapshot();
-		latest_entry = catalog.GetEntryById(transaction, latest_snapshot, table_id);
-		if (!latest_entry) {
-			throw InternalException("DuckLakeDataFlusher: failed to find latest table entry for latest snapshot id");
-		}
-	}
-	auto &latest_table = latest_entry->Cast<DuckLakeTableEntry>();
-
-	string sort_order_sql;
+	// Sort by the current logical table, remapped to the physical inline layout.
 	auto sort_data = latest_table.GetSortData();
 	if (sort_data) {
-		root = DuckLakeCompactor::InsertSort(binder, root, latest_table, sort_data, /*add_tiebreakers=*/true);
-		sort_order_sql = DuckLakeSort::BuildSortOrderSQL(*sort_data, latest_table.GetColumns(), table.GetColumns());
+		auto layout_sort = DuckLakeSort::ForLayout(context, *sort_data, latest_table, table);
+		root = DuckLakeCompactor::InsertSort(binder, root, table, &layout_sort);
 	}
 
 	// generate the LogicalCopyToFile
@@ -387,14 +501,15 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 	copy->expected_types = std::move(copy_options.expected_types);
 
 	copy->hive_file_pattern =
-	    copy_input.catalog.UseHiveFilePattern(!is_encrypted, copy_input.schema_id, copy_input.table_id);
+	    copy_input.catalog.UseHiveFilePattern(context, !is_encrypted, copy_input.schema_id, copy_input.table_id);
 
 	copy->children.push_back(std::move(root));
 
 	// followed by the compaction operator (that writes the results back to the
 	auto compaction =
 	    make_uniq<DuckLakeLogicalFlush>(binder.GenerateTableIndex(), table, inlined_table,
-	                                    std::move(copy_input.encryption_key), partition_id, std::move(sort_order_sql));
+	                                    std::move(copy_input.encryption_key), partition_id,
+	                                    latest_table.schema.name, latest_table.name);
 	compaction->children.push_back(std::move(copy));
 	return std::move(compaction);
 }
@@ -406,7 +521,6 @@ unique_ptr<LogicalOperator> DuckLakeDataFlusher::GenerateFlushCommand() {
 struct FileDeleteInfo {
 	string file_path;
 	set<PositionWithSnapshot> deletions;
-	idx_t max_snapshot = 0;
 
 	// Existing delete file info (if any)
 	bool has_existing_delete_file = false;
@@ -414,6 +528,7 @@ struct FileDeleteInfo {
 	string existing_delete_path;
 	bool existing_delete_path_is_relative = false;
 	idx_t existing_delete_begin_snapshot = 0;
+	optional_idx existing_delete_snapshot_max;
 	string existing_delete_encryption_key;
 	DeleteFileFormat existing_delete_format = DeleteFileFormat::PARQUET;
 };
@@ -431,25 +546,23 @@ static void FlushInlinedFileDeletions(ClientContext &context, DuckLakeCatalog &c
 		return;
 	}
 
-	// Query the inlined deletions with file paths and existing delete file info
-	auto retirement = metadata_manager.VortexFileMarkerPredicate(DuckLakeMetadataManager::VortexRetiredSourceTable());
-	string file_filter;
-	if (!retirement.empty()) {
-		// Keep historical inline masks for a retired source and for a completed mask version.
-		file_filter = "WHERE NOT (" + retirement + R"(
-OR EXISTS (
-    SELECT 1 FROM {METADATA_CATALOG}.ducklake_delete_file previous
-    WHERE previous.data_file_id = data.data_file_id AND previous.end_snapshot = existing_del.begin_snapshot
-)
-)
-)";
-	}
+	// Replacing an active mask must not move its begin snapshot across a
+	// retained predecessor. Older inline positions and ended sources remain
+	// in the metadata because they supply historical queries and changes.
+	string file_filter = R"(WHERE del.begin_snapshot <= {SNAPSHOT_ID} AND data.end_snapshot IS NULL
+AND (
+    NOT EXISTS (
+        SELECT 1 FROM {METADATA_CATALOG}.ducklake_delete_file previous
+        WHERE previous.data_file_id = data.data_file_id AND previous.end_snapshot = existing_del.begin_snapshot
+    )
+    OR del.begin_snapshot >= existing_del.begin_snapshot
+))";
 	auto deletions_result =
 	    transaction.Query(snapshot, StringUtil::Format(R"(
 SELECT del.file_id, data.path, data.path_is_relative, del.row_id, del.begin_snapshot,
        existing_del.delete_file_id, existing_del.path as del_path, existing_del.path_is_relative as del_path_is_relative,
        existing_del.begin_snapshot as del_begin_snapshot, existing_del.encryption_key as del_encryption_key,
-       existing_del.format as del_format
+       existing_del.format as del_format, existing_del.partial_max as del_partial_max
 FROM {METADATA_CATALOG}.%s del
 JOIN {METADATA_CATALOG}.ducklake_data_file data ON del.file_id = data.data_file_id
 LEFT JOIN (
@@ -498,7 +611,6 @@ LEFT JOIN (
 				auto path = chunk->GetValue(1, row_idx).GetValue<string>();
 				auto path_is_relative = chunk->GetValue(2, row_idx).GetValue<bool>();
 				file_info.file_path = path_is_relative ? table.DataPath() + path : path;
-				file_info.max_snapshot = begin_snapshot;
 
 				// Check for existing delete file
 				if (!chunk->GetValue(5, row_idx).IsNull()) {
@@ -515,10 +627,10 @@ LEFT JOIN (
 						file_info.existing_delete_format =
 						    DeleteFileFormatFromString(chunk->GetValue(10, row_idx).GetValue<string>());
 					}
+				if (!chunk->GetValue(11, row_idx).IsNull()) {
+					file_info.existing_delete_snapshot_max = chunk->GetValue(11, row_idx).GetValue<idx_t>();
 				}
-			} else {
-				// Update max_snapshot for subsequent rows
-				file_info.max_snapshot = MaxValue(file_info.max_snapshot, begin_snapshot);
+				}
 			}
 
 			// Add the deletion
@@ -535,6 +647,7 @@ LEFT JOIN (
 
 	// Write delete files
 	auto &fs = FileSystem::GetFileSystem(context);
+	UncommittedFlushFiles cleanup(fs);
 	vector<DuckLakeDeleteFile> delete_files;
 
 	// Get encryption key if the catalog is encrypted
@@ -562,16 +675,12 @@ LEFT JOIN (
 			                                     : file_info.existing_delete_path;
 			existing_delete_file_data.encryption_key = file_info.existing_delete_encryption_key;
 			existing_delete_file_data.format = file_info.existing_delete_format;
+			existing_delete_file_data.delete_snapshot_max = file_info.existing_delete_snapshot_max;
 
 			auto existing_deletions = DuckLakeDeleteFilter::ScanDeleteFile(context, existing_delete_file_data);
 
 			// Merge existing deletions with new inlined deletions
 			MergeDeletesWithSnapshots(existing_deletions, file_info.existing_delete_begin_snapshot, merged_deletions);
-
-			// Update max_snapshot to include existing deletions
-			for (auto &pos : merged_deletions) {
-				file_info.max_snapshot = MaxValue(file_info.max_snapshot, static_cast<idx_t>(pos.snapshot_id));
-			}
 		}
 
 		// Use reference to either merged or original deletions
@@ -586,8 +695,8 @@ LEFT JOIN (
 		                                              deletions_to_write,
 		                                              DeleteFileSource::FLUSH};
 		auto delete_file = DuckLakeDeleteFileWriter::WriteDeleteFileWithSnapshots(context, file_input);
+		cleanup.paths.push_back(delete_file.file_name);
 		delete_file.data_file_id = DataFileIndex(file_id);
-		delete_file.max_snapshot = file_info.max_snapshot;
 
 		if (overwrites_existing) {
 			delete_file.overwrites_existing_delete = true;
@@ -602,7 +711,71 @@ LEFT JOIN (
 
 	// Commit removes the inlined positions only for flush masks still staged at publication.
 	transaction.AddDeletes(table_id, std::move(delete_files));
+	cleanup.paths.clear();
 }
+
+// File masks are staged by an execution operator, just like the row flush.
+// A prepared or explained statement cannot write files or acquire an exclusive lease.
+class DuckLakeFlushInlineFileMasks : public PhysicalOperator {
+public:
+	DuckLakeFlushInlineFileMasks(PhysicalPlan &plan, const vector<LogicalType> &types, DuckLakeTableEntry &table)
+	    : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, types, 1), table(table) {
+	}
+	bool IsSource() const override {
+		return true;
+	}
+	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
+		return make_uniq<DuckLakeFlushDataSourceState>();
+	}
+	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk, OperatorSourceInput &input) const override {
+		auto &state = input.global_state.Cast<DuckLakeFlushDataSourceState>();
+		if (state.returned_result) {
+			return SourceResultType::FINISHED;
+		}
+		state.returned_result = true;
+		auto &transaction = DuckLakeTransaction::Get(context.client, table.catalog);
+		auto maintenance = transaction.PreparePostgresMaintenance("flush DuckLake inline file masks", false);
+		transaction.AcquirePostgresInlineSnapshot(true);
+		FlushInlinedFileDeletions(context.client, transaction.GetCatalog(), transaction, table);
+		chunk.SetCardinality(1);
+		chunk.SetValue(0, 0, Value(table.schema.name));
+		chunk.SetValue(1, 0, Value(table.name));
+		chunk.SetValue(2, 0, Value::BIGINT(0));
+		return SourceResultType::FINISHED;
+	}
+	string GetName() const override {
+		return "DUCKLAKE_FLUSH_INLINE_FILE_MASKS";
+	}
+
+private:
+	DuckLakeTableEntry &table;
+};
+
+class DuckLakeLogicalFlushInlineFileMasks : public LogicalExtensionOperator {
+public:
+	DuckLakeLogicalFlushInlineFileMasks(idx_t table_index, DuckLakeTableEntry &table)
+	    : table_index(table_index), table(table) {
+	}
+	PhysicalOperator &CreatePlan(ClientContext &, PhysicalPlanGenerator &planner) override {
+		return planner.Make<DuckLakeFlushInlineFileMasks>(types, table);
+	}
+	string GetName() const override {
+		return "DUCKLAKE_FLUSH_INLINE_FILE_MASKS";
+	}
+	string GetExtensionName() const override {
+		return "ducklake";
+	}
+	vector<ColumnBinding> GetColumnBindings() override {
+		return {{table_index, 0}, {table_index, 1}, {table_index, 2}};
+	}
+	void ResolveTypes() override {
+		types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT};
+	}
+
+private:
+	idx_t table_index;
+	DuckLakeTableEntry &table;
+};
 
 //===--------------------------------------------------------------------===//
 // Function
@@ -614,6 +787,7 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 	auto &catalog = DuckLakeBaseMetadataFunction::GetCatalog(context, input.inputs[0]);
 	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
 	auto &transaction = DuckLakeTransaction::Get(context, ducklake_catalog);
+	auto maintenance = transaction.PreparePostgresMaintenance("flush DuckLake inline rows", false);
 
 	auto &named_parameters = input.named_parameters;
 
@@ -660,24 +834,51 @@ static unique_ptr<LogicalOperator> FlushInlinedDataBind(ClientContext &context, 
 		schema_table_map[dl_schema.Cast<DuckLakeSchemaEntry>().GetSchemaId().index].push_back(
 		    table_catalog_entry.get()->Cast<DuckLakeTableEntry>());
 	}
+	// Preload the selected configuration scopes in one PostgreSQL statement.
+	vector<SchemaIndex> schema_ids;
+	vector<TableIndex> table_ids;
+	for (auto &schema_table : schema_table_map) {
+		schema_ids.emplace_back(schema_table.first);
+		for (auto &table_ref : schema_table.second) {
+			table_ids.push_back(table_ref.get().GetTableId());
+		}
+	}
+	transaction.PrefetchPostgresConfigOptions(schema_ids, table_ids);
 	// try to compact all tables
 	vector<unique_ptr<LogicalOperator>> flushes;
 	for (auto &schema_table : schema_table_map) {
 		for (auto &table_ref : schema_table.second) {
 			SchemaIndex schema_index {schema_table.first};
-			if (ducklake_catalog.GetConfigOption<string>("auto_compact", schema_index, table_ref.get().GetTableId(),
+			if (ducklake_catalog.GetConfigOption<string>(context, "auto_compact", schema_index, table_ref.get().GetTableId(),
 			                                             "true") != "true") {
 				continue;
 			}
 			auto &table = table_ref.get();
-			auto &inlined_tables = table.GetInlinedDataTables();
+			auto snapshot = transaction.GetSnapshot();
+			auto inlined_tables = table.GetInlinedDataTables(transaction, snapshot);
 			for (auto &inlined_table : inlined_tables) {
-				DuckLakeDataFlusher compactor(context, ducklake_catalog, transaction, *input.binder, table.GetTableId(),
-				                              inlined_table);
+				if (transaction.HasStagedInlineFlush(inlined_table.table_name)) {
+					continue;
+				}
+				// Do not bind a data flush against an empty layout. Retire a superseded
+				// registration at execution, retaining the physical relation for old MVCC readers.
+				if (ducklake_catalog.HasPostgresMetadata() &&
+				    !transaction.GetMetadataManager().HasPostgresInlineRowsForFlush(inlined_table.table_name, snapshot)) {
+					if (std::any_of(inlined_tables.begin(), inlined_tables.end(), [&](const DuckLakeInlinedTableInfo &other) {
+						    return other.schema_version > inlined_table.schema_version;
+					    })) {
+						flushes.push_back(make_uniq<DuckLakeLogicalRetireEmptyInline>(
+						    input.binder->GenerateTableIndex(), table, inlined_table));
+					}
+					continue;
+				}
+				DuckLakeDataFlusher compactor(context, ducklake_catalog, transaction, *input.binder, table, inlined_table);
 				flushes.push_back(compactor.GenerateFlushCommand());
 			}
-			// Also flush inlined file deletions for this table
-			FlushInlinedFileDeletions(context, ducklake_catalog, transaction, table);
+			// Plan file-mask staging without performing any writes at bind time.
+			if (!transaction.GetMetadataManager().GetInlinedDeletionTableName(table.GetTableId(), snapshot).empty()) {
+				flushes.push_back(make_uniq<DuckLakeLogicalFlushInlineFileMasks>(input.binder->GenerateTableIndex(), table));
+			}
 		}
 	}
 	return_names.push_back("schema_name");

@@ -24,6 +24,7 @@ struct DuckLakeColumnInfo;
 struct SetPartitionedByInfo;
 struct SetCommentInfo;
 class DuckLakeTransaction;
+enum class DuckLakeScanType;
 
 struct ColumnChangeInfo {
 	vector<DuckLakeNewColumn> new_fields;
@@ -75,9 +76,11 @@ public:
 	const ColumnChangeInfo &GetChangedFields() const {
 		return *changed_fields;
 	}
-	const vector<DuckLakeInlinedTableInfo> &GetInlinedDataTables() const {
+	const vector<DuckLakeInlinedTableInfo> &GetCachedInlinedDataTables() const {
 		return inlined_data_tables;
 	}
+	vector<DuckLakeInlinedTableInfo> GetInlinedDataTables(DuckLakeTransaction &transaction,
+	                                                     DuckLakeSnapshot snapshot) const;
 	const ColumnDefinition &GetColumnByFieldId(FieldIndex field_index) const;
 	//! Returns the root field id of a column
 	const DuckLakeFieldId &GetFieldId(PhysicalIndex column_index) const;
@@ -111,6 +114,10 @@ public:
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data,
 	                              const EntryLookupInfo &lookup_info) override;
+	//! Bind an already authorized logical table's historical physical layout for maintenance.
+	TableFunction GetMaintenanceScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data,
+	                                         DuckLakeTransaction &transaction, const DuckLakeTableEntry &current,
+	                                         DuckLakeScanType type);
 
 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
 
@@ -137,9 +144,12 @@ public:
 	vector<column_t> GetRowIdColumns() const override;
 
 	//! Validates that all column references in sort expressions exist in the table
-	static void ValidateSortExpressionColumns(DuckLakeTableEntry &table, const vector<OrderByNode> &orders);
+	static void ValidateSortExpressionColumns(ClientContext &context, DuckLakeTableEntry &table,
+	                                          vector<OrderByNode> &orders);
 
 private:
+	TableFunction BindScan(ClientContext &context, unique_ptr<FunctionData> &bind_data,
+	                       DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, RenameTableInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, SetPartitionedByInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction, SetNotNullInfo &info);
@@ -147,13 +157,13 @@ private:
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
 	                                    RenameColumnInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction, AddColumnInfo &info);
-	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, RemoveColumnInfo &info);
+	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction, RemoveColumnInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, ChangeColumnTypeInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, AddFieldInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, RemoveFieldInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, RenameFieldInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, SetDefaultInfo &info);
-	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, SetSortedByInfo &info);
+	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction, SetSortedByInfo &info);
 
 	unique_ptr<DuckLakeFieldId> GetNestedEvolution(const DuckLakeFieldId &source_id, const LogicalType &target,
 	                                               ColumnChangeInfo &result, optional_idx parent_idx);
@@ -169,7 +179,7 @@ public:
 
 	// ! Create a DuckLakeTableEntry from a RENAME COLUMN
 	DuckLakeTableEntry(DuckLakeTableEntry &parent, CreateTableInfo &info, LocalChange local_change,
-	                   const string &new_name);
+	                   const string &new_name, ClientContext &context);
 	// ! Create a DuckLakeTableEntry from a REMOVE COLUMN
 	DuckLakeTableEntry(DuckLakeTableEntry &parent, CreateTableInfo &info, LocalChange local_change,
 	                   unique_ptr<ColumnChangeInfo> changed_fields);

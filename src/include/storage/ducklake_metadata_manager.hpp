@@ -195,7 +195,7 @@ public:
 	static DuckLakeCatalogInfo
 	BuildCatalogForSnapshot(DuckLakeSnapshot snapshot,
 	                        const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
-	                        const string &base_data_path, const string &separator);
+	                        const string &base_data_path, const string &separator, bool include_inline_tables);
 	virtual vector<DuckLakeGlobalStatsInfo> GetGlobalTableStats(DuckLakeSnapshot snapshot, TableIndex table_id);
 	virtual vector<DuckLakeFileListEntry>
 	GetFilesForTable(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
@@ -213,13 +213,23 @@ public:
 	virtual vector<DuckLakeFileListExtendedEntry>
 	GetExtendedFilesForTable(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
 	                         const FilterPushdownInfo *filter_info = nullptr);
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	DuckLakeVortexStaticSource GetVortexStaticSource(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot);
+	vector<DuckLakeInlinedTableInfo> ReadVortexInlineTableRegistry(TableIndex table_id, DuckLakeSnapshot snapshot);
+	unique_ptr<QueryResult> QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
+	                                                  const string &projection, const string &suffix = "");
+#endif
 	virtual vector<DuckLakeCompactionFileEntry>
 	GetFilesForCompaction(DuckLakeTableEntry &table, CompactionType type, double deletion_threshold,
 	                      DuckLakeSnapshot snapshot, DuckLakeFileSizeOptions options, bool include_undeleted = false);
 	virtual idx_t GetBeginSnapshotForTable(TableIndex table_id);
 	virtual idx_t GetBeginSnapshotForSchemaVersion(TableIndex table_id, idx_t schema_version);
 	virtual optional_idx GetExactDataFileRowCount(TableIndex table_id, DuckLakeSnapshot snapshot);
+	vector<DuckLakeInlinedTableInfo> ReadInlinedTableRegistry(TableIndex table_id, DuckLakeSnapshot snapshot);
+	void RequireActivePostgresInlineLayout(TableIndex table_id, const string &name, DuckLakeSnapshot snapshot);
 	virtual idx_t GetNetInlinedRowCount(const string &inlined_table_name, DuckLakeSnapshot snapshot);
+	//! Check whether a PostgreSQL layout has a physical row to flush, including ended rows.
+	bool HasPostgresInlineRowsForFlush(const string &table_name, DuckLakeSnapshot snapshot);
 	//! SQL builders for stats-refresh metadata lookups; caller substitutes placeholders + executes.
 	static string GetExactDataFileRowCountSql(TableIndex table_id, const string &inlined_deletion_table);
 	static string GetNetInlinedRowCountSql(const string &inlined_table_name);
@@ -246,10 +256,11 @@ public:
 	static string WriteNewTables(const vector<DuckLakeTableInfo> &new_tables,
 	                             const vector<DuckLakePath> &resolved_paths);
 	static string WriteNewViews(const vector<DuckLakeViewInfo> &new_views);
-	//! Emits the partition-key diff SQL. Caller supplies the existing partition state (fetched
-	//! via GetCatalogForSnapshot) since the diff is computed against it.
+	//! Publish the final active partition and any intermediate physical
+	//! definitions actually referenced by transaction-local data files.
 	static string WriteNewPartitionKeys(const vector<DuckLakePartitionInfo> &existing_partitions,
-	                                    const vector<DuckLakePartitionInfo> &new_partitions);
+	                                    const vector<DuckLakePartitionInfo> &new_partitions,
+	                                    const set<idx_t> &referenced_partitions);
 	//! Emits the sort-key diff SQL. Caller supplies the existing sort state (fetched via
 	//! GetCatalogForSnapshot) since the diff is computed against it.
 	static string WriteNewSortKeys(const vector<DuckLakeSortInfo> &existing_sorts,
@@ -290,7 +301,8 @@ public:
 	//! Get the name of the inlined deletion table for a given table ID
 	virtual string GetInlinedDeletionTableName(TableIndex table_id, DuckLakeSnapshot snapshot,
 	                                           bool create_if_not_exists = false);
-	virtual string WriteNewInlinedTables(DuckLakeSnapshot commit_snapshot, const vector<DuckLakeTableInfo> &tables);
+	virtual string WriteNewInlinedTables(DuckLakeSnapshot commit_snapshot, const vector<DuckLakeTableInfo> &tables,
+	                                     const set<TableIndex> &tables_with_staged_inline_rows);
 	virtual string GetInlinedTableQueries(DuckLakeSnapshot commit_snapshot, const DuckLakeTableInfo &table,
 	                                      string &inlined_tables, string &inlined_table_queries);
 	static string InlinedTableNameFor(idx_t table_id, idx_t schema_version);
@@ -305,9 +317,11 @@ public:
 	static const char *VortexRewriteOutputTable() {
 		return "ducklake_vortex_rewrite_outputs_v1";
 	}
-	bool HasVortexFileMarkerTable(const char *marker_table);
+	bool HasPhysicalRewriteMarkerTable(const char *marker_table);
+	//! Initialize the shared physical rewrite ledger in the current metadata transaction.
+	void EnsurePhysicalRewriteMarkers();
 	//! SQL predicate for a physical rewrite marker on a file row aliased as data.
-	string VortexFileMarkerPredicate(const char *marker_table);
+	string PhysicalRewriteMarkerPredicate(const char *marker_table);
 	//! Caller supplies one resolved path per overwritten file, in the same order.
 	static string DeleteOverwrittenDeleteFiles(const vector<DuckLakeOverwrittenDeleteFile> &overwritten_files,
 	                                           const vector<DuckLakePath> &resolved_paths);
@@ -317,15 +331,16 @@ public:
 	static string WriteNewMacros(const vector<DuckLakeMacroInfo> &new_macros);
 
 	virtual vector<DuckLakeColumnMappingInfo> GetColumnMappings(optional_idx start_from);
+	DuckLakeColumnMappingInfo GetColumnMapping(MappingIndex mapping_id);
 	static string WriteNewColumnMappings(const vector<DuckLakeColumnMappingInfo> &new_column_mappings);
 	//! Caller supplies one resolved path per compaction, in the same order.
 	static string WriteMergeAdjacent(const vector<DuckLakeCompactedFileInfo> &compactions,
 	                                 const vector<DuckLakePath> &resolved_paths);
-	static string WriteDeleteRewrites(const vector<DuckLakeCompactedFileInfo> &compactions);
+	static string WriteDeleteRewrites(const vector<DuckLakeCompactedFileInfo> &compactions, bool mark_physical);
 	//! For MERGE_ADJACENT_TABLES, resolved_paths is one path per compaction; for REWRITE_DELETES it
 	//! is ignored.
 	static string WriteCompactions(const vector<DuckLakeCompactedFileInfo> &compactions, CompactionType type,
-	                               const vector<DuckLakePath> &resolved_paths);
+	                               const vector<DuckLakePath> &resolved_paths, bool mark_physical = false);
 	//! SQL templates with {METADATA_CATALOG} / {SNAPSHOT_ID} placeholders, shared with the
 	//! server-side commit path.
 	static string InsertSnapshotSql();
@@ -362,16 +377,17 @@ public:
 	                                                             const vector<LogicalType> &expected_types);
 
 	virtual void DeleteInlinedData(const DuckLakeInlinedTableInfo &inlined_table);
-	//! We delete at the flush
-	virtual void DeleteFlushedInlinedData(const DuckLakeInlinedTableInfo &inlined_table, idx_t flush_snapshot_id);
-	//! If it conflicts we batch everything at the retry
-	static string GenerateDeleteFlushedInlinedData(const vector<FlushedInlinedTableInfo> &flushed_tables);
+	//! Delete relocated rows only in the metadata publication batch.
+	bool MayRetirePostgresInlinedTables(const vector<FlushedInlinedTableInfo> &flushed_tables);
+	static string GenerateDeleteFlushedInlinedData(const vector<FlushedInlinedTableInfo> &flushed_tables,
+	                                               bool retire_superseded = false);
 	static string InsertNewSchema(const DuckLakeSnapshot &snapshot, const set<TableIndex> &table_ids);
 
 	virtual vector<DuckLakeSnapshotInfo> GetAllSnapshots(const string &filter = string());
 	virtual void DeleteSnapshots(const vector<DuckLakeSnapshotInfo> &snapshots);
 	virtual vector<DuckLakeTableSizeInfo> GetTableSizes(DuckLakeSnapshot snapshot);
 	virtual void SetConfigOption(const DuckLakeConfigOption &option);
+	DuckLakeConfigOptions ReadConfigOptions(const vector<SchemaIndex> &schemas, const vector<TableIndex> &tables);
 	virtual string GetPathForSchema(SchemaIndex schema_id, vector<DuckLakeSchemaInfo> &new_schemas_result);
 	virtual string GetPathForTable(TableIndex table_id, const vector<DuckLakeTableInfo> &new_tables,
 	                               const vector<DuckLakeSchemaInfo> &new_schemas_result);
@@ -499,10 +515,6 @@ private:
 	//! Check which file IDs have inlined deletions (returns set of file IDs that have deletions)
 	unordered_set<idx_t> GetFileIdsWithInlinedDeletions(TableIndex table_id, DuckLakeSnapshot snapshot,
 	                                                    const vector<idx_t> &file_ids);
-	//! Read inlined file deletions for deletion scans (includes snapshot info per row)
-	map<idx_t, unordered_map<idx_t, idx_t>> ReadInlinedFileDeletionsForRange(TableIndex table_id,
-	                                                                         DuckLakeSnapshot start_snapshot,
-	                                                                         DuckLakeSnapshot end_snapshot);
 
 	unordered_map<idx_t, string> insert_inlined_table_name_cache;
 	unordered_set<idx_t> delete_inlined_table_cache;
@@ -513,6 +525,15 @@ protected:
 	map<SchemaIndex, string> schema_paths;
 	map<TableIndex, string> table_paths;
 	bool pending_cache_clear = false;
+
+private:
+	bool HasPostgresMetadataRelation(const string &table_name, bool require_unfiltered = false);
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	unique_ptr<QueryResult> QueryPostgresVortexRelation(const string &table, const string &projection,
+	                                                    const string &suffix,
+	                                                    const vector<string> &joined_relations = {});
+#endif
+	mutex delete_inlined_table_cache_lock;
 };
 
 } // namespace duckdb

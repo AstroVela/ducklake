@@ -1,0 +1,227 @@
+"""Bind DuckLake's native PostgreSQL inventory to R6 publication and reader pins."""
+
+from itertools import pairwise
+
+from psycopg.types.json import Jsonb
+from vortex_bound_catalog import BoundCatalog
+from vortex_postgres_metadata import canonical_uuid, integer, text
+from vortex_remote_backend import LIMITS, canonical, require, sha
+
+MAX_ID = 2**63 - 1
+
+
+def attachment_parts(capture):
+    require(
+        type(capture) is dict
+        and set(capture) == {"table", "snapshot_id", "file", "deleted_offsets"},
+        "BAD_DUCKLAKE_CAPTURE",
+    )
+    table, file = capture["table"], capture["file"]
+    require(
+        type(table) is dict
+        and set(table)
+        == {"metadata_schema", "schema_uuid", "table_uuid", "table_id", "field_ids"}
+        and type(file) is dict
+        and set(file) == {"id", "uri", "rows", "size", "begin_snapshot"},
+        "BAD_DUCKLAKE_INVENTORY",
+    )
+    schema = text(table["metadata_schema"])
+    require(
+        0 < len(schema) <= 63 and b"\0" not in schema, "BAD_DUCKLAKE_METADATA_SCHEMA"
+    )
+    canonical_uuid(table["schema_uuid"])
+    canonical_uuid(table["table_uuid"])
+    integer(table["table_id"], 0, MAX_ID, "BAD_DUCKLAKE_TABLE")
+    fields = table["field_ids"]
+    require(type(fields) is list and len(fields) == 4, "BAD_DUCKLAKE_FIELDS")
+    for field in fields:
+        integer(field, 0, MAX_ID, "BAD_DUCKLAKE_FIELDS")
+    require(len(set(fields)) == 4, "BAD_DUCKLAKE_FIELDS")
+    integer(file["id"], 0, MAX_ID, "BAD_DUCKLAKE_FILE")
+    uri = text(file["uri"])
+    require(0 < len(uri) <= 65536 and b"\0" not in uri, "BAD_DUCKLAKE_FILE")
+    rows = integer(file["rows"], 65, LIMITS["rows"], "ROW_VECTOR_BUDGET")
+    integer(file["size"], 1, LIMITS["source"], "SOURCE_BUDGET")
+    snapshot = integer(capture["snapshot_id"], 0, MAX_ID, "BAD_SNAPSHOT")
+    integer(file["begin_snapshot"], 0, snapshot, "BAD_DUCKLAKE_FILE")
+    deleted = capture["deleted_offsets"]
+    require(
+        type(deleted) is list
+        and len(deleted) <= rows
+        and all(type(i) is int and 0 <= i < rows for i in deleted)
+        and all(a < b for a, b in pairwise(deleted)),
+        "BAD_DUCKLAKE_DELETIONS",
+    )
+    return table, file
+
+
+def source_identity(capture, dimension):
+    table, file = attachment_parts(capture)
+    integer(dimension, 1, 4096, "DIMENSION_MISMATCH")
+    require(file["rows"] * dimension * 4 <= LIMITS["vector"], "ROW_VECTOR_BUDGET")
+    return {
+        **table,
+        "dimension": dimension,
+        "schema_hash": sha(canonical([table, dimension]).encode()),
+        "snapshot_id": capture["snapshot_id"],
+        "native_file": file,
+        "row_ids": list(range(file["rows"])),
+        "row_digest": sha(canonical([table, file]).encode()),
+    }
+
+
+class AttachedCatalog(BoundCatalog):
+    @staticmethod
+    def index_name(name):
+        encoded = text(name)
+        require(
+            0 < len(encoded) <= 128 and b"\0" not in encoded, "BAD_DUCKLAKE_INDEX_NAME"
+        )
+        return name
+
+    @staticmethod
+    def registration(c, table_uuid):
+        return c.execute(
+            "SELECT b.*,a.index_name,a.identity FROM bound_tables b JOIN attached_tables a USING(table_uuid) "
+            "WHERE b.table_uuid=%s",
+            (canonical_uuid(table_uuid),),
+        ).fetchone()
+
+    def target(self, c, name, table_uuid, schema_hash, epoch=None):
+        self.metadata.catalog(c)
+        table = self.registration(c, table_uuid)
+        require(table and table["index_name"] == name, "UNBOUND_DUCKLAKE_INDEX")
+        require(bytes(table["schema_hash"]).hex() == schema_hash, "STALE_SCHEMA")
+        require(epoch is None or epoch == 1, "BAD_DUCKLAKE_EPOCH")
+        return table
+
+    def unit(self, c, unit, table_uuid):
+        # The native inventory is sealed at export. DuckLake can expire its own
+        # history while the independently managed source and index are pinned.
+        return self.stored_unit(c, unit, table_uuid)
+
+    def register_attachment(self, capture, name, dimension, source_id, data, token):
+        self.index_name(name)
+        self.label(source_id)
+        identity = source_identity(capture, dimension)
+        require(
+            len(data) == identity["native_file"]["size"],
+            "DUCKLAKE_SOURCE_SIZE_MISMATCH",
+        )
+        parsed = canonical_uuid(identity["table_uuid"])
+        schema_hash = bytes.fromhex(identity["schema_hash"])
+        with self.metadata._write_transaction(token) as (c, _):
+            self.metadata.catalog(c)
+            registered = self.registration(c, identity["table_uuid"])
+            if registered is None:
+                c.execute(
+                    "INSERT INTO bound_tables VALUES(%s,%s,%s,%s)",
+                    (parsed, identity["table_id"], schema_hash, dimension),
+                )
+                c.execute(
+                    "INSERT INTO attached_tables VALUES(%s,%s,%s)",
+                    (parsed, name, Jsonb(capture["table"])),
+                )
+                c.execute("INSERT INTO bound_heads VALUES(%s,0,NULL)", (parsed,))
+            else:
+                require(
+                    registered["index_name"] == name
+                    and registered["identity"] == capture["table"]
+                    and bytes(registered["schema_hash"]) == schema_hash,
+                    "DUCKLAKE_TABLE_BINDING_CHANGED",
+                )
+            unit = f"source:{identity['table_uuid']}:{source_id}"
+            previous = c.execute(
+                """
+                SELECT u.state,b.identity,o.size,o.sha,EXISTS(
+                    SELECT 1 FROM refs r WHERE r.unit=u.id AND r.kind IN ('build','native','named')
+                ) AS retained
+                FROM units u LEFT JOIN bound_units b ON b.unit=u.id
+                LEFT JOIN objects o ON o.unit=u.id AND o.role='source'
+                WHERE u.id=%s
+                """,
+                (unit,),
+            ).fetchone()
+            if previous is not None:
+                require(
+                    previous["state"] in ("allocated", "ready")
+                    and previous["retained"]
+                    and previous["identity"] == identity
+                    and previous["size"] == len(data)
+                    and previous["sha"] == sha(data),
+                    "DUCKLAKE_SOURCE_REPLAY_CONFLICT",
+                )
+                return unit
+            return self._allocate_source(c, identity, source_id, data, token)
+
+    def unpublish(self, name, table_uuid, schema_hash, expected, token):
+        integer(expected, 1, MAX_ID - 1, "BAD_REVISION")
+        with self.metadata._write_transaction(token) as (c, _):
+            table = self.target(c, name, table_uuid, schema_hash)
+            table_id = table["table_uuid"]
+            head = c.execute(
+                "SELECT revision,request FROM bound_heads WHERE table_uuid=%s",
+                (table_id,),
+            ).fetchone()
+            receipt = {
+                "table_uuid": table_uuid,
+                "revision": expected + 1,
+                "unpublished": True,
+            }
+            if head["request"] is None and head["revision"] == receipt["revision"]:
+                return receipt
+            require(
+                head["request"] is not None and head["revision"] == expected,
+                "REVISION_CONFLICT",
+            )
+            c.execute(
+                "DELETE FROM refs WHERE kind='named' AND holder=%s",
+                ("bound:" + table_uuid,),
+            )
+            c.execute(
+                "UPDATE units SET state='retired' WHERE id=%s AND state='ready'",
+                ("generation:" + head["request"],),
+            )
+            c.execute(
+                "UPDATE bound_heads SET revision=%s,request=NULL WHERE table_uuid=%s",
+                (receipt["revision"], table_id),
+            )
+            return receipt
+
+    def capture_attachment(self, session, name, capture, reader):
+        self.index_name(name)
+        table, file = attachment_parts(capture)
+        table_uuid = table["table_uuid"]
+        with session.operation(self.backend, self.metadata) as (c, _):
+            registered = self.registration(c, table_uuid)
+            require(
+                registered and registered["index_name"] == name,
+                "UNBOUND_DUCKLAKE_INDEX",
+            )
+            require(registered["identity"] == table, "DUCKLAKE_TABLE_BINDING_CHANGED")
+            head = c.execute(
+                "SELECT * FROM bound_heads WHERE table_uuid=%s",
+                (registered["table_uuid"],),
+            ).fetchone()
+            require(head["request"] is not None, "EMPTY_INDEX")
+            request = self.backend.request(c, head["request"])
+            source = self.stored_unit(c, request["source"], table_uuid)["identity"]
+            require(
+                source["native_file"] == file
+                and source["snapshot_id"] <= capture["snapshot_id"],
+                "UNCOVERED_STATIC_B_ROWS",
+            )
+            deleted = set(capture["deleted_offsets"])
+            identity = {
+                "query": capture,
+                "source": source,
+                "root": head["request"],
+                "revision": head["revision"],
+                "visible_source_rows": [
+                    offset for offset in source["row_ids"] if offset not in deleted
+                ],
+            }
+            units = sorted([request["source"], "generation:" + request["id"]])
+            self._pin_view(
+                c, session, reader, "attached_b", table_uuid, units, identity
+            )

@@ -6,6 +6,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 #ifdef DUCKLAKE_ENABLE_VORTEX
@@ -63,8 +64,11 @@ static unique_ptr<FunctionData> CleanupBind(ClientContext &context, TableFunctio
 	auto &catalog = DuckLakeBaseMetadataFunction::GetCatalog(context, input.inputs[0]);
 	auto result = make_uniq<CleanupBindData>(catalog, type);
 
-	auto &ducklake_catalog = reinterpret_cast<DuckLakeCatalog &>(catalog);
-	const auto older_than_default = ducklake_catalog.GetConfigOption<string>("delete_older_than", {}, {}, "2 days");
+	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
+	if (input.binder && ducklake_catalog.HasPostgresMetadata()) {
+		input.binder->SetAlwaysRequireRebind();
+	}
+	const auto older_than_default = ducklake_catalog.GetConfigOption<string>(context, "delete_older_than", {}, {}, "2 days");
 
 	timestamp_tz_t from_timestamp;
 	bool has_timestamp = false;
@@ -104,6 +108,11 @@ static unique_ptr<FunctionData> CleanupBind(ClientContext &context, TableFunctio
 	}
 
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
+	auto maintenance = transaction.PreparePostgresMaintenance("clean up DuckLake files", result->dry_run);
+	if (ducklake_catalog.HasPostgresMetadata() && !result->dry_run && !context.transaction.IsAutoCommit()) {
+		// Rollback can restore a file reference after a filesystem removal.
+		throw TransactionException("PostgreSQL DuckLake file cleanup requires autocommit");
+	}
 	auto &metadata_manager = transaction.GetMetadataManager();
 	result->files = metadata_manager.GetFilesForCleanup(result->GetFilter(), type, ducklake_catalog.Separator());
 #ifdef DUCKLAKE_ENABLE_VORTEX
@@ -197,6 +206,8 @@ void DuckLakeCleanupExecute(ClientContext &context, TableFunctionInput &data_p, 
 		}
 #endif
 		if (!data.dry_run && !state.files.empty()) {
+			auto &transaction = DuckLakeTransaction::Get(context, data.catalog);
+			auto maintenance = transaction.PreparePostgresMaintenance("clean up DuckLake files", false);
 			auto &fs = FileSystem::GetFileSystem(context);
 			vector<string> paths;
 			paths.reserve(state.files.size());
@@ -205,7 +216,6 @@ void DuckLakeCleanupExecute(ClientContext &context, TableFunctionInput &data_p, 
 			}
 			fs.RemoveFiles(paths);
 			if (data.type == CleanupType::OLD_FILES) {
-				auto &transaction = DuckLakeTransaction::Get(context, data.catalog);
 				transaction.GetMetadataManager().RemoveFilesScheduledForCleanup(state.files);
 			}
 		}

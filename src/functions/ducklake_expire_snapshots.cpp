@@ -2,6 +2,7 @@
 #include "functions/ducklake_table_functions.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 
@@ -25,10 +26,13 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 	string snapshot_list;
 	bool has_timestamp = false;
 	bool has_versions = false;
-	auto &ducklake_catalog = reinterpret_cast<DuckLakeCatalog &>(catalog);
+	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
+	if (input.binder && ducklake_catalog.HasPostgresMetadata()) {
+		input.binder->SetAlwaysRequireRebind();
+	}
 	DuckLakeSnapshotsFunction::GetSnapshotTypes(return_types, names);
 
-	const auto older_than_default = ducklake_catalog.GetConfigOption<string>("expire_older_than", {}, {}, "");
+	const auto older_than_default = ducklake_catalog.GetConfigOption<string>(context, "expire_older_than", {}, {}, "");
 
 	for (auto &entry : input.named_parameters) {
 		if (StringUtil::CIEquals(entry.first, "dry_run")) {
@@ -79,6 +83,7 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 		filter += StringUtil::Format("snapshot_id IN (%s)", snapshot_list);
 	}
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
+	auto maintenance = transaction.PreparePostgresMaintenance("expire DuckLake snapshots", result->dry_run);
 	auto &metadata_manager = transaction.GetMetadataManager();
 	result->snapshots = metadata_manager.GetAllSnapshots(filter);
 
@@ -110,6 +115,7 @@ void DuckLakeExpireSnapshotsExecute(ClientContext &context, TableFunctionInput &
 	}
 	if (!state.executed && !data.dry_run) {
 		auto &transaction = DuckLakeTransaction::Get(context, data.catalog);
+		auto maintenance = transaction.PreparePostgresMaintenance("expire DuckLake snapshots", false);
 		transaction.DeleteSnapshots(data.snapshots);
 		auto &ducklake_catalog = data.catalog.Cast<DuckLakeCatalog>();
 		for (auto &snapshot : data.snapshots) {

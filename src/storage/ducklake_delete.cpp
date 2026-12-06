@@ -40,6 +40,29 @@
 
 namespace duckdb {
 
+namespace {
+struct PendingDeleteFile {
+	PendingDeleteFile(FileSystem &fs, const string &path) : fs(fs), path(path) {
+		if (fs.FileExists(path)) {
+			throw IOException("DuckLake delete output already exists: %s", path);
+		}
+	}
+	~PendingDeleteFile() {
+		if (complete) {
+			return;
+		}
+		try {
+			fs.TryRemoveFile(path);
+		} catch (...) {
+			// Preserve the original write error.
+		}
+	}
+	FileSystem &fs;
+	const string &path;
+	bool complete = false;
+};
+} // namespace
+
 template <typename InputType>
 static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputType &input) {
 	constexpr bool with_snapshots = std::is_same<InputType, WriteDeleteFileWithSnapshotsInput>::value;
@@ -89,6 +112,7 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 	DuckLakeUtil::EnsureDirectoryExists(input.fs, input.data_path);
 
 	auto function_data = copy_fun.function.copy_to_bind(input.context, bind_input, names_to_write, types_to_write);
+	PendingDeleteFile cleanup(input.fs, delete_file_path);
 	auto copy_global_state = copy_fun.function.copy_to_initialize_global(context, *function_data, delete_file_path);
 
 	// set up stats to get them from function
@@ -105,7 +129,7 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 	Value filename_val(input.data_file_path);
 	write_chunk.data[0].Reference(filename_val);
 
-	optional_idx begin_snapshot;
+	optional_idx begin_snapshot, max_snapshot;
 	idx_t row_count = 0;
 	auto pos_data = FlatVector::GetData<int64_t>(write_chunk.data[1]);
 	int64_t *snapshot_data = nullptr;
@@ -117,8 +141,12 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 		if (with_snapshots) {
 			// entry is PositionWithSnapshot
 			auto &pos_with_snap = reinterpret_cast<const PositionWithSnapshot &>(entry);
-			if (!begin_snapshot.IsValid() || pos_with_snap.snapshot_id < begin_snapshot.GetIndex()) {
-				begin_snapshot = pos_with_snap.snapshot_id;
+			auto snapshot = NumericCast<idx_t>(pos_with_snap.snapshot_id);
+			if (!begin_snapshot.IsValid() || snapshot < begin_snapshot.GetIndex()) {
+				begin_snapshot = snapshot;
+			}
+			if (!max_snapshot.IsValid() || snapshot > max_snapshot.GetIndex()) {
+				max_snapshot = snapshot;
 			}
 			pos_data[row_count] = NumericCast<int64_t>(pos_with_snap.position);
 			snapshot_data[row_count] = NumericCast<int64_t>(pos_with_snap.snapshot_id);
@@ -155,7 +183,9 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 	delete_file.source = input.source;
 	if (with_snapshots) {
 		delete_file.begin_snapshot = begin_snapshot;
+		delete_file.max_snapshot = max_snapshot;
 	}
+	cleanup.complete = true;
 	return delete_file;
 }
 
@@ -375,7 +405,7 @@ idx_t DuckLakeDelete::FinalizeDistributedWrite(ClientContext &context,
 		ValidateDistributedSourceBaseline(context, target_table, "DELETE", distributed_write_plan.worker_bind_data);
 		auto &catalog = target_table.catalog.Cast<DuckLakeCatalog>();
 		auto &schema = target_table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-		auto use_deletion_vectors = catalog.WriteDeletionVectors(schema.GetSchemaId(), target_table.GetTableId());
+		auto use_deletion_vectors = catalog.WriteDeletionVectors(context, schema.GetSchemaId(), target_table.GetTableId());
 		auto write_info = distributed::ResolveDistributedExtensionWriteInfo(context, distributed_write_plan);
 		auto decoded = DecodeDuckLakeDistributedRowDeltaResults(
 		    context, distributed_data_path, distributed_artifact_path, write_info, results,
@@ -615,8 +645,8 @@ void DuckLakeDelete::FlushMergedDeletionVector(DuckLakeTransaction &transaction,
                                                DuckLakeDeleteData &existing_delete_data,
                                                const set<idx_t> &sorted_deletes,
                                                DuckLakeDeleteFile &delete_file) const {
-	// Deletion vectors don't support per-position snapshot tracking.
-	// Merge all positions (existing + new) into a flat set, like the old pre-snapshot code.
+	// A flat deletion vector represents the cumulative mask at its publication.
+	// Prior committed mask versions must remain available to earlier snapshots.
 	set<idx_t> all_deletes = sorted_deletes;
 	auto &existing_deletes = existing_delete_data.deleted_rows;
 	all_deletes.insert(existing_deletes.begin(), existing_deletes.end());
@@ -638,9 +668,9 @@ void DuckLakeDelete::FlushMergedDeletionVector(DuckLakeTransaction &transaction,
 
 	written_file.data_file_id = delete_file.data_file_id;
 	written_file.overwrites_existing_delete = delete_file.overwrites_existing_delete;
-	// track the old delete file for deletion from metadata
 	written_file.overwritten_delete_file.delete_file_id = data_file_info.delete_file_id;
 	written_file.overwritten_delete_file.path = data_file_info.delete_file.path;
+	written_file.overwritten_delete_file.retain_for_snapshots = data_file_info.delete_file_id.IsValid();
 
 	global_state.written_files.emplace(filename, std::move(written_file));
 }
@@ -652,23 +682,29 @@ void DuckLakeDelete::FlushDeleteWithSnapshots(DuckLakeTransaction &transaction, 
                                               const set<idx_t> &sorted_deletes, DuckLakeDeleteFile &delete_file) const {
 	auto &catalog = table.catalog.Cast<DuckLakeCatalog>();
 	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-	if (catalog.WriteDeletionVectors(schema.GetSchemaId(), table.GetTableId())) {
+	if (catalog.WriteDeletionVectors(context, schema.GetSchemaId(), table.GetTableId())) {
 		FlushMergedDeletionVector(transaction, context, global_state, filename, data_file_info, existing_delete_data,
 		                          sorted_deletes, delete_file);
 		return;
 	}
 
 	auto existing_snapshot = data_file_info.delete_file_begin_snapshot;
-
-	// the commit snapshot for new deletes is current_snapshot + 1
-	const auto current_snapshot = transaction.GetSnapshot();
-	const idx_t new_delete_snapshot = current_snapshot.snapshot_id + 1;
+	const auto new_delete_snapshot = DuckLakeConstants::PENDING_DELETE_SNAPSHOT;
+	if (!existing_delete_data.HasEmbeddedSnapshots() &&
+	    transaction.GetLocalChanges().HasLocalDeleteForFile(table.GetTableId(), filename)) {
+		// A staged flat mask already includes this transaction's new positions.
+		// Its cumulative version cannot be backdated to the committed mask.
+		existing_snapshot = new_delete_snapshot;
+	}
 
 	set<PositionWithSnapshot> sorted_deletes_with_snapshots;
 	// add existing deletes with their snapshot IDs
-	MergeDeletesWithSnapshots(existing_delete_data, existing_snapshot.GetIndex(), sorted_deletes_with_snapshots);
+	MergeDeletesWithSnapshots(existing_delete_data,
+	                          existing_snapshot.IsValid() ? existing_snapshot.GetIndex() : new_delete_snapshot,
+	                          sorted_deletes_with_snapshots);
 
-	// add new deletes with the commit snapshot
+	// New positions refer to the actual metadata publication snapshot. A
+	// retry changes only that metadata, never an immutable mask's contents.
 	for (auto &pos : sorted_deletes) {
 		PositionWithSnapshot pos_with_snap;
 		pos_with_snap.position = static_cast<int64_t>(pos);
@@ -699,15 +735,10 @@ void DuckLakeDelete::FlushDeleteWithSnapshots(DuckLakeTransaction &transaction, 
 
 	written_file.data_file_id = delete_file.data_file_id;
 	written_file.overwrites_existing_delete = delete_file.overwrites_existing_delete;
-	// track the old delete file for deletion from metadata
 	written_file.overwritten_delete_file.delete_file_id = data_file_info.delete_file_id;
 	written_file.overwritten_delete_file.path = data_file_info.delete_file.path;
-
-	idx_t max_snapshot = 0;
-	for (auto &entry : sorted_deletes_with_snapshots) {
-		max_snapshot = MaxValue(max_snapshot, static_cast<idx_t>(entry.snapshot_id));
-	}
-	written_file.max_snapshot = max_snapshot;
+	written_file.overwritten_delete_file.retain_for_snapshots =
+	    data_file_info.delete_file_id.IsValid() && written_file.begin_snapshot.GetIndex() == new_delete_snapshot;
 
 	global_state.written_files.emplace(filename, std::move(written_file));
 }
@@ -717,6 +748,12 @@ void DuckLakeDelete::FlushDelete(DuckLakeTransaction &transaction, ClientContext
                                  ColumnDataCollection &deleted_rows) const {
 	// find the matching data file for the deletion
 	auto data_file_info = delete_map->GetExtendedFileInfo(filename);
+	if (!data_file_info.file_id.IsValid() && data_file_info.data_type == DuckLakeDataType::DATA_FILE &&
+	    transaction.GetLocalChanges().HasFlushedDataFile(table.GetTableId(), filename)) {
+		// A staged flush file carries committed historical row versions. It is
+		// not an ordinary disposable transaction-local insertion.
+		throw TransactionException("Cannot delete a staged inline flush file; commit the flush first");
+	}
 
 	// sort and duplicate eliminate the deletes
 	set<idx_t> sorted_deletes;
@@ -817,7 +854,7 @@ void DuckLakeDelete::FlushDelete(DuckLakeTransaction &transaction, ClientContext
 	auto &fs = FileSystem::GetFileSystem(context);
 	auto &catalog = table.catalog.Cast<DuckLakeCatalog>();
 	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-	bool use_deletion_vectors = catalog.WriteDeletionVectors(schema.GetSchemaId(), table.GetTableId());
+	bool use_deletion_vectors = catalog.WriteDeletionVectors(context, schema.GetSchemaId(), table.GetTableId());
 
 	WriteDeleteFileInput input {context,
 	                            transaction,
@@ -950,7 +987,8 @@ PhysicalOperator &DuckLakeDelete::PlanDeleteInternal(ClientContext &context, Phy
 			auto &transaction = DuckLakeTransaction::Get(context, catalog);
 			auto &scan_files = file_list->GetFiles();
 			source_prepared = !table.IsTransactionLocal() && !transaction.HasAnyLocalChanges(table.GetTableId()) &&
-			                  table.GetInlinedDataTables().empty() && !file_list->HasTransactionLocalData() &&
+			                  table.GetInlinedDataTables(transaction, source_snapshot).empty() &&
+			                  !file_list->HasTransactionLocalData() &&
 			                  scan_files.size() == native_files.size();
 			unordered_set<string> scan_paths;
 			for (const auto &scan_file : scan_files) {

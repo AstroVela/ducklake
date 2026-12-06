@@ -51,11 +51,12 @@ struct DuckLakeTableStatsCacheEntry : public ObjectCacheEntry {
 
 //! Cache entry for a DuckLake schema version
 struct DuckLakeSchemaCacheEntry : public ObjectCacheEntry {
-	explicit DuckLakeSchemaCacheEntry(unique_ptr<DuckLakeCatalogSet> catalog_set_p)
-	    : catalog_set(std::move(*catalog_set_p)) {
+	explicit DuckLakeSchemaCacheEntry(unique_ptr<DuckLakeCatalogSet> catalog_set_p, string access_signature_p = {})
+	    : catalog_set(std::move(*catalog_set_p)), postgres_access_signature(std::move(access_signature_p)) {
 	}
 
 	DuckLakeCatalogSet catalog_set;
+	string postgres_access_signature;
 
 	static string ObjectType() {
 		return "ducklake_schema";
@@ -96,6 +97,9 @@ public:
 	string GetCatalogType() override {
 		return "ducklake";
 	}
+	bool IsInitialized() const {
+		return initialized;
+	}
 	const string &MetadataDatabaseName() const {
 		return options.metadata_database;
 	}
@@ -111,7 +115,10 @@ public:
 	const string &MetadataType() const {
 		return metadata_type;
 	}
-	idx_t DataInliningRowLimit(SchemaIndex schema_index, TableIndex table_index) const;
+	bool HasPostgresMetadata() const {
+		return metadata_type == "postgres" || metadata_type == "postgres_scanner";
+	}
+	bool UsesPostgresReadCommitted() const;
 	idx_t DataInliningRowLimit(ClientContext &context, SchemaIndex schema_index, TableIndex table_index) const;
 	//! Returns the inlining limit (0 if the table is not eligible)
 	idx_t GetInliningLimit(ClientContext &context, DuckLakeTableEntry &table);
@@ -121,19 +128,19 @@ public:
 		return separator;
 	}
 	void SetConfigOption(const DuckLakeConfigOption &option);
-	bool TryGetConfigOption(const string &option, string &result, SchemaIndex schema_id, TableIndex table_id) const;
-	//! Check if a config option has a table-level or schema-level override (excluding global scope)
-	bool TryGetScopedConfigOption(const string &option, string &result, SchemaIndex schema_id,
-	                              TableIndex table_id) const;
-	template <class T>
-	T GetConfigOption(const string &option, SchemaIndex schema_id, TableIndex table_id, T default_value) const {
+	bool TryGetConfigOption(ClientContext &context, const string &option, string &result, SchemaIndex schema_id,
+	                        TableIndex table_id, bool scoped_only = false) const;
+	bool TryGetConfigOption(DuckLakeTransaction &transaction, const string &option, string &result, SchemaIndex schema_id,
+	                        TableIndex table_id) const;
+	template <class T, class Context>
+	T GetConfigOption(Context &context, const string &option, SchemaIndex schema_id, TableIndex table_id,
+	                  T default_value) const {
 		string value_str;
-		if (TryGetConfigOption(option, value_str, schema_id, table_id)) {
+		if (TryGetConfigOption(context, option, value_str, schema_id, table_id)) {
 			return Value(value_str).GetValue<T>();
 		}
 		return default_value;
 	}
-	bool TryGetConfigOption(const string &option, string &result, DuckLakeTableEntry &table) const;
 
 	optional_ptr<BoundAtClause> CatalogSnapshot() const;
 
@@ -188,21 +195,17 @@ public:
 		return Encryption() == DuckLakeEncryption::ENCRYPTED;
 	}
 
-	bool IsCommitInfoRequired() const {
-		auto require = GetConfigOption<string>("require_commit_message", {}, {}, "false");
-		return require == "true";
-	}
-
+	bool IsCommitInfoRequired() const;
 	void EnsureCommitInfoProvided(const DuckLakeSnapshotCommit &commit_info) const;
 
-	bool UseHiveFilePattern(bool default_value, SchemaIndex schema_id, TableIndex table_id) const {
+	bool UseHiveFilePattern(ClientContext &context, bool default_value, SchemaIndex schema_id, TableIndex table_id) const {
 		auto hive_file_pattern =
-		    GetConfigOption<string>("hive_file_pattern", schema_id, table_id, default_value ? "true" : "false");
+		    GetConfigOption<string>(context, "hive_file_pattern", schema_id, table_id, default_value ? "true" : "false");
 		return hive_file_pattern == "true";
 	}
 
-	bool WriteDeletionVectors(SchemaIndex schema_id, TableIndex table_id) const {
-		auto write_dv = GetConfigOption<string>("write_deletion_vectors", schema_id, table_id, "false");
+	bool WriteDeletionVectors(ClientContext &context, SchemaIndex schema_id, TableIndex table_id) const {
+		auto write_dv = GetConfigOption<string>(context, "write_deletion_vectors", schema_id, table_id, "false");
 		return write_dv == "true";
 	}
 
@@ -240,14 +243,18 @@ public:
 	}
 
 	optional_ptr<const DuckLakeNameMap> TryGetMappingById(DuckLakeTransaction &transaction, MappingIndex mapping_id);
+	unique_ptr<DuckLakeNameMap> ReadNameMapForMaintenance(DuckLakeTransaction &transaction, MappingIndex mapping_id);
 	MappingIndex TryGetCompatibleNameMap(DuckLakeTransaction &transaction, const DuckLakeNameMap &name_map);
 	idx_t GetBeginSnapshotForTable(TableIndex table_id, DuckLakeTransaction &transaction);
-	idx_t GetBeginSnapshotForSchemaVersion(TableIndex table_id, idx_t schema_version, DuckLakeTransaction &transaction);
+	optional_ptr<CatalogEntry> GetEntryForSchemaVersion(DuckLakeTransaction &transaction, TableIndex table_id,
+	                                                    idx_t schema_version);
 
 	static unique_ptr<DuckLakeStats> ConstructStatsMap(vector<DuckLakeGlobalStatsInfo> &global_stats,
 	                                                   DuckLakeCatalogSet &schema);
 	//! Return the schema for the given snapshot - loading it if it is not yet loaded
 	DuckLakeCatalogSet &GetSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
+	//! Guarded schema with transaction lifetime for newly staged DDL entries.
+	DuckLakeCatalogSet &GetSchemaForValidatedAlter(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
 
 	//! Callback type for instrumenting metadata queries
 	using QueryCallback = std::function<void(const string &query, std::chrono::steady_clock::duration elapsed)>;
@@ -265,20 +272,23 @@ public:
 	void CacheInlinedDeletionTableResult(TableIndex table_id, DuckLakeSnapshot snapshot, bool exists);
 
 	//! Invalidate the cached table stats entry for a given stats cache key.
-	void InvalidateTableStatsCache(idx_t next_file_id, TableIndex table_id);
+	void InvalidateTableStatsCache(idx_t next_file_id, idx_t snapshot_id, TableIndex table_id);
 	//! Invalidate the cached schema entry for a given schema_version.
 	void InvalidateSchemaCache(idx_t schema_version);
 
 private:
+	bool TryGetConfigOption(optional_ptr<DuckLakeTransaction> transaction, const string &option, string &result,
+	                        SchemaIndex schema_id, TableIndex table_id, bool scoped_only) const;
+	bool TryGetCachedScopedOption(const string &option, string &result, SchemaIndex schema_id, TableIndex table_id) const;
 	void DropSchema(ClientContext &context, DropInfo &info) override;
 	unique_ptr<DuckLakeCatalogSet> LoadSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
 	//! Look up (or load) the ObjectCache entry for a given snapshot.
 	shared_ptr<DuckLakeSchemaCacheEntry> GetSchemaCacheEntry(DuckLakeTransaction &transaction,
-	                                                         DuckLakeSnapshot snapshot);
+	                                                         DuckLakeSnapshot snapshot, bool physical_layout = false);
 	//! Pin a schema cache entry for the duration of the current query to ensure safe memory access.
 	void PinSchemaForQuery(DuckLakeTransaction &transaction, shared_ptr<DuckLakeSchemaCacheEntry> entry);
 	void LoadNameMaps(DuckLakeTransaction &transaction);
-	string StatsCacheKey(idx_t next_file_id, TableIndex table_id) const;
+	string StatsCacheKey(idx_t next_file_id, idx_t snapshot_id, TableIndex table_id) const;
 	string SchemaCacheKey(idx_t schema_version) const;
 	string SchemaPinStateKey() const;
 	ObjectCache &GetObjectCacheInstance();

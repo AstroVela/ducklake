@@ -10,6 +10,10 @@
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 #include "storage/ducklake_schema_entry.hpp"
+#ifdef DUCKLAKE_ENABLE_VORTEX
+#include "common/vane_postgres_interrupt.hpp"
+#include "duckdb/main/config.hpp"
+#endif
 
 namespace duckdb {
 
@@ -58,6 +62,13 @@ string DuckLakeInitializer::GetAttachOptions() {
 }
 
 void DuckLakeInitializer::Initialize() {
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	if (catalog.HasPostgresMetadata() &&
+	    !DBConfig::GetConfig(context).HasExtensionOption(VanePostgresInterruptOwner::Capability())) {
+		throw InvalidConfigurationException(
+		    "Load the Vane PostgreSQL scanner built with native metadata interruption before attaching DuckLake");
+	}
+#endif
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
 	auto &metadata_manager = transaction.GetMetadataManager();
 	// attach the metadata database
@@ -69,6 +80,9 @@ void DuckLakeInitializer::Initialize() {
 		error_obj.Throw("Failed to attach DuckLake MetaData \"" + catalog.MetadataDatabaseName() + "\" at path + \"" +
 		                catalog.MetadataPath() + "\"");
 	}
+	if (catalog.HasPostgresMetadata()) {
+		DuckLakeTransaction::ConfigurePostgresMetadataReads(*transaction.GetConnection().context);
+	}
 	// explicitly load all secrets - work-around to secret initialization bug
 	transaction.Query("FROM duckdb_secrets()");
 
@@ -76,6 +90,17 @@ void DuckLakeInitializer::Initialize() {
 	if (options.metadata_schema.empty()) {
 		// if the schema is not explicitly set by the user - set it to the default schema in the catalog
 		options.metadata_schema = transaction.GetDefaultSchemaName();
+	}
+	if (catalog.HasPostgresMetadata()) {
+		// Scanner lookup may match case-insensitively, while native PostgreSQL probes use exact names.
+		auto &metadata_context = *transaction.GetConnection().context;
+		metadata_context.RunFunctionInTransaction([&] {
+			auto &postgres = Catalog::GetCatalog(metadata_context, catalog.MetadataDatabaseName());
+			auto schema = postgres.GetSchema(metadata_context, options.metadata_schema, OnEntryNotFound::RETURN_NULL);
+			if (schema) {
+				options.metadata_schema = schema->name;
+			}
+		});
 	}
 	// after the metadata database is attached initialize the ducklake
 	// check if we are loading an existing DuckLake or creating a new one
@@ -210,7 +235,12 @@ void DuckLakeInitializer::LoadExistingDuckLake(DuckLakeTransaction &transaction)
 				throw NotImplementedException("Encrypted should be either true or false");
 			}
 		}
-		options.config_options[tag.key] = tag.value;
+		if (!catalog.HasPostgresMetadata()) {
+			options.config_options[tag.key] = tag.value;
+		}
+	}
+	if (catalog.HasPostgresMetadata()) {
+		return;
 	}
 	for (auto &entry : metadata.schema_settings) {
 		options.schema_options[entry.schema_id][entry.tag.key] = entry.tag.value;

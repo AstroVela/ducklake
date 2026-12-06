@@ -11,6 +11,7 @@
 #include "common/index.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/optional_idx.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/common/types/value.hpp"
 
@@ -34,6 +35,9 @@ public:
 	static vector<string> ParseQuotedList(const string &input, char list_separator = ',');
 	static string SQLIdentifierToString(const string &text);
 	static string SQLLiteralToString(const string &text);
+	static string PostgresStringLiteral(const string &text) {
+		return "E" + SQLLiteralToString(StringUtil::Replace(text, "\\", "\\\\"));
+	}
 	static string StatsToString(const string &text);
 	static string ValueToSQL(DuckLakeMetadataManager &metadata_manager, ClientContext &context, const Value &val);
 
@@ -52,6 +56,8 @@ public:
 
 	//! Returns true if the given column name conflicts with inlined data system columns
 	static bool IsInlinedSystemColumn(const string &name);
+	//! File-level virtual fields use a name disjoint from all user columns.
+	static string InternalFileColumnName(const ColumnList &columns, const string &base);
 
 	static string OptionalIdxOrNull(const optional_idx &v);
 

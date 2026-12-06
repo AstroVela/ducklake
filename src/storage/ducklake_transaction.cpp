@@ -30,6 +30,8 @@
 #include "storage/ducklake_distributed_write.hpp"
 #endif
 #include "duckdb/main/client_config.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
+#include "common/vane_postgres_interrupt.hpp"
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
 #include "storage/ducklake_vortex_index_catalog.hpp"
@@ -147,7 +149,29 @@ vector<DuckLakeDataFile> LocalTableChanges::GetTransactionLocalFiles(TableIndex 
 	if (entry == changes.end()) {
 		return vector<DuckLakeDataFile>();
 	}
-	return entry->second.new_data_files;
+	vector<DuckLakeDataFile> files;
+	for (auto &file : entry->second.new_data_files) {
+		// SQL reads keep the original inline representation until the
+		// physical flush is published with its metadata transaction.
+		if (!file.begin_snapshot.IsValid()) {
+			files.push_back(file);
+		}
+	}
+	return files;
+}
+
+bool LocalTableChanges::HasFlushedDataFile(TableIndex table_id, const string &path) const {
+	lock_guard<mutex> guard(lock);
+	auto entry = changes.find(table_id);
+	if (entry == changes.end()) {
+		return false;
+	}
+	for (auto &file : entry->second.new_data_files) {
+		if (file.begin_snapshot.IsValid() && (path.empty() || file.file_name == path)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 shared_ptr<DuckLakeInlinedData> LocalTableChanges::GetTransactionLocalInlinedData(ClientContext &context,
@@ -184,6 +208,9 @@ void LocalTableChanges::DropTransactionLocalFile(ClientContext &context, TableIn
 	for (idx_t i = 0; i < table_files.size(); i++) {
 		auto &file = table_files[i];
 		if (file.file_name == path) {
+			if (file.begin_snapshot.IsValid()) {
+				throw TransactionException("Cannot delete a staged inline flush file; commit the flush first");
+			}
 			for (auto &del_file : file.delete_files) {
 				fs.RemoveFile(del_file.file_name);
 			}
@@ -548,7 +575,8 @@ bool LocalTableChanges::HasLocalDeleteForFile(TableIndex table_id, const string 
 	}
 	auto &table_changes = entry->second;
 	auto file_entry = table_changes.new_delete_files.find(path);
-	return file_entry != table_changes.new_delete_files.end() && !file_entry->second.empty();
+	return file_entry != table_changes.new_delete_files.end() && !file_entry->second.empty() &&
+	       file_entry->second.back().source == DeleteFileSource::REGULAR;
 }
 
 void LocalTableChanges::GetLocalDeleteForFile(TableIndex table_id, const string &path, DuckLakeFileData &result) const {
@@ -563,11 +591,17 @@ void LocalTableChanges::GetLocalDeleteForFile(TableIndex table_id, const string 
 		return;
 	}
 	auto &delete_file = file_entry->second.back();
+	if (delete_file.source == DeleteFileSource::FLUSH) {
+		// A staged physical mask is not a logical delete. The original
+		// committed mask and inline positions remain visible until commit.
+		return;
+	}
 	result.path = delete_file.file_name;
 	result.file_size_bytes = delete_file.file_size_bytes;
 	result.footer_size = delete_file.footer_size;
 	result.encryption_key = delete_file.encryption_key;
 	result.format = delete_file.format;
+	result.delete_snapshot_max = delete_file.max_snapshot;
 }
 
 bool LocalTableChanges::HasLocalInlinedFileDeletes(TableIndex table_id) const {
@@ -687,6 +721,13 @@ void LocalTableChanges::AddDeletesToMap(ClientContext &context, vector<DuckLakeD
 				// If a file already exists we remove it
 				auto &fs = FileSystem::GetFileSystem(context);
 				for (auto &old_file : existing_entry->second) {
+					// GetFilesExtended can overlay a staged mask path while
+					// retaining the original committed mask ID. Its durable
+					// cleanup descriptor must survive every local replacement.
+					if (file.overwritten_delete_file.delete_file_id.IsValid() &&
+					    file.overwritten_delete_file.delete_file_id == old_file.overwritten_delete_file.delete_file_id) {
+						file.overwritten_delete_file.path = old_file.overwritten_delete_file.path;
+					}
 					fs.RemoveFile(old_file.file_name);
 				}
 				existing_entry->second.clear();
@@ -822,7 +863,18 @@ void DuckLakeTransaction::Commit() {
 #endif
 			FlushChanges();
 		} else if (connection) {
-			connection->Commit();
+			bool track_postgres_commit = false;
+#ifdef DUCKLAKE_ENABLE_VORTEX
+			track_postgres_commit = ducklake_catalog.HasPostgresMetadata() && HasMetadataChanges();
+#endif
+			if (track_postgres_commit) {
+				auto &metadata_catalog = Catalog::GetCatalog(*connection->context, ducklake_catalog.MetadataDatabaseName());
+				state->commit_outcome = DuckLakeCommitOutcome::UNKNOWN;
+				state->CommitMetadataConnection(*connection, metadata_catalog);
+				state->commit_outcome = DuckLakeCommitOutcome::COMMITTED;
+			} else {
+				connection->Commit();
+			}
 			if (!state->flushed_inlined_tables.empty()) {
 				DropEmptySupersededInlinedTablesClientSide();
 			}
@@ -861,6 +913,20 @@ void DuckLakeTransaction::Rollback() {
 	SetRequiresNewInlinedTable(false);
 }
 
+void DuckLakeTransaction::ConfigurePostgresMetadataReads(ClientContext &context) {
+	// Bind and scan metadata on the same PostgreSQL connection and snapshot.
+	auto &config = DBConfig::GetConfig(context);
+	auto &client_config = ClientConfig::GetConfig(context);
+	ExtensionOption setting;
+	if (!config.TryGetExtensionOption("pg_use_ctid_scan", setting)) {
+		throw InvalidConfigurationException("PostgreSQL scanner does not expose pg_use_ctid_scan");
+	}
+	client_config.user_settings.SetUserSetting(setting.setting_index.GetIndex(), Value::BOOLEAN(false));
+	if (config.TryGetExtensionOption("pg_staleness_query_enabled", setting)) {
+		client_config.user_settings.SetUserSetting(setting.setting_index.GetIndex(), Value::BOOLEAN(false));
+	}
+}
+
 Connection &DuckLakeTransaction::GetConnection() {
 	lock_guard<mutex> lock(connection_lock);
 	if (!connection) {
@@ -878,11 +944,18 @@ Connection &DuckLakeTransaction::GetConnection() {
 		// set max error reporting to 0 so that during error reporting we don't traverse other schemas / catalogs
 		auto &client_config = ClientConfig::GetConfig(*connection->context);
 		client_config.user_settings.SetUserSetting(CatalogErrorMaxSchemasSetting::SettingIndex, Value::UBIGINT(0));
-#ifdef DUCKLAKE_ENABLE_VORTEX
 		// This connection owns the metadata transaction. Start it on the first metadata access.
 		client_config.user_settings.SetUserSetting(ImmediateTransactionModeSetting::SettingIndex,
 		                                           Value::BOOLEAN(false));
-#endif
+		if (ducklake_catalog.HasPostgresMetadata()) {
+			auto &metadata = *connection->context;
+			metadata.registered_state->Insert(VanePostgresInterruptOwner::Key(),
+			                                 make_shared_ptr<VanePostgresInterruptOwner>(context));
+			// The first metadata ATTACH may be what loads the PostgreSQL extension.
+			if (ducklake_catalog.IsInitialized()) {
+				ConfigurePostgresMetadataReads(metadata);
+			}
+		}
 		connection->BeginTransaction();
 	}
 	return *connection;
@@ -903,10 +976,20 @@ case_insensitive_map_t<unique_ptr<DuckLakeCatalogSet>> &DuckLakeTransaction::Get
 
 bool DuckLakeTransaction::ChangesMade() const {
 	return state->SchemaChangesMade() || state->local_changes.HasChanges() || !state->dropped_files.empty() ||
-	       !new_name_maps.name_maps.empty() || !pending_data_file_formats.empty();
+	       !new_name_maps.name_maps.empty() || !pending_data_file_formats.empty() ||
+	       (ducklake_catalog.HasPostgresMetadata() && !state->flushed_inlined_tables.empty());
+}
+
+bool DuckLakeTransaction::HasMetadataChanges() const {
+	if (!connection || !connection->context->transaction.HasActiveTransaction()) {
+		return false;
+	}
+	auto modified_db = connection->context->ActiveTransaction().ModifiedDatabase();
+	return modified_db && StringUtil::CIEquals(modified_db->GetName(), ducklake_catalog.MetadataDatabaseName());
 }
 
 void GetTransactionTableChanges(reference<CatalogEntry> table_entry, TransactionChangeInformation &changes) {
+	auto &final_table = table_entry.get().Cast<DuckLakeTableEntry>();
 	while (true) {
 		auto &table = table_entry.get().Cast<DuckLakeTableEntry>();
 		switch (table.GetLocalChange().type) {
@@ -942,9 +1025,13 @@ void GetTransactionTableChanges(reference<CatalogEntry> table_entry, Transaction
 		case LocalChangeType::NONE:
 		case LocalChangeType::CREATED:
 		case LocalChangeType::RENAMED: {
-			// write any new tables that we created
+			// Intermediate names in the chain never become visible. A rename
+			// also conflicts with another change of this committed identity.
 			auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-			changes.created_tables[schema.name].insert(table);
+			changes.created_tables[schema.name].insert(final_table);
+			if (table.GetLocalChange().type == LocalChangeType::RENAMED && !table.GetTableId().IsTransactionLocal()) {
+				changes.altered_tables.insert(table.GetTableId());
+			}
 			break;
 		}
 		default:
@@ -958,6 +1045,7 @@ void GetTransactionTableChanges(reference<CatalogEntry> table_entry, Transaction
 }
 
 void GetTransactionViewChanges(reference<CatalogEntry> view_entry, TransactionChangeInformation &changes) {
+	auto &final_view = view_entry.get().Cast<DuckLakeViewEntry>();
 	while (true) {
 		auto &view = view_entry.get().Cast<DuckLakeViewEntry>();
 		switch (view.GetLocalChange().type) {
@@ -973,9 +1061,12 @@ void GetTransactionViewChanges(reference<CatalogEntry> view_entry, TransactionCh
 		case LocalChangeType::NONE:
 		case LocalChangeType::CREATED:
 		case LocalChangeType::RENAMED: {
-			// write any new view that we created
+			// Only the last name in this transaction's change chain is new.
 			auto &schema = view.ParentSchema().Cast<DuckLakeSchemaEntry>();
-			changes.created_tables[schema.name].insert(view);
+			changes.created_tables[schema.name].insert(final_view);
+			if (view.GetLocalChange().type == LocalChangeType::RENAMED && !view.GetViewId().IsTransactionLocal()) {
+				changes.altered_views.insert(view.GetViewId());
+			}
 			break;
 		}
 		default:
@@ -1415,6 +1506,13 @@ DuckLakeDeleteFileInfo DuckLakeTransaction::GetNewDeleteFile(TableIndex table_id
 	delete_file.encryption_key = file.encryption_key;
 	delete_file.begin_snapshot = file.begin_snapshot;
 	delete_file.max_snapshot = file.max_snapshot;
+	auto resolve_publication = [&](optional_idx &snapshot) {
+		if (snapshot.IsValid() && snapshot.GetIndex() == DuckLakeConstants::PENDING_DELETE_SNAPSHOT) {
+			snapshot = commit_state.commit_snapshot.snapshot_id;
+		}
+	};
+	resolve_publication(delete_file.begin_snapshot);
+	resolve_publication(delete_file.max_snapshot);
 	return delete_file;
 }
 
@@ -1460,6 +1558,10 @@ void DuckLakeTransaction::FlushChanges() {
 		retry_config.max_retry_count = 0;
 	}
 #endif
+	if (ducklake_catalog.HasPostgresMetadata() && HasMetadataChanges()) {
+		// File changes can be replayed. Metadata statements already issued by the caller cannot.
+		retry_config.max_retry_count = 0;
+	}
 	auto transaction_changes = GetTransactionChanges();
 	if (metadata_manager->CanSkipSnapshotFetch(transaction_changes)) {
 		lock_guard<mutex> guard(snapshot_lock);
@@ -1492,6 +1594,9 @@ void DuckLakeTransaction::MarkCommitAttempted() {
 }
 
 void DuckLakeTransaction::DropEmptySupersededInlinedTablesClientSide() {
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		return;
+	}
 	DuckLakeCommitContext context;
 	context.query_metadata = [&](string q) {
 		return metadata_manager->Query(q);
@@ -1511,11 +1616,63 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 #endif
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	const auto &metadata_type = ducklake_catalog.MetadataType();
-	const bool native_retries = retry_config.max_retry_count && (metadata_type.empty() || metadata_type == "duckdb");
+	const bool native_metadata =
+	    metadata_type.empty() || metadata_type == "duckdb" || ducklake_catalog.HasPostgresMetadata();
+	const bool native_retries = retry_config.max_retry_count && native_metadata;
 	const auto admitted_identity =
 	    native_retries ? DuckLakeVortexIndex::BoundCatalogIdentity(*this) : DuckLakeVortexCatalogIdentity {};
 #endif
 	DuckLakeCommitContext context;
+	// Retire emptied superseded layouts atomically with the new files. PostgreSQL
+	// retains the physical relation for older MVCC readers until logical table cleanup.
+	context.retire_flushed_inlined = ducklake_catalog.HasPostgresMetadata();
+	context.skip_drop_empty_inlined = context.retire_flushed_inlined;
+	bool postgres_maintenance = false;
+	bool postgres_inline_flush = false;
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		postgres_inline_flush = !state->flushed_inlined_tables.empty();
+		// A flush can stage masks even when the table has never contained inline data rows.
+		for (auto &entry : state->local_changes.Changes()) {
+			for (auto &deletes : entry.GetTableChanges().new_delete_files) {
+				for (auto &file : deletes.second) {
+					postgres_inline_flush |= file.source == DeleteFileSource::FLUSH;
+				}
+			}
+		}
+		postgres_maintenance = postgres_inline_flush || !transaction_changes.tables_merge_adjacent.empty() ||
+		                       !transaction_changes.tables_rewrite_delete.empty() ||
+		                       !state->validated_ddl_schemas.empty() || !state->GetRowValidatedTables().empty();
+	}
+	unique_ptr<PostgresMaintenanceScope> commit_maintenance;
+	auto require_complete_maintenance_metadata = [&]() {
+		if (postgres_maintenance) {
+			// A retry uses a new metadata transaction and must load a new maintenance schema.
+			commit_maintenance.reset();
+			commit_maintenance = PreparePostgresMaintenance("commit validated DuckLake changes", false);
+			if (postgres_inline_flush) {
+				AcquirePostgresInlineSnapshot(true);
+			}
+			context.retire_flushed_inlined = !state->flushed_inlined_tables.empty();
+			if (context.retire_flushed_inlined &&
+			    !GetConnection().TableInfo(ducklake_catalog.MetadataDatabaseName(), ducklake_catalog.MetadataSchemaName(),
+			                               "ducklake_retired_inlined_data_tables")) {
+				// An old catalog needs the ledger only when a flushed layout has a successor.
+				// A DML-only maintenance role may flush the sole current layout without DDL.
+				context.retire_flushed_inlined =
+				    metadata_manager->MayRetirePostgresInlinedTables(state->flushed_inlined_tables);
+				if (context.retire_flushed_inlined) {
+					string create = "CREATE TABLE IF NOT EXISTS {METADATA_CATALOG}.ducklake_retired_inlined_data_tables("
+					                "table_id BIGINT NOT NULL, table_name VARCHAR PRIMARY KEY, schema_version BIGINT NOT NULL);";
+					auto created = metadata_manager->Execute(GetSnapshot(), create);
+					if (created->HasError()) {
+						created->GetErrorObject().Throw("Failed to initialize DuckLake inline retirement ledger: ");
+					}
+				}
+			}
+			// This metadata transaction ends with the commit attempt. Keep the guard active during stats reads.
+			commit_maintenance->restore.clear();
+		}
+	};
 	context.conflict_query_executor = [&](string q) -> unique_ptr<QueryResult> {
 		auto result = metadata_manager->Query(transaction_snapshot, q);
 		if (result->HasError()) {
@@ -1526,6 +1683,20 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	};
 	context.get_snapshot = [&]() {
 		return GetSnapshot();
+	};
+	context.prepare_physical_rewrite_markers = [&]() {
+		if (!ducklake_catalog.HasPostgresMetadata() && !ducklake_catalog.MetadataType().empty() &&
+		    ducklake_catalog.MetadataType() != "duckdb") {
+			return false;
+		}
+#ifdef DUCKLAKE_ENABLE_VORTEX
+		if (DuckLakeVortexRewriteState::Get(*this->context.lock())) {
+			// Indexed maintenance publishes its own source and generation transition.
+			return false;
+		}
+#endif
+		metadata_manager->EnsurePhysicalRewriteMarkers();
+		return true;
 	};
 	context.execute_commit_batch = [&](DuckLakeSnapshot snapshot, string &query) {
 		auto result = metadata_manager->Execute(snapshot, query);
@@ -1570,9 +1741,17 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			connection->Rollback();
 		}
 	};
+	auto read_commit_message_requirement = [&]() {
+		if (ducklake_catalog.HasPostgresMetadata()) {
+			state->require_commit_message =
+			    ducklake_catalog.GetConfigOption<string>(*this, "require_commit_message", {}, {}, "false") == "true";
+		}
+	};
 	context.prepare_retry = [&]() {
 		metadata_manager->ClearInlinedTableCaches();
+		postgres_config_options.reset();
 		connection->BeginTransaction();
+		require_complete_maintenance_metadata();
 #ifdef DUCKLAKE_ENABLE_VORTEX
 		if (native_retries) {
 			auto attached = DatabaseManager::Get(*connection->context).GetDatabase(ducklake_catalog.GetName());
@@ -1594,6 +1773,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			option.option.value = DataFileFormatToString(entry.second);
 			SetConfigOption(option);
 		}
+		read_commit_message_requirement();
 	};
 	context.query_metadata = [&](string q) {
 		return metadata_manager->Query(q);
@@ -1606,8 +1786,9 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	                                    vector<DuckLakeSchemaInfo> &new_schemas) {
 		return metadata_manager->TryAppendDataFiles(snapshot, files, new_tables, new_schemas);
 	};
-	context.write_inlined_tables = [&](DuckLakeSnapshot snapshot, const vector<DuckLakeTableInfo> &tables) {
-		return metadata_manager->WriteNewInlinedTables(snapshot, tables);
+	context.write_inlined_tables = [&](DuckLakeSnapshot snapshot, const vector<DuckLakeTableInfo> &tables,
+	                                   const set<TableIndex> &tables_with_staged_inline_rows) {
+		return metadata_manager->WriteNewInlinedTables(snapshot, tables, tables_with_staged_inline_rows);
 	};
 	context.write_inlined_data = [&](DuckLakeSnapshot &snapshot, const vector<DuckLakeInlinedDataInfo> &new_data,
 	                                 const vector<DuckLakeTableInfo> &new_tables,
@@ -1617,52 +1798,90 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	context.get_table_stats = [&](TableIndex table_id) {
 		return ducklake_catalog.GetTableStats(*this, table_id);
 	};
-	context.get_table_column_schema = [&](TableIndex table_id) {
+	context.get_table_column_schema = [&](TableIndex table_id, DuckLakeSnapshot snapshot) {
 		// The full flattened schema at the commit snapshot: top-level roots (is_root=true) plus every nested
 		// struct/list/map/array leaf (is_root=false). Roots carry the inlined-data merge (TryMergeInlinedStats
 		// references columns by name and bails on any non-scalar root); leaves carry their own per-file stats keyed
 		// by leaf FieldIndex, which the rewrite recompute must merge. Each node uses its authoritative stored
 		// FieldIndex (ALTER ADD FIELD makes nested leaf ids non-contiguous, so they cannot be re-derived).
-		vector<DuckLakeColumnSchemaEntry> schema;
-		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
-		if (!entry) {
-			return schema;
-		}
-		std::function<void(const DuckLakeFieldId &, bool)> add_field = [&](const DuckLakeFieldId &field, bool is_root) {
-			schema.push_back({field.GetFieldIndex(), field.Name(), field.Type(), is_root});
-			for (auto &child : field.Children()) {
-				add_field(*child, false);
+		auto read_schema = [&](DuckLakeSnapshot at) {
+			vector<DuckLakeColumnSchemaEntry> schema;
+			auto entry = ducklake_catalog.GetEntryById(*this, at, table_id);
+			if (!entry) {
+				return schema;
 			}
+			std::function<void(const DuckLakeFieldId &, bool)> add_field = [&](const DuckLakeFieldId &field, bool is_root) {
+				schema.push_back({field.GetFieldIndex(), field.Name(), field.Type(), is_root});
+				for (auto &child : field.Children()) {
+					add_field(*child, false);
+				}
+			};
+			for (auto &field : entry->Cast<DuckLakeTableEntry>().GetFieldData().GetFieldIds()) {
+				add_field(*field, true);
+			}
+			return schema;
 		};
-		for (auto &field : entry->Cast<DuckLakeTableEntry>().GetFieldData().GetFieldIds()) {
-			add_field(*field, true);
+		auto schema = read_schema(snapshot);
+		if (snapshot.schema_version != transaction_snapshot.schema_version) {
+			// A rewrite may replay its physical output across a concurrent schema
+			// change, but its column statistics were generated for the admitted fields.
+			// Keep conservative existing bounds if those fields changed.
+			auto admitted = read_schema(transaction_snapshot);
+			if (schema.size() != admitted.size() ||
+			    !std::equal(schema.begin(), schema.end(), admitted.begin(),
+			                [](const DuckLakeColumnSchemaEntry &a, const DuckLakeColumnSchemaEntry &b) {
+				                return a.field_index == b.field_index && a.column_name == b.column_name &&
+				                       a.column_type == b.column_type && a.is_root == b.is_root;
+			                })) {
+				schema.clear();
+			}
 		}
 		return schema;
 	};
-	context.get_inlined_table_names = [&](TableIndex table_id) {
-		vector<string> names;
-		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
+	context.get_inline_stats_input = [&](TableIndex table_id, DuckLakeSnapshot snapshot) {
+		DuckLakeInlineStatsInput input;
+		auto entry = ducklake_catalog.GetEntryById(*this, snapshot, table_id);
 		if (!entry) {
-			return names;
+			return input;
 		}
-		for (auto &t : entry->Cast<DuckLakeTableEntry>().GetInlinedDataTables()) {
-			names.push_back(t.table_name);
+		auto &table = entry->Cast<DuckLakeTableEntry>();
+		for (auto &layout : table.GetInlinedDataTables(*this, snapshot)) {
+			auto count = metadata_manager->GetNetInlinedRowCount(layout.table_name, snapshot);
+			if (count == 0) {
+				continue;
+			}
+			if (ducklake_catalog.HasPostgresMetadata()) {
+				// PostgreSQL stores several logical scalars as text or binary data. Aggregating their
+				// physical MIN/MAX and interpreting those values as logical bounds is not order preserving.
+				for (auto &field : table.GetFieldData().GetFieldIds()) {
+					auto physical_type = metadata_manager->GetColumnTypeInternal(field->Type());
+					if (physical_type == "VARCHAR" || physical_type == "BYTEA") {
+						input.comparable = false;
+						return input;
+					}
+				}
+			}
+			if (ducklake_catalog.HasPostgresMetadata() && layout.schema_version != snapshot.schema_version) {
+				auto layout_entry = ducklake_catalog.GetEntryForSchemaVersion(*this, table_id, layout.schema_version);
+				if (!layout_entry) {
+					input.comparable = false;
+					return input;
+				}
+				auto &historical_table = layout_entry->Cast<DuckLakeTableEntry>();
+				for (auto &field : table.GetFieldData().GetFieldIds()) {
+					auto prior = historical_table.GetFieldId(field->GetFieldIndex());
+					if (!prior || prior->Name() != field->Name() || prior->Type() != field->Type()) {
+						input.comparable = false;
+						return input;
+					}
+				}
+			}
+			input.tables.push_back({layout.table_name, count});
 		}
-		return names;
+		return input;
 	};
-	context.get_exact_data_file_row_count = [&](TableIndex table_id) -> optional_idx {
-		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
-		if (!entry) {
-			return optional_idx();
-		}
-		return entry->Cast<DuckLakeTableEntry>().GetExactDataFileRowCount(*this);
-	};
-	context.get_net_inlined_row_count = [&](TableIndex table_id) -> idx_t {
-		auto entry = ducklake_catalog.GetEntryById(*this, transaction_snapshot, table_id);
-		if (!entry) {
-			return 0;
-		}
-		return entry->Cast<DuckLakeTableEntry>().GetNetInlinedRowCount(*this);
+	context.get_exact_data_file_row_count = [&](TableIndex table_id, DuckLakeSnapshot snapshot) -> optional_idx {
+		return metadata_manager->GetExactDataFileRowCount(table_id, snapshot);
 	};
 	context.build_stats_map = [&](vector<DuckLakeGlobalStatsInfo> &stats) {
 		auto &schema = ducklake_catalog.GetSchemaForSnapshot(*this, GetSnapshot());
@@ -1678,6 +1897,13 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		ducklake_catalog.SetCommittedSnapshotId(snapshot_id);
 	};
 	context.commit_info = state->commit_info;
+	if (ducklake_catalog.UsesPostgresReadCommitted()) {
+		// The commit uses one current option snapshot even after DuckDB clears the active query ID.
+		lock_guard<mutex> guard(config_lock);
+		postgres_config_options.reset();
+	}
+	require_complete_maintenance_metadata();
+	read_commit_message_requirement();
 #ifdef DUCKLAKE_VANE_DISTRIBUTED
 	state->Commit(transaction_snapshot, transaction_changes, effective_retry_config, context);
 #else
@@ -1688,6 +1914,12 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 DataFileFormat DuckLakeTransaction::GetDataFileFormat(TableIndex table_id) {
 	if (!table_id.IsValid() || table_id.IsTransactionLocal()) {
 		return DataFileFormat::PARQUET;
+	}
+	lock_guard<mutex> guard(config_lock);
+	const auto query_id = active_query.load();
+	if (ducklake_catalog.UsesPostgresReadCommitted() && query_id != postgres_format_query_id) {
+		data_file_formats.clear();
+		postgres_format_query_id = query_id;
 	}
 	auto cached = data_file_formats.find(table_id);
 	if (cached != data_file_formats.end()) {
@@ -1705,6 +1937,83 @@ DataFileFormat DuckLakeTransaction::GetDataFileFormat(TableIndex table_id) {
 	                                     : DataFileFormat::PARQUET;
 	data_file_formats.emplace(table_id, format);
 	return format;
+}
+
+void DuckLakeTransaction::LoadPostgresConfigOptions(const vector<SchemaIndex> &schemas, const vector<TableIndex> &tables) {
+	const auto query_id = active_query.load();
+	if (ducklake_catalog.UsesPostgresReadCommitted() && query_id != postgres_config_query_id) {
+		postgres_config_options.reset();
+	}
+	vector<SchemaIndex> missing_schemas;
+	vector<TableIndex> missing_tables;
+	for (auto schema : schemas) {
+		if (schema.IsValid() && !schema.IsTransactionLocal() &&
+		    (!postgres_config_options || !postgres_config_options->schemas.count(schema))) {
+			missing_schemas.push_back(schema);
+		}
+	}
+	for (auto table : tables) {
+		if (table.IsValid() && !table.IsTransactionLocal() &&
+		    (!postgres_config_options || !postgres_config_options->tables.count(table))) {
+			missing_tables.push_back(table);
+		}
+	}
+	if (!postgres_config_options || !missing_schemas.empty() || !missing_tables.empty()) {
+		auto loaded = metadata_manager->ReadConfigOptions(missing_schemas, missing_tables);
+		if (!postgres_config_options) {
+			postgres_config_options = make_uniq<DuckLakeConfigOptions>(std::move(loaded));
+		} else {
+			auto &current = *postgres_config_options;
+			if (current.generation != loaded.generation || current.global != loaded.global) {
+				throw TransactionException("PostgreSQL DuckLake configuration changed during this statement; retry it");
+			}
+			for (auto &entry : loaded.schemas) {
+				auto existing = current.schemas.find(entry.first);
+				if (existing != current.schemas.end() && existing->second != entry.second) {
+					throw TransactionException("PostgreSQL DuckLake schema configuration changed during this statement");
+				}
+				current.schemas.emplace(entry.first, std::move(entry.second));
+			}
+			for (auto &entry : loaded.tables) {
+				auto existing = current.tables.find(entry.first);
+				if (existing != current.tables.end() && existing->second != entry.second) {
+					throw TransactionException("PostgreSQL DuckLake table configuration changed during this statement");
+				}
+				current.tables.emplace(entry.first, std::move(entry.second));
+			}
+		}
+		postgres_config_query_id = query_id;
+	}
+}
+
+void DuckLakeTransaction::PrefetchPostgresConfigOptions(const vector<SchemaIndex> &schemas, const vector<TableIndex> &tables) {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
+		return;
+	}
+	lock_guard<mutex> guard(config_lock);
+	LoadPostgresConfigOptions(schemas, tables);
+}
+
+bool DuckLakeTransaction::TryGetPostgresConfigOption(const string &option, string &result, SchemaIndex schema_id,
+                                                       TableIndex table_id, bool scoped_only) {
+	lock_guard<mutex> guard(config_lock);
+	LoadPostgresConfigOptions({schema_id}, {table_id});
+	const auto &settings = *postgres_config_options;
+	auto table = settings.tables.find(table_id);
+	auto schema = settings.schemas.find(schema_id);
+	for (auto values : {table == settings.tables.end() ? nullptr : &table->second,
+	                    schema == settings.schemas.end() ? nullptr : &schema->second,
+	                    scoped_only ? nullptr : &settings.global}) {
+		if (!values) {
+			continue;
+		}
+		auto value = values->find(option);
+		if (value != values->end()) {
+			result = value->second;
+			return true;
+		}
+	}
+	return false;
 }
 
 void DuckLakeTransaction::SetConfigOption(const DuckLakeConfigOption &option) {
@@ -1729,14 +2038,19 @@ void DuckLakeTransaction::SetConfigOption(const DuckLakeConfigOption &option) {
 			return;
 		}
 		metadata_manager->SetConfigOption(option);
+		lock_guard<mutex> guard(config_lock);
 		data_file_formats[option.table_id] = format;
 		pending_data_file_formats[option.table_id] = format;
 		return;
 	}
 	// write the config option to the metadata
 	metadata_manager->SetConfigOption(option);
-	// set the option in the catalog
-	ducklake_catalog.SetConfigOption(option);
+	if (ducklake_catalog.HasPostgresMetadata()) {
+		lock_guard<mutex> guard(config_lock);
+		postgres_config_options.reset();
+	} else {
+		ducklake_catalog.SetConfigOption(option);
+	}
 }
 
 DuckLakeSnapshotCommit &DuckLakeTransaction::GetCommitInfo() {
@@ -1757,13 +2071,19 @@ void DuckLakeTransaction::DeleteInlinedData(const DuckLakeInlinedTableInfo &inli
 	metadata_manager.DeleteInlinedData(inlined_table);
 }
 
-void DuckLakeTransaction::DeleteFlushedInlinedData(const DuckLakeInlinedTableInfo &inlined_table,
-                                                   idx_t flush_snapshot_id) {
-	auto &metadata_manager = GetMetadataManager();
-	metadata_manager.DeleteFlushedInlinedData(inlined_table, flush_snapshot_id);
+bool DuckLakeTransaction::HasStagedInlineFlush(const string &table_name) const {
+	for (auto &flush : state->flushed_inlined_tables) {
+		if (flush.inlined_table.table_name == table_name) {
+			return true;
+		}
+	}
+	return false;
 }
 
-void DuckLakeTransaction::MarkInlinedDataForDeletion(DuckLakeInlinedTableInfo inlined_table, idx_t flush_snapshot_id) {
+void DuckLakeTransaction::StageInlinedDataFlush(DuckLakeInlinedTableInfo inlined_table, idx_t flush_snapshot_id) {
+	if (HasStagedInlineFlush(inlined_table.table_name)) {
+		throw TransactionException("DuckLake inline layout already has a staged flush");
+	}
 	state->flushed_inlined_tables.push_back({std::move(inlined_table), flush_snapshot_id});
 }
 
@@ -1781,6 +2101,300 @@ unique_ptr<QueryResult> DuckLakeTransaction::ExecuteRaw(string query) {
 		cb(query, end - start);
 	}
 	return result;
+}
+
+void DuckLakeTransaction::RequireWritable(const char *operation) const {
+	auto owner = context.lock();
+	const bool owner_read_only =
+	    owner && owner->transaction.HasActiveTransaction() && owner->ActiveTransaction().IsReadOnly();
+	if (ducklake_catalog.GetAttached().IsReadOnly() || owner_read_only) {
+		throw TransactionException("Cannot %s through a read-only attachment or transaction", operation);
+	}
+}
+
+namespace {
+struct PostgresInlineSnapshotState final : ClientContextState {
+	static constexpr const char *KEY = "ducklake_postgres_inline_snapshot";
+	mutex lock;
+	transaction_t transaction_id = MAXIMUM_QUERY_ID;
+	bool shared = false;
+	bool exclusive = false;
+};
+struct PostgresMaintenanceState final : ClientContextState {
+	static constexpr const char *KEY = "ducklake_postgres_maintenance";
+	std::recursive_mutex lock;
+	mutex schema_lock;
+	idx_t depth = 0;
+	unordered_map<string, shared_ptr<DuckLakeSchemaCacheEntry>> schemas;
+	map<MappingIndex, shared_ptr<DuckLakeNameMap>> mappings;
+};
+struct PostgresCompactionMappingsState final : ClientContextState {
+	static constexpr const char *KEY = "ducklake_postgres_compaction_mappings";
+	mutex lock;
+	transaction_t query_id = MAXIMUM_QUERY_ID;
+	map<MappingIndex, shared_ptr<DuckLakeNameMap>> mappings;
+};
+#ifdef DUCKLAKE_ENABLE_VORTEX
+struct PostgresCaptureVerifiedState final : ClientContextState {
+	static constexpr const char *KEY = "ducklake_postgres_capture_verified";
+	mutex lock;
+	string access_signature;
+
+	// Verification covers only the current capture in the current PostgreSQL transaction.
+	// The connection can be reused by a commit retry, but verification cannot survive it.
+	void Reset() {
+		lock_guard<mutex> guard(lock);
+		access_signature.clear();
+	}
+	void TransactionBegin(MetaTransaction &, ClientContext &) override {
+		Reset();
+	}
+	void TransactionCommit(MetaTransaction &, ClientContext &) override {
+		Reset();
+	}
+	void TransactionRollback(MetaTransaction &, ClientContext &) override {
+		Reset();
+	}
+};
+#endif
+} // namespace
+
+void DuckLakeTransaction::AcquirePostgresInlineSnapshot(bool write) {
+	if (!ducklake_catalog.HasPostgresMetadata() || (!write && !ducklake_catalog.UsesPostgresReadCommitted())) {
+		return;
+	}
+	auto &metadata = *GetConnection().context;
+	auto state = metadata.registered_state->GetOrCreate<PostgresInlineSnapshotState>(PostgresInlineSnapshotState::KEY);
+	lock_guard<mutex> guard(state->lock);
+	// A commit retry or a refreshed metadata snapshot starts another PostgreSQL
+	// transaction. Transaction-scoped leases cannot be reused across that boundary.
+	auto transaction_id = metadata.ActiveTransaction().global_transaction_id;
+	if (state->transaction_id != transaction_id) {
+		state->transaction_id = transaction_id;
+		state->shared = false;
+		state->exclusive = false;
+	}
+	if (state->exclusive || (!write && state->shared)) {
+		return;
+	}
+	// PostgreSQL advisory locks are scoped to its database; the registry's
+	// physical OID identifies this DuckLake regardless of its attachment alias.
+	auto registry = DuckLakeUtil::SQLIdentifierToString(ducklake_catalog.MetadataSchemaName()) +
+	                ".ducklake_inlined_data_tables";
+	auto key = StringUtil::Format("((1145850188::bigint << 32) + (%s::pg_catalog.regclass::oid)::bigint)",
+	                              DuckLakeUtil::PostgresStringLiteral(registry));
+	auto sql = StringUtil::Format("SELECT pg_catalog.%s(%s) AS acquired",
+	                              write ? "pg_try_advisory_xact_lock" : "pg_try_advisory_xact_lock_shared", key);
+	auto result = ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
+	                                            DuckLakeUtil::SQLLiteralToString(ducklake_catalog.MetadataDatabaseName()),
+	                                            DuckLakeUtil::SQLLiteralToString(sql)));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to protect DuckLake inline snapshot: ");
+	}
+	auto chunk = result->Fetch();
+	if (!chunk || chunk->size() != 1 || chunk->GetValue(0, 0).IsNull()) {
+		throw InternalException("Invalid PostgreSQL DuckLake inline snapshot lease result");
+	}
+	if (!chunk->GetValue(0, 0).GetValue<bool>()) {
+		// Incompatible leases can also belong to two aliases in the same DuckDB
+		// transaction. Return a retryable transaction conflict instead of hanging.
+		throw TransactionException("DuckLake inline representation is in use by another PostgreSQL transaction; retry");
+	}
+	state->shared = true;
+	state->exclusive |= write;
+}
+
+DuckLakeTransaction::PostgresMaintenanceScope::PostgresMaintenanceScope(
+    DuckLakeTransaction &transaction, std::unique_lock<std::recursive_mutex> lock)
+    : transaction(transaction), lock(std::move(lock)) {
+	auto state = transaction.connection->context->registered_state->Get<PostgresMaintenanceState>(
+	    PostgresMaintenanceState::KEY);
+	lock_guard<mutex> guard(state->schema_lock);
+	state->depth++;
+}
+
+DuckLakeTransaction::PostgresMaintenanceScope::~PostgresMaintenanceScope() {
+	if (!restore.empty()) {
+		try {
+			transaction.ExecuteRaw(std::move(restore));
+		} catch (...) {
+			// An interrupted or aborted metadata transaction will restore its settings on rollback.
+		}
+	}
+	auto state = transaction.connection->context->registered_state->Get<PostgresMaintenanceState>(
+	    PostgresMaintenanceState::KEY);
+	lock_guard<mutex> guard(state->schema_lock);
+	D_ASSERT(state->depth > 0);
+	if (--state->depth == 0) {
+		state->schemas.clear();
+		state->mappings.clear();
+	}
+}
+
+shared_ptr<ClientContext> DuckLakeTransaction::ExistingMetadataContext() const {
+	lock_guard<mutex> guard(connection_lock);
+	return connection ? connection->context : nullptr;
+}
+
+#ifdef DUCKLAKE_ENABLE_VORTEX
+void DuckLakeTransaction::MarkPostgresCaptureVerified(string access_signature) {
+	if (access_signature.empty()) {
+		throw InternalException("Missing PostgreSQL capture access signature");
+	}
+	auto state = GetConnection().context->registered_state->GetOrCreate<PostgresCaptureVerifiedState>(
+	    PostgresCaptureVerifiedState::KEY);
+	lock_guard<mutex> guard(state->lock);
+	state->access_signature = std::move(access_signature);
+}
+
+void DuckLakeTransaction::ClearPostgresCaptureVerification() {
+	auto metadata = ExistingMetadataContext();
+	if (metadata) {
+		auto state = metadata->registered_state->Get<PostgresCaptureVerifiedState>(PostgresCaptureVerifiedState::KEY);
+		if (state) {
+			state->Reset();
+		}
+	}
+}
+
+string DuckLakeTransaction::GetPostgresCaptureAccessSignature() const {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
+		return {};
+	}
+	auto metadata = ExistingMetadataContext();
+	if (!metadata) {
+		return {};
+	}
+	auto state = metadata->registered_state->Get<PostgresCaptureVerifiedState>(PostgresCaptureVerifiedState::KEY);
+	if (!state) {
+		return {};
+	}
+	lock_guard<mutex> guard(state->lock);
+	return state->access_signature;
+}
+#endif
+
+bool DuckLakeTransaction::IsPostgresMaintenanceActive() const {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
+		return false;
+	}
+	auto metadata = ExistingMetadataContext();
+	if (!metadata) {
+		return false;
+	}
+	auto state = metadata->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	if (!state) {
+		return false;
+	}
+	lock_guard<mutex> guard(state->schema_lock);
+	return state->depth != 0;
+}
+
+shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeTransaction::GetPostgresMaintenanceSchema(
+    const string &key, const std::function<shared_ptr<DuckLakeSchemaCacheEntry>()> &load) {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
+		return nullptr;
+	}
+	auto metadata = ExistingMetadataContext();
+	if (!metadata) {
+		return nullptr;
+	}
+	auto state = metadata->registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	if (!state) {
+		return nullptr;
+	}
+	{
+		lock_guard<mutex> guard(state->schema_lock);
+		if (!state->depth) {
+			return nullptr;
+		}
+		auto entry = state->schemas.find(key);
+		if (entry != state->schemas.end()) {
+			return entry->second;
+		}
+	}
+	// The metadata query is made with row_security=off. If a policy would filter it, PostgreSQL
+	// rejects the operation instead of allowing a cached, potentially incomplete inventory.
+	auto entry = load();
+	lock_guard<mutex> guard(state->schema_lock);
+	if (state->depth) {
+		return state->schemas.emplace(key, std::move(entry)).first->second;
+	}
+	return entry;
+}
+
+shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeTransaction::PinValidatedAlterSchema(
+    idx_t schema_version, shared_ptr<DuckLakeSchemaCacheEntry> entry) {
+	D_ASSERT(entry);
+	return state->validated_ddl_schemas.emplace(schema_version, std::move(entry)).first->second;
+}
+
+shared_ptr<DuckLakeNameMap> DuckLakeTransaction::GetPostgresMaintenanceMapping(MappingIndex mapping_id,
+                                                                              TableIndex table_id) {
+	if (!IsPostgresMaintenanceActive()) {
+		throw InternalException("DuckLake mapping validation requires a complete PostgreSQL metadata scope");
+	}
+	auto &metadata = *GetConnection().context;
+	auto scope = metadata.registered_state->Get<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	{
+		lock_guard<mutex> guard(scope->schema_lock);
+		auto found = scope->mappings.find(mapping_id);
+		if (found != scope->mappings.end()) {
+			if (found->second->table_id != table_id) {
+				throw InvalidInputException("DuckLake column mapping does not belong to its table");
+			}
+			return found->second;
+		}
+	}
+	// Never consult the ordinary catalog cache while proving a complete row
+	// inventory. A prior policy-visible scan may have cached only some fields.
+	auto loaded = ducklake_catalog.ReadNameMapForMaintenance(*this, mapping_id);
+	if (loaded->table_id != table_id) {
+		throw InvalidInputException("DuckLake column mapping does not belong to its table");
+	}
+	auto mapping = make_shared_ptr<DuckLakeNameMap>(std::move(*loaded));
+	lock_guard<mutex> guard(scope->schema_lock);
+	if (!scope->depth) {
+		throw InternalException("DuckLake mapping validation scope ended before the read completed");
+	}
+	return scope->mappings.emplace(mapping_id, std::move(mapping)).first->second;
+}
+
+unique_ptr<DuckLakeTransaction::PostgresMaintenanceScope>
+DuckLakeTransaction::PreparePostgresMaintenance(const char *operation, bool dry_run) {
+	if (!ducklake_catalog.HasPostgresMetadata()) {
+		return nullptr;
+	}
+	if (!dry_run) {
+		RequireWritable(operation);
+	}
+	auto &metadata = *GetConnection().context;
+	auto state = metadata.registered_state->GetOrCreate<PostgresMaintenanceState>(PostgresMaintenanceState::KEY);
+	auto scope = make_uniq<PostgresMaintenanceScope>(*this, std::unique_lock<std::recursive_mutex>(state->lock));
+	auto alias = DuckLakeUtil::SQLLiteralToString(ducklake_catalog.MetadataDatabaseName());
+	auto settings = DuckLakeUtil::SQLLiteralToString("SELECT pg_catalog.current_setting('transaction_read_only')::boolean "
+	                                                  "AS read_only, pg_catalog.current_setting('row_security') AS row_security");
+	auto result = ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, settings));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to check PostgreSQL DuckLake maintenance access: ");
+	}
+	auto access = result->Fetch();
+	if (!access || access->size() != 1) {
+		throw InternalException("Invalid PostgreSQL DuckLake maintenance access result");
+	}
+	if (!dry_run && access->GetValue(0, 0).GetValue<bool>()) {
+		throw TransactionException("Cannot %s through a read-only PostgreSQL transaction", operation);
+	}
+	if (access->GetValue(1, 0).GetValue<string>() == "off") {
+		return scope;
+	}
+	scope->restore = StringUtil::Format("CALL postgres_execute(%s, 'SET LOCAL row_security = on')", alias);
+	// PostgreSQL raises if an inventory SELECT would hide rows through a row security policy.
+	auto guard = ExecuteRaw(StringUtil::Format("CALL postgres_execute(%s, 'SET LOCAL row_security = off')", alias));
+	if (guard->HasError()) {
+		guard->GetErrorObject().Throw("Failed to require complete PostgreSQL DuckLake metadata: ");
+	}
+	return scope;
 }
 
 unique_ptr<QueryResult> DuckLakeTransaction::Query(string query) {
@@ -1924,6 +2538,9 @@ void DuckLakeTransaction::AddNewInlinedDeletes(TableIndex table_id, const string
 	if (new_deletes.empty()) {
 		return;
 	}
+	if (HasStagedInlineFlush(table_name)) {
+		throw TransactionException("Cannot delete rows of a staged inline flush; commit the flush first");
+	}
 	state->local_changes.AddNewInlinedDeletes(table_id, table_name, std::move(new_deletes));
 }
 
@@ -2030,6 +2647,9 @@ void DuckLakeTransaction::DropSchema(DuckLakeSchemaEntry &schema) {
 }
 
 void DuckLakeTransaction::DropTable(DuckLakeTableEntry &table) {
+	if (state->local_changes.HasFlushedDataFile(table.GetTableId())) {
+		throw TransactionException("Cannot drop a table with a staged inline flush; commit the flush first");
+	}
 	catalog_version = ducklake_catalog.GetNewUncommittedCatalogVersion();
 	auto &new_tables = state->new_tables;
 	auto table_id = table.GetTableId();
@@ -2221,18 +2841,16 @@ void DuckLakeTransaction::AlterEntry(CatalogEntry &entry, unique_ptr<CatalogEntr
 static void HandleRenameOldEntry(DuckLakeCatalogSet &entries, const string &old_name, const string &new_name,
                                  TableIndex id, bool entry_is_transaction_local, set<TableIndex> &renamed_set,
                                  const set<TableIndex> &dropped_set) {
-	if (id.IsTransactionLocal()) {
-		// entry was created in this same transaction
+	if (entry_is_transaction_local && !StringUtil::CIEquals(old_name, new_name)) {
+		// A rename changes the catalog key, not the identity or history of
+		// earlier overlays. Preserve their entire transaction-owned chain.
 		auto dropped = entries.DropEntry(old_name);
 		auto new_entry_ptr = entries.GetEntry(new_name);
-		if (new_entry_ptr && dropped) {
-			new_entry_ptr->SetChild(std::move(dropped));
-		}
-	} else if (entry_is_transaction_local) {
-		// entry existed before this transaction and has already been renamed earlier in this txn
-		entries.DropEntry(old_name);
-	} else {
-		// first rename of a committed entry
+		D_ASSERT(new_entry_ptr && dropped && !new_entry_ptr->HasChild());
+		new_entry_ptr->SetChild(std::move(dropped));
+	}
+	// A case-only rename already links the previous overlay in CreateEntry.
+	if (!id.IsTransactionLocal()) {
 		// Invariant: an id cannot be both renamed and dropped in the same transaction.
 		D_ASSERT(dropped_set.find(id) == dropped_set.end());
 		renamed_set.insert(id);
@@ -2394,6 +3012,34 @@ MappingIndex DuckLakeTransaction::AddNameMap(unique_ptr<DuckLakeNameMap> name_ma
 	name_map->id = new_index;
 	new_name_maps.Add(std::move(name_map));
 	return new_index;
+}
+
+void DuckLakeTransaction::PreparePostgresCompactionMapping(MappingIndex mapping_id, TableIndex table_id) {
+	auto mapping = GetPostgresMaintenanceMapping(mapping_id, table_id);
+	auto state = GetConnection().context->registered_state->GetOrCreate<PostgresCompactionMappingsState>(
+	    PostgresCompactionMappingsState::KEY);
+	lock_guard<mutex> guard(state->lock);
+	auto query_id = active_query.load();
+	if (state->query_id != query_id) {
+		state->mappings.clear();
+		state->query_id = query_id;
+	}
+	state->mappings[mapping_id] = std::move(mapping);
+}
+
+shared_ptr<DuckLakeNameMap> DuckLakeTransaction::GetPreparedPostgresCompactionMapping(MappingIndex mapping_id) const {
+	auto metadata = ExistingMetadataContext();
+	if (metadata) {
+		auto state = metadata->registered_state->Get<PostgresCompactionMappingsState>(PostgresCompactionMappingsState::KEY);
+		if (state) {
+			lock_guard<mutex> guard(state->lock);
+			auto mapping = state->mappings.find(mapping_id);
+			if (mapping != state->mappings.end()) {
+				return mapping->second;
+			}
+		}
+	}
+	throw InternalException("DuckLake compaction mapping %llu was not prepared", mapping_id.index);
 }
 
 const DuckLakeNameMap &DuckLakeTransaction::GetMappingById(MappingIndex mapping_id) {

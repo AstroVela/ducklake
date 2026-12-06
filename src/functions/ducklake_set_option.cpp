@@ -1,5 +1,6 @@
 #include "functions/ducklake_table_functions.hpp"
 #include "common/ducklake_util.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "storage/ducklake_transaction.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -19,32 +20,58 @@ static void ValidateTableScope(ClientContext &context, Catalog &catalog, const s
 	DuckLakeUtil::ValidateNoInlinedSystemColumns(ducklake_table.GetColumns(), ducklake_table.name);
 }
 
-static void ValidateTablesInSchema(ClientContext &context, DuckLakeCatalog &duck_catalog,
-                                   DuckLakeSchemaEntry &schema_entry, SchemaIndex override_scope_id) {
+struct InlineOptionTable {
+	reference<DuckLakeTableEntry> table;
+	SchemaIndex schema_scope;
+};
+
+static void CollectTablesInSchema(ClientContext &context, DuckLakeSchemaEntry &schema_entry,
+                                 SchemaIndex override_scope_id, vector<InlineOptionTable> &tables) {
 	schema_entry.Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
-		auto &ducklake_table = entry.Cast<DuckLakeTableEntry>();
-		string override_val;
-		if (duck_catalog.TryGetScopedConfigOption("data_inlining_row_limit", override_val, override_scope_id,
-		                                          ducklake_table.GetTableId()) &&
-		    std::stoull(override_val) == 0) {
-			return;
+		if (entry.type == CatalogType::TABLE_ENTRY) {
+			tables.push_back({entry.Cast<DuckLakeTableEntry>(), override_scope_id});
 		}
-		DuckLakeUtil::ValidateNoInlinedSystemColumns(ducklake_table.GetColumns(), ducklake_table.name);
 	});
+}
+
+static void ValidateTables(ClientContext &context, DuckLakeCatalog &catalog, const vector<InlineOptionTable> &tables) {
+	vector<SchemaIndex> schemas;
+	vector<TableIndex> ids;
+	for (auto &entry : tables) {
+		schemas.push_back(entry.schema_scope);
+		ids.push_back(entry.table.get().GetTableId());
+	}
+	// A global/schema option validates the affected scopes together rather
+	// than requesting the same remote option inventory once per table.
+	DuckLakeTransaction::Get(context, catalog).PrefetchPostgresConfigOptions(schemas, ids);
+	for (auto &entry : tables) {
+		auto &table = entry.table.get();
+		string override_val;
+		if (catalog.TryGetConfigOption(context, "data_inlining_row_limit", override_val, entry.schema_scope,
+		                               table.GetTableId(), true) &&
+		    std::stoull(override_val) == 0) {
+			continue;
+		}
+		DuckLakeUtil::ValidateNoInlinedSystemColumns(table.GetColumns(), table.name);
+	}
 }
 
 static void ValidateSchemaScope(ClientContext &context, Catalog &catalog, const string &schema_name) {
 	auto &duck_catalog = catalog.Cast<DuckLakeCatalog>();
 	auto schema_catalog_entry = catalog.GetSchema(context, schema_name, OnEntryNotFound::THROW_EXCEPTION);
-	ValidateTablesInSchema(context, duck_catalog, schema_catalog_entry->Cast<DuckLakeSchemaEntry>(), SchemaIndex());
+	vector<InlineOptionTable> tables;
+	CollectTablesInSchema(context, schema_catalog_entry->Cast<DuckLakeSchemaEntry>(), SchemaIndex(), tables);
+	ValidateTables(context, duck_catalog, tables);
 }
 
 static void ValidateGlobalScope(ClientContext &context, Catalog &catalog) {
 	auto &duck_catalog = catalog.Cast<DuckLakeCatalog>();
+	vector<InlineOptionTable> tables;
 	duck_catalog.ScanSchemas(context, [&](SchemaCatalogEntry &schema) {
 		auto &schema_entry = schema.Cast<DuckLakeSchemaEntry>();
-		ValidateTablesInSchema(context, duck_catalog, schema_entry, schema_entry.GetSchemaId());
+		CollectTablesInSchema(context, schema_entry, schema_entry.GetSchemaId(), tables);
 	});
+	ValidateTables(context, duck_catalog, tables);
 }
 
 static void ValidateNoReservedInliningColumns(ClientContext &context, Catalog &catalog,
@@ -78,6 +105,9 @@ struct DuckLakeSetOptionData : public TableFunctionData {
 static unique_ptr<FunctionData> DuckLakeSetOptionBind(ClientContext &context, TableFunctionBindInput &input,
                                                       vector<LogicalType> &return_types, vector<string> &names) {
 	auto &catalog = DuckLakeBaseMetadataFunction::GetCatalog(context, input.inputs[0]);
+	if (input.binder && catalog.Cast<DuckLakeCatalog>().HasPostgresMetadata()) {
+		input.binder->SetAlwaysRequireRebind();
+	}
 	DuckLakeConfigOption config_option;
 	auto &option = config_option.option.key;
 	auto &value = config_option.option.value;

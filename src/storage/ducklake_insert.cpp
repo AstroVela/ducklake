@@ -457,7 +457,7 @@ idx_t DuckLakeInsert::FinalizeDistributedWrite(ClientContext &context,
 			                                                             distributed_write_plan.worker_bind_data);
 			auto &catalog = target_table.catalog.Cast<DuckLakeCatalog>();
 			auto &schema = target_table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-			auto use_deletion_vectors = catalog.WriteDeletionVectors(schema.GetSchemaId(), target_table.GetTableId());
+			auto use_deletion_vectors = catalog.WriteDeletionVectors(context, schema.GetSchemaId(), target_table.GetTableId());
 			auto write_info = distributed::ResolveDistributedExtensionWriteInfo(context, distributed_write_plan);
 			auto decoded = DecodeDuckLakeDistributedRowDeltaResults(
 			    context, distributed_data_path, distributed_artifact_path, write_info, results,
@@ -663,6 +663,9 @@ DuckLakeColumnStats DuckLakeInsert::ParseColumnStats(const LogicalType &type, co
 
 void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, DataChunk &chunk,
                                      const string &encryption_key, optional_idx partition_id, bool set_snapshot_id) {
+	auto &columns = global_state.table.GetColumns();
+	auto row_id_name = DuckLakeUtil::InternalFileColumnName(columns, "_ducklake_internal_row_id");
+	auto snapshot_id_name = DuckLakeUtil::InternalFileColumnName(columns, "_ducklake_internal_snapshot_id");
 	for (idx_t r = 0; r < chunk.size(); r++) {
 		DuckLakeDataFile data_file;
 		data_file.file_name = chunk.GetValue(0, r).GetValue<string>();
@@ -685,8 +688,8 @@ void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, Da
 			auto &col_name = StringValue::Get(struct_children[0]);
 			auto &col_stats = MapValue::GetChildren(struct_children[1]);
 			auto column_names = DuckLakeUtil::ParseQuotedList(col_name, '.');
-			// FIXME: this should be checked differently
-			if (column_names[0] == "_ducklake_internal_snapshot_id") {
+			// The synthetic names are disjoint from the actual table fields.
+			if (column_names[0] == snapshot_id_name) {
 				if (set_snapshot_id) {
 					// set start snapshot id based on the minimum written to the file
 					auto snapshot_stats = ParseColumnStats(LogicalType::UBIGINT, col_stats);
@@ -699,7 +702,7 @@ void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, Da
 				}
 				continue;
 			}
-			if (column_names[0] == "_ducklake_internal_row_id") {
+			if (column_names[0] == row_id_name) {
 				if (set_snapshot_id) {
 					// extract the min row_id so flushed files preserve the original row_id_start
 					auto row_id_stats = ParseColumnStats(LogicalType::BIGINT, col_stats);
@@ -865,17 +868,18 @@ static bool WriteSnapshotId(InsertVirtualColumns virtual_columns) {
 	       virtual_columns == InsertVirtualColumns::WRITE_ROW_ID_AND_SNAPSHOT_ID;
 }
 
-static Value WrittenFieldIds(DuckLakeFieldData &field_data, InsertVirtualColumns virtual_columns) {
+static Value WrittenFieldIds(DuckLakeFieldData &field_data, InsertVirtualColumns virtual_columns,
+                             const string &row_id_name, const string &snapshot_id_name) {
 	child_list_t<Value> values;
 	for (idx_t c_idx = 0; c_idx < field_data.GetColumnCount(); c_idx++) {
 		auto &field_id = field_data.GetByRootIndex(PhysicalIndex(c_idx));
 		values.emplace_back(field_id.Name(), GetFieldIdValue(field_id));
 	}
 	if (WriteRowId(virtual_columns)) {
-		values.emplace_back("_ducklake_internal_row_id", Value::BIGINT(MultiFileReader::ROW_ID_FIELD_ID));
+		values.emplace_back(row_id_name, Value::BIGINT(MultiFileReader::ROW_ID_FIELD_ID));
 	}
 	if (WriteSnapshotId(virtual_columns)) {
-		values.emplace_back("_ducklake_internal_snapshot_id",
+		values.emplace_back(snapshot_id_name,
 		                    Value::BIGINT(MultiFileReader::LAST_UPDATED_SEQUENCE_NUMBER_ID));
 	}
 	return Value::STRUCT(std::move(values));
@@ -1034,8 +1038,10 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 		generated_ids = DuckLakeFieldData::FromColumns(copy_input.columns);
 	}
 	auto &field_ids = copy_input.field_data ? *copy_input.field_data : *generated_ids;
+	auto row_id_name = DuckLakeUtil::InternalFileColumnName(copy_input.columns, "_ducklake_internal_row_id");
+	auto snapshot_id_name = DuckLakeUtil::InternalFileColumnName(copy_input.columns, "_ducklake_internal_snapshot_id");
 	vector<Value> field_input;
-	field_input.push_back(WrittenFieldIds(field_ids, copy_input.virtual_columns));
+	field_input.push_back(WrittenFieldIds(field_ids, copy_input.virtual_columns, row_id_name, snapshot_id_name));
 	info->options["field_ids"] = std::move(field_input);
 	if (!copy_input.encryption_key.empty()) {
 		child_list_t<Value> values;
@@ -1047,28 +1053,28 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 	auto &schema_id = copy_input.schema_id;
 	auto &table_id = copy_input.table_id;
 	string parquet_compression;
-	if (catalog.TryGetConfigOption("parquet_compression", parquet_compression, schema_id, table_id)) {
+	if (catalog.TryGetConfigOption(context, "parquet_compression", parquet_compression, schema_id, table_id)) {
 		info->options["compression"].emplace_back(parquet_compression);
 	}
 	string parquet_version;
-	if (catalog.TryGetConfigOption("parquet_version", parquet_version, schema_id, table_id)) {
+	if (catalog.TryGetConfigOption(context, "parquet_version", parquet_version, schema_id, table_id)) {
 		info->options["parquet_version"].emplace_back(parquet_version);
 	}
 	string parquet_compression_level;
-	if (catalog.TryGetConfigOption("parquet_compression_level", parquet_compression_level, schema_id, table_id)) {
+	if (catalog.TryGetConfigOption(context, "parquet_compression_level", parquet_compression_level, schema_id, table_id)) {
 		info->options["compression_level"].emplace_back(parquet_compression_level);
 	}
 	string row_group_size;
-	if (catalog.TryGetConfigOption("parquet_row_group_size", row_group_size, schema_id, table_id)) {
+	if (catalog.TryGetConfigOption(context, "parquet_row_group_size", row_group_size, schema_id, table_id)) {
 		info->options["row_group_size"].emplace_back(row_group_size);
 	}
 	string row_group_size_bytes;
-	if (catalog.TryGetConfigOption("parquet_row_group_size_bytes", row_group_size_bytes, schema_id, table_id)) {
+	if (catalog.TryGetConfigOption(context, "parquet_row_group_size_bytes", row_group_size_bytes, schema_id, table_id)) {
 		info->options["row_group_size_bytes"].emplace_back(row_group_size_bytes + " bytes");
 	}
 	string per_thread_output_str;
 	bool per_thread_output = false;
-	if (catalog.TryGetConfigOption("per_thread_output", per_thread_output_str, schema_id, table_id)) {
+	if (catalog.TryGetConfigOption(context, "per_thread_output", per_thread_output_str, schema_id, table_id)) {
 		per_thread_output = per_thread_output_str == "true";
 	}
 	idx_t target_file_size = catalog.GetTargetFileSize(context, schema_id, table_id);
@@ -1088,11 +1094,11 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 	auto names_to_write = copy_input.columns.GetColumnNames();
 	auto types_to_write = copy_input.columns.GetColumnTypes();
 	if (WriteRowId(copy_input.virtual_columns)) {
-		names_to_write.push_back("_ducklake_internal_row_id");
+		names_to_write.push_back(row_id_name);
 		types_to_write.push_back(LogicalType::BIGINT);
 	}
 	if (WriteSnapshotId(copy_input.virtual_columns)) {
-		names_to_write.push_back("_ducklake_internal_snapshot_id");
+		names_to_write.push_back(snapshot_id_name);
 		types_to_write.push_back(LogicalType::BIGINT);
 	}
 
@@ -1246,7 +1252,7 @@ PhysicalOperator &DuckLakeInsert::PlanCopyForInsert(ClientContext &context, Phys
 	physical_copy.expected_types = std::move(copy_options.expected_types);
 	physical_copy.parallel = true;
 	physical_copy.hive_file_pattern =
-	    copy_input.catalog.UseHiveFilePattern(!is_encrypted, copy_input.schema_id, copy_input.table_id);
+	    copy_input.catalog.UseHiveFilePattern(context, !is_encrypted, copy_input.schema_id, copy_input.table_id);
 	if (plan) {
 		physical_copy.children.push_back(*plan);
 	}
@@ -1302,7 +1308,7 @@ static optional_ptr<PhysicalOperator> PlanInsertSort(ClientContext &context, Phy
 	}
 
 	// Validate all column references in sort expressions exist in the table
-	DuckLakeTableEntry::ValidateSortExpressionColumns(table, pre_bound_orders);
+	DuckLakeTableEntry::ValidateSortExpressionColumns(context, table, pre_bound_orders);
 
 	// Bind the ORDER BY expressions
 	auto binder = Binder::CreateBinder(context);
@@ -1369,7 +1375,7 @@ PhysicalOperator &DuckLakeCatalog::PlanInsert(ClientContext &context, PhysicalPl
 	// Sort data according to the table's SET SORTED BY configuration
 	auto sort_data = ducklake_table.GetSortData();
 	auto &ducklake_schema_for_sort = ducklake_table.ParentSchema().Cast<DuckLakeSchemaEntry>();
-	bool sort_on_insert = GetConfigOption<string>("sort_on_insert", ducklake_schema_for_sort.GetSchemaId(),
+	bool sort_on_insert = GetConfigOption<string>(context, "sort_on_insert", ducklake_schema_for_sort.GetSchemaId(),
 	                                              ducklake_table.GetTableId(), "true") == "true";
 	if (sort_data && sort_on_insert) {
 		auto sorted_plan = PlanInsertSort(context, planner, *plan, ducklake_table, sort_data);

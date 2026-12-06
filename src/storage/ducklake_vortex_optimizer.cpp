@@ -487,7 +487,7 @@ void FlushConfiguration(ClientContext &context, DuckLakeTableEntry &table) {
 	auto &catalog = table.ParentCatalog().Cast<DuckLakeCatalog>();
 	auto schema = table.schema.Cast<DuckLakeSchemaEntry>().GetSchemaId();
 	if (DuckLakeVortex::GetFormat(context, table) != DataFileFormat::VORTEX ||
-	    catalog.GetConfigOption<string>("auto_compact", schema, table.GetTableId(), "true") != "true") {
+	    catalog.GetConfigOption<string>(context, "auto_compact", schema, table.GetTableId(), "true") != "true") {
 		throw InvalidInputException("Optimizer requires Vortex output and auto_compact=true");
 	}
 }
@@ -506,10 +506,7 @@ void CheckIndexVectorSpecification(const Policy &p, const DuckLakeVortexIndex &i
 
 vector<string> InlineSourceColumns(Metadata &meta, DuckLakeTableEntry &table, const DuckLakeInlinedTableInfo &source) {
 	auto &catalog = meta.transaction.GetCatalog();
-	DuckLakeSnapshot source_snapshot(
-	    catalog.GetBeginSnapshotForSchemaVersion(table.GetTableId(), source.schema_version, meta.transaction),
-	    source.schema_version, 0, 0);
-	auto source_entry = catalog.GetEntryById(meta.transaction, source_snapshot, table.GetTableId());
+	auto source_entry = catalog.GetEntryForSchemaVersion(meta.transaction, table.GetTableId(), source.schema_version);
 	if (!source_entry) {
 		throw InvalidInputException("Missing optimizer inline source schema");
 	}
@@ -748,7 +745,7 @@ void Probe(Metadata &meta, Policy &p, bool select_compaction = false,
 	p.dynamic_deletions = false;
 	p.t_rows = p.t_bytes = p.f_rows = p.f_bytes = 0;
 	p.source_rows = p.source_bytes = 0;
-	for (auto &source : table.GetInlinedDataTables()) {
+	for (auto &source : table.GetInlinedDataTables(meta.transaction, snapshot)) {
 		auto columns = InlineSourceColumns(meta, table, source);
 		string eligible = "true";
 		if (changes) {
@@ -1941,7 +1938,7 @@ void PendingInline(Metadata &meta, Policy &p, const vector<FlushedInlinedTableIn
 	auto &table = Table(meta, p);
 	auto snapshot = meta.transaction.GetSnapshot();
 	p.pending_rows = p.pending_bytes = 0;
-	for (auto &source : table.GetInlinedDataTables()) {
+	for (auto &source : table.GetInlinedDataTables(meta.transaction, snapshot)) {
 		auto columns = InlineSourceColumns(meta, table, source);
 		string filter;
 		for (auto &entry : flushed) {

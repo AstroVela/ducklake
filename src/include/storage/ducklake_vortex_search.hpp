@@ -18,6 +18,9 @@ struct DuckLakeVortexSearchResult {
 
 class DuckLakeVortexSearch {
 public:
+	static bool UsesPostgresMetadata(Catalog &catalog);
+	static string DescribeAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
+	                                 const string &table_name);
 	static vector<Value> CollectScratch(ClientContext &context, const string &catalog, const string &root,
 	                                    idx_t max_objects, idx_t max_bytes,
 	                                    const std::function<void(const string &)> &observe = nullptr);

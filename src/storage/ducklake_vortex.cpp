@@ -251,20 +251,23 @@ private:
 
 struct VortexCopyBind : public FunctionData {
 	VortexCopyBind(CopyFunction function, unique_ptr<FunctionData> inner, vector<string> names,
-	               vector<LogicalType> types)
-	    : function(std::move(function)), inner(std::move(inner)), names(std::move(names)), types(std::move(types)) {
+	               vector<LogicalType> types, idx_t user_columns)
+	    : function(std::move(function)), inner(std::move(inner)), names(std::move(names)), types(std::move(types)),
+	      user_columns(user_columns) {
 	}
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<VortexCopyBind>(function, inner->Copy(), names, types);
+		return make_uniq<VortexCopyBind>(function, inner->Copy(), names, types, user_columns);
 	}
 	bool Equals(const FunctionData &other) const override {
 		auto &bind = other.Cast<VortexCopyBind>();
-		return names == bind.names && types == bind.types && inner->Equals(*bind.inner);
+		return names == bind.names && types == bind.types && user_columns == bind.user_columns &&
+		       inner->Equals(*bind.inner);
 	}
 	CopyFunction function;
 	unique_ptr<FunctionData> inner;
 	vector<string> names;
 	vector<LogicalType> types;
+	idx_t user_columns;
 };
 
 struct VortexCopyGlobal : public GlobalFunctionData {
@@ -290,6 +293,64 @@ shared_ptr<BaseFileReader> DuckLakeVortex::CreateReader(ClientContext &context, 
 #endif
 }
 
+void DuckLakeVortex::ScanFlushIdentities(ClientContext &context, const DuckLakeDataFile &file,
+                                          const std::function<void(idx_t, int64_t, int64_t)> &visit) {
+	ValidateEnabled();
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	TableFunction scan;
+	vector<LogicalType> types;
+	vector<string> names;
+	auto bind = BindVortexFile(context, file.file_name, scan, types, names);
+	vector<column_t> ids;
+	for (auto name : {"_ducklake_internal_row_id", "_ducklake_internal_snapshot_id"}) {
+		auto entry = std::find(names.begin(), names.end(), name);
+		if (entry == names.end() || types[entry - names.begin()] != LogicalType::BIGINT) {
+			throw InvalidInputException("Flushed Vortex file is missing its row identity columns");
+		}
+		ids.push_back(entry - names.begin());
+	}
+	ids.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+	TableFunctionInitInput init(bind.get(), std::move(ids), {}, nullptr);
+	auto global = scan.init_global(context, init);
+	ThreadContext thread(context);
+	ExecutionContext execution(context, thread, nullptr);
+	auto local = scan.init_local(execution, init, global.get());
+	DataChunk chunk;
+	chunk.Initialize(context, {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::UBIGINT});
+	idx_t count = 0;
+	while (true) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		chunk.Reset();
+		TableFunctionInput input(bind.get(), local.get(), global.get());
+		scan.function(context, input, chunk);
+		for (idx_t i = 0; i < chunk.size(); i++) {
+			auto row = chunk.GetValue(0, i);
+			auto begin = chunk.GetValue(1, i);
+			auto position = chunk.GetValue(2, i);
+			if (row.IsNull() || begin.IsNull() || position.IsNull()) {
+				throw InvalidInputException("Flushed Vortex row identity is NULL");
+			}
+			visit(position.GetValue<idx_t>(), row.GetValue<int64_t>(), begin.GetValue<int64_t>());
+			count++;
+		}
+		if (input.async_result.GetResultType() == AsyncResultType::BLOCKED && input.async_result.HasTasks()) {
+			input.async_result.ExecuteTasksSynchronously();
+			continue;
+		}
+		if (!chunk.size() && input.async_result.GetResultType() != AsyncResultType::HAVE_MORE_OUTPUT) {
+			break;
+		}
+	}
+	if (count != file.row_count) {
+		throw InvalidInputException("Flushed Vortex row identity count changed");
+	}
+#else
+	throw InternalException("Vortex support is disabled");
+#endif
+}
+
 void DuckLakeVortex::ValidateTable(DuckLakeTableEntry &table) {
 	ValidateEnabled();
 #ifdef DUCKLAKE_ENABLE_VORTEX
@@ -297,8 +358,8 @@ void DuckLakeVortex::ValidateTable(DuckLakeTableEntry &table) {
 	if (table.GetPartitionData() || catalog.IsEncrypted()) {
 		throw NotImplementedException("Experimental Vortex writes require unpartitioned, unencrypted tables");
 	}
-	if (!catalog.MetadataType().empty() && catalog.MetadataType() != "duckdb") {
-		throw NotImplementedException("Experimental Vortex writes require a native DuckDB metadata catalog");
+	if (!catalog.MetadataType().empty() && catalog.MetadataType() != "duckdb" && !catalog.HasPostgresMetadata()) {
+		throw NotImplementedException("Experimental Vortex writes require DuckDB or PostgreSQL metadata");
 	}
 	for (auto &column : table.GetColumns().Physical()) {
 		ValidateType(column.Type());
@@ -312,12 +373,14 @@ DuckLakeCopyOptions DuckLakeVortex::CopyOptions(ClientContext &context, DuckLake
 	if (input.partition_data || !input.encryption_key.empty()) {
 		throw NotImplementedException("Experimental Vortex writes require unpartitioned, unencrypted tables");
 	}
-	if (!input.catalog.MetadataType().empty() && input.catalog.MetadataType() != "duckdb") {
-		throw NotImplementedException("Experimental Vortex writes require a native DuckDB metadata catalog");
+	if (!input.catalog.MetadataType().empty() && input.catalog.MetadataType() != "duckdb" &&
+	    !input.catalog.HasPostgresMetadata()) {
+		throw NotImplementedException("Experimental Vortex writes require DuckDB or PostgreSQL metadata");
 	}
 	auto path = LocalWritePath(context, input.data_path);
 	auto names = input.columns.GetColumnNames();
 	auto types = input.columns.GetColumnTypes();
+	const auto user_columns = names.size();
 	auto fields = input.field_data ? shared_ptr<DuckLakeFieldData>() : DuckLakeFieldData::FromColumns(input.columns);
 	auto &field_data = input.field_data ? *input.field_data : *fields;
 	vector<string> physical_names;
@@ -327,14 +390,14 @@ DuckLakeCopyOptions DuckLakeVortex::CopyOptions(ClientContext &context, DuckLake
 	}
 	if (input.virtual_columns == InsertVirtualColumns::WRITE_ROW_ID ||
 	    input.virtual_columns == InsertVirtualColumns::WRITE_ROW_ID_AND_SNAPSHOT_ID) {
-		names.push_back("_ducklake_internal_row_id");
-		physical_names.push_back(names.back());
+		names.push_back(DuckLakeUtil::InternalFileColumnName(input.columns, "_ducklake_internal_row_id"));
+		physical_names.push_back("_ducklake_internal_row_id");
 		types.push_back(LogicalType::BIGINT);
 	}
 	if (input.virtual_columns == InsertVirtualColumns::WRITE_SNAPSHOT_ID ||
 	    input.virtual_columns == InsertVirtualColumns::WRITE_ROW_ID_AND_SNAPSHOT_ID) {
-		names.push_back("_ducklake_internal_snapshot_id");
-		physical_names.push_back(names.back());
+		names.push_back(DuckLakeUtil::InternalFileColumnName(input.columns, "_ducklake_internal_snapshot_id"));
+		physical_names.push_back("_ducklake_internal_snapshot_id");
 		types.push_back(LogicalType::BIGINT);
 	}
 	auto info = make_uniq<CopyInfo>();
@@ -344,7 +407,8 @@ DuckLakeCopyOptions DuckLakeVortex::CopyOptions(ClientContext &context, DuckLake
 	auto &inner = DuckLakeFunctions::GetCopyFunction(context, "vortex").function;
 	CopyFunctionBindInput bind_input(*info);
 	auto bind =
-	    make_uniq<VortexCopyBind>(inner, inner.copy_to_bind(context, bind_input, physical_names, types), names, types);
+	    make_uniq<VortexCopyBind>(inner, inner.copy_to_bind(context, bind_input, physical_names, types), names, types,
+	                             user_columns);
 	DuckLakeUtil::EnsureDirectoryExists(FileSystem::GetFileSystem(context), path);
 	CopyFunction function("ducklake_vortex");
 	function.extension = "vortex";
@@ -374,7 +438,7 @@ DuckLakeCopyOptions DuckLakeVortex::CopyOptions(ClientContext &context, DuckLake
 					state.null_counts[c]++;
 				}
 			}
-			if (bind.names[c] != "_ducklake_internal_row_id" && bind.names[c] != "_ducklake_internal_snapshot_id") {
+			if (c < bind.user_columns) {
 				continue;
 			}
 			for (idx_t r = 0; r < chunk.size(); r++) {

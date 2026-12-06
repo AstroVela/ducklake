@@ -1,9 +1,14 @@
 #include "duckdb.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "ducklake_extension.hpp"
+#include "storage/ducklake_catalog.hpp"
+#include "storage/ducklake_transaction.hpp"
 #include "vortex_extension.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <pthread.h>
@@ -11,37 +16,155 @@
 #include <string>
 #include <thread>
 
-int main() {
+namespace {
+std::atomic<bool> release_copy_test {false};
+
+int64_t WaitForPostgresCopyTest(int64_t row) {
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!release_copy_test.load()) {
+		if (std::chrono::steady_clock::now() >= deadline) {
+			throw duckdb::IOException("Timed out waiting to release the PostgreSQL COPY test");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	return row;
+}
+
+class InterruptMetadataCommit final : public duckdb::ClientContextState {
+public:
+	explicit InterruptMetadataCommit(duckdb::Connection &caller) : caller(caller) {
+	}
+
+	void QueryBegin(duckdb::ClientContext &context) override {
+		if (context.GetCurrentQuery() == "COMMIT") {
+			caller.Interrupt();
+		}
+	}
+
+private:
+	duckdb::Connection &caller;
+};
+
+duckdb::unique_ptr<duckdb::MaterializedQueryResult> CommitOnWorker(duckdb::Connection &connection) {
+	auto pending = connection.PendingQuery("COMMIT");
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+	// Check the executor without claiming its task so COMMIT runs on the scheduler worker.
+	while (!pending->HasError() && !duckdb::PendingQueryResult::IsResultReady(pending->CheckPulse())) {
+		if (std::chrono::steady_clock::now() >= deadline) {
+			throw duckdb::IOException("Timed out waiting for the PostgreSQL COMMIT worker");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	if (pending->HasError()) {
+		return duckdb::make_uniq<duckdb::MaterializedQueryResult>(pending->GetErrorObject());
+	}
+	return duckdb::unique_ptr_cast<duckdb::QueryResult, duckdb::MaterializedQueryResult>(pending->Execute());
+}
+} // namespace
+
+int main(int argc, char **argv) {
 	const auto test_interrupt = std::getenv("DUCKLAKE_VORTEX_TEST_INTERRUPT") != nullptr;
 	sigset_t interrupts;
 	if (test_interrupt) {
 		sigemptyset(&interrupts);
 		sigaddset(&interrupts, SIGUSR1);
+		sigaddset(&interrupts, SIGUSR2);
 		if (pthread_sigmask(SIG_BLOCK, &interrupts, nullptr) != 0) {
 			return 1;
 		}
 	}
 	duckdb::DBConfig config;
 	config.SetOptionByName("threads", duckdb::Value::BIGINT(1));
+	// The packaged scanner runs with signature checks. Local source builds may use their raw artifact.
+	const auto allow_unsigned = argc == 2 && !std::getenv("DUCKLAKE_VORTEX_TEST_REQUIRE_SIGNED_POSTGRES");
+	config.SetOptionByName("allow_unsigned_extensions", duckdb::Value::BOOLEAN(allow_unsigned));
 	duckdb::DuckDB database(nullptr, &config);
 	database.LoadStaticExtension<duckdb::DucklakeExtension>();
 	database.LoadStaticExtension<VortexExtension>();
 	duckdb::Connection connection(database);
+	if (argc == 2) {
+		auto loaded = connection.Query("LOAD " + duckdb::Value(argv[1]).ToSQLString());
+		if (loaded->HasError()) {
+			std::cerr << loaded->GetError() << std::endl;
+			return 1;
+		}
+	}
 	std::atomic<bool> finished {false};
+	duckdb::unique_ptr<duckdb::Connection> holder;
 	std::thread watcher;
 	if (test_interrupt) {
+		holder = duckdb::make_uniq<duckdb::Connection>(database);
+		connection.CreateScalarFunction("wait_for_postgres_copy_test", WaitForPostgresCopyTest);
 		watcher = std::thread([&] {
 			while (!finished.load()) {
 				timespec timeout {0, 20000000};
-				if (sigtimedwait(&interrupts, nullptr, &timeout) == SIGUSR1) {
+				auto received = sigtimedwait(&interrupts, nullptr, &timeout);
+				if (received == SIGUSR1) {
 					connection.Interrupt();
+				} else if (received == SIGUSR2) {
+					release_copy_test.store(true);
 				}
 			}
 		});
 	}
+	const std::string interrupt_commit = "INTERRUPT POSTGRES COMMIT ";
+	const std::string fail_flush_finalize = "FAIL FLUSH FINALIZE ";
+	const std::string start_holder = "START HOLDER ";
+	std::thread holder_worker;
+	duckdb::unique_ptr<duckdb::MaterializedQueryResult> holder_result;
 	std::string sql;
 	while (std::getline(std::cin, sql)) {
-		auto result = connection.Query(sql);
+		release_copy_test.store(false);
+		if (test_interrupt && sql.compare(0, fail_flush_finalize.size(), fail_flush_finalize) == 0) {
+			auto &context = *connection.context;
+			context.RunFunctionInTransaction([&] {
+				auto &catalog = duckdb::Catalog::GetCatalog(context, sql.substr(fail_flush_finalize.size()));
+				int checks = 0;
+				catalog.Cast<duckdb::DuckLakeCatalog>().SetQueryCallback(
+				    [checks](const std::string &query, std::chrono::steady_clock::duration) mutable {
+					    if (query.find("transaction_read_only") != std::string::npos &&
+					        query.find("row_security") != std::string::npos && ++checks == 3) {
+						    throw duckdb::IOException("Injected PostgreSQL flush finalization failure");
+					    }
+				    });
+			});
+			std::cout << "OK" << std::endl;
+			continue;
+		}
+		if (test_interrupt && sql.compare(0, interrupt_commit.size(), interrupt_commit) == 0) {
+			auto &context = *connection.context;
+			context.RunFunctionInTransaction([&] {
+				auto &catalog = duckdb::Catalog::GetCatalog(context, sql.substr(interrupt_commit.size()));
+				auto &transaction = duckdb::DuckLakeTransaction::Get(context, catalog);
+				transaction.GetConnection().context->registered_state->Insert(
+				    "interrupt_metadata_commit", duckdb::make_shared_ptr<InterruptMetadataCommit>(connection));
+			});
+			sql = "COMMIT";
+		}
+		const auto use_holder = holder && sql.compare(0, 7, "HOLDER ") == 0;
+		duckdb::unique_ptr<duckdb::MaterializedQueryResult> result;
+		if (holder && sql.compare(0, start_holder.size(), start_holder) == 0) {
+			if (holder_worker.joinable()) {
+				std::cout << "ERROR PostgreSQL holder is already active" << std::endl;
+				continue;
+			}
+			const auto query = sql.substr(start_holder.size());
+			holder_worker = std::thread([&, query] { holder_result = holder->Query(query); });
+			std::cout << "OK" << std::endl;
+			continue;
+		}
+		if (holder && sql == "JOIN HOLDER") {
+			if (!holder_worker.joinable()) {
+				std::cout << "ERROR No PostgreSQL holder is active" << std::endl;
+				continue;
+			}
+			holder_worker.join();
+			result = std::move(holder_result);
+		} else if (test_interrupt && sql == "WORKER COMMIT") {
+			result = CommitOnWorker(connection);
+		} else {
+			result = use_holder ? holder->Query(sql.substr(7)) : connection.Query(sql);
+		}
 		if (result->HasError()) {
 			auto error = result->GetError();
 			std::replace(error.begin(), error.end(), '\n', ' ');
@@ -51,6 +174,10 @@ int main() {
 		} else {
 			std::cout << "OK" << std::endl;
 		}
+	}
+	if (holder_worker.joinable()) {
+		holder->Interrupt();
+		holder_worker.join();
 	}
 	if (watcher.joinable()) {
 		finished.store(true);

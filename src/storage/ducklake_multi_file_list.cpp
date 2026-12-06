@@ -129,7 +129,14 @@ idx_t DuckLakeMultiFileList::GetTotalFileCount() const {
 }
 
 unique_ptr<NodeStatistics> DuckLakeMultiFileList::GetCardinality(ClientContext &context) const {
-	auto stats = read_info.table.GetTableStats(context);
+	if (read_info.scan_type != DuckLakeScanType::SCAN_TABLE) {
+		return nullptr;
+	}
+	auto transaction = read_info.GetTransaction();
+	if (read_info.snapshot.snapshot_id != transaction->GetSnapshot().snapshot_id) {
+		return nullptr;
+	}
+	auto stats = read_info.table.GetTableStats(*transaction);
 	if (!stats) {
 		return nullptr;
 	}
@@ -138,6 +145,10 @@ unique_ptr<NodeStatistics> DuckLakeMultiFileList::GetCardinality(ClientContext &
 
 DuckLakeTableEntry &DuckLakeMultiFileList::GetTable() {
 	return read_info.table;
+}
+
+DuckLakeSnapshot DuckLakeMultiFileList::GetScanSnapshot() const {
+	return read_info.snapshot;
 }
 
 OpenFileInfo DuckLakeMultiFileList::GetFile(idx_t i) const {
@@ -266,6 +277,7 @@ DuckLakeFileData GetDeleteData(const DuckLakeDataFile &file) {
 	result.file_size_bytes = delete_file.file_size_bytes;
 	result.footer_size = delete_file.footer_size;
 	result.format = delete_file.format;
+	result.delete_snapshot_max = delete_file.max_snapshot;
 	return result;
 }
 
@@ -305,7 +317,7 @@ vector<DuckLakeFileListExtendedEntry> DuckLakeMultiFileList::GetFilesExtended() 
 		transaction_row_start += file.row_count;
 		result.push_back(std::move(file_entry));
 	}
-	inlined_data_tables = read_info.table.GetInlinedDataTables();
+	inlined_data_tables = read_info.table.GetInlinedDataTables(transaction, read_info.snapshot);
 	for (auto &table : inlined_data_tables) {
 		DuckLakeFileListExtendedEntry file_entry;
 		file_entry.file.path = table.table_name;
@@ -380,28 +392,13 @@ void DuckLakeMultiFileList::GetFilesForTable() const {
 		files.emplace_back(std::move(file_entry));
 	}
 	if (read_info.table_id.IsTransactionLocal()) {
-		inlined_data_tables = read_info.table.GetInlinedDataTables();
+		inlined_data_tables = read_info.table.GetCachedInlinedDataTables();
 	} else {
 		// A flush can retire an empty inline table without changing the table schema.
 		// Read the registry in the same metadata transaction as the frozen file list,
 		// rather than keeping the names from a cached catalog entry on another connection.
-		auto tables = transaction.Query(
-		    read_info.snapshot,
-		    StringUtil::Format("SELECT table_name, schema_version FROM {METADATA_CATALOG}.ducklake_inlined_data_tables "
-		                       "WHERE table_id = %llu ORDER BY schema_version, table_name",
-		                       read_info.table_id.index));
-		if (tables->HasError()) {
-			tables->GetErrorObject().Throw("Failed to read DuckLake inline table registry: ");
-		}
-		inlined_data_tables.clear();
-		while (auto chunk = tables->Fetch()) {
-			for (idx_t row = 0; row < chunk->size(); row++) {
-				DuckLakeInlinedTableInfo table;
-				table.table_name = chunk->GetValue(0, row).GetValue<string>();
-				table.schema_version = chunk->GetValue(1, row).GetValue<idx_t>();
-				inlined_data_tables.push_back(std::move(table));
-			}
-		}
+		inlined_data_tables =
+		    transaction.GetMetadataManager().ReadInlinedTableRegistry(read_info.table_id, read_info.snapshot);
 	}
 	for (auto &table : inlined_data_tables) {
 		DuckLakeFileListEntry file_entry;
@@ -429,7 +426,7 @@ void DuckLakeMultiFileList::GetTableInsertions() const {
 	auto &metadata_manager = transaction.GetMetadataManager();
 	files = metadata_manager.GetTableInsertions(read_info.table, *read_info.start_snapshot, read_info.snapshot);
 	// add inlined data tables as sources (if any)
-	inlined_data_tables = read_info.table.GetInlinedDataTables();
+	inlined_data_tables = read_info.table.GetInlinedDataTables(transaction, read_info.snapshot);
 	for (auto &table : inlined_data_tables) {
 		DuckLakeFileListEntry file_entry;
 		file_entry.file.path = table.table_name;
@@ -456,7 +453,7 @@ void DuckLakeMultiFileList::GetTableDeletions() const {
 		files.emplace_back(std::move(file_entry));
 	}
 	// add inlined data tables as sources (if any)
-	inlined_data_tables = read_info.table.GetInlinedDataTables();
+	inlined_data_tables = read_info.table.GetInlinedDataTables(transaction, read_info.snapshot);
 	for (auto &table : inlined_data_tables) {
 		DuckLakeFileListEntry file_entry;
 		file_entry.file.path = table.table_name;

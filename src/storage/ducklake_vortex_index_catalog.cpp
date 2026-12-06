@@ -1619,13 +1619,7 @@ void DuckLakeVortexIndex::Initialize(Connection &owner, const string &catalog, C
 		                   "build_id VARCHAR PRIMARY KEY,table_uuid VARCHAR NOT NULL,source_root VARCHAR NOT NULL,"
 		                   "new_path VARCHAR NOT NULL,capture_snapshot BIGINT NOT NULL,new_file_id BIGINT NOT NULL,"
 		                   "keep_file BOOLEAN NOT NULL)");
-		Query(transaction, "CREATE TABLE {METADATA_CATALOG}." +
-		                       string(DuckLakeMetadataManager::VortexRetiredSourceTable()) +
-		                       "(data_file_id BIGINT PRIMARY KEY)");
-		Query(transaction, "CREATE TABLE {METADATA_CATALOG}." +
-		                       string(DuckLakeMetadataManager::VortexRewriteOutputTable()) +
-		                       "(data_file_id BIGINT NOT NULL,snapshot_id BIGINT NOT NULL,"
-		                       "PRIMARY KEY(data_file_id,snapshot_id))");
+		transaction.GetMetadataManager().EnsurePhysicalRewriteMarkers();
 		CheckInterrupted(owner, caller);
 		owner.Commit();
 	} catch (...) {

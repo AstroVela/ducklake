@@ -17,12 +17,13 @@ from select import POLLERR, POLLHUP, POLLIN, POLLRDHUP, poll
 from threading import BoundedSemaphore, Lock
 from weakref import WeakValueDictionary
 
-from vortex_bound_catalog import BoundCatalog
+from vortex_attached_catalog import AttachedCatalog
+from vortex_bound_catalog import BoundCatalog, pack_binding
 from vortex_postgres_metadata import MetadataError
 from vortex_remote_backend import RANGE_BLOCK_BYTES, ContractError, canonical, require
 
 LOG = logging.getLogger(__name__)
-MAX_REQUEST = 4096
+MAX_OPEN_REQUEST = 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
 ORIGIN_READS_PER_PROCESS = 2
 DISCONNECTED = POLLERR | POLLHUP | POLLRDHUP
@@ -39,9 +40,9 @@ def read_exact(peer, length):
     return data
 
 
-def receive(peer):
+def receive(peer, limit=4096):
     length = int.from_bytes(read_exact(peer, 4), "big")
-    require(0 < length <= MAX_REQUEST, "BROKER_REQUEST_BUDGET")
+    require(0 < length <= limit, "BROKER_REQUEST_BUDGET")
     payload = read_exact(peer, length)
     try:
         request = json.loads(payload)
@@ -69,16 +70,7 @@ def static_descriptor(view):
     return canonical(
         {
             "catalog_uuid": view.catalog_uuid,
-            "binding": {
-                "table_uuid": source["table_uuid"],
-                "schema_hash": source["schema_hash"],
-                "source_snapshot": source["snapshot_id"],
-                "source_rows": len(source["row_ids"]),
-                "row_digest": source["row_digest"],
-                "projection_digest": source["projection_digest"],
-                "field_ids": source["field_ids"],
-                "dimension": source["dimension"],
-            },
+            "binding": pack_binding(source),
             "query_snapshot": view.snapshot_id,
             "index_revision": captured["revision"],
             "visible_offsets": [
@@ -112,24 +104,37 @@ def read_with_slot(slots, disconnected, view, key, offset, length):
 
 def lookup(server, peer):
     bound = server.bound
-    start = receive(peer)
-    require(
-        set(start) == {"op", "name", "table_uuid", "schema_hash"}
-        and start["op"] == "open"
-        and all(type(start[k]) is str for k in ("name", "table_uuid", "schema_hash")),
-        "BAD_BROKER_OPEN",
-    )
+    start = receive(peer, MAX_OPEN_REQUEST)
+    if start.get("op") == "open_attached":
+        require(set(start) == {"op", "name", "capture"}, "BAD_BROKER_OPEN")
+        bound = server.attached
+
+        def capture(session, reader):
+            bound.capture_attachment(session, start["name"], start["capture"], reader)
+    else:
+        require(
+            set(start) == {"op", "name", "table_uuid", "schema_hash"}
+            and start["op"] == "open"
+            and all(
+                type(start[k]) is str for k in ("name", "table_uuid", "schema_hash")
+            ),
+            "BAD_BROKER_OPEN",
+        )
+
+        def capture(session, reader):
+            bound.capture(
+                session,
+                start["name"],
+                start["table_uuid"],
+                start["schema_hash"],
+                reader,
+                kind="static_b",
+            )
+
     session = bound.open_session(str(uuid.uuid4()), str(uuid.uuid4()))
     reader = str(uuid.uuid4())
     try:
-        bound.capture(
-            session,
-            start["name"],
-            start["table_uuid"],
-            start["schema_hash"],
-            reader,
-            kind="static_b",
-        )
+        capture(session, reader)
         with bound.open_ranges(session, reader) as view:
             descriptor, objects = static_descriptor(view)
             send(peer, descriptor)
@@ -211,6 +216,7 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
             "BROKER_SOCKET_REQUIRES_PRIVATE_DIRECTORY",
         )
         self.bound = bound
+        self.attached = AttachedCatalog(bound.backend, bound.metadata)
         self.slots = BoundedSemaphore(workers)
         self._origin_slots = WeakValueDictionary()
         self._peers = set()

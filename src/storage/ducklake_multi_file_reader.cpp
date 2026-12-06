@@ -285,6 +285,12 @@ ReaderInitializeType DuckLakeMultiFileReader::InitializeReader(MultiFileReaderDa
 			auto transaction = read_info.GetTransaction();
 			auto inlined_deletes = transaction->GetInlinedDeletes(read_info.table.GetTableId(), file_entry.file.path);
 			if (inlined_deletes) {
+				if (read_info.scan_type == DuckLakeScanType::SCAN_FOR_FLUSH) {
+					// Uncommitted deletes have no committed end snapshot yet. Filtering
+					// them out of the physical rewrite would erase historical rows.
+					throw TransactionException(
+					    "Cannot flush DuckLake inline rows with pending inline row deletes; commit the deletes first");
+				}
 				auto delete_filter = make_uniq<DuckLakeDeleteFilter>();
 				delete_filter->Initialize(*inlined_deletes);
 				reader.deletion_filter = std::move(delete_filter);
@@ -409,14 +415,13 @@ shared_ptr<BaseFileReader> DuckLakeMultiFileReader::TryCreateInlinedDataReader(c
 		schema_version = version_entry->second.GetValue<idx_t>();
 	}
 	reference<DuckLakeTableEntry> schema_table = read_info.table;
-	if (schema_version.IsValid()) {
-		// read the table at the specified version
+	if (schema_version.IsValid() && read_info.scan_type != DuckLakeScanType::SCAN_FOR_FLUSH) {
+		// A flush already bound and pinned the complete physical schema under its maintenance
+		// guard. Do not replace it with a schema from an ordinary query's cache at execution.
+		// Other scans must resolve the schema of this particular inline relation.
 		auto transaction = read_info.GetTransaction();
 		auto &catalog = transaction->GetCatalog();
-		DuckLakeSnapshot snapshot(catalog.GetBeginSnapshotForSchemaVersion(read_info.table.GetTableId(),
-		                                                                   schema_version.GetIndex(), *transaction),
-		                          schema_version.GetIndex(), 0, 0);
-		auto entry = catalog.GetEntryById(*transaction, snapshot, read_info.table.GetTableId());
+		auto entry = catalog.GetEntryForSchemaVersion(*transaction, read_info.table.GetTableId(), schema_version.GetIndex());
 		if (!entry) {
 			return nullptr;
 		}
@@ -586,9 +591,21 @@ ReaderInitializeType DuckLakeMultiFileReader::CreateMapping(
 		if (entry != file_options.end()) {
 			auto mapping_id = MappingIndex(entry->second.GetValue<idx_t>());
 			auto transaction = read_info.transaction.lock();
-			auto &mapping = transaction->GetMappingById(mapping_id);
+			shared_ptr<DuckLakeNameMap> prepared;
+			const DuckLakeNameMap *mapping;
+			if (read_info.scan_type == DuckLakeScanType::SCAN_FOR_COMPACTION &&
+			    transaction->GetCatalog().HasPostgresMetadata()) {
+				prepared = transaction->GetPreparedPostgresCompactionMapping(mapping_id);
+				mapping = prepared.get();
+			} else if (mapping_id.index < DuckLakeConstants::TRANSACTION_LOCAL_ID_START &&
+			           transaction->IsPostgresMaintenanceActive()) {
+				prepared = transaction->GetPostgresMaintenanceMapping(mapping_id, read_info.table_id);
+				mapping = prepared.get();
+			} else {
+				mapping = &transaction->GetMappingById(mapping_id);
+			}
 			// use the mapping to generate a new set of global columns for this file
-			auto mapped_columns = CreateNewMapping(context, reader_data, global_columns, mapping);
+			auto mapped_columns = CreateNewMapping(context, reader_data, global_columns, *mapping);
 			return MultiFileReader::CreateMapping(context, reader_data, mapped_columns, column_ids_to_use, filters,
 			                                      multi_file_list, bind_data, virtual_columns,
 			                                      MultiFileColumnMappingMode::BY_NAME);

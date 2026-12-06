@@ -11,6 +11,7 @@ import uuid
 
 
 MAX_EPOCH = 2**64 - 1
+TYPED_LAYOUT = 2
 LIMITS = {
     "requests": 100000,
     "operations": 1000,
@@ -130,9 +131,12 @@ def encoded_row(row):
 
 
 DDL = f"""
-CREATE TABLE typed_catalog(singleton boolean PRIMARY KEY CHECK(singleton),layout integer NOT NULL CHECK(layout=1),
+CREATE TABLE typed_catalog(singleton boolean PRIMARY KEY CHECK(singleton),layout integer NOT NULL CHECK(layout={TYPED_LAYOUT}),
  snapshot bigint NOT NULL CHECK(snapshot>=0),next_table_id bigint NOT NULL,next_row_id bigint NOT NULL);
-INSERT INTO typed_catalog VALUES(true,1,0,1,1);
+INSERT INTO typed_catalog VALUES(true,{TYPED_LAYOUT},0,1,1);
+CREATE TABLE bound_tables(table_uuid uuid PRIMARY KEY,table_id bigint NOT NULL,
+ schema_hash bytea NOT NULL CHECK(octet_length(schema_hash)=32),dimension integer NOT NULL CHECK(dimension BETWEEN 1 AND 4096),
+ UNIQUE(table_uuid,table_id,schema_hash,dimension));
 CREATE TABLE typed_tables(table_uuid uuid PRIMARY KEY,table_id bigint NOT NULL UNIQUE,name bytea NOT NULL,
  dimension integer NOT NULL CHECK(dimension BETWEEN 1 AND 4096),schema_hash bytea NOT NULL CHECK(octet_length(schema_hash)=32),
  begin_snapshot bigint NOT NULL,end_snapshot bigint,request_epoch numeric(20,0),last_previous numeric(20,0),
@@ -143,7 +147,7 @@ CREATE TABLE typed_tables(table_uuid uuid PRIMARY KEY,table_id bigint NOT NULL U
  CHECK((last_previous IS NULL AND last_expired IS NULL) OR
        (last_previous IS NOT NULL AND last_expired IS NOT NULL AND last_previous BETWEEN 1 AND {MAX_EPOCH-1}
         AND request_epoch=last_previous+1 AND last_expired>=0)),UNIQUE(table_uuid,dimension),
- UNIQUE(table_uuid,table_id,schema_hash,dimension));
+ FOREIGN KEY(table_uuid,table_id,schema_hash,dimension) REFERENCES bound_tables(table_uuid,table_id,schema_hash,dimension));
 CREATE UNIQUE INDEX typed_current_name ON typed_tables(name) WHERE end_snapshot IS NULL;
 CREATE TABLE typed_fields(table_uuid uuid REFERENCES typed_tables(table_uuid),field_id bigint NOT NULL CHECK(field_id>0),
  ordinal integer NOT NULL,name bytea NOT NULL,logical_type text NOT NULL,nullable boolean NOT NULL,
@@ -168,14 +172,16 @@ CREATE TABLE typed_receipts(table_uuid uuid REFERENCES typed_tables(table_uuid),
  snapshot_id bigint NOT NULL,PRIMARY KEY(table_uuid,request_epoch,request_id));
 CREATE TABLE bound_units(unit text PRIMARY KEY,table_uuid uuid NOT NULL,
  table_id bigint NOT NULL,schema_hash bytea NOT NULL,dimension integer NOT NULL,identity jsonb NOT NULL,
- FOREIGN KEY(table_uuid,table_id,schema_hash,dimension) REFERENCES typed_tables(table_uuid,table_id,schema_hash,dimension),
+ FOREIGN KEY(table_uuid,table_id,schema_hash,dimension) REFERENCES bound_tables(table_uuid,table_id,schema_hash,dimension),
  FOREIGN KEY(unit,table_uuid) REFERENCES units(id,table_uuid));
-CREATE TABLE bound_requests(request text PRIMARY KEY REFERENCES requests(id),table_uuid uuid NOT NULL REFERENCES typed_tables(table_uuid),
+CREATE TABLE attached_tables(table_uuid uuid PRIMARY KEY REFERENCES bound_tables(table_uuid),
+ index_name text NOT NULL,identity jsonb NOT NULL);
+CREATE TABLE bound_requests(request text PRIMARY KEY REFERENCES requests(id),table_uuid uuid NOT NULL REFERENCES bound_tables(table_uuid),
  request_epoch numeric(20,0) NOT NULL CHECK(request_epoch BETWEEN 1 AND {MAX_EPOCH}),request_id text NOT NULL,
  UNIQUE(table_uuid,request_epoch,request_id));
-CREATE TABLE bound_heads(table_uuid uuid PRIMARY KEY REFERENCES typed_tables(table_uuid),revision bigint NOT NULL,
+CREATE TABLE bound_heads(table_uuid uuid PRIMARY KEY REFERENCES bound_tables(table_uuid),revision bigint NOT NULL,
  request text REFERENCES requests(id));
-CREATE TABLE bound_readers(reader text PRIMARY KEY REFERENCES readers(id),table_uuid uuid NOT NULL REFERENCES typed_tables(table_uuid),
+CREATE TABLE bound_readers(reader text PRIMARY KEY REFERENCES readers(id),table_uuid uuid NOT NULL REFERENCES bound_tables(table_uuid),
  snapshot_id bigint NOT NULL,identity jsonb NOT NULL);
 CREATE TABLE reader_sessions(session_uuid uuid PRIMARY KEY,owner_uuid uuid NOT NULL,lock_key bigint NOT NULL UNIQUE,
  backend_pid integer NOT NULL,backend_start timestamptz NOT NULL,fence bigint NOT NULL CHECK(fence>0),
@@ -208,7 +214,7 @@ class TypedMetadata:
     @staticmethod
     def catalog(c):
         state = c.execute("SELECT * FROM typed_catalog WHERE singleton").fetchone()
-        require(state and state["layout"] == 1, "UNSUPPORTED_TYPED_LAYOUT")
+        require(state and state["layout"] == TYPED_LAYOUT, "UNSUPPORTED_TYPED_LAYOUT")
         return state
 
     @staticmethod
@@ -255,6 +261,10 @@ class TypedMetadata:
                 "TABLE_EXISTS",
             )
             snapshot = state["snapshot"] + 1
+            c.execute(
+                "INSERT INTO bound_tables VALUES(%s,%s,%s,%s)",
+                (parsed, state["next_table_id"], schema_hash, dimension),
+            )
             c.execute(
                 "INSERT INTO typed_tables VALUES(%s,%s,%s,%s,%s,%s,NULL,1,NULL,NULL,true)",
                 (parsed, state["next_table_id"], raw_name, dimension, schema_hash, snapshot),

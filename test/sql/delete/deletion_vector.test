@@ -60,7 +60,18 @@ SELECT COUNT(*) FROM ducklake.test
 ----
 950
 
-# all active delete files should still be puffin (old ones get overwritten)
+# The earlier cumulative mask is still visible to its historical snapshot.
+query II
+SELECT COUNT(*), COUNT(*) FILTER (WHERE id < 100) FROM ducklake.test AT (VERSION=>3)
+----
+1000	50
+
+query I
+SELECT COUNT(*) FROM ducklake_table_deletions('ducklake','main','test',4,4)
+----
+50
+
+# all active delete files should still be puffin (old versions are retained for history)
 query I
 SELECT DISTINCT format FROM __ducklake_metadata_ducklake.ducklake_delete_file WHERE end_snapshot IS NULL
 ----
@@ -82,3 +93,8 @@ query I
 SELECT COUNT(*) FROM ducklake.test
 ----
 500
+
+query I
+SELECT COUNT(*) FROM ducklake_table_deletions('ducklake','main','test',5,5)
+----
+450

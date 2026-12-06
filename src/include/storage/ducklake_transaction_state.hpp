@@ -25,6 +25,16 @@ struct DuckLakeColumnSchemaEntry {
 	bool is_root;
 };
 
+struct DuckLakeVisibleInlineTable {
+	string name;
+	idx_t rows;
+};
+
+struct DuckLakeInlineStatsInput {
+	vector<DuckLakeVisibleInlineTable> tables;
+	bool comparable = true;
+};
+
 struct DuckLakeCommitContext {
 	//! Runs a metadata-DB query during conflict resolution.
 	std::function<unique_ptr<QueryResult>(string)> conflict_query_executor;
@@ -32,6 +42,10 @@ struct DuckLakeCommitContext {
 	std::function<DuckLakeSnapshot()> get_snapshot;
 	//! Executes the batched snapshot/changes SQL against the metadata DB.
 	std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string &)> execute_commit_batch;
+	//! Admit ordinary physical rewrites to the native metadata ledger.
+	std::function<bool()> prepare_physical_rewrite_markers = []() {
+		return false;
+	};
 	//! Optional hooks below default to a no-op/constant; callers override only the ones they need.
 	//! Runs final local checks and cache cleanup before attempting the commit.
 	std::function<void()> before_commit = []() {
@@ -57,8 +71,8 @@ struct DuckLakeCommitContext {
 		    return false;
 	    };
 	//! Emits the SQL that registers new inlined data tables (CREATE TABLE + ducklake_inlined_data_tables INSERT).
-	std::function<string(DuckLakeSnapshot, const vector<DuckLakeTableInfo> &)> write_inlined_tables =
-	    [](DuckLakeSnapshot, const vector<DuckLakeTableInfo> &) {
+	std::function<string(DuckLakeSnapshot, const vector<DuckLakeTableInfo> &, const set<TableIndex> &)> write_inlined_tables =
+	    [](DuckLakeSnapshot, const vector<DuckLakeTableInfo> &, const set<TableIndex> &) {
 		    return string();
 	    };
 	//! Emits the SQL that appends inlined data for the given table changes (handles new inlined-table creation,
@@ -70,21 +84,20 @@ struct DuckLakeCommitContext {
 	std::function<shared_ptr<DuckLakeTableStats>(TableIndex)> get_table_stats;
 	//! Top-level columns of a table at the commit snapshot — needed by stats-refresh to iterate
 	//! columns and look up types when merging per-file stats.
-	std::function<vector<DuckLakeColumnSchemaEntry>(TableIndex)> get_table_column_schema = [](TableIndex) {
-		return vector<DuckLakeColumnSchemaEntry> {};
-	};
-	//! Names of the inlined-data tables associated with a table id at the commit snapshot.
-	std::function<vector<string>(TableIndex)> get_inlined_table_names = [](TableIndex) {
-		return vector<string> {};
+	std::function<vector<DuckLakeColumnSchemaEntry>(TableIndex, DuckLakeSnapshot)> get_table_column_schema =
+	    [](TableIndex, DuckLakeSnapshot) {
+		    return vector<DuckLakeColumnSchemaEntry> {};
+	    };
+	//! Visible inline layouts and row counts for exact statistics after a rewrite.
+	std::function<DuckLakeInlineStatsInput(TableIndex, DuckLakeSnapshot)> get_inline_stats_input =
+	    [](TableIndex, DuckLakeSnapshot) {
+		    return DuckLakeInlineStatsInput {};
 	};
 	//! Exact visible row count of regular data files, when available from metadata.
-	std::function<optional_idx(TableIndex)> get_exact_data_file_row_count = [](TableIndex) {
-		return optional_idx();
-	};
-	//! Net (delete-adjusted) row count of a table's inlined-data tables.
-	std::function<idx_t(TableIndex)> get_net_inlined_row_count = [](TableIndex) {
-		return 0;
-	};
+	std::function<optional_idx(TableIndex, DuckLakeSnapshot)> get_exact_data_file_row_count =
+	    [](TableIndex, DuckLakeSnapshot) {
+		    return optional_idx();
+	    };
 	//! Builds a DuckLakeStats map from a vector of per-snapshot global stats (retry path).
 	std::function<unique_ptr<DuckLakeStats>(vector<DuckLakeGlobalStatsInfo> &)> build_stats_map;
 	//! Invalidates the cached schema in the catalog for a given schema version.
@@ -98,6 +111,9 @@ struct DuckLakeCommitContext {
 	DuckLakeSnapshotCommit commit_info;
 	//! When true, Commit() skips the post-commit DropEmptySupersededInlinedTables cleanup.
 	bool skip_drop_empty_inlined = false;
+	//! PostgreSQL retires flushed, empty superseded registry entries in the commit batch;
+	//! their physical relations remain reachable by older metadata MVCC snapshots.
+	bool retire_flushed_inlined = false;
 };
 
 //! Holds the per-transaction mutable change state (new/dropped/renamed catalog entries, local file
@@ -120,6 +136,8 @@ public:
 	void CheckForConflicts(const TransactionChangeInformation &changes, const SnapshotChangeInformation &other_changes,
 	                       DuckLakeSnapshot transaction_snapshot,
 	                       const std::function<unique_ptr<QueryResult>(string)> &executor) const;
+	//! Existing tables whose staged DDL validated the admitted row contents.
+	set<TableIndex> GetRowValidatedTables() const;
 
 	static SnapshotDeletedFromFiles
 	GetFilesDeletedOrDroppedAfterSnapshot(const std::function<unique_ptr<QueryResult>(string)> &executor);
@@ -128,7 +146,8 @@ public:
 	                            const DuckLakeSnapshotCommit &commit_info) const;
 
 	string CommitChanges(DuckLakeCommitState &commit_state, TransactionChangeInformation &transaction_changes,
-	                     optional_ptr<vector<DuckLakeGlobalStatsInfo>> stats, const DuckLakeCommitContext &context);
+	                     optional_ptr<vector<DuckLakeGlobalStatsInfo>> stats, const DuckLakeCommitContext &context,
+	                     idx_t transaction_snapshot_id);
 
 	vector<DuckLakeSchemaInfo> GetNewSchemas(DuckLakeCommitState &commit_state);
 	NewTableInfo GetNewTables(DuckLakeCommitState &commit_state, TransactionChangeInformation &transaction_changes);
@@ -155,11 +174,11 @@ public:
 	//! inlined data cannot be accounted for exactly (e.g. a non-scalar column), in which case the caller must not
 	//! claim the recomputed stats are exact.
 	bool TryMergeInlinedStats(const vector<DuckLakeColumnSchemaEntry> &columns,
-	                          const vector<string> &inlined_table_names, DuckLakeSnapshot snapshot,
+	                          const vector<DuckLakeVisibleInlineTable> &inlined_tables, DuckLakeSnapshot snapshot,
 	                          DuckLakeTableStats &target, const DuckLakeCommitContext &context);
 	vector<DuckLakeDeleteFileInfo> GetNewDeleteFiles(const DuckLakeCommitState &commit_state,
 	                                                 vector<DuckLakeOverwrittenDeleteFile> &overwritten_delete_files,
-	                                                 string &flushed_inline_file_deletes) const;
+	                                                 string &flushed_inline_file_deletes, idx_t transaction_snapshot_id) const;
 	vector<DuckLakeDeletedInlinedDataInfo> GetNewInlinedDeletes(DuckLakeCommitState &commit_state) const;
 	vector<DuckLakeInlinedFileDeletionInfo> GetNewInlinedFileDeletes(DuckLakeCommitState &commit_state);
 	NewNameMapInfo GetNewNameMaps(DuckLakeCommitState &commit_state);
@@ -184,6 +203,9 @@ public:
 	string separator;
 	DuckLakeSnapshotCommit commit_info;
 
+	//! Guarded schema entries used as parents by transaction-local DDL. Keep
+	//! them alive beyond the validating query and until its new entries die.
+	map<idx_t, shared_ptr<DuckLakeSchemaCacheEntry>> validated_ddl_schemas;
 	case_insensitive_map_t<unique_ptr<DuckLakeCatalogSet>> new_tables;
 	set<TableIndex> dropped_tables;
 

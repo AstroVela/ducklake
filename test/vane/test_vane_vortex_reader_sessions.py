@@ -33,7 +33,7 @@ B, M, R, X, T, BASE, S, P = H.B, H.M, H.R, H.X, H.T, H.BASE, H.S, H.P
 O = H.RS
 RULE = {
     "schema": 1,
-    "layouts": {"storage": 1, "typed": 1},
+    "layouts": {"storage": 2, "typed": 2},
     "reader_session": "One lifetime connection, explicit terminal fence, no TTL/reconnect/adoption.",
     "materialization": "One signed HTTP GET for an exact version per grant, durable acceptance before delivery.",
     "budget": "Caller's existing <=16 work items / <=64 MiB, zero payload bytes for pin cleanup.",

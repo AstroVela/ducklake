@@ -364,6 +364,9 @@ struct DuckLakeFileData {
 	idx_t file_size_bytes = 0;
 	optional_idx footer_size;
 	DeleteFileFormat format = DeleteFileFormat::PARQUET;
+	//! Maximum logical delete snapshot, also resolves the commit marker in a
+	//! merged positional mask. Local masks carry the uncommitted marker here.
+	optional_idx delete_snapshot_max;
 };
 
 enum class DuckLakeDataType {
@@ -402,8 +405,6 @@ struct DuckLakeDeleteMaskVersion {
 
 struct DuckLakeDeleteScanEntry {
 	DuckLakeFileData file;
-	DuckLakeFileData delete_file;
-	DuckLakeFileData previous_delete_file;
 	idx_t row_count;
 	optional_idx row_id_start;
 	MappingIndex mapping_id;
@@ -416,9 +417,9 @@ struct DuckLakeDeleteScanEntry {
 	DataFileIndex file_id;
 	//! Inlined file deletions {row_id -> snapshot_id}
 	unordered_map<idx_t, idx_t> inlined_file_deletions;
-	//! Vortex change scans collect the full delete history of each physical source.
-	vector<DuckLakeDeleteMaskVersion> vortex_masks;
-	optional_idx vortex_drop_snapshot;
+	//! Change scans collect the full delete history of each physical source.
+	vector<DuckLakeDeleteMaskVersion> mask_versions;
+	optional_idx drop_snapshot;
 };
 
 struct DuckLakeFileListExtendedEntry {
@@ -435,6 +436,16 @@ struct DuckLakeFileListExtendedEntry {
 	MappingIndex mapping_id;
 	DuckLakeDataType data_type = DuckLakeDataType::DATA_FILE;
 };
+
+#ifdef DUCKLAKE_ENABLE_VORTEX
+struct DuckLakeVortexStaticSource {
+	DataFileIndex id;
+	DuckLakeFileData file;
+	idx_t begin_snapshot;
+	idx_t row_count;
+	set<idx_t> deleted_offsets;
+};
+#endif
 
 struct DuckLakeCompactionBaseFileData {
 	DataFileIndex id;

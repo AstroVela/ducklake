@@ -35,7 +35,7 @@ namespace duckdb {
 
 namespace {
 
-static constexpr uint32_t DUCKLAKE_DISTRIBUTED_SCAN_PROTOCOL_VERSION = 3;
+static constexpr uint32_t DUCKLAKE_DISTRIBUTED_SCAN_PROTOCOL_VERSION = 4;
 static constexpr const char *DUCKLAKE_DISTRIBUTED_SCAN_SPLIT_CODEC = "ducklake.scan-file";
 static constexpr idx_t DUCKLAKE_DISTRIBUTED_INLINE_MAX_BYTES = 64 * 1024 * 1024;
 
@@ -148,7 +148,7 @@ static void ValidateFileData(const DuckLakeFileData &file, bool allow_empty) {
 	}
 	if (file.path.empty()) {
 		if (!allow_empty || file.file_size_bytes != 0 || file.footer_size.IsValid() ||
-		    file.format != DeleteFileFormat::PARQUET) {
+		    file.format != DeleteFileFormat::PARQUET || file.delete_snapshot_max.IsValid()) {
 			throw SerializationException("Distributed DuckLake scan contains invalid empty file metadata");
 		}
 		return;
@@ -167,6 +167,8 @@ static void SerializeFileData(Serializer &serializer, const DuckLakeFileData &fi
 	serializer.WriteProperty(2, "file_size_bytes", file.file_size_bytes);
 	SerializeOptionalIndex(serializer, 3, "has_footer_size", 4, "footer_size", file.footer_size);
 	serializer.WriteProperty(5, "format", static_cast<uint8_t>(file.format));
+	SerializeOptionalIndex(serializer, 6, "has_delete_snapshot_max", 7, "delete_snapshot_max",
+	                       file.delete_snapshot_max);
 }
 
 static DuckLakeFileData DeserializeFileData(Deserializer &deserializer, bool allow_empty) {
@@ -180,6 +182,8 @@ static DuckLakeFileData DeserializeFileData(Deserializer &deserializer, bool all
 		throw SerializationException("Distributed DuckLake scan contains an invalid delete-file format");
 	}
 	result.format = static_cast<DeleteFileFormat>(format);
+	result.delete_snapshot_max = DeserializeOptionalIndex(deserializer, 6, "has_delete_snapshot_max", 7,
+	                                                     "delete_snapshot_max");
 	ValidateFileData(result, allow_empty);
 	return result;
 }
@@ -226,7 +230,7 @@ static bool OptionalIndexesMatch(const optional_idx &left, const optional_idx &r
 static bool FileDataMatches(const DuckLakeFileData &left, const DuckLakeFileData &right) {
 	return left.path == right.path && left.encryption_key == right.encryption_key &&
 	       left.file_size_bytes == right.file_size_bytes && OptionalIndexesMatch(left.footer_size, right.footer_size) &&
-	       left.format == right.format;
+	       left.format == right.format && OptionalIndexesMatch(left.delete_snapshot_max, right.delete_snapshot_max);
 }
 
 static void ValidateMutationFileEntry(const DuckLakeFileListEntry &file,
@@ -1452,10 +1456,7 @@ static void FreezeInlineSplits(const DuckLakeDistributedScanIdentity &identity, 
 	auto &manager = transaction->GetMetadataManager();
 	reference<DuckLakeTableEntry> schema_table = read_info.table;
 	auto schema_version = file.extended_info->options.at("schema_version").GetValue<idx_t>();
-	DuckLakeSnapshot schema_snapshot(
-	    catalog.GetBeginSnapshotForSchemaVersion(read_info.table_id, schema_version, *transaction), schema_version, 0,
-	    0);
-	auto entry = catalog.GetEntryById(*transaction, schema_snapshot, read_info.table_id);
+	auto entry = catalog.GetEntryForSchemaVersion(*transaction, read_info.table_id, schema_version);
 	if (!entry) {
 		throw TransactionException("DuckLake inline schema is unavailable at the scan snapshot");
 	}

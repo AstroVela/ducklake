@@ -19,11 +19,12 @@ use vortex::io::{
     tiered_read_at::{TieredObject, TieredReadCache, TieredReadScope},
 };
 
-use super::StaticBinding;
+use super::{AttachedCapture, StaticBinding, Target};
 
 pub(super) const BLOCK: usize = 4096;
 pub(super) const MAX_OBJECT: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_RANGE: usize = 1024 * 1024;
+pub(crate) const MAX_OPEN_REQUEST: usize = 1024 * 1024;
 const MAX_DESCRIPTOR: usize = 4 * 1024 * 1024;
 const MAX_ERROR: usize = 512;
 
@@ -60,12 +61,36 @@ pub(super) struct Descriptor {
 }
 
 impl Descriptor {
-    fn validate(&self, table_uuid: &str, schema_hash: &str) -> VortexResult<()> {
+    fn validate(&self, target: Target<'_>) -> VortexResult<()> {
         self.binding.validate()?;
+        match target {
+            Target::Explicit {
+                table_uuid,
+                schema_hash,
+            } => vortex_ensure!(
+                self.binding.table_uuid == table_uuid
+                    && self.binding.schema_hash == schema_hash
+                    && self.binding.projection_digest.is_some(),
+                "Invalid Static B table binding"
+            ),
+            Target::Attached(capture) => vortex_ensure!(
+                self.binding.table_uuid == capture.table.table_uuid
+                    && self.binding.projection_digest.is_none()
+                    && self.binding.field_ids.as_slice() == capture.table.field_ids
+                    && self.binding.source_rows == capture.file.rows
+                    && self.source.size == capture.file.size
+                    && self.query_snapshot == capture.snapshot_id
+                    && self.visible_offsets.len() + capture.deleted_offsets.len()
+                        == capture.file.rows as usize
+                    && self
+                        .visible_offsets
+                        .iter()
+                        .all(|offset| capture.deleted_offsets.binary_search(offset).is_err()),
+                "Static B descriptor does not match the DuckLake attachment"
+            ),
+        }
         vortex_ensure!(
             self.block_bytes == BLOCK
-                && self.binding.table_uuid == table_uuid
-                && self.binding.schema_hash == schema_hash
                 && self.query_snapshot >= self.binding.source_snapshot
                 && self.index_revision != 0
                 && self.source.role == Role::Source
@@ -109,6 +134,10 @@ enum Request<'a> {
         name: &'a str,
         table_uuid: &'a str,
         schema_hash: &'a str,
+    },
+    OpenAttached {
+        name: &'a str,
+        capture: &'a AttachedCapture,
     },
     Authorize,
     Deliver,
@@ -158,22 +187,37 @@ impl Broker {
     pub(super) async fn open(
         self: &Arc<Self>,
         name: &str,
-        table_uuid: &str,
-        schema_hash: &str,
+        target: Target<'_>,
     ) -> VortexResult<Descriptor> {
-        let request = serde_json::to_vec(&Request::Open {
-            name,
-            table_uuid,
-            schema_hash,
-        })
-        .map_err(|error| vortex_err!("{error}"))?;
+        let request = match target {
+            Target::Explicit {
+                table_uuid,
+                schema_hash,
+            } => {
+                super::canonical_uuid(table_uuid)?;
+                super::validate_digest(schema_hash)?;
+                Request::Open {
+                    name,
+                    table_uuid,
+                    schema_hash,
+                }
+            }
+            Target::Attached(capture) => Request::OpenAttached { name, capture },
+        };
+        let budget = if matches!(request, Request::OpenAttached { .. }) {
+            MAX_OPEN_REQUEST
+        } else {
+            4096
+        };
+        let bytes = serde_json::to_vec(&request).map_err(|error| vortex_err!("{error}"))?;
         let broker = self.clone();
-        let bytes = tokio::task::spawn_blocking(move || broker.exchange(&request, MAX_DESCRIPTOR))
-            .await
-            .map_err(|error| vortex_err!("Static B broker open failed: {error}"))??;
+        let bytes =
+            tokio::task::spawn_blocking(move || broker.exchange(&bytes, budget, MAX_DESCRIPTOR))
+                .await
+                .map_err(|error| vortex_err!("Static B broker open failed: {error}"))??;
         let descriptor: Descriptor = serde_json::from_slice(&bytes)
             .map_err(|error| vortex_err!("Invalid Static B broker descriptor: {error}"))?;
-        descriptor.validate(table_uuid, schema_hash)?;
+        descriptor.validate(target)?;
         Ok(descriptor)
     }
 
@@ -183,12 +227,12 @@ impl Broker {
 
     fn request(&self, request: Request<'_>, limit: usize) -> VortexResult<Vec<u8>> {
         let bytes = serde_json::to_vec(&request).map_err(|error| vortex_err!("{error}"))?;
-        self.exchange(&bytes, limit)
+        self.exchange(&bytes, 4096, limit)
     }
 
-    fn exchange(&self, request: &[u8], limit: usize) -> VortexResult<Vec<u8>> {
+    fn exchange(&self, request: &[u8], budget: usize, limit: usize) -> VortexResult<Vec<u8>> {
         vortex_ensure!(
-            request.len() <= 4096,
+            request.len() <= budget,
             "Static B broker request exceeds its byte budget"
         );
         let _request = self
