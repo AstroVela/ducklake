@@ -334,6 +334,15 @@ class AttachedCatalog(BoundCatalog):
                 current["kind"] == "source" and current["identity"] == identity,
                 "UNIT_BINDING_MISMATCH",
             )
+            # Do not report retirement while the allocation can still
+            # convert its own build reference into a first native pin.
+            require(
+                not c.execute(
+                    "SELECT 1 FROM refs WHERE kind='build' AND holder=%s AND unit=%s",
+                    (source, source),
+                ).fetchone(),
+                "DUCKLAKE_SOURCE_BUILD_IN_PROGRESS",
+            )
             self.backend.release_native_ref(c, source)
 
     def capture_attachment(self, session, name, capture, reader, opened_files):

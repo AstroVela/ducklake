@@ -1,4 +1,5 @@
 #include "storage/ducklake_vortex_search.hpp"
+#include "storage/ducklake_vortex_remote_observer.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -8,6 +9,7 @@
 #include "duckdb/main/settings.hpp"
 
 #include <cmath>
+#include <cstring>
 
 namespace duckdb {
 struct VortexSearchBind : public TableFunctionData {
@@ -174,8 +176,24 @@ static void CheckRemoteSearchResult(ClientContext &context, const DuckLakeVortex
 	}
 }
 
-static uint8_t CheckRemoteSearchInterrupt(void *owner, const uint8_t *, uint64_t) {
-	return static_cast<ClientContext *>(owner)->IsInterrupted();
+static uint8_t CheckRemoteSearchInterrupt(void *owner, const uint8_t *stage, uint64_t stage_len) {
+	auto &context = *static_cast<ClientContext *>(owner);
+	if (context.IsInterrupted()) {
+		return 1;
+	}
+	const char admitted[] = "remote_admitted";
+	if (stage_len == sizeof(admitted) - 1 && std::memcmp(stage, admitted, stage_len) == 0) {
+		try {
+			auto observer = context.registered_state->Get<DuckLakeVortexRemoteAdmissionObserver>(
+			    DuckLakeVortexRemoteAdmissionObserver::KEY);
+			if (observer && observer->OnAdmitted(context)) {
+				return 1;
+			}
+		} catch (...) {
+			return 1;
+		}
+	}
+	return context.IsInterrupted();
 }
 
 static void OpenRemoteSearch(ClientContext &context, VortexSearchState &state, DataChunk &output,
