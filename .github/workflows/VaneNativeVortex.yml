@@ -200,6 +200,12 @@ jobs:
             --pg-bin "$pg_bin" --minio "$RUNNER_TEMP/r6-minio" --postgres-extension "$scanner" \
             --output-dir "$RUNNER_TEMP/r6-attach-proof" --object-data-dir "$RUNNER_TEMP/r6-attach-objects" \
             2>&1 | tee build/logs/r6-attach.log
+          taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_postgres_rollover_sql.py \
+            --driver "$PWD/build/runtime/ducklake_vortex_static_b_driver" \
+            --pack "$PWD/build/runtime/cargo/build/x86_64-unknown-linux-gnu/ci/ducklake-vortex-static-b-pack" \
+            --pg-bin "$pg_bin" --minio "$RUNNER_TEMP/r6-minio" --postgres-extension "$scanner" \
+            --output-dir "$RUNNER_TEMP/r6-rollover-proof" --object-data-dir "$RUNNER_TEMP/r6-rollover-objects" \
+            2>&1 | tee build/logs/r6-rollover.log
       - name: Run the Vane base release checks
         run: bash vane/scripts/run_release_tests.sh 2>&1 | tee build/logs/vane-release-tests.log
       - name: Package and install the exact provider closure
@@ -469,6 +475,8 @@ jobs:
             ${{ runner.temp }}/r6-static-b-proof/services/*.log
             ${{ runner.temp }}/r6-attach-proof/report.json
             ${{ runner.temp }}/r6-attach-proof/services/*.log
+            ${{ runner.temp }}/r6-rollover-proof/report.json
+            ${{ runner.temp }}/r6-rollover-proof/services/*.log
             build/expiry-interval-proof
             build/expiry-lookup-proof
             build/expiry-lookup-resource-proof

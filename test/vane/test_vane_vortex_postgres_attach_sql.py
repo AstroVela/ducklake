@@ -91,9 +91,21 @@ def describe(sql, catalog="lake"):
     return json.loads(sql(statement))
 
 
-def publish(attached, capture, pack, root):
+def stage_request(attached, context, unit, bundle, expected, request_id):
+    request = (*context, 1, request_id)
+    attached.prepare(*request, unit, bundle, expected, 1)
+    for role, data in (("index", bundle), ("manifest", None)):
+        if data is None:
+            data = attached.manifest(*request, 1)
+        dispatch(attached.payload_ticket(*request, role, data, 1), data)
+        attached.seal(*request, role, 1)
+    return request
+
+
+def stage_base(attached, capture, pack, root, expected):
     binding = pack_binding(source_identity(capture, 16))
     source = Path(capture["file"]["uri"])
+    root.mkdir(mode=0o700, exist_ok=True)
     binding_file = root / "binding.json"
     binding_file.write_text(json.dumps(binding))
     index = root / "index.bundle"
@@ -103,34 +115,23 @@ def publish(attached, capture, pack, root):
     name = "knn"
     context = (name, binding["table_uuid"], binding["schema_hash"])
     data = source.read_bytes()
-    unit = attached.register_attachment(
-        capture, name, 16, "actual-vortex-file", data, 1
-    )
-    assert (
-        attached.register_attachment(capture, name, 16, "actual-vortex-file", data, 1)
-        == unit
-    )
+    source_id = f"native-file-{capture['file']['id']}"
+    unit = attached.register_attachment(capture, name, 16, source_id, data, 1)
+    assert attached.register_attachment(capture, name, 16, source_id, data, 1) == unit
     different = bytes([data[0] ^ 1]) + data[1:]
     try:
-        attached.register_attachment(
-            capture, name, 16, "actual-vortex-file", different, 1
-        )
+        attached.register_attachment(capture, name, 16, source_id, different, 1)
     except ContractError as error:
         assert str(error) == "DUCKLAKE_SOURCE_REPLAY_CONFLICT"
     else:
         raise AssertionError("A changed source reused the publication ID")
     dispatch(attached.source_ticket(*context, unit, data, 1), data)
     attached.seal_source(*context, unit, 1)
-    request = (*context, 1, "attached-base")
     bundle = index.read_bytes()
-    attached.prepare(*request, unit, bundle, 0, 1)
-    dispatch(attached.payload_ticket(*request, "index", bundle, 1), bundle)
-    attached.seal(*request, "index", 1)
-    manifest = attached.manifest(*request, 1)
-    dispatch(attached.payload_ticket(*request, "manifest", manifest, 1), manifest)
-    attached.seal(*request, "manifest", 1)
-    assert attached.publish(*request, 1)["revision"] == 1
-    return context
+    request = stage_request(
+        attached, context, unit, bundle, expected, f"attached-base-{expected + 1}"
+    )
+    return request, unit, bundle
 
 
 def native_search(
@@ -1582,11 +1583,15 @@ def check_unpublish(reader, writer, server, context):
     require_no_pins(backend)
     reader(native_search("history"), "EMPTY_INDEX")
     writer("DROP TABLE lake.items")
-    attached.expire_native(context[1], published["source"], 1)
-    budget = Budget(objects=2)
-    for unit in (generation, published["source"]):
-        attached.plan_gc(context[1], unit, 1, budget)
-    assert set(budget.admitted) == {generation, published["source"]}
+    try:
+        attached.expire_native(context[1], published["source"], 1)
+    except ContractError as error:
+        assert str(error) == "DUCKLAKE_NATIVE_SOURCE_RETAINED"
+    else:
+        raise AssertionError("Unpublishing bypassed DuckLake's historical retention")
+    budget = Budget()
+    attached.plan_gc(context[1], generation, 1, budget)
+    assert set(budget.admitted) == {generation}
 
 
 def check_postgres_write_retry(reader, writer):
@@ -4173,7 +4178,8 @@ def check_historical_inline_defaults(args, writer, services, server, store, data
         publication = root / f"{catalog}-publication"
         publication.mkdir()
         with patch.object(store, "query_only", False):
-            publish(server.attached, capture, args.pack, publication)
+            request, _, _ = stage_base(server.attached, capture, args.pack, publication, 0)
+            assert server.attached.publish(*request, 1)["revision"] == 1
         # A B-only selection must not materialize any old inline payload,
         # even if its initial default exceeds the selected payload limit.
         assert len(json.loads(writer(native_search(catalog)))["hits"]) == 5
@@ -4232,7 +4238,8 @@ def check_f_descriptor_delivery(args, writer, services, server, store, data, roo
     publication = root / "descriptor-join-publication"
     publication.mkdir()
     with patch.object(store, "query_only", False):
-        publish(server.attached, capture, args.pack, publication)
+        request, _, _ = stage_base(server.attached, capture, args.pack, publication, 0)
+        assert server.attached.publish(*request, 1)["revision"] == 1
 
     vector = row(1170)["embedding"]
     for file in range(16):
@@ -4365,7 +4372,9 @@ def exercise(args, services):
                 )
                 reader(native_search(), "UNBOUND_DUCKLAKE_INDEX")
                 assert not store.ranges
-                context = publish(server.attached, capture, args.pack, root)
+                request, _, _ = stage_base(server.attached, capture, args.pack, root, 0)
+                assert server.attached.publish(*request, 1)["revision"] == 1
+                context = request[:3]
                 check_cancelled_metadata(
                     reader,
                     reader_pid[0],

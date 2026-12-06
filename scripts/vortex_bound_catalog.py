@@ -392,6 +392,12 @@ class BoundCatalog:
             )
         return body.encode()
 
+    def check_publication_source(self, c, source, table_uuid):
+        require(
+            c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone(),
+            "INPUT_SNAPSHOT_CHANGED",
+        )
+
     def publish(self, name, table_uuid, schema_hash, epoch, request_id, token):
         with self.metadata._write_transaction(token) as (c, state):
             table = self.target(c, name, table_uuid, schema_hash, epoch)
@@ -411,10 +417,10 @@ class BoundCatalog:
                 "UNSEALED_PUBLICATION",
             )
             require(
-                c.execute("SELECT state FROM units WHERE id=%s", (unit,)).fetchone()["state"] == "allocated"
-                and c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (req["source"],)).fetchone(),
+                c.execute("SELECT state FROM units WHERE id=%s", (unit,)).fetchone()["state"] == "allocated",
                 "INPUT_SNAPSHOT_CHANGED",
             )
+            self.check_publication_source(c, req["source"], table_uuid)
             receipt = {
                 "table_uuid": table_uuid,
                 "table_id": table["table_id"],
