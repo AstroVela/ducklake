@@ -5,13 +5,15 @@ from itertools import pairwise
 from re import fullmatch
 
 from psycopg import sql
-from psycopg.errors import InsufficientPrivilege, LockNotAvailable
+from psycopg.errors import InsufficientPrivilege, InvalidSchemaName, LockNotAvailable, UndefinedTable
 from psycopg.types.json import Jsonb
 from vortex_bound_catalog import BoundCatalog
 from vortex_postgres_metadata import canonical_uuid, integer, text
 from vortex_remote_backend import ContractError, LIMITS, canonical, require, sha
 
 MAX_ID = 2**63 - 1
+MAX_OID = 2**32 - 1
+NATIVE_IDENTITY_FIELDS = {"database_oid", "namespace_oid", "data_file_oid", "cleanup_queue_oid"}
 MAX_F_FILES = 16
 MAX_F_ROWS = 8192
 MAX_T_ROWS = 1024
@@ -21,13 +23,17 @@ def table_identity(table):
     require(
         type(table) is dict
         and set(table)
-        == {"metadata_schema", "schema_uuid", "table_uuid", "table_id", "field_ids"},
+        == {"metadata_schema", "metadata_identity", "schema_uuid", "table_uuid", "table_id", "field_ids"},
         "BAD_DUCKLAKE_TABLE",
     )
     schema = text(table["metadata_schema"])
     require(
         0 < len(schema) <= 63 and b"\0" not in schema, "BAD_DUCKLAKE_METADATA_SCHEMA"
     )
+    native = table["metadata_identity"]
+    require(type(native) is dict and set(native) == NATIVE_IDENTITY_FIELDS, "BAD_DUCKLAKE_METADATA_IDENTITY")
+    for oid in native.values():
+        integer(oid, 1, MAX_OID, "BAD_DUCKLAKE_METADATA_IDENTITY")
     canonical_uuid(table["schema_uuid"])
     canonical_uuid(table["table_uuid"])
     integer(table["table_id"], 0, MAX_ID, "BAD_DUCKLAKE_TABLE")
@@ -264,12 +270,51 @@ class AttachedCatalog(BoundCatalog):
             raise ContractError("DUCKLAKE_NATIVE_METADATA_BUSY") from error
         except InsufficientPrivilege as error:
             raise ContractError("DUCKLAKE_NATIVE_METADATA_INCOMPLETE") from error
+        except (InvalidSchemaName, UndefinedTable) as error:
+            raise ContractError("DUCKLAKE_NATIVE_METADATA_CHANGED") from error
         # Scope these settings to the native query, not a later R6 lock or
         # mutation. On error the entire private transaction is discarded.
         c.execute(
             "SELECT set_config('row_security', %s, true), "
             "set_config('lock_timeout', %s, true)",
             (settings["row_security"], f"{original_timeout}ms"),
+        )
+        return row
+
+    def _native_bound_row(self, c, identity, query, parameters):
+        # The export seals the PostgreSQL database, namespace and both
+        # retention-table OIDs. Never interpret absence in a replacement
+        # schema (or replaced relation) as the original catalog's cleanup.
+        expected = identity.get("metadata_identity")
+        require(
+            type(expected) is dict and set(expected) == NATIVE_IDENTITY_FIELDS
+            and all(type(oid) is int and 1 <= oid <= MAX_OID for oid in expected.values()),
+            "DUCKLAKE_NATIVE_METADATA_CHANGED",
+        )
+        row = self._native_metadata_row(
+            c,
+            sql.SQL(
+                """
+                WITH native_result AS MATERIALIZED ({}),
+                native_namespace AS MATERIALIZED (
+                    SELECT oid FROM pg_catalog.pg_namespace WHERE nspname=%s
+                )
+                SELECT native_result.*,
+                    (SELECT d.oid::bigint FROM pg_catalog.pg_database d
+                     WHERE d.datname=pg_catalog.current_database()) AS database_oid,
+                    (SELECT oid::bigint FROM native_namespace) AS namespace_oid,
+                    (SELECT c.oid::bigint FROM pg_catalog.pg_class c JOIN native_namespace n ON n.oid=c.relnamespace
+                     WHERE c.relname='ducklake_data_file' AND c.relkind='r') AS data_file_oid,
+                    (SELECT c.oid::bigint FROM pg_catalog.pg_class c JOIN native_namespace n ON n.oid=c.relnamespace
+                     WHERE c.relname='ducklake_files_scheduled_for_deletion' AND c.relkind='r') AS cleanup_queue_oid
+                FROM native_result
+                """
+            ).format(query),
+            (*parameters, identity["metadata_schema"]),
+        )
+        require(
+            row and all(row[field] == oid for field, oid in expected.items()),
+            "DUCKLAKE_NATIVE_METADATA_CHANGED",
         )
         return row
 
@@ -280,13 +325,14 @@ class AttachedCatalog(BoundCatalog):
         # Native compaction updates the source row. Hold it until the R6 head
         # commits so a prepared generation cannot replace the head after its
         # native file has left the current DuckLake snapshot.
-        live = self._native_metadata_row(
+        live = self._native_bound_row(
             c,
+            identity,
             sql.SQL(
-                "SELECT 1 FROM {}.ducklake_data_file "
+                "SELECT EXISTS(SELECT 1 FROM {}.ducklake_data_file "
                 "WHERE data_file_id=%s AND table_id=%s AND begin_snapshot=%s "
                 "AND record_count=%s AND file_size_bytes=%s AND file_format='vortex' "
-                "AND end_snapshot IS NULL FOR SHARE"
+                "AND end_snapshot IS NULL FOR SHARE) AS live"
             ).format(self._parameterized_native_schema(identity)),
             (
                 file["id"],
@@ -296,7 +342,7 @@ class AttachedCatalog(BoundCatalog):
                 file["size"],
             ),
         )
-        require(live, "DUCKLAKE_BASE_REPLACED")
+        require(live["live"], "DUCKLAKE_BASE_REPLACED")
 
     def expire_native(self, table_uuid, source, token):
         token = integer(token, 1, MAX_ID, "BAD_OWNER")
@@ -311,8 +357,9 @@ class AttachedCatalog(BoundCatalog):
             identity = binding["identity"]
             schema = self._parameterized_native_schema(identity)
             file_id = identity["native_file"]["id"]
-            retained = self._native_metadata_row(
+            retained = self._native_bound_row(
                 c,
+                identity,
                 sql.SQL(
                     "SELECT EXISTS(SELECT 1 FROM {}.ducklake_data_file WHERE data_file_id=%s) "
                     "OR EXISTS(SELECT 1 FROM {}.ducklake_files_scheduled_for_deletion "

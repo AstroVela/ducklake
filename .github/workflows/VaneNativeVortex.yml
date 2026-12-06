@@ -481,6 +481,8 @@ jobs:
             ${{ runner.temp }}/r6-static-b-proof/services/*.log
             ${{ runner.temp }}/r6-attach-proof/report.json
             ${{ runner.temp }}/r6-attach-proof/services/*.log
+            ${{ runner.temp }}/r6-rollover-proof/report.json
+            ${{ runner.temp }}/r6-rollover-proof/services/*.log
             ${{ runner.temp }}/r6-cache-restart-proof/report.json
             ${{ runner.temp }}/r6-cache-restart-proof/services/*.log
             ${{ runner.temp }}/r6-cache-restart-proof/tier-proof-trace.*

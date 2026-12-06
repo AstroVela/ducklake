@@ -49,7 +49,14 @@ unique_ptr<DuckLakeVortexCollectionLock::Key> LockAttachedCapture(ClientContext 
 	});
 }
 
-void VerifyAttachedMetadata(DuckLakeTransaction &transaction) {
+struct NativeMetadataIdentity {
+	idx_t database_oid;
+	idx_t namespace_oid;
+	idx_t data_file_oid;
+	idx_t cleanup_queue_oid;
+};
+
+NativeMetadataIdentity VerifyAttachedMetadata(DuckLakeTransaction &transaction) {
 	auto &catalog = transaction.GetCatalog();
 	auto alias = Value(catalog.MetadataDatabaseName()).ToSQLString();
 	auto schema = DuckLakeUtil::PostgresStringLiteral(catalog.MetadataSchemaName());
@@ -77,7 +84,9 @@ WITH cached_relations AS (
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
     WHERE n.nspname=%s AND c.relname IN (%s)
-), lock_probe AS (%s)
+), lock_probe AS (%s), native_namespace AS (
+    SELECT oid FROM pg_catalog.pg_namespace WHERE nspname=%s
+)
 SELECT pg_catalog.current_setting('transaction_isolation'),
        EXISTS (SELECT 1 FROM cached_relations c WHERE c.relrowsecurity AND pg_catalog.row_security_active(c.oid)),
        COALESCE((SELECT pg_catalog.string_agg(
@@ -87,8 +96,14 @@ SELECT pg_catalog.current_setting('transaction_isolation'),
            ',' ORDER BY c.oid,a.attnum)
            FROM cached_relations c JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
            WHERE a.attnum > 0 AND NOT a.attisdropped), '-') AS access_signature,
-       (SELECT count(*) FROM lock_probe)
-	)", schema, names, qualified)).ToSQLString();
+       (SELECT count(*) FROM lock_probe),
+       (SELECT d.oid::bigint FROM pg_catalog.pg_database d WHERE d.datname=pg_catalog.current_database()) AS database_oid,
+       (SELECT oid::bigint FROM native_namespace) AS namespace_oid,
+       (SELECT c.oid::bigint FROM pg_catalog.pg_class c JOIN native_namespace n ON n.oid=c.relnamespace
+        WHERE c.relname='ducklake_data_file' AND c.relkind='r') AS data_file_oid,
+       (SELECT c.oid::bigint FROM pg_catalog.pg_class c JOIN native_namespace n ON n.oid=c.relnamespace
+        WHERE c.relname='ducklake_files_scheduled_for_deletion' AND c.relkind='r') AS cleanup_queue_oid
+	)", schema, names, qualified, schema)).ToSQLString();
 	auto result = transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, sql));
 	if (result->HasError()) {
 		result->ThrowError();
@@ -104,15 +119,29 @@ SELECT pg_catalog.current_setting('transaction_isolation'),
 	if (chunk->GetValue(1, 0).GetValue<bool>()) {
 		throw InvalidInputException("Vortex attachments require unfiltered DuckLake metadata");
 	}
+	for (idx_t column = 4; column < 8; column++) {
+		if (chunk->GetValue(column, 0).IsNull()) {
+			throw InvalidInputException("DUCKLAKE_NATIVE_METADATA_CHANGED");
+		}
+	}
+	NativeMetadataIdentity identity {chunk->GetValue(4, 0).GetValue<idx_t>(),
+	                                chunk->GetValue(5, 0).GetValue<idx_t>(),
+	                                chunk->GetValue(6, 0).GetValue<idx_t>(),
+	                                chunk->GetValue(7, 0).GetValue<idx_t>()};
 	// A changed grant signature misses the verified schema cache and forces the normal
 	// PostgreSQL projections to be checked again, including column-level grants.
 	transaction.MarkPostgresCaptureVerified(chunk->GetValue(2, 0).GetValue<string>());
+	return identity;
 }
 
 class AttachedMetadataScope {
 public:
-	explicit AttachedMetadataScope(DuckLakeTransaction &transaction_p) : transaction(transaction_p) {
-		VerifyAttachedMetadata(transaction);
+	explicit AttachedMetadataScope(DuckLakeTransaction &transaction_p)
+	    : transaction(transaction_p), identity(VerifyAttachedMetadata(transaction)) {
+	}
+
+	const NativeMetadataIdentity &Identity() const {
+		return identity;
 	}
 	~AttachedMetadataScope() {
 		transaction.ClearPostgresCaptureVerification();
@@ -120,6 +149,7 @@ public:
 
 private:
 	DuckLakeTransaction &transaction;
+	NativeMetadataIdentity identity;
 };
 
 string AttachmentFilePath(ClientContext &context, const string &path) {
@@ -183,6 +213,13 @@ vector<FieldIndex> AttachmentTableJSON(ViewJSON &json, yyjson_mut_val *root, Att
 	json.Add(root, "table", table_info);
 	json.Number(root, "snapshot_id", attached.snapshot.snapshot_id);
 	json.Text(table_info, "metadata_schema", attached.lake.MetadataSchemaName());
+	auto metadata_identity = json.Object();
+	auto &identity = attached.verification->Identity();
+	json.Add(table_info, "metadata_identity", metadata_identity);
+	json.Number(metadata_identity, "database_oid", identity.database_oid);
+	json.Number(metadata_identity, "namespace_oid", identity.namespace_oid);
+	json.Number(metadata_identity, "data_file_oid", identity.data_file_oid);
+	json.Number(metadata_identity, "cleanup_queue_oid", identity.cleanup_queue_oid);
 	json.Text(table_info, "schema_uuid", schema.GetSchemaUUID());
 	json.Text(table_info, "table_uuid", table.GetTableUUID());
 	json.Number(table_info, "table_id", table.GetTableId().index);
