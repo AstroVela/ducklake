@@ -98,6 +98,13 @@ struct FilterPushdownQueryComponents {
 	string order_by_clause;
 };
 
+#ifdef DUCKLAKE_ENABLE_VORTEX
+struct DuckLakeVortexInlineStats {
+	idx_t rows;
+	idx_t bytes;
+};
+#endif
+
 //! The DuckLake metadata manger is the communication layer between the system and the metadata catalog
 class DuckLakeMetadataManager {
 public:
@@ -214,10 +221,16 @@ public:
 	GetExtendedFilesForTable(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
 	                         const FilterPushdownInfo *filter_info = nullptr);
 #ifdef DUCKLAKE_ENABLE_VORTEX
-	DuckLakeVortexStaticSource GetVortexStaticSource(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot);
+	vector<DuckLakeVortexSnapshotFile> GetVortexSnapshotFiles(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
+	                                                          idx_t max_files);
 	vector<DuckLakeInlinedTableInfo> ReadVortexInlineTableRegistry(TableIndex table_id, DuckLakeSnapshot snapshot);
-	unique_ptr<QueryResult> QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
-	                                                  const string &projection, const string &suffix = "");
+	vector<DuckLakeColumnInfo> ReadVortexInlineColumns(TableIndex table_id, idx_t schema_version,
+	                                                  DuckLakeSnapshot snapshot, const vector<FieldIndex> &fields);
+	DuckLakeVortexInlineStats ReadVortexInlineStats(DuckLakeSnapshot snapshot, const string &table, idx_t limit,
+	                                                const string &row_bytes);
+	unique_ptr<QueryResult> ReadVortexInlineProjection(DuckLakeSnapshot snapshot, const string &inlined_table,
+	                                                   const vector<string> &columns, idx_t limit,
+	                                                   const vector<idx_t> &row_ids = {});
 #endif
 	virtual vector<DuckLakeCompactionFileEntry>
 	GetFilesForCompaction(DuckLakeTableEntry &table, CompactionType type, double deletion_threshold,
@@ -530,8 +543,11 @@ private:
 	bool HasPostgresMetadataRelation(const string &table_name, bool require_unfiltered = false);
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	unique_ptr<QueryResult> QueryPostgresVortexRelation(const string &table, const string &projection,
-	                                                    const string &suffix,
+	                                                    const string &suffix, const string &aggregate = "",
 	                                                    const vector<string> &joined_relations = {});
+	unique_ptr<QueryResult> QueryVisibleVortexRelation(DuckLakeSnapshot snapshot, const string &table,
+	                                                  const string &projection, const string &suffix,
+	                                                  const string &aggregate = "");
 #endif
 	mutex delete_inlined_table_cache_lock;
 };

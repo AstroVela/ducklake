@@ -130,6 +130,7 @@ struct VortexRemoteTarget {
 	string table_uuid;
 	string schema_hash;
 	string attachment;
+	string tail;
 };
 
 struct VortexRemoteSearchBind : public TableFunctionData {
@@ -150,8 +151,11 @@ static unique_ptr<FunctionData> BindRemoteSearch(ClientContext &context, TableFu
 	CheckRemoteSearchAccess(context);
 	CheckSearchArguments(input);
 	auto result = make_uniq<VortexRemoteSearchBind>();
-	result->target = {StringValue::Get(input.inputs[0]), StringValue::Get(input.inputs[1]),
-	                  StringValue::Get(input.inputs[2]), {}};
+	result->target = {StringValue::Get(input.inputs[0]),
+	                  StringValue::Get(input.inputs[1]),
+	                  StringValue::Get(input.inputs[2]),
+	                  {},
+	                  {}};
 	result->request = BindRequest(input, 3);
 	result->diagnostics = DIAGNOSTICS;
 	BindResult(types, names, DIAGNOSTICS);
@@ -176,20 +180,39 @@ static uint8_t CheckRemoteSearchInterrupt(void *owner, const uint8_t *, uint64_t
 
 static void OpenRemoteSearch(ClientContext &context, VortexSearchState &state, DataChunk &output,
                              const VortexRemoteTarget &target, const DuckLakeVortexSearchRequest &request,
-                             bool diagnostics) {
+                             bool diagnostics, const DuckLakeVortexAttachedQuery *attachment = nullptr) {
 	CheckRemoteSearchAccess(context);
 	if (!context.transaction.IsAutoCommit()) {
 		throw InvalidInputException("Vortex remote search requires autocommit");
 	}
 	auto bytes = [](const string &value) { return reinterpret_cast<const uint8_t *>(value.data()); };
-	DuckLakeVortexRemoteQueryInput remote {
-	    bytes(target.name), target.name.size(), bytes(target.table_uuid), target.table_uuid.size(),
-	    bytes(target.schema_hash), target.schema_hash.size(), bytes(target.attachment), target.attachment.size(),
-	    request.query.data(), request.query.size(), request.k, bytes(request.category), request.category.size(),
-	    uint8_t(request.filter_category), CheckRemoteSearchInterrupt, &context};
+	DuckLakeVortexRemoteQueryInput remote {bytes(target.name),
+	                                       target.name.size(),
+	                                       bytes(target.table_uuid),
+	                                       target.table_uuid.size(),
+	                                       bytes(target.schema_hash),
+	                                       target.schema_hash.size(),
+	                                       bytes(target.attachment),
+	                                       target.attachment.size(),
+	                                       bytes(target.tail),
+	                                       target.tail.size(),
+	                                       request.query.data(),
+	                                       request.query.size(),
+	                                       request.k,
+	                                       bytes(request.category),
+	                                       request.category.size(),
+	                                       uint8_t(request.filter_category),
+	                                       CheckRemoteSearchInterrupt,
+	                                       &context};
 	state.remote.reset(ducklake_vortex_remote_query(&remote));
 	CheckRemoteSearchResult(context, state.remote.get());
 	auto rows = DuckLakeVortexSearch::DecodeRows(*state.remote, request);
+	if (attachment) {
+		attachment->FetchTailBusiness(context, *state.remote, rows, [&] {
+			ducklake_vortex_remote_authorize(state.remote.get(), CheckRemoteSearchInterrupt, &context);
+			CheckRemoteSearchResult(context, state.remote.get());
+		});
+	}
 	if (diagnostics) {
 		state.rows.push_back(FormatDiagnostics(output, ducklake_vortex_query_diagnostics(state.remote.get()),
 		                                       std::move(rows)));
@@ -232,12 +255,14 @@ static void ExecuteSearch(ClientContext &context, TableFunctionInput &input, Dat
 		auto &catalog = Catalog::GetCatalog(context, options.catalog);
 		if (DuckLakeVortexSearch::UsesPostgresMetadata(catalog)) {
 			if (options.dynamic) {
-				throw InvalidInputException("PostgreSQL DuckLake Vortex search requires static B");
+				throw InvalidInputException("PostgreSQL DuckLake search uses a published static B generation");
 			}
 			CheckRemoteSearchAccess(context);
-			auto attachment = DuckLakeVortexSearch::DescribeAttachment(context, catalog, options.schema, options.table);
-			OpenRemoteSearch(context, state, output, {options.index_name, {}, {}, std::move(attachment)}, bind.request,
-			                 bind.diagnostics);
+			auto attachment = DuckLakeVortexSearch::CaptureAttachment(context, catalog, options.schema, options.table,
+			                                                          bind.request.query.size());
+			OpenRemoteSearch(context, state, output,
+			                 {options.index_name, {}, {}, std::move(attachment.inventory), std::move(attachment.tail)},
+			                 bind.request, bind.diagnostics, &attachment);
 		} else {
 			auto result = DuckLakeVortexSearch::Execute(context, options, bind.request);
 			if (bind.diagnostics) {

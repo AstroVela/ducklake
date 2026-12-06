@@ -5,7 +5,6 @@ use std::path::Path;
 use std::ptr;
 use std::slice;
 use std::str;
-use std::sync::Arc;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -14,8 +13,8 @@ use std::{
 
 use crate::{
     lease::ViewBudget,
-    mixed::{DynamicCandidates, MixedHit, MixedView},
-    remote::{self, Broker},
+    mixed::{DynamicCandidates, MixedHit, MixedView, RowRef},
+    remote::{self, ReadLease},
 };
 use vortex::{
     VortexSessionDefault,
@@ -82,6 +81,8 @@ pub struct RemoteInput {
     schema_hash_len: u64,
     attachment: *const u8,
     attachment_len: u64,
+    tail: *const u8,
+    tail_len: u64,
     query: *const f32,
     dimension: u64,
     k: u64,
@@ -113,7 +114,7 @@ pub struct Output {
     hits: Vec<MixedHit>,
     diagnostics: CString,
     error: Option<CString>,
-    broker: Option<Arc<Broker>>,
+    remote: Option<ReadLease>,
 }
 
 impl Output {
@@ -122,7 +123,7 @@ impl Output {
             hits: vec![],
             diagnostics: CString::default(),
             error: Some(Self::error_text(error)),
-            broker: None,
+            remote: None,
         }
     }
 
@@ -348,7 +349,7 @@ unsafe fn execute(input: &Input) -> VortexResult<Output> {
                 hits: result.hits,
                 diagnostics: CString::new(diagnostics).map_err(|e| vortex_err!("{e}"))?,
                 error: None,
-                broker: None,
+                remote: None,
             })
         })
     })();
@@ -382,8 +383,8 @@ unsafe fn execute_remote(input: &RemoteInput) -> VortexResult<Output> {
         .then(|| read_text(input.category, input.category_len, 64 * 1024))
         .transpose()?;
     let check = |stage: &str| check_remote(input.control, input.context, stage);
-    let attachment;
-    let target = if input.attachment_len != 0 {
+    let attachment: remote::AttachedCapture;
+    let (target, tail) = if input.attachment_len != 0 {
         if input.table_uuid_len != 0 || input.schema_hash_len != 0 {
             vortex_bail!("Static B SQL attachment must supply one table identity");
         }
@@ -394,16 +395,29 @@ unsafe fn execute_remote(input: &RemoteInput) -> VortexResult<Output> {
         )?;
         attachment = serde_json::from_str(capture)
             .map_err(|error| vortex_err!("Invalid DuckLake static B capture: {error}"))?;
-        remote::Target::Attached(&attachment)
+        let tail = read_text(
+            input.tail,
+            input.tail_len,
+            remote::MAX_TAIL_SERIALIZED_BYTES as u64,
+        )?;
+        let tail = attachment.decode_tail(tail.as_bytes(), input.dimension as usize)?;
+        (remote::Target::Attached(&attachment), tail)
     } else {
-        remote::Target::Explicit {
-            table_uuid: read_text(input.table_uuid, input.table_uuid_len, 36)?,
-            schema_hash: read_text(input.schema_hash, input.schema_hash_len, 64)?,
+        if input.tail_len != 0 {
+            vortex_bail!("DuckLake T requires a native attachment");
         }
+        (
+            remote::Target::Explicit {
+                table_uuid: read_text(input.table_uuid, input.table_uuid_len, 36)?,
+                schema_hash: read_text(input.schema_hash, input.schema_hash_len, 64)?,
+            },
+            Vec::new(),
+        )
     };
     let result = remote::search(
         read_text(input.name, input.name_len, 128)?,
         target,
+        &tail,
         unsafe { slice::from_raw_parts(input.query, input.dimension as usize) },
         input.k as usize,
         category,
@@ -414,7 +428,7 @@ unsafe fn execute_remote(input: &RemoteInput) -> VortexResult<Output> {
         diagnostics: CString::new(result.diagnostics.to_string())
             .map_err(|e| vortex_err!("{e}"))?,
         error: None,
-        broker: Some(result.broker),
+        remote: Some(result.lease),
     })
 }
 
@@ -446,16 +460,16 @@ fn finish_remote(
     let result = catch_unwind(AssertUnwindSafe(|| -> VortexResult<()> {
         let check = |stage: &str| check_remote(control, context, stage);
         if close {
-            if let Some(broker) = output.broker.take() {
-                remote::finish(&broker, true, &check)?;
+            if let Some(lease) = output.remote.take() {
+                remote::finish(&lease.broker, true, &check)?;
             }
             Ok(())
         } else {
-            let broker = output
-                .broker
+            let lease = output
+                .remote
                 .as_ref()
                 .ok_or_else(|| vortex_err!("Static B ReadView is closed"))?;
-            remote::finish(broker, false, &check)
+            remote::finish(&lease.broker, false, &check)
         }
     }));
     let error = match result {
@@ -535,7 +549,7 @@ unsafe fn collect_scratch(input: &ScratchInput) -> VortexResult<Output> {
         hits: vec![],
         diagnostics: CString::new(bytes).map_err(|e| vortex_err!("{e}"))?,
         error: None,
-        broker: None,
+        remote: None,
     })
 }
 
@@ -598,7 +612,7 @@ pub unsafe extern "C" fn ducklake_vortex_with_query_scratch(
                 hits: vec![],
                 diagnostics: CString::default(),
                 error: None,
-                broker: None,
+                remote: None,
             })
         })();
         let cleanup = scratch.close(&check);
@@ -685,6 +699,36 @@ pub unsafe extern "C" fn ducklake_vortex_query_row(
         payload_null: u8::from(business.payload.is_none()),
     };
     0
+}
+
+#[repr(C)]
+pub struct InlineRef {
+    source: *const u8,
+    source_len: u64,
+    row_id: u64,
+}
+
+/// # Safety
+/// The caller supplies a live result and writable ref. Returned bytes live until result free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ducklake_vortex_remote_inline_ref(
+    output: &Output,
+    index: u64,
+    address: &mut InlineRef,
+) -> u8 {
+    let Some(MixedHit {
+        row_ref: RowRef::Inline { source, row_id },
+        ..
+    }) = output.hits.get(index as usize)
+    else {
+        return 0;
+    };
+    *address = InlineRef {
+        source: source.as_ptr(),
+        source_len: source.len() as u64,
+        row_id: *row_id,
+    };
+    1
 }
 
 /// # Safety

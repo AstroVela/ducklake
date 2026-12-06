@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/ducklake_snapshot.hpp"
 #include "storage/ducklake_vortex_query_ffi.hpp"
 #include "storage/ducklake_vortex_read_view.hpp"
 
@@ -16,11 +17,34 @@ struct DuckLakeVortexSearchResult {
 	string diagnostics;
 };
 
+struct DuckLakeVortexTailBusiness {
+	vector<string> columns;
+	LogicalType id_source_type;
+	bool uses_initial_id;
+	bool uses_initial_payload;
+};
+
+struct DuckLakeVortexAttachedQuery {
+	DuckLakeTransaction &transaction;
+	DuckLakeSnapshot snapshot;
+	string inventory;
+	string tail;
+	map<string, DuckLakeVortexTailBusiness> tail_business_columns;
+	Value tail_initial_id;
+	Value tail_initial_payload;
+	bool tail_initial_payload_oversized;
+	void FetchTailBusiness(ClientContext &context, const DuckLakeVortexQueryOutput &result,
+	                       vector<vector<Value>> &rows, const std::function<void()> &authorize) const;
+};
+
 class DuckLakeVortexSearch {
 public:
 	static bool UsesPostgresMetadata(Catalog &catalog);
 	static string DescribeAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
 	                                 const string &table_name);
+	static DuckLakeVortexAttachedQuery CaptureAttachment(ClientContext &context, Catalog &catalog,
+	                                                     const string &schema_name, const string &table_name,
+	                                                     idx_t dimension);
 	static vector<Value> CollectScratch(ClientContext &context, const string &catalog, const string &root,
 	                                    idx_t max_objects, idx_t max_bytes,
 	                                    const std::function<void(const string &)> &observe = nullptr);

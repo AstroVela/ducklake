@@ -1,6 +1,6 @@
 # Native remote static B search
 
-The explicit R6 SQL function queries one published SPFresh generation and one Vortex source under a PostgreSQL ReadView. Ordinary PostgreSQL-backed DuckLake attachments can also use `ducklake_vortex_search` with the [native attachment binding](native-vortex-postgres-attach.md). Both routes implement the static B stage of the [native tiered reads design](https://github.com/AstroVela/ducklake/pull/117).
+The explicit R6 SQL function queries one published SPFresh generation and one Vortex source under a PostgreSQL ReadView. PostgreSQL-backed DuckLake attachments also use the static B path when they combine B, F, and T with `ducklake_vortex_search`. [Native PostgreSQL attachment](native-vortex-postgres-attach.md) · [Native tiered reads design](https://github.com/AstroVela/ducklake/pull/117)
 
 ## Read path
 
@@ -52,5 +52,5 @@ The two-core fixture used 10,240 rows. Its cold search fetched 413,696 of 1,380,
 
 ## Roadmap
 
-1. Add F and T from the same ReadView for rows outside the static generation. Merge their bounded candidates with B before ranked take. Validate publication, concurrent deletes, and historical visibility at the mixed snapshot boundary.
+1. Qualify replacing the published B file and reclaiming retired native files across processes.
 2. Qualify disk-cache hits across worker restarts and measure cold, RAM, and NVMe latency and origin bytes independently.
