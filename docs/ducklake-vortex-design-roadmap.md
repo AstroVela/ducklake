@@ -1,6 +1,6 @@
 # DuckLake＋Vortex 总设计与 roadmap
 
-本文是 DuckLake＋Vortex 实时向量检索的统一设计入口。R7 的本地验证以 `dev/ducklake-vortex` 的 `6ad7f927` 为基线。R6 的原生混合查询基于 PostgreSQL 接入草稿 #120 的 `eb8216da`。分项验证文档保留各次实验的历史，本文说明当前方案、能力边界和后续顺序。
+本文是 DuckLake＋Vortex 实时向量检索的统一设计入口。R7 的本地验证以 `dev/ducklake-vortex` 的 `6ad7f927` 为基线。R6 的 PostgreSQL 接入、B/F/T 混合查询和 B 换代、版本回收已由 #120–#122 合入 `dev/ducklake-vortex`（`01133dc8`），#123 的缓存重启验收以该提交为基线；`eb8216da` 是早期 #120 接入实验的历史提交。分项验证文档保留各次实验的历史，本文说明当前方案、能力边界和后续顺序。
 
 本文是随代码维护的仓库总纲。初稿阅读副本见 [ChatGPT Page](https://chatgpt.com/space/page_0c2fa263e4dc81919bfaea100e8008cd)。
 
