@@ -57,7 +57,7 @@ class DeviceReadTrace:
         # Follow every worker thread. Separate output per TID avoids
         # interleaved records; -P restricts tracing to this private device.
         return (
-            self.executable, "-ff", "-qq", "-s", "1", "-y",
+            self.executable, "--kill-on-exit", "-ff", "-qq", "-s", "1", "-y",
             "-e", "trace=" + ",".join(DEVICE_SYSCALLS),
             "-P", self.device, "-o", self.prefix,
         )

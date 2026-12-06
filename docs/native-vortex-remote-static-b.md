@@ -58,7 +58,7 @@ The [restart fixture](../test/vane/test_vane_vortex_postgres_cache_restart_sql.p
 
 The fixture also runs a separate instrumented trial with `strace` restricted to logical reads of the Foyer device across all worker threads. The restart query must read the device, while the same-process RAM-hot query must have zero device reads as well as zero S3 requests. This distinguishes Vortex RAM from Linux page-cache hits. The reported latency samples exclude trace overhead. A same-process two-connection case verifies that an active admitted reader prevents close and that close/reopen works after the reader finishes.
 
-Run on Linux with `strace`, the native artifacts, and a cache output directory on the NVMe volume being measured. The fixture requires exactly two allowed CPUs and checks the inherited service affinities.
+Run on Linux with `strace` supporting `--kill-on-exit`, the native artifacts, and a cache output directory on the NVMe volume being measured. The fixture requires exactly two allowed CPUs and checks the inherited service affinities.
 
 ```bash
 cpus="$(python -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')"
