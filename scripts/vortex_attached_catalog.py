@@ -4,10 +4,11 @@ from itertools import pairwise
 from re import fullmatch
 
 from psycopg import sql
+from psycopg.errors import InsufficientPrivilege, LockNotAvailable
 from psycopg.types.json import Jsonb
 from vortex_bound_catalog import BoundCatalog
 from vortex_postgres_metadata import canonical_uuid, integer, text
-from vortex_remote_backend import LIMITS, canonical, require, sha
+from vortex_remote_backend import ContractError, LIMITS, canonical, require, sha
 
 MAX_ID = 2**63 - 1
 MAX_F_FILES = 16
@@ -230,6 +231,25 @@ class AttachedCatalog(BoundCatalog):
             )
             return receipt
 
+    @staticmethod
+    def _native_metadata_row(c, query, parameters):
+        # An absent row is only evidence of native retirement when the
+        # broker has the complete inventory. This private write transaction
+        # uses PostgreSQL's fail-closed maintenance setting: if a row policy
+        # would apply, PostgreSQL rejects the query rather than filtering it.
+        try:
+            c.execute("SET LOCAL row_security = off")
+            # The R6 catalog control row is already locked. Never wait
+            # indefinitely behind a native maintenance lock: in-flight SQL
+            # readers need the same R6 control row for range/delivery work.
+            # PostgreSQL lock_timeout covers both relation and row locks.
+            c.execute("SET LOCAL lock_timeout = '250ms'")
+            return c.execute(query, parameters).fetchone()
+        except LockNotAvailable as error:
+            raise ContractError("DUCKLAKE_NATIVE_METADATA_BUSY") from error
+        except InsufficientPrivilege as error:
+            raise ContractError("DUCKLAKE_NATIVE_METADATA_INCOMPLETE") from error
+
     def check_publication_source(self, c, source, table_uuid):
         super().check_publication_source(c, source, table_uuid)
         identity = self.stored_unit(c, source, table_uuid)["identity"]
@@ -237,7 +257,8 @@ class AttachedCatalog(BoundCatalog):
         # Native compaction updates the source row. Hold it until the R6 head
         # commits so a prepared generation cannot replace the head after its
         # native file has left the current DuckLake snapshot.
-        live = c.execute(
+        live = self._native_metadata_row(
+            c,
             sql.SQL(
                 "SELECT 1 FROM {}.ducklake_data_file "
                 "WHERE data_file_id=%s AND table_id=%s AND begin_snapshot=%s "
@@ -251,24 +272,26 @@ class AttachedCatalog(BoundCatalog):
                 file["rows"],
                 file["size"],
             ),
-        ).fetchone()
+        )
         require(live, "DUCKLAKE_BASE_REPLACED")
 
     def expire_native(self, table_uuid, source, token):
         with self.metadata._write_transaction(token) as (c, _):
+            self.metadata.catalog(c)
             binding = self.stored_unit(c, source, table_uuid)
             require(binding["kind"] == "source", "UNIT_BINDING_MISMATCH")
             identity = binding["identity"]
             schema = sql.Identifier(identity["metadata_schema"])
             file_id = identity["native_file"]["id"]
-            retained = c.execute(
+            retained = self._native_metadata_row(
+                c,
                 sql.SQL(
                     "SELECT EXISTS(SELECT 1 FROM {}.ducklake_data_file WHERE data_file_id=%s) "
                     "OR EXISTS(SELECT 1 FROM {}.ducklake_files_scheduled_for_deletion "
                     "WHERE data_file_id=%s) AS retained"
                 ).format(schema, schema),
                 (file_id, file_id),
-            ).fetchone()["retained"]
+            )["retained"]
             require(not retained, "DUCKLAKE_NATIVE_SOURCE_RETAINED")
             self.backend.release_native_ref(c, source)
 

@@ -4,10 +4,15 @@
 import argparse
 import json
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
+
+from psycopg import sql as pg_sql
+from psycopg.conninfo import make_conninfo
+from psycopg.errors import QueryCanceled
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -30,8 +35,9 @@ from test_vane_vortex_remote_static_b_sql import (
     row,
     sql_client,
 )
+from vortex_attached_catalog import AttachedCatalog, source_identity
 from vortex_bound_catalog import BoundCatalog
-from vortex_postgres_metadata import TypedMetadata
+from vortex_postgres_metadata import MetadataError, TypedMetadata
 from vortex_remote_backend import Backend, Budget, ContractError, dispatch
 from vortex_remote_services import Services
 from vortex_static_b_broker import RemoteSearchServer
@@ -103,13 +109,129 @@ def collect(attached, table_uuid, unit, files, budget):
     assert attached.finish_gc(table_uuid, unit, 1, budget)["objects"] == 1
 
 
+def native_metadata_role(backend, role, *, metadata_schema="native_meta", publisher=False):
+    # R6 owns the publication state, while the native catalog may use a
+    # distinct PostgreSQL owner. Exercise the minimal delegated operation.
+    role_id = pg_sql.Identifier(role)
+    file_table = pg_sql.Identifier(metadata_schema, "ducklake_data_file")
+    cleanup_table = pg_sql.Identifier(metadata_schema, "ducklake_files_scheduled_for_deletion")
+    with backend.connect() as c:
+        c.execute(pg_sql.SQL("CREATE ROLE {} LOGIN").format(role_id))
+        c.execute(
+            pg_sql.SQL("GRANT USAGE ON SCHEMA {},{} TO {}").format(
+                pg_sql.Identifier(backend.schema), pg_sql.Identifier(metadata_schema), role_id
+            )
+        )
+        c.execute(
+            pg_sql.SQL("GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA {} TO {}").format(
+                pg_sql.Identifier(backend.schema), role_id
+            )
+        )
+        c.execute(pg_sql.SQL("GRANT SELECT ON {},{} TO {}").format(file_table, cleanup_table, role_id))
+        if publisher:
+            # PostgreSQL requires UPDATE privilege on at least one column
+            # for SELECT FOR SHARE, even though publication writes no native row.
+            c.execute(pg_sql.SQL("GRANT UPDATE (file_order) ON {} TO {}").format(file_table, role_id))
+    scoped_backend = Backend(make_conninfo(backend.dsn, user=role), backend.schema, backend.objects)
+    return AttachedCatalog(scoped_backend, TypedMetadata(scoped_backend))
+
+
+def check_retention_visibility(backend, scoped, role, schema, table, predicate, table_uuid, source):
+    # A normal maintenance role can own the R6 operations but have a row-
+    # scoped native inventory. It must not establish retirement from that
+    # partial view of either native retention relation.
+    relation = pg_sql.Identifier(schema, table)
+    with backend.connect() as c:
+        c.execute(pg_sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(relation))
+        c.execute(
+            pg_sql.SQL("CREATE POLICY retention_scope ON {} TO {} USING ({})").format(
+                relation, pg_sql.Identifier(role), pg_sql.SQL(predicate)
+            )
+        )
+    try:
+        expect_contract("DUCKLAKE_NATIVE_METADATA_INCOMPLETE", scoped.expire_native, table_uuid, source, 1)
+        with backend.connect() as c:
+            assert c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone()
+    finally:
+        with backend.connect() as c:
+            c.execute(pg_sql.SQL("DROP POLICY retention_scope ON {}").format(relation))
+            c.execute(pg_sql.SQL("ALTER TABLE {} DISABLE ROW LEVEL SECURITY").format(relation))
+    expect_contract("DUCKLAKE_NATIVE_SOURCE_RETAINED", scoped.expire_native, table_uuid, source, 1)
+
+def check_retirement_layout(backend, scoped, table_uuid, source):
+    # Retirement is still a typed-catalog operation, even when DuckLake
+    # has completed native file cleanup. Reject a missing layout before
+    # touching the independently retained native reference.
+    with backend.connect() as c:
+        state = c.execute("DELETE FROM typed_catalog RETURNING *").fetchone()
+        assert state is not None
+        try:
+            try:
+                scoped.expire_native(table_uuid, source, 1)
+            except MetadataError as error:
+                assert str(error) == "UNSUPPORTED_TYPED_LAYOUT"
+            else:
+                raise AssertionError("Retirement accepted a missing typed layout")
+            assert c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone()
+        finally:
+            c.execute(
+                "INSERT INTO typed_catalog VALUES(%(singleton)s,%(layout)s,%(snapshot)s,%(next_table_id)s,%(next_row_id)s)",
+                state,
+            )
+
+
+def check_native_lock_contention(backend, attached, stale, table_uuid, source):
+    # Model a normal PostgreSQL maintenance command queued behind the old
+    # SQL reader's native relation lock. The publisher/retirer must return
+    # while it is queued, not hold the catalog control lock until the reader
+    # needs another range authorization. Cancel only our test lock waiter.
+    with backend.connect() as observer, backend.connect() as locker:
+        relation = observer.execute(
+            "SELECT 'native_meta.ducklake_data_file'::regclass::oid AS oid"
+        ).fetchone()["oid"]
+        locker.execute("BEGIN")
+        pid = locker.info.backend_pid
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            queued = pool.submit(locker.execute, "LOCK TABLE native_meta.ducklake_data_file IN ACCESS EXCLUSIVE MODE")
+            try:
+                deadline = time.monotonic() + 5
+                while not observer.execute(
+                    "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks "
+                    "WHERE pid=%s AND relation=%s AND mode='AccessExclusiveLock' AND NOT granted) AS waiting",
+                    (pid, relation),
+                ).fetchone()["waiting"]:
+                    assert not queued.done(), "Old SQL did not retain its native relation lock"
+                    assert time.monotonic() < deadline, "Maintenance lock did not queue"
+                    time.sleep(0.01)
+                for operation, arguments in (
+                    (attached.publish, (*stale, 1)),
+                    (attached.expire_native, (table_uuid, source, 1)),
+                ):
+                    pending = pool.submit(expect_contract, "DUCKLAKE_NATIVE_METADATA_BUSY", operation, *arguments)
+                    pending.result(timeout=5)
+                    assert not queued.done()
+                assert observer.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone()
+            finally:
+                if not queued.done():
+                    observer.execute("SELECT pg_catalog.pg_cancel_backend(%s)", (pid,))
+                try:
+                    queued.result(timeout=5)
+                except QueryCanceled:
+                    pass
+                finally:
+                    locker.execute("ROLLBACK")
+
+
 def check_rollover(
     args, backend, store, attached, writer, old_reader, current, capture
 ):
     old_request, old_source, bundle = stage_base(
         attached, capture, args.pack, args.output_dir / "initial", 0
     )
-    old_receipt = attached.publish(*old_request, 1)
+    retention = native_metadata_role(backend, "r6_rollover_retention")
+    publisher = native_metadata_role(backend, "r6_rollover_publisher", publisher=True)
+    expect_contract("DUCKLAKE_NATIVE_METADATA_INCOMPLETE", retention.publish, *old_request, 1)
+    old_receipt = publisher.publish(*old_request, 1)
     assert old_receipt["revision"] == 1
     stale = stage_request(
         attached, old_request[:3], old_source, bundle, 1, "stale-after-merge"
@@ -158,6 +280,7 @@ def check_rollover(
                     old_generation,
                 }
 
+            check_native_lock_contention(backend, attached, stale, table_uuid, old_source)
             add_fresh(writer, 6000, 0.5)
             rewritten_paths = active_paths(backend, capture)
             assert (
@@ -179,7 +302,7 @@ def check_rollover(
             request, new_source, _ = stage_base(
                 attached, replacement, args.pack, args.output_dir / "replacement", 1
             )
-            assert attached.publish(*request, 1)["revision"] == 2
+            assert publisher.publish(*request, 1)["revision"] == 2
             new_generation = "generation:" + attached.request_key(
                 table_uuid, 1, request[-1]
             )
@@ -208,7 +331,7 @@ def check_rollover(
                     "WHERE data_file_id=ANY(%s)",
                     (list(rewritten_paths),),
                 ).fetchone()
-            attached.expire_native(table_uuid, old_source, 1)
+            retention.expire_native(table_uuid, old_source, 1)
             budget = Budget(objects=2)
             for unit in (old_source, old_generation):
                 expect_contract(
@@ -277,6 +400,56 @@ def check_rollover(
     }
 
 
+def check_retention_guards(args, services, backend, store, attached, writer, data):
+    # No live native reader is held here: changing a row policy is itself
+    # a native DDL operation, separate from the parked-reader lock test.
+    alias = "retention_lake"
+    schema = "retention_meta"
+    role = "r6_rollover_guard"
+    store.query_only = False
+    attach(writer, services.dsn, alias, args.output_dir / "retention-native", schema)
+    create_table(writer, alias, data, 128)
+    capture = describe(writer, alias)
+    identity = source_identity(capture, 16)
+    table_uuid = identity["table_uuid"]
+    context = ("knn", table_uuid, identity["schema_hash"])
+    payload = Path(capture["file"]["uri"]).read_bytes()
+    source = attached.register_attachment(capture, context[0], 16, "retention-source", payload, 1)
+    dispatch(attached.source_ticket(*context, source, payload, 1), payload)
+    attached.seal_source(*context, source, 1)
+    scoped = native_metadata_role(backend, role, metadata_schema=schema)
+    # The sealed source is not named or otherwise pinned: a native reference
+    # must remain solely because the live DuckLake file record still exists.
+    check_retention_visibility(
+        backend, scoped, role, schema, "ducklake_data_file", "end_snapshot IS NOT NULL", table_uuid, source
+    )
+    vector = row(1170)["embedding"]
+    writer(f"INSERT INTO {alias}.items SELECT i,{vector}::FLOAT[],'retention','fresh' FROM range(10000,10100)t(i)")
+    writer(f"CALL ducklake_merge_adjacent_files('{alias}','items')")
+    with backend.connect() as c:
+        file_table = pg_sql.Identifier(schema, "ducklake_data_file")
+        queue_table = pg_sql.Identifier(schema, "ducklake_files_scheduled_for_deletion")
+        file_id = capture["file"]["id"]
+        assert not c.execute(pg_sql.SQL("SELECT 1 FROM {} WHERE data_file_id=%s").format(file_table), (file_id,)).fetchone()
+        assert c.execute(pg_sql.SQL("SELECT 1 FROM {} WHERE data_file_id=%s").format(queue_table), (file_id,)).fetchone()
+    # Adjacent merge put the old file in the native physical cleanup queue.
+    check_retention_visibility(
+        backend, scoped, role, schema, "ducklake_files_scheduled_for_deletion", "false", table_uuid, source
+    )
+    writer(f"CALL ducklake_expire_snapshots('{alias}',older_than=>now())")
+    writer(f"CALL ducklake_cleanup_old_files('{alias}',cleanup_all=>true)")
+    assert not Path(capture["file"]["uri"]).exists()
+    check_retirement_layout(backend, scoped, table_uuid, source)
+    scoped.expire_native(table_uuid, source, 1)
+    with backend.connect() as c:
+        assert not c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone()
+        files = backend.files(c, source)
+    collect(attached, table_uuid, source, files, Budget(objects=1))
+    for file in files:
+        assert store.read(file["key"], file["version"]) is None
+    writer(f"DETACH {alias}")
+
+
 def exercise(args, services):
     store = AuditedObjects(services.root_client, services.bucket, "rollover/")
     backend = Backend(services.dsn, "r6_rollover", store)
@@ -316,7 +489,7 @@ def exercise(args, services):
                     attach(
                         sql, services.dsn, "lake", root / "native-data", "native_meta"
                     )
-                return check_rollover(
+                report = check_rollover(
                     args,
                     backend,
                     store,
@@ -326,6 +499,9 @@ def exercise(args, services):
                     current,
                     capture,
                 )
+                check_retention_guards(args, services, backend, store, server.attached, writer, data)
+                report["native_metadata_guards"] = "passed"
+                return report
         finally:
             server.shutdown()
             thread.join()
