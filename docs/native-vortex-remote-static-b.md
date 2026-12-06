@@ -52,7 +52,7 @@ The two-core fixture used 10,240 rows. Its cold search fetched 413,696 of 1,380,
 
 ## SQL worker restart
 
-For an orderly worker stop, stop accepting queries and let existing SQL results close their ReadViews. Run `SELECT closed FROM ducklake_vortex_close_remote_cache()` (the equivalent native host call is `ducklake_vortex_remote_shutdown`) before exiting. This process-owned cache close waits for the Foyer write queue to finish while keeping the directory lease exclusive. It returns `DUCKLAKE_CACHE_IN_USE` without closing if a search or delivery still owns the node. A later query can open the cache again. Unclean process death may require S3 refills: this cache is not the source of truth.
+For an orderly worker stop, stop accepting queries and let existing SQL results close their ReadViews. Run `SELECT closed FROM ducklake_vortex_close_remote_cache()` (the equivalent native host call is `ducklake_vortex_remote_shutdown`) before exiting. This process-owned cache close waits for the Foyer write queue to finish while keeping the directory lease exclusive. It returns `DUCKLAKE_CACHE_IN_USE` without closing if a search or delivery still owns the node, or detached cache reads have not settled within five seconds. A later query can open the cache again. Unclean process death may require S3 refills: this cache is not the source of truth.
 
 The [restart fixture](../test/vane/test_vane_vortex_postgres_cache_restart_sql.py) uses an ordinary PostgreSQL DuckLake attachment and one sealed B. Each trial starts a SQL process with an empty Vortex cache directory. The driver drains the cache on orderly EOF. The fixture syncs and evicts only the closed cache's `blocks` file, checking zero resident pages with Linux `mincore`. A new SQL process opens the same directory and queries the same snapshot. Every phase checks the full response, with the initial query in every trial checked against the snapshot, publication receipt and independent SQL oracle.
 
@@ -72,13 +72,13 @@ OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \
   --object-data-dir /absolute/path/to/objects --trials 5
 ```
 
-Five serial trials used two CPUs, a 10,240-row 16-dimensional source, versioned MinIO and an ext4 filesystem on NVMe. Each cold query issued 11 source reads for 2,345,376 bytes and 45 index reads for 872,448 bytes. Both warm phases sent zero S3 requests in every trial.
+Five serial uninstrumented trials used CPUs 6 and 7, a 10,240-row 16-dimensional source, versioned MinIO and an ext4 filesystem on NVMe. Cold queries issued 9–10 source reads for 2,345,376 bytes and 45 index reads for 872,448 bytes. Both warm phases sent zero S3 requests in every trial. In the separate instrumented trial, the restarted query issued 807 logical reads of the cache device (6,520,832 returned bytes including recovery). The RAM-hot query issued zero logical device reads and zero S3 requests. Logical device bytes are not unique object bytes or physical NVMe sector counters.
 
 | Query phase | S3 range requests per query | S3 bytes per query | Median SQL latency |
 | --- | ---: | ---: | ---: |
-| Cold cache | 56 | 3,217,824 | 1,193.911 ms |
-| First query after restart with NVMe cache | 0 | 0 | 603.639 ms |
-| Repeat in the same process | 0 | 0 | 514.251 ms |
+| Cold cache | 54–55 | 3,217,824 | 1,176.042 ms |
+| First query after restart with NVMe cache | 0 | 0 | 698.611 ms |
+| Repeat in the same process | 0 | 0 | 670.001 ms |
 
 The report records CPU affinities, each uninstrumented query's latency and S3 counts and bytes by object role, and the instrumented device-read proof separately. Timings include cache startup and SQL, PostgreSQL and broker work during the query. Process launch and the preceding `ATTACH` are outside the measured interval. These measurements describe this fixed local fixture. The native validation workflow runs one uninstrumented and one instrumented trial as a regression; five uninstrumented trials are used for the local timing table.
 
