@@ -562,6 +562,8 @@ pub(crate) fn search(
             query.len() == descriptor.binding.dimension as usize,
             "Static B query dimension mismatch"
         );
+        // The pinned ReadView is admitted and no origin range is pending.
+        check("remote_admitted")?;
         let base_id = descriptor.base_file_id.unwrap_or(SOURCE_FILE_ID);
         let attached = matches!(target, Target::Attached(_));
         let decode_budget = attached.then(|| Arc::new(DecodeBudget::new()));

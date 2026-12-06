@@ -107,6 +107,7 @@ def sql_client(
     *,
     interrupt_pid=None,
     extra_env=None,
+    query_timeout=60,
 ):
     env = sql_environment(socket, cache)
     if extra_env:
@@ -129,7 +130,7 @@ def sql_client(
         def query(sql, error=None, *, allow_success=False):
             child.stdin.write(sql + "\n")
             child.stdin.flush()
-            assert select.select([child.stdout], [], [], 60)[0], "SQL did not answer"
+            assert select.select([child.stdout], [], [], query_timeout)[0], "SQL did not answer"
             line = child.stdout.readline().rstrip("\n")
             status, _, result = line.partition(" ")
             if error and (status != "OK" or not allow_success):

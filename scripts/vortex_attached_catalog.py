@@ -246,13 +246,19 @@ class AttachedCatalog(BoundCatalog):
         # maintenance setting rejects a row policy instead of filtering.
         settings = c.execute(
             "SELECT current_setting('row_security') AS row_security, "
-            "current_setting('lock_timeout') AS lock_timeout"
+            "setting::integer AS lock_timeout_ms FROM pg_catalog.pg_settings "
+            "WHERE name='lock_timeout'"
         ).fetchone()
+        original_timeout = settings["lock_timeout_ms"]
+        # PostgreSQL expresses lock_timeout in milliseconds; zero means
+        # unlimited. Cap native waits without relaxing a shorter role budget.
+        native_timeout = min(original_timeout or 250, 250)
         try:
-            c.execute("SET LOCAL row_security = off")
-            # Publication holds the catalog control row. Bound both native
-            # relation and row lock waits so readers can obtain R6 control.
-            c.execute("SET LOCAL lock_timeout = '250ms'")
+            c.execute(
+                "SELECT set_config('row_security', 'off', true), "
+                "set_config('lock_timeout', %s, true)",
+                (f"{native_timeout}ms",),
+            )
             row = c.execute(query, parameters).fetchone()
         except LockNotAvailable as error:
             raise ContractError("DUCKLAKE_NATIVE_METADATA_BUSY") from error
@@ -263,7 +269,7 @@ class AttachedCatalog(BoundCatalog):
         c.execute(
             "SELECT set_config('row_security', %s, true), "
             "set_config('lock_timeout', %s, true)",
-            (settings["row_security"], settings["lock_timeout"]),
+            (settings["row_security"], f"{original_timeout}ms"),
         )
         return row
 
@@ -327,6 +333,15 @@ class AttachedCatalog(BoundCatalog):
             require(
                 current["kind"] == "source" and current["identity"] == identity,
                 "UNIT_BINDING_MISMATCH",
+            )
+            # Do not report retirement while the allocation can still
+            # convert its own build reference into a first native pin.
+            require(
+                not c.execute(
+                    "SELECT 1 FROM refs WHERE kind='build' AND holder=%s AND unit=%s",
+                    (source, source),
+                ).fetchone(),
+                "DUCKLAKE_SOURCE_BUILD_IN_PROGRESS",
             )
             self.backend.release_native_ref(c, source)
 

@@ -4,17 +4,20 @@
 #include "ducklake_extension.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
+#include "storage/ducklake_vortex_remote_observer.hpp"
 #include "vortex_extension.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <pthread.h>
 #include <signal.h>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 std::atomic<bool> release_copy_test {false};
@@ -43,6 +46,41 @@ public:
 
 private:
 	duckdb::Connection &caller;
+};
+
+class RemoteAdmissionGate final : public duckdb::DuckLakeVortexRemoteAdmissionObserver {
+public:
+	explicit RemoteAdmissionGate(const char *directory) : directory(directory) {
+	}
+
+	bool OnAdmitted(duckdb::ClientContext &context) noexcept override {
+		if (used.exchange(true)) {
+			return false;
+		}
+		try {
+			std::ofstream marker(directory + "/admitted");
+			marker << "admitted\n";
+			marker.close();
+			if (!marker) {
+				return true;
+			}
+			auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+			const auto release = directory + "/release";
+			while (access(release.c_str(), F_OK) != 0) {
+				if (context.IsInterrupted() || std::chrono::steady_clock::now() >= deadline) {
+					return true;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			return false;
+		} catch (...) {
+			return true;
+		}
+	}
+
+private:
+	std::string directory;
+	std::atomic<bool> used {false};
 };
 
 duckdb::unique_ptr<duckdb::MaterializedQueryResult> CommitOnWorker(duckdb::Connection &connection) {
@@ -82,6 +120,10 @@ int main(int argc, char **argv) {
 	database.LoadStaticExtension<duckdb::DucklakeExtension>();
 	database.LoadStaticExtension<VortexExtension>();
 	duckdb::Connection connection(database);
+	if (const auto gate = std::getenv("DUCKLAKE_VORTEX_TEST_ADMISSION_GATE")) {
+		connection.context->registered_state->Insert(duckdb::DuckLakeVortexRemoteAdmissionObserver::KEY,
+		                                             duckdb::make_shared_ptr<RemoteAdmissionGate>(gate));
+	}
 	if (argc == 2) {
 		auto loaded = connection.Query("LOAD " + duckdb::Value(argv[1]).ToSQLString());
 		if (loaded->HasError()) {
