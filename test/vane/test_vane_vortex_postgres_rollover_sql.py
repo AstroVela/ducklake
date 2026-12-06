@@ -137,6 +137,37 @@ def native_metadata_role(backend, role, *, metadata_schema="native_meta", publis
     return AttachedCatalog(scoped_backend, TypedMetadata(scoped_backend))
 
 
+def check_native_timeout_profile(backend, request, source, file_id):
+    # Honor a publisher's stricter native lock budget, including contention
+    # on the data-file row rather than just on a relation-level DDL lock.
+    role = "r6_rollover_short_publisher"
+    publisher = native_metadata_role(backend, role, publisher=True)
+    with backend.connect() as c:
+        c.execute(pg_sql.SQL("ALTER ROLE {} SET lock_timeout TO '40ms'").format(pg_sql.Identifier(role)))
+    # Verify the exact settings rather than asserting an elapsed time on a
+    # potentially loaded CI machine. These statements use real PostgreSQL.
+    scoped = publisher.backend
+    with scoped.connect() as c, scoped._transaction(c):
+        assert c.execute("SHOW lock_timeout").fetchone()["lock_timeout"] == "40ms"
+        for original, expected in (("40ms", "40ms"), ("2s", "250ms"), ("0", "250ms")):
+            c.execute("SELECT set_config('lock_timeout', %s, true)", (original,))
+            effective = publisher._native_metadata_row(
+                c, pg_sql.SQL("SELECT current_setting('lock_timeout') AS timeout"), ()
+            )
+            assert effective["timeout"] == expected
+            assert c.execute("SHOW lock_timeout").fetchone()["lock_timeout"] == original
+
+    with backend.connect() as locker, locker.transaction():
+        assert locker.execute(
+            "SELECT 1 FROM native_meta.ducklake_data_file WHERE data_file_id=%s FOR UPDATE",
+            (file_id,),
+        ).fetchone()
+        expect_contract("DUCKLAKE_NATIVE_METADATA_BUSY", publisher.publish, *request, 1)
+    with backend.connect() as c:
+        assert c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone()
+        assert c.execute("SELECT revision FROM bound_heads WHERE table_uuid=%s", (request[1],)).fetchone()["revision"] == 0
+
+
 def check_retention_visibility(backend, scoped, role, schema, table, predicate, table_uuid, source):
     # A normal maintenance role can own the R6 operations but have a row-
     # scoped native inventory. It must not establish retirement from that
@@ -275,6 +306,7 @@ def check_rollover(
     old_request, old_source, bundle = stage_base(
         attached, capture, args.pack, args.output_dir / "initial", 0
     )
+    check_native_timeout_profile(backend, old_request, old_source, capture["file"]["id"])
     retention = native_metadata_role(backend, "r6_rollover_retention")
     publisher = native_metadata_role(backend, "r6_rollover_publisher", publisher=True)
     expect_contract("DUCKLAKE_NATIVE_METADATA_INCOMPLETE", retention.publish, *old_request, 1)
