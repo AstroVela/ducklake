@@ -1,5 +1,6 @@
 """Bind DuckLake's native PostgreSQL inventory to R6 publication and reader pins."""
 
+from contextlib import closing
 from itertools import pairwise
 from re import fullmatch
 
@@ -232,23 +233,39 @@ class AttachedCatalog(BoundCatalog):
             return receipt
 
     @staticmethod
+    def _parameterized_native_schema(identity):
+        # psycopg parses percent placeholders after Composed/Identifier
+        # rendering, including inside quoted names. Escape a literal percent
+        # in this identifier only; the file identity values remain bound.
+        return sql.Identifier(identity["metadata_schema"].replace("%", "%%"))
+
+    @staticmethod
     def _native_metadata_row(c, query, parameters):
         # An absent row is only evidence of native retirement when the
-        # broker has the complete inventory. This private write transaction
-        # uses PostgreSQL's fail-closed maintenance setting: if a row policy
-        # would apply, PostgreSQL rejects the query rather than filtering it.
+        # broker has the complete inventory. PostgreSQL's fail-closed
+        # maintenance setting rejects a row policy instead of filtering.
+        settings = c.execute(
+            "SELECT current_setting('row_security') AS row_security, "
+            "current_setting('lock_timeout') AS lock_timeout"
+        ).fetchone()
         try:
             c.execute("SET LOCAL row_security = off")
-            # The R6 catalog control row is already locked. Never wait
-            # indefinitely behind a native maintenance lock: in-flight SQL
-            # readers need the same R6 control row for range/delivery work.
-            # PostgreSQL lock_timeout covers both relation and row locks.
+            # Publication holds the catalog control row. Bound both native
+            # relation and row lock waits so readers can obtain R6 control.
             c.execute("SET LOCAL lock_timeout = '250ms'")
-            return c.execute(query, parameters).fetchone()
+            row = c.execute(query, parameters).fetchone()
         except LockNotAvailable as error:
             raise ContractError("DUCKLAKE_NATIVE_METADATA_BUSY") from error
         except InsufficientPrivilege as error:
             raise ContractError("DUCKLAKE_NATIVE_METADATA_INCOMPLETE") from error
+        # Scope these settings to the native query, not a later R6 lock or
+        # mutation. On error the entire private transaction is discarded.
+        c.execute(
+            "SELECT set_config('row_security', %s, true), "
+            "set_config('lock_timeout', %s, true)",
+            (settings["row_security"], settings["lock_timeout"]),
+        )
+        return row
 
     def check_publication_source(self, c, source, table_uuid):
         super().check_publication_source(c, source, table_uuid)
@@ -264,7 +281,7 @@ class AttachedCatalog(BoundCatalog):
                 "WHERE data_file_id=%s AND table_id=%s AND begin_snapshot=%s "
                 "AND record_count=%s AND file_size_bytes=%s AND file_format='vortex' "
                 "AND end_snapshot IS NULL FOR SHARE"
-            ).format(sql.Identifier(identity["metadata_schema"])),
+            ).format(self._parameterized_native_schema(identity)),
             (
                 file["id"],
                 identity["table_id"],
@@ -276,12 +293,17 @@ class AttachedCatalog(BoundCatalog):
         require(live, "DUCKLAKE_BASE_REPLACED")
 
     def expire_native(self, table_uuid, source, token):
-        with self.metadata._write_transaction(token) as (c, _):
+        token = integer(token, 1, MAX_ID, "BAD_OWNER")
+        with closing(self.backend.connect()) as c, self.backend._transaction(c):
+            # The native cleanup queue is catalog-wide and need not have
+            # an index on data_file_id. Do its potentially slow scan without
+            # locking the R6 control row used by range and delivery admission.
+            self.backend._control(c, token, lock=False)
             self.metadata.catalog(c)
             binding = self.stored_unit(c, source, table_uuid)
             require(binding["kind"] == "source", "UNIT_BINDING_MISMATCH")
             identity = binding["identity"]
-            schema = sql.Identifier(identity["metadata_schema"])
+            schema = self._parameterized_native_schema(identity)
             file_id = identity["native_file"]["id"]
             retained = self._native_metadata_row(
                 c,
@@ -293,6 +315,19 @@ class AttachedCatalog(BoundCatalog):
                 (file_id, file_id),
             )["retained"]
             require(not retained, "DUCKLAKE_NATIVE_SOURCE_RETAINED")
+            # DuckLake assigns committed file IDs monotonically and moves a
+            # removed file into its cleanup queue in the same native commit.
+            # Absence from both relations in one statement is thus monotone.
+            # Keep the native relation locks until commit, acquire R6 control
+            # and revalidate owner, layout and the immutable source binding
+            # before checking pins and releasing the reference.
+            self.backend._control(c, token)
+            self.metadata.catalog(c)
+            current = self.stored_unit(c, source, table_uuid)
+            require(
+                current["kind"] == "source" and current["identity"] == identity,
+                "UNIT_BINDING_MISMATCH",
+            )
             self.backend.release_native_ref(c, source)
 
     def capture_attachment(self, session, name, capture, reader, opened_files):

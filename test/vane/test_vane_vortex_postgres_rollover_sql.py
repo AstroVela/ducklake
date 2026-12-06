@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Thread
+from unittest.mock import patch
 from uuid import uuid4
 
 from psycopg import sql as pg_sql
@@ -35,7 +36,7 @@ from test_vane_vortex_remote_static_b_sql import (
     row,
     sql_client,
 )
-from vortex_attached_catalog import AttachedCatalog, source_identity
+from vortex_attached_catalog import AttachedCatalog
 from vortex_bound_catalog import BoundCatalog
 from vortex_postgres_metadata import MetadataError, TypedMetadata
 from vortex_remote_backend import Backend, Budget, ContractError, dispatch
@@ -178,6 +179,52 @@ def check_retirement_layout(backend, scoped, table_uuid, source):
                 "INSERT INTO typed_catalog VALUES(%(singleton)s,%(layout)s,%(snapshot)s,%(next_table_id)s,%(next_row_id)s)",
                 state,
             )
+
+
+def check_retirement_recheck(backend, scoped, table_uuid, source):
+    # Park immediately after the real PostgreSQL absence query, before the
+    # retirement commits. Another R6 operation must be able to acquire the
+    # catalog control row, and a changed layout must be rechecked afterwards.
+    entered, resume = Event(), Event()
+    read_native = scoped._native_metadata_row
+
+    def parked(c, query, parameters):
+        row = read_native(c, query, parameters)
+        assert not row["retained"]
+        entered.set()
+        assert resume.wait(5), "Retirement remained parked"
+        return row
+
+    state = None
+    try:
+        with (
+            patch.object(scoped, "_native_metadata_row", parked),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            pending = pool.submit(scoped.expire_native, table_uuid, source, 1)
+            try:
+                assert entered.wait(5), "Retirement did not run its native query"
+                with backend.connect() as c, c.transaction():
+                    assert c.execute("SELECT 1 FROM control WHERE singleton FOR UPDATE NOWAIT").fetchone()
+                    state = c.execute("DELETE FROM typed_catalog RETURNING *").fetchone()
+                    assert state is not None
+            finally:
+                resume.set()
+            try:
+                pending.result(timeout=5)
+            except MetadataError as error:
+                assert str(error) == "UNSUPPORTED_TYPED_LAYOUT"
+            else:
+                raise AssertionError("Retirement did not revalidate the typed layout")
+        with backend.connect() as c:
+            assert c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone()
+    finally:
+        if state is not None:
+            with backend.connect() as c:
+                c.execute(
+                    "INSERT INTO typed_catalog VALUES(%(singleton)s,%(layout)s,%(snapshot)s,%(next_table_id)s,%(next_row_id)s)",
+                    state,
+                )
 
 
 def check_native_lock_contention(backend, attached, stale, table_uuid, source):
@@ -404,22 +451,22 @@ def check_retention_guards(args, services, backend, store, attached, writer, dat
     # No live native reader is held here: changing a row policy is itself
     # a native DDL operation, separate from the parked-reader lock test.
     alias = "retention_lake"
-    schema = "retention_meta"
+    # Both a single and a doubled percent are ordinary identifier bytes;
+    # neither can be treated as a psycopg parameter placeholder.
+    schema = "retention_50%_archive%%"
     role = "r6_rollover_guard"
     store.query_only = False
     attach(writer, services.dsn, alias, args.output_dir / "retention-native", schema)
     create_table(writer, alias, data, 128)
     capture = describe(writer, alias)
-    identity = source_identity(capture, 16)
-    table_uuid = identity["table_uuid"]
-    context = ("knn", table_uuid, identity["schema_hash"])
-    payload = Path(capture["file"]["uri"]).read_bytes()
-    source = attached.register_attachment(capture, context[0], 16, "retention-source", payload, 1)
-    dispatch(attached.source_ticket(*context, source, payload, 1), payload)
-    attached.seal_source(*context, source, 1)
+    request, source, _ = stage_base(attached, capture, args.pack, args.output_dir / "retention-initial", 0)
+    table_uuid = capture["table"]["table_uuid"]
+    assert attached.publish(*request, 1)["revision"] == 1
+    generation = "generation:" + attached.request_key(table_uuid, 1, request[-1])
+    assert attached.unpublish(*request[:3], 1, 1)["revision"] == 2
     scoped = native_metadata_role(backend, role, metadata_schema=schema)
-    # The sealed source is not named or otherwise pinned: a native reference
-    # must remain solely because the live DuckLake file record still exists.
+    # The unpublished source is not named or otherwise pinned: a native
+    # reference must remain solely because the live DuckLake file exists.
     check_retention_visibility(
         backend, scoped, role, schema, "ducklake_data_file", "end_snapshot IS NOT NULL", table_uuid, source
     )
@@ -430,8 +477,11 @@ def check_retention_guards(args, services, backend, store, attached, writer, dat
         file_table = pg_sql.Identifier(schema, "ducklake_data_file")
         queue_table = pg_sql.Identifier(schema, "ducklake_files_scheduled_for_deletion")
         file_id = capture["file"]["id"]
-        assert not c.execute(pg_sql.SQL("SELECT 1 FROM {} WHERE data_file_id=%s").format(file_table), (file_id,)).fetchone()
-        assert c.execute(pg_sql.SQL("SELECT 1 FROM {} WHERE data_file_id=%s").format(queue_table), (file_id,)).fetchone()
+        # Independent inventory oracle: compose the checked numeric file ID
+        # as a psycopg Literal, without another percent-placeholder parser.
+        query = pg_sql.SQL("SELECT 1 FROM {} WHERE data_file_id={}")
+        assert not c.execute(query.format(file_table, pg_sql.Literal(file_id))).fetchone()
+        assert c.execute(query.format(queue_table, pg_sql.Literal(file_id))).fetchone()
     # Adjacent merge put the old file in the native physical cleanup queue.
     check_retention_visibility(
         backend, scoped, role, schema, "ducklake_files_scheduled_for_deletion", "false", table_uuid, source
@@ -440,12 +490,15 @@ def check_retention_guards(args, services, backend, store, attached, writer, dat
     writer(f"CALL ducklake_cleanup_old_files('{alias}',cleanup_all=>true)")
     assert not Path(capture["file"]["uri"]).exists()
     check_retirement_layout(backend, scoped, table_uuid, source)
+    check_retirement_recheck(backend, scoped, table_uuid, source)
     scoped.expire_native(table_uuid, source, 1)
     with backend.connect() as c:
         assert not c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone()
-        files = backend.files(c, source)
-    collect(attached, table_uuid, source, files, Budget(objects=1))
-    for file in files:
+    objects = generation_objects(backend, source, generation)
+    budget = Budget(objects=2)
+    for unit in (source, generation):
+        collect(attached, table_uuid, unit, (file for file in objects.values() if file["unit"] == unit), budget)
+    for file in objects.values():
         assert store.read(file["key"], file["version"]) is None
     writer(f"DETACH {alias}")
 
