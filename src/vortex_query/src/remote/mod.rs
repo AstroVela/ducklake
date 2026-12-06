@@ -102,8 +102,18 @@ struct VisibleFile {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct NativeMetadataIdentity {
+    database_oid: u32,
+    namespace_oid: u32,
+    data_file_oid: u32,
+    cleanup_queue_oid: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct AttachedTable {
     metadata_schema: String,
+    metadata_identity: NativeMetadataIdentity,
     schema_uuid: String,
     table_uuid: String,
     table_id: u64,

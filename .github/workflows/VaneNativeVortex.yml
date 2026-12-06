@@ -475,6 +475,8 @@ jobs:
             ${{ runner.temp }}/r6-static-b-proof/services/*.log
             ${{ runner.temp }}/r6-attach-proof/report.json
             ${{ runner.temp }}/r6-attach-proof/services/*.log
+            ${{ runner.temp }}/r6-rollover-proof/report.json
+            ${{ runner.temp }}/r6-rollover-proof/services/*.log
             build/expiry-interval-proof
             build/expiry-lookup-proof
             build/expiry-lookup-resource-proof

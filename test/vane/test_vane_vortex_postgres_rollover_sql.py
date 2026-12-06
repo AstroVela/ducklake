@@ -485,6 +485,54 @@ def check_rollover(
     }
 
 
+def check_native_namespace_reuse(args, services, backend, attached, writer, alias, schema, capture, request, source):
+    # Administrators may archive a PostgreSQL metadata namespace and reuse
+    # its old name for a fresh DuckLake catalog. Its empty inventory is not
+    # evidence that the original sealed native source has been collected.
+    archive = "retained_original_namespace"
+    replacement_archive = "retained_replacement_namespace"
+    native_path = args.output_dir / "retention-native"
+    writer(f"DETACH {alias}")
+    with backend.connect() as c:
+        c.execute(pg_sql.SQL("ALTER SCHEMA {} RENAME TO {}").format(pg_sql.Identifier(schema), pg_sql.Identifier(archive)))
+        archived_file = pg_sql.Identifier(archive, "ducklake_data_file")
+        assert c.execute(
+            pg_sql.SQL("SELECT 1 FROM {} WHERE data_file_id=%s").format(archived_file), (capture["file"]["id"],)
+        ).fetchone()
+    attach(writer, services.dsn, alias, args.output_dir / "retention-replacement", schema)
+    table_uuid = capture["table"]["table_uuid"]
+    try:
+        expect_contract("DUCKLAKE_NATIVE_METADATA_CHANGED", attached.expire_native, table_uuid, source, 1)
+        expect_contract("DUCKLAKE_NATIVE_METADATA_CHANGED", attached.publish, *request, 1)
+        with backend.connect() as c:
+            assert c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone()
+            assert c.execute("SELECT revision FROM bound_heads WHERE table_uuid=%s", (table_uuid,)).fetchone()["revision"] == 0
+    finally:
+        writer(f"DETACH {alias}")
+        with backend.connect() as c, c.transaction():
+            c.execute(pg_sql.SQL("ALTER SCHEMA {} RENAME TO {}").format(pg_sql.Identifier(schema), pg_sql.Identifier(replacement_archive)))
+            c.execute(pg_sql.SQL("ALTER SCHEMA {} RENAME TO {}").format(pg_sql.Identifier(archive), pg_sql.Identifier(schema)))
+        attach(writer, services.dsn, alias, native_path, schema)
+    assert describe(writer, alias)["table"] == capture["table"]
+
+    # A namespace can also retain its OID while an individual native
+    # retention relation is replaced. Such a relation is not the old queue.
+    queue = pg_sql.Identifier(schema, "ducklake_files_scheduled_for_deletion")
+    saved_queue = pg_sql.Identifier(schema, "r6_archived_cleanup_queue")
+    with backend.connect() as c, c.transaction():
+        c.execute(pg_sql.SQL("ALTER TABLE {} RENAME TO r6_archived_cleanup_queue").format(queue))
+        c.execute(pg_sql.SQL("CREATE TABLE {} (LIKE {} INCLUDING ALL)").format(queue, saved_queue))
+    try:
+        expect_contract("DUCKLAKE_NATIVE_METADATA_CHANGED", attached.expire_native, table_uuid, source, 1)
+        expect_contract("DUCKLAKE_NATIVE_METADATA_CHANGED", attached.publish, *request, 1)
+        with backend.connect() as c:
+            assert c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone()
+    finally:
+        with backend.connect() as c, c.transaction():
+            c.execute(pg_sql.SQL("ALTER TABLE {} RENAME TO r6_replacement_cleanup_queue").format(queue))
+            c.execute(pg_sql.SQL("ALTER TABLE {} RENAME TO ducklake_files_scheduled_for_deletion").format(saved_queue))
+
+
 def check_retention_guards(args, services, backend, store, attached, writer, data):
     # No live native reader is held here: changing a row policy is itself
     # a native DDL operation, separate from the parked-reader lock test.
@@ -499,6 +547,7 @@ def check_retention_guards(args, services, backend, store, attached, writer, dat
     capture = describe(writer, alias)
     request, source, _ = stage_base(attached, capture, args.pack, args.output_dir / "retention-initial", 0)
     table_uuid = capture["table"]["table_uuid"]
+    check_native_namespace_reuse(args, services, backend, attached, writer, alias, schema, capture, request, source)
     assert attached.publish(*request, 1)["revision"] == 1
     generation = "generation:" + attached.request_key(table_uuid, 1, request[-1])
     assert attached.unpublish(*request[:3], 1, 1)["revision"] == 2
