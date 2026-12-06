@@ -82,6 +82,9 @@ uint8_t ducklake_vortex_remote_authorize(DuckLakeVortexQueryOutput *output, Duck
                                          void *context);
 uint8_t ducklake_vortex_remote_close(DuckLakeVortexQueryOutput *output, DuckLakeVortexRemoteControl control,
                                      void *context);
+// Quiesce the process's remote SQL work first. Busy leaves the node open.
+// Returns an owned result, freed with ducklake_vortex_query_free.
+DuckLakeVortexQueryOutput *ducklake_vortex_remote_shutdown();
 struct DuckLakeVortexInlineRef {
 	const uint8_t *source;
 	uint64_t source_len;

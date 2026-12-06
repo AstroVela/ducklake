@@ -5,6 +5,7 @@
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 #include "storage/ducklake_vortex_remote_observer.hpp"
+#include "storage/ducklake_vortex_query_ffi.hpp"
 #include "vortex_extension.hpp"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <pthread.h>
 #include <signal.h>
 #include <string>
@@ -136,6 +138,10 @@ int main(int argc, char **argv) {
 	std::thread watcher;
 	if (test_interrupt) {
 		holder = duckdb::make_uniq<duckdb::Connection>(database);
+		if (const auto gate = std::getenv("DUCKLAKE_VORTEX_TEST_HOLDER_ADMISSION_GATE")) {
+			holder->context->registered_state->Insert(duckdb::DuckLakeVortexRemoteAdmissionObserver::KEY,
+			                                             duckdb::make_shared_ptr<RemoteAdmissionGate>(gate));
+		}
 		connection.CreateScalarFunction("wait_for_postgres_copy_test", WaitForPostgresCopyTest);
 		watcher = std::thread([&] {
 			while (!finished.load()) {
@@ -225,4 +231,13 @@ int main(int argc, char **argv) {
 		finished.store(true);
 		watcher.join();
 	}
+	// EOF is an orderly worker stop, not a crash. Wait for the persistent
+	// cache's async insertion queue before allowing a new process to open it.
+	std::unique_ptr<DuckLakeVortexQueryOutput, decltype(&ducklake_vortex_query_free)> closed(
+	    ducklake_vortex_remote_shutdown(), ducklake_vortex_query_free);
+	if (auto error = ducklake_vortex_query_error(closed.get())) {
+		std::cerr << error << std::endl;
+		return 1;
+	}
+	return 0;
 }

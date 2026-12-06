@@ -52,13 +52,18 @@ The two-core fixture used 10,240 rows. Its cold search fetched 413,696 of 1,380,
 
 ## SQL worker restart
 
-The [restart fixture](../test/vane/test_vane_vortex_postgres_cache_restart_sql.py) uses an ordinary PostgreSQL DuckLake attachment and one sealed B. Each trial starts a SQL process with an empty Vortex cache directory and closes it after the first query. The fixture syncs and evicts only the closed cache's `blocks` file and checks that it has zero resident pages with Linux `mincore`. A new SQL process opens the same directory and queries the same snapshot. The next query in that process measures the RAM-hot path. Every phase checks the ranked result against the same SQL oracle.
+For an orderly worker stop, stop accepting queries and let existing SQL results close their ReadViews. Run `SELECT closed FROM ducklake_vortex_close_remote_cache()` (the equivalent native host call is `ducklake_vortex_remote_shutdown`) before exiting. This process-owned cache close waits for the Foyer write queue to finish while keeping the directory lease exclusive. It returns `DUCKLAKE_CACHE_IN_USE` without closing if a search or delivery still owns the node. A later query can open the cache again. Unclean process death may require S3 refills: this cache is not the source of truth.
 
-Run the fixture with the native artifacts and a cache output directory on the NVMe volume being measured.
+The [restart fixture](../test/vane/test_vane_vortex_postgres_cache_restart_sql.py) uses an ordinary PostgreSQL DuckLake attachment and one sealed B. Each trial starts a SQL process with an empty Vortex cache directory. The driver drains the cache on orderly EOF. The fixture syncs and evicts only the closed cache's `blocks` file, checking zero resident pages with Linux `mincore`. A new SQL process opens the same directory and queries the same snapshot. Every phase checks the full response, with the initial query in every trial checked against the snapshot, publication receipt and independent SQL oracle.
+
+The fixture also runs a separate instrumented trial with `strace` restricted to logical reads of the Foyer device across all worker threads. The restart query must read the device, while the same-process RAM-hot query must have zero device reads as well as zero S3 requests. This distinguishes Vortex RAM from Linux page-cache hits. The reported latency samples exclude trace overhead. A same-process two-connection case verifies that an active admitted reader prevents close and that close/reopen works after the reader finishes.
+
+Run on Linux with `strace`, the native artifacts, and a cache output directory on the NVMe volume being measured. The fixture requires exactly two allowed CPUs and checks the inherited service affinities.
 
 ```bash
+cpus="$(python -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')"
 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 GOMAXPROCS=2 \
-  python -I test/vane/test_vane_vortex_postgres_cache_restart_sql.py \
+  taskset -c "$cpus" python -I test/vane/test_vane_vortex_postgres_cache_restart_sql.py \
   --driver /absolute/path/to/ducklake_vortex_static_b_driver \
   --pack /absolute/path/to/ducklake-vortex-static-b-pack \
   --postgres-extension /absolute/path/to/postgres_scanner.duckdb_extension \
@@ -75,7 +80,7 @@ Five serial trials used two CPUs, a 10,240-row 16-dimensional source, versioned 
 | First query after restart with NVMe cache | 0 | 0 | 603.639 ms |
 | Repeat in the same process | 0 | 0 | 514.251 ms |
 
-The report records each query's latency and S3 counts and bytes by object role. Timings include cache startup and SQL, PostgreSQL and broker work during the query. Process launch and the preceding `ATTACH` are outside the measured interval. These measurements describe this fixed local fixture.
+The report records CPU affinities, each uninstrumented query's latency and S3 counts and bytes by object role, and the instrumented device-read proof separately. Timings include cache startup and SQL, PostgreSQL and broker work during the query. Process launch and the preceding `ATTACH` are outside the measured interval. These measurements describe this fixed local fixture. The native validation workflow runs one uninstrumented and one instrumented trial as a regression; five uninstrumented trials are used for the local timing table.
 
 ## Roadmap
 

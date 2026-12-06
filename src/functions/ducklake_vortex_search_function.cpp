@@ -294,6 +294,31 @@ static void ExecuteSearch(ClientContext &context, TableFunctionInput &input, Dat
 	PublishSearchRows(context, state, output);
 }
 
+static unique_ptr<FunctionData> BindRemoteCacheClose(ClientContext &context, TableFunctionBindInput &,
+                                                       vector<LogicalType> &types, vector<string> &names) {
+	CheckRemoteSearchAccess(context);
+	types = {LogicalType::BOOLEAN};
+	names = {"closed"};
+	return nullptr;
+}
+
+static void ExecuteRemoteCacheClose(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<VortexSearchState>();
+	if (state.initialized) {
+		return;
+	}
+	CheckRemoteSearchAccess(context);
+	if (!context.transaction.IsAutoCommit()) {
+		throw InvalidInputException("Vortex remote cache close requires autocommit");
+	}
+	std::unique_ptr<DuckLakeVortexQueryOutput, decltype(&ducklake_vortex_query_free)> result(
+	    ducklake_vortex_remote_shutdown(), ducklake_vortex_query_free);
+	CheckRemoteSearchResult(context, result.get());
+	output.SetValue(0, 0, Value::BOOLEAN(true));
+	output.SetCardinality(1);
+	state.initialized = true;
+}
+
 static void ExecuteRemoteSearch(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &state = input.global_state->Cast<VortexSearchState>();
 	if (!state.initialized) {
@@ -388,6 +413,8 @@ static void ExecuteScratch(ClientContext &context, TableFunctionInput &input, Da
 }
 
 void RegisterDuckLakeVortexSearch(ExtensionLoader &loader) {
+	loader.RegisterFunction(TableFunction("ducklake_vortex_close_remote_cache", {},
+	                                      ExecuteRemoteCacheClose, BindRemoteCacheClose, InitSearch));
 	loader.RegisterFunction(TableFunction("ducklake_vortex_remote_source",
 	                                      {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                                      ExecuteAttachment, BindAttachment, InitSearch));

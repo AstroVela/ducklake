@@ -12,15 +12,14 @@ use std::io::{ErrorKind, Read};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use once_cell::sync::OnceCell;
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -435,7 +434,72 @@ impl Node {
     }
 }
 
-static NODE: OnceCell<Node> = OnceCell::new();
+// The node holds the exclusive Foyer directory lease for this process.
+// A query/result owns a reference until its ReadView is closed or dropped.
+static NODE: Mutex<Option<Arc<Node>>> = Mutex::new(None);
+
+fn acquire_node() -> VortexResult<Arc<Node>> {
+    let mut slot = NODE
+        .lock()
+        .map_err(|_| vortex_err!("Static B node lock poisoned"))?;
+    if let Some(node) = slot.as_ref() {
+        return Ok(node.clone());
+    }
+    let node = Arc::new(Node::open()?);
+    *slot = Some(node.clone());
+    Ok(node)
+}
+
+pub(crate) fn close_node() -> VortexResult<()> {
+    let mut slot = NODE
+        .lock()
+        .map_err(|_| vortex_err!("Static B node lock poisoned"))?;
+    let Some(node) = slot.as_ref() else {
+        return Ok(());
+    };
+    // Do not revoke an in-flight query or delivery. No new admission may
+    // acquire the node until either this check or the actual close is done.
+    vortex_ensure!(Arc::strong_count(node) == 1, "DUCKLAKE_CACHE_IN_USE");
+    // A cancelled read can leave an already dispatched task on the runtime.
+    // Let those references settle, without dropping a still-live cache.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Arc::strong_count(&node.cache) > 1 {
+        vortex_ensure!(Instant::now() < deadline, "DUCKLAKE_CACHE_IN_USE");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let node = slot
+        .take()
+        .ok_or_else(|| vortex_err!("Static B node is unavailable"))?;
+    let node = match Arc::try_unwrap(node) {
+        Ok(node) => node,
+        Err(node) => {
+            *slot = Some(node);
+            return Err(vortex_err!("DUCKLAKE_CACHE_IN_USE"));
+        }
+    };
+    let Node {
+        runtime,
+        cache,
+        scratch,
+        socket,
+    } = node;
+    let cache = match Arc::try_unwrap(cache) {
+        Ok(cache) => cache,
+        Err(cache) => {
+            *slot = Some(Arc::new(Node {
+                runtime,
+                cache,
+                scratch,
+                socket,
+            }));
+            return Err(vortex_err!("DUCKLAKE_CACHE_IN_USE"));
+        }
+    };
+    // Foyer inserts enqueue writes. Its explicit close waits for their
+    // completion and holds the directory lock through the final flush.
+    // Keep the registry lock until this runtime has completed close.
+    runtime.block_on(cache.close())
+}
 
 pub(crate) struct Search {
     pub hits: Vec<MixedHit>,
@@ -444,7 +508,8 @@ pub(crate) struct Search {
 }
 
 pub(crate) struct ReadLease {
-    pub broker: Arc<Broker>,
+    broker: Arc<Broker>,
+    node: Arc<Node>,
 }
 
 async fn interruptible<T>(
@@ -472,15 +537,15 @@ async fn interruptible<T>(
 }
 
 pub(crate) fn finish(
-    broker: &Arc<Broker>,
+    lease: &ReadLease,
     close: bool,
     check: &dyn Fn(&str) -> VortexResult<()>,
 ) -> VortexResult<()> {
-    let node = NODE
-        .get()
-        .ok_or_else(|| vortex_err!("Static B node is unavailable"))?;
-    node.runtime
-        .block_on(interruptible(Some(broker), check, broker.finish(close)))
+    lease.node.runtime.block_on(interruptible(
+        Some(&lease.broker),
+        check,
+        lease.broker.finish(close),
+    ))
 }
 
 pub(crate) fn search(
@@ -500,7 +565,7 @@ pub(crate) fn search(
         "Invalid Static B search arguments"
     );
     check("remote_open")?;
-    let node = NODE.get_or_try_init(Node::open)?;
+    let node = acquire_node()?;
     // Any candidate can be the remote B, whose native file may already be gone. Hold every
     // available local inode before asking the broker to admit the view. Prepare the files in
     // interruptible, bounded local work before taking a broker connection.
@@ -809,9 +874,10 @@ pub(crate) fn search(
             diagnostics,
             hits,
             // All B/F values are materialized now; local descriptors no longer participate
-            // in delivery. Retain only the remote authorization and pins through SQL delivery.
+            // in delivery. Keep the authorization, pins and their node runtime through SQL delivery.
             lease: ReadLease {
                 broker: broker.clone(),
+                node: node.clone(),
             },
         })
     };

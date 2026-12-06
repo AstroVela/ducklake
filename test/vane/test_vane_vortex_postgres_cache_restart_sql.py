@@ -6,11 +6,13 @@ import ctypes
 import json
 import mmap
 import os
+import re
+import shutil
 import sys
 from pathlib import Path
 from statistics import median
 from threading import Thread
-from time import perf_counter_ns
+from time import monotonic, perf_counter_ns, sleep
 from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
@@ -38,6 +40,54 @@ from vortex_remote_services import Services
 from vortex_static_b_broker import RemoteSearchServer
 
 ROWS = 10_240
+CLOSE_CACHE = "SELECT closed FROM ducklake_vortex_close_remote_cache()"
+DEVICE_SYSCALLS = ("read", "readv", "pread64", "preadv", "preadv2")
+READ_START = tuple((name + "(").encode() for name in DEVICE_SYSCALLS)
+READ_RESUME = tuple(("<... " + name + " resumed>").encode() for name in DEVICE_SYSCALLS)
+READ_RESULT = re.compile(rb" = (-?[0-9]+)(?:\s|$)")
+
+
+class DeviceReadTrace:
+    """Count logical read calls on exactly the Foyer device, including page-cache hits."""
+
+    def __init__(self, executable, device, prefix):
+        self.executable, self.device, self.prefix = executable, device, prefix
+
+    def command(self):
+        # Follow every worker thread. Separate output per TID avoids
+        # interleaved records; -P restricts tracing to this private device.
+        return (
+            self.executable, "-ff", "-qq", "-s", "1", "-y",
+            "-e", "trace=" + ",".join(DEVICE_SYSCALLS),
+            "-P", self.device, "-o", self.prefix,
+        )
+
+    def logs(self):
+        return self.prefix.parent.glob(self.prefix.name + ".*")
+
+    def mark(self):
+        return {path: path.stat().st_size for path in self.logs()}
+
+    def since(self, mark):
+        calls = size = 0
+        for path in self.logs():
+            with path.open("rb") as log:
+                log.seek(mark.get(path, 0))
+                payload = log.read()
+            assert not payload or payload.endswith(b"\n"), "Incomplete device trace record"
+            for line in payload.splitlines():
+                if line.startswith((b"---", b"+++")):
+                    continue
+                if line.startswith(READ_START):
+                    calls += 1
+                    if line.endswith(b"<unfinished ...>"):
+                        continue
+                else:
+                    assert line.startswith(READ_RESUME), line
+                result = READ_RESULT.search(line)
+                assert result is not None, line
+                size += max(0, int(result.group(1)))
+        return {"logical_device_read_calls": calls, "logical_device_read_bytes": size}
 
 
 def evict_cache_file_pages(path):
@@ -91,58 +141,105 @@ def measure(sql, store, roles):
     }
 
 
-def measure_restart(args, services, server, store, data_path, capture, oracle):
-    roles = origins(server.bound.backend)
-    samples = {"cold": [], "ram_hot": [], "disk_hot_after_restart": []}
-    for trial in range(args.trials):
-        cache = args.output_dir / f"worker-cache-{trial}"
-        assert not cache.exists()
-        with sql_client(
-            args.driver, server.path, cache, args.postgres_extension
-        ) as first:
-            attach(
-                first,
-                services.dsn,
-                "lake",
-                data_path,
-                "native_meta",
-                capture["snapshot_id"],
-            )
-            initial, cold = measure(first, store, roles)
-            assert initial["hits"] == oracle
-            assert all(counts["requests"] > 0 for counts in cold["by_role"].values()), (
-                cold
-            )
-        resident = evict_cache_file_pages(cache / "blocks")
-        with sql_client(
-            args.driver, server.path, cache, args.postgres_extension
-        ) as restarted:
-            attach(
-                restarted,
-                services.dsn,
-                "lake",
-                data_path,
-                "native_meta",
-                capture["snapshot_id"],
-            )
-            repeat, disk = measure(restarted, store, roles)
-            assert repeat == initial and disk["s3_range_gets"] == 0, disk
-            repeat, ram = measure(restarted, store, roles)
-            assert repeat == initial and ram["s3_range_gets"] == 0, ram
-        disk["resident_cache_file_pages_before_restart"] = resident
-        samples["cold"].append(cold)
-        samples["ram_hot"].append(ram)
-        samples["disk_hot_after_restart"].append(disk)
-        require_no_pins(server.bound.backend)
-
-    diagnostics = json.loads(initial["diagnostics"])
+def verify_initial(result, oracle, capture, revision):
+    assert result["hits"] == oracle
+    diagnostics = json.loads(result["diagnostics"])
     assert diagnostics["snapshot_id"] == capture["snapshot_id"]
-    assert diagnostics["index_revision"] == 1
+    assert diagnostics["index_revision"] == revision
+    assert diagnostics["ducklake_table_id"] == capture["table"]["table_id"]
+    assert diagnostics["ducklake_data_file_id"] == capture["file"]["id"]
+
+
+def trial(args, services, server, store, data_path, capture, revision, oracle, roles, cache, trace_prefix=None):
+    assert not cache.exists()
+    with sql_client(args.driver, server.path, cache, args.postgres_extension) as first:
+        attach(first, services.dsn, "lake", data_path, "native_meta", capture["snapshot_id"])
+        initial, cold = measure(first, store, roles)
+        verify_initial(initial, oracle, capture, revision)
+        assert all(counts["requests"] > 0 for counts in cold["by_role"].values()), cold
+    # The driver drains the asynchronous Foyer writes on orderly EOF.
+    device = cache / "blocks"
+    resident = evict_cache_file_pages(device)
+    trace = None if trace_prefix is None else DeviceReadTrace(args.strace, device, trace_prefix)
+    with sql_client(
+        args.driver, server.path, cache, args.postgres_extension,
+        command_prefix=() if trace is None else trace.command(),
+    ) as restarted:
+        attach(restarted, services.dsn, "lake", data_path, "native_meta", capture["snapshot_id"])
+        mark = None if trace is None else trace.mark()
+        repeat, disk = measure(restarted, store, roles)
+        assert repeat == initial and disk["s3_range_gets"] == 0, disk
+        if trace is not None:
+            disk.update(trace.since(mark))
+            assert disk["logical_device_read_calls"] > 0 and disk["logical_device_read_bytes"] > 0, disk
+            mark = trace.mark()
+        repeat, ram = measure(restarted, store, roles)
+        assert repeat == initial and ram["s3_range_gets"] == 0, ram
+        if trace is not None:
+            ram.update(trace.since(mark))
+            assert ram["logical_device_read_calls"] == 0 and ram["logical_device_read_bytes"] == 0, ram
+            assert restarted(CLOSE_CACHE) == "true"
+    disk["resident_cache_file_pages_before_restart"] = resident
+    require_no_pins(server.bound.backend)
+    return {"cold": cold, "ram_hot": ram, "disk_hot_after_restart": disk}
+
+
+def check_shutdown_busy(args, services, server, store, data_path, capture, revision, oracle):
+    # A process-local second SQL connection cannot close the shared cache
+    # while another query owns an admitted ReadView.
+    gate = args.output_dir / "close-gate"
+    gate.mkdir(mode=0o700)
+    with sql_client(
+        args.driver, server.path, args.output_dir / "close-cache", args.postgres_extension,
+        interrupt_pid=[],
+        extra_env={"DUCKLAKE_VORTEX_TEST_HOLDER_ADMISSION_GATE": str(gate)},
+    ) as worker:
+        attach(worker, services.dsn, "lake", data_path, "native_meta", capture["snapshot_id"])
+        assert worker(CLOSE_CACHE) == "true"  # not initialized yet
+        worker("START HOLDER " + native_search())
+        try:
+            deadline = monotonic() + 30
+            while not (gate / "admitted").is_file():
+                assert monotonic() < deadline, "Holder did not reach admission"
+                sleep(0.01)
+            worker(CLOSE_CACHE, "DUCKLAKE_CACHE_IN_USE")
+        finally:
+            (gate / "release").touch()
+        initial = json.loads(worker("JOIN HOLDER"))
+        verify_initial(initial, oracle, capture, revision)
+        assert worker(CLOSE_CACHE) == "true"
+        assert worker(CLOSE_CACHE) == "true"
+        mark = len(store.ranges)
+        assert json.loads(worker(native_search())) == initial
+        assert len(store.ranges) == mark, "A clean close lost persistent cache blocks"
+    require_no_pins(server.bound.backend)
+
+
+def measure_restart(args, services, server, store, data_path, capture, revision, oracle):
+    roles = origins(server.bound.backend)
+    check_shutdown_busy(args, services, server, store, data_path, capture, revision, oracle)
+    samples = {"cold": [], "ram_hot": [], "disk_hot_after_restart": []}
+    for number in range(args.trials):
+        measured = trial(
+            args, services, server, store, data_path, capture, revision, oracle, roles,
+            args.output_dir / f"worker-cache-{number}",
+        )
+        for phase, sample in measured.items():
+            samples[phase].append(sample)
+
+    # A separate instrumented trial proves the physical tier, without
+    # including ptrace overhead in the latency sample medians.
+    tier_proof = trial(
+        args, services, server, store, data_path, capture, revision, oracle, roles,
+        args.output_dir / "tier-proof-cache", args.output_dir / "tier-proof-trace",
+    )
     return {
         "status": "passed",
         "source_rows": capture["file"]["rows"],
-        "snapshot_id": diagnostics["snapshot_id"],
-        "index_revision": diagnostics["index_revision"],
+        "snapshot_id": capture["snapshot_id"],
+        "index_revision": revision,
+        "orderly_shutdown_and_busy_gate": "passed",
+        "tier_proof_instrumented": tier_proof,
         "samples": samples,
         "median_ms": {
             phase: round(median(sample["latency_ms"] for sample in runs), 3)
@@ -180,11 +277,12 @@ def exercise(args, services):
                 request, _, _ = stage_base(
                     server.attached, capture, args.pack, root / "build", 0
                 )
-                assert server.attached.publish(*request, 1)["revision"] == 1
+                revision = server.attached.publish(*request, 1)["revision"]
+                assert revision == 1
                 oracle = native_oracle(writer, "lake")
             store.query_only = True
             return measure_restart(
-                args, services, server, store, data_path, capture, oracle
+                args, services, server, store, data_path, capture, revision, oracle
             )
         finally:
             server.shutdown()
@@ -196,14 +294,29 @@ def main():
     for name in ("driver", "pack", "pg-bin", "minio", "object-data-dir", "output-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--postgres-extension", type=Path)
+    parser.add_argument("--strace", type=Path, default=shutil.which("strace"))
     parser.add_argument("--trials", type=int, choices=range(1, 6), default=3)
     args = parser.parse_args()
+    cpus = sorted(os.sched_getaffinity(0))
+    if len(cpus) != 2:
+        parser.error("Run the restart proof with taskset on exactly two allowed CPUs")
+    if args.strace is None:
+        parser.error("strace is required for logical cache-device read verification")
+    args.strace = args.strace.resolve()
+    if not os.access(args.strace, os.X_OK):
+        parser.error("strace is not executable")
     args.output_dir = args.output_dir.resolve()
     args.output_dir.mkdir(mode=0o700)
     with Services(
         args.output_dir / "services", args.pg_bin, args.minio, args.object_data_dir
     ) as services:
         report = exercise(args, services)
+        report["cpu_affinity"] = {
+            "fixture": cpus,
+            "postgres": sorted(os.sched_getaffinity(services.pg.pid)),
+            "minio": sorted(os.sched_getaffinity(services.s3.pid)),
+        }
+        assert all(affinity == cpus for affinity in report["cpu_affinity"].values())
     (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
 
