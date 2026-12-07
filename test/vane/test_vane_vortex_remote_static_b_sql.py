@@ -113,6 +113,21 @@ def sql_environment(socket, cache, home):
     )
 
 
+def write_sql_line(stream, payload, deadline):
+    # The child can stop reading after returning the previous response. A
+    # large SQL statement may not fit in a pipe, so writes are also bounded.
+    data = memoryview(payload)
+    while data:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0 and select.select([], [stream], [], remaining)[1], "SQL did not accept the statement"
+        try:
+            written = os.write(stream.fileno(), data)
+        except BlockingIOError:
+            continue
+        assert written > 0, "SQL worker did not accept the statement"
+        data = data[written:]
+
+
 def read_sql_line(stream, pending, deadline):
     # Waiting for the first byte is not a response deadline: a native
     # driver may write a JSON line in multiple pipe writes.
@@ -165,19 +180,31 @@ def sql_client(
         if interrupt_pid is not None:
             interrupt_pid.append(child.pid)
 
+        # No buffered writes: a deadline can interrupt a partially sent line.
+        os.set_blocking(child.stdin.fileno(), False)
         pending = bytearray()
+        transport_failed = False
 
         def query(sql, error=None, *, allow_success=False, timeout=None):
+            nonlocal transport_failed
+            assert not transport_failed, "SQL transport already failed"
             seconds = query_timeout if timeout is None else min(query_timeout, timeout)
             now = time.monotonic()
             deadline = now + seconds
             if absolute_deadline is not None:
                 deadline = min(deadline, absolute_deadline)
             assert seconds > 0 and deadline > now, "SQL did not answer"
-            child.stdin.write((sql + "\n").encode("utf-8"))
-            child.stdin.flush()
-            line = read_sql_line(child.stdout, pending, deadline)
-            assert time.monotonic() <= deadline, "SQL did not answer"
+            try:
+                write_sql_line(child.stdin, (sql + "\n").encode("utf-8"), deadline)
+                line = read_sql_line(child.stdout, pending, deadline)
+                assert time.monotonic() <= deadline, "SQL did not answer"
+            except BaseException:
+                # Never send EOF to a worker holding an incomplete command,
+                # or reuse a worker whose response no longer has a known boundary.
+                transport_failed = True
+                if child.poll() is None:
+                    child.kill()
+                raise
             status, _, result = line.partition(" ")
             if error and (status != "OK" or not allow_success):
                 assert status == "ERROR" and error in result, line
@@ -196,7 +223,9 @@ def sql_client(
         finally:
             child.stdin.close()
             try:
-                assert child.wait(timeout=15) == 0
+                code = child.wait(timeout=15)
+                if not transport_failed:
+                    assert code == 0
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()

@@ -3,7 +3,7 @@
 
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -12,14 +12,17 @@ import os
 import platform
 from pathlib import Path
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic, perf_counter_ns
 from unittest.mock import patch
 from uuid import uuid4
+
+from psycopg.conninfo import make_conninfo
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -41,7 +44,7 @@ from test_vane_vortex_s3_qualification import (
 )
 from vortex_bound_catalog import BoundCatalog
 from vortex_postgres_metadata import TypedMetadata
-from vortex_remote_backend import Backend, require
+from vortex_remote_backend import Backend, ContractError, require
 from vortex_remote_services import Services
 from vortex_static_b_broker import RemoteSearchServer
 
@@ -59,6 +62,8 @@ HOT_QUERIES = 4
 HOT_REPEATS = 5
 SESSION_SECONDS = 3600
 MEASUREMENT_SECONDS = 2700
+PG_CONNECT_SECONDS = 5
+PG_STATEMENT_MS = 10_000
 MIB = 1024 * 1024
 CACHE_BYTES = {"ram": 16 * MIB, "disk": 64 * MIB}
 FVECS_ROW = struct.Struct(f"<I{DIMENSION}f")
@@ -231,6 +236,7 @@ def summarize(samples):
         **{f"p{percent}_ms": round(nearest_rank(ns, percent) / 1e6, 3) for percent in (50, 95, 99)},
         "mean_ms": round(sum(ns) / len(ns) / 1e6, 3),
         "serial_service_qps": round(len(ns) * 1e9 / sum(ns), 4),
+        "s3_range_get_attempts": sum(sample["s3_range_get_attempts"] for sample in samples),
         "s3_range_gets": sum(sample["s3_range_gets"] for sample in samples),
         "s3_bytes": sum(sample["s3_bytes"] for sample in samples),
     }
@@ -265,6 +271,97 @@ def native_fingerprints(args):
     }
 
 
+def failure_details(stage, error):
+    # Contract codes and fixed transport messages are safe to retain. Do not
+    # copy arbitrary driver/SDK exception text (which may contain a ticket).
+    details = {"stage": stage, "type": type(error).__name__}
+    if isinstance(error, ContractError):
+        code = str(error)
+        if len(code) <= 128 and code and all(ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for ch in code):
+            details["check"] = code
+    if isinstance(error, AssertionError) and error.args:
+        codes = {
+            "SQL did not answer": "SQL_RESPONSE_DEADLINE",
+            "SQL did not accept the statement": "SQL_REQUEST_DEADLINE",
+            "SQL worker closed stdout before a complete response": "SQL_INCOMPLETE_RESPONSE",
+            "SQL left a reader session or pin behind": "SQL_PINS_REMAIN",
+        }
+        if isinstance(error.args[0], str) and error.args[0] in codes:
+            details["check"] = codes[error.args[0]]
+    if isinstance(error, OSError) and error.errno is not None:
+        details["errno"] = error.errno
+    if isinstance(error, json.JSONDecodeError):
+        details["json_error_position"] = error.pos
+    return details
+
+
+@contextmanager
+def recording(record):
+    """Publish completed stages to a record that remains reachable on failure."""
+    record.update(state="running", stage="prepare")
+    try:
+        yield
+    except BaseException as error:
+        record["state"] = "failed"
+        record["failure"] = failure_details(record["stage"], error)
+        raise
+    else:
+        record["state"] = "complete"
+    finally:
+        record.pop("stage", None)
+
+
+def compare_result(actual, expected, sample, code):
+    if actual != expected:
+        # Both are query results from the disposable, fixed data set.
+        sample["observed_result"] = actual
+        sample["expected_result"] = expected
+        require(False, code)
+
+
+def bounded_metadata_dsn(dsn):
+    return make_conninfo(
+        dsn, connect_timeout=PG_CONNECT_SECONDS,
+        options=f"-c statement_timeout={PG_STATEMENT_MS}",
+    )
+
+
+@contextmanager
+def measurement_watchdog(pg, deadline, report):
+    # The direct psycopg calls (including pin checks and broker handlers)
+    # are not subprocess SQL calls. Per-connection/statement limits bound
+    # ordinary waits; a deadline watchdog also stops the *owned* PostgreSQL
+    # on session expiry, waking connections even if its server stops replying.
+    # MinIO stays alive so independent audit cleanup still runs.
+    stop = Event()
+    state = {"fired": False}
+    report["measurement_watchdog"] = state
+
+    def watch():
+        if stop.wait(max(0, deadline - monotonic())):
+            return
+        state["fired"] = True
+        try:
+            if pg.poll() is None:
+                pg.send_signal(signal.SIGQUIT)  # PostgreSQL immediate shutdown.
+                try:
+                    pg.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pg.kill()
+                    pg.wait(timeout=5)
+        except BaseException as error:
+            state["stop_failure"] = failure_details("postgres_watchdog", error)
+
+    thread = Thread(target=watch, name="r6-workload-deadline")
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+    require(not state["fired"] and monotonic() <= deadline, "WORKLOAD_TIME_BUDGET")
+
+
 def write_rows(path, rows, order, routes, route):
     with path.open("w") as output:
         for ordinal, row_id in enumerate(order):
@@ -280,7 +377,7 @@ def insert_rows(sql, path):
     )
 
 
-def build_snapshot(args, services, server, store, rows, routes, order, deadline):
+def build_snapshot(args, metadata_dsn, server, rows, routes, order, deadline):
     root = args.output_dir
     data_path = root / "native-data"
     files = {route: root / f"rows-{route.lower()}.jsonl" for route in ROUTES}
@@ -290,7 +387,7 @@ def build_snapshot(args, services, server, store, rows, routes, order, deadline)
         args.driver, server.path, root / "writer-cache", args.postgres_extension,
         absolute_deadline=deadline,
     ) as writer:
-        attach(writer, services.dsn, "lake", data_path, "native_meta")
+        attach(writer, metadata_dsn, "lake", data_path, "native_meta")
         writer("CREATE TABLE lake.items(id BIGINT,embedding FLOAT[],category VARCHAR,payload VARCHAR)")
         writer("CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'items')")
         insert_rows(writer, files["B"])
@@ -324,9 +421,22 @@ def build_snapshot(args, services, server, store, rows, routes, order, deadline)
     }
 
 
+class WorkloadObjects(AuditedObjects):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.range_attempts = []
+
+    def read_range_once(self, key, version, etag, size, offset, length):
+        # AuditedObjects records a successful validated 206 response. Also
+        # count entry to the exact range adapter so failed attempts cannot
+        # masquerade as a clean warm phase or an off-clock origin miss.
+        self.range_attempts.append((key, version, offset, length))
+        return super().read_range_once(key, version, etag, size, offset, length)
+
+
 class Workload:
-    def __init__(self, args, services, server, store, data_path, identity, rows, routes, deadline):
-        self.args, self.services, self.server, self.store = args, services, server, store
+    def __init__(self, args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline):
+        self.args, self.metadata_dsn, self.server, self.store = args, metadata_dsn, server, store
         self.data_path, self.identity, self.rows, self.routes = data_path, identity, rows, routes
         self.deadline = deadline
         self.object_roles = origins(server.bound.backend)
@@ -339,136 +449,236 @@ class Workload:
         )
 
     def attach(self, sql):
-        attach(sql, self.services.dsn, "lake", self.data_path, "native_meta", self.identity["snapshot_id"])
+        attach(sql, self.metadata_dsn, "lake", self.data_path, "native_meta", self.identity["snapshot_id"])
 
-    def measure(self, sql, query):
-        statement = query.statement()
-        remaining = self.deadline - monotonic()
-        require(remaining > 0, "WORKLOAD_TIME_BUDGET")
-        mark = len(self.store.ranges)
-        start = perf_counter_ns()
-        response = sql(statement, timeout=min(90, remaining))
-        latency = perf_counter_ns() - start
-        require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
-        ranges = self.store.ranges[mark:]
+    def range_mark(self):
+        return len(self.store.ranges), len(self.store.range_attempts)
+
+    def observe_ranges(self, mark, sample):
+        succeeded, attempted = mark
+        ranges = self.store.ranges[succeeded:]
+        sample["s3_range_get_attempts"] = len(self.store.range_attempts) - attempted
+        sample["s3_range_gets"] = len(ranges)
+        sample["s3_bytes"] = sum(length for _, _, _, length in ranges)
         counts = {role: {"requests": 0, "bytes": 0} for role in ("source", "index")}
+        sample["by_role"] = counts
         for key, version, _, length in ranges:
+            require((key, version) in self.object_roles, "WORKLOAD_UNKNOWN_ORIGIN")
             role = self.object_roles[key, version]
             counts[role]["requests"] += 1
             counts[role]["bytes"] += length
-        return json.loads(response), {
-            "latency_ns": latency, "latency_ms": round(latency / 1e6, 3),
-            "s3_range_gets": len(ranges),
-            "s3_bytes": sum(item["bytes"] for item in counts.values()),
-            "by_role": counts,
-        }
 
-    def evict(self, cache):
+    @contextmanager
+    def prepared_client(self, cache, observation, trace=None):
+        # ATTACH/startup stay outside SQL latency, but cannot hide origin
+        # or device prewarming. Also reconcile the entire worker lifetime
+        # against measured query ranges (including off-clock close/gaps).
+        mark = self.range_mark()
+        device_mark = trace.mark() if trace else None
+        try:
+            with ExitStack() as stack:
+                try:
+                    sql = stack.enter_context(self.client(cache, trace))
+                    self.attach(sql)
+                finally:
+                    startup = observation["startup"] = {}
+                    self.observe_ranges(mark, startup)
+                    if trace:
+                        startup.update(trace.since(device_mark))
+                yield sql
+        finally:
+            self.observe_ranges(mark, observation.setdefault("worker_total", {}))
+
+    def measure(self, sql, query, sample):
+        statement = query.statement()
+        remaining = self.deadline - monotonic()
+        require(remaining > 0, "WORKLOAD_TIME_BUDGET")
+        mark = self.range_mark()
+        start = perf_counter_ns()
+        try:
+            response = sql(statement, timeout=min(90, remaining))
+        except BaseException:
+            sample.update(response_complete=False, attempt_elapsed_ns=perf_counter_ns() - start)
+            self.observe_ranges(mark, sample)
+            raise
+        latency = perf_counter_ns() - start
+        sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
+        self.observe_ranges(mark, sample)
+        require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
+        try:
+            return json.loads(response)
+        except json.JSONDecodeError:
+            sample["response_bytes"] = len(response.encode("utf-8"))
+            raise
+
+    def evict(self, cache, sample):
         device = cache / "blocks"
         info = device.stat()
+        sample["cache_device_major_minor"] = f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+        sample["cache_device_file_bytes"] = info.st_size
         require(info.st_dev == self.args.output_dir.stat().st_dev, "WORKLOAD_CACHE_DEVICE_CHANGED")
         require(0 < info.st_size <= CACHE_BYTES["disk"], "WORKLOAD_CACHE_DISK_BUDGET")
-        return {
-            "resident_cache_file_pages_before_restart": evict_cache_file_pages(device),
-            "cache_device_file_bytes": info.st_size,
-        }
+        sample["resident_cache_file_pages_before_restart"] = evict_cache_file_pages(device)
 
-    def pair(self, query, oracle):
-        # At most one private cache device alive at once; logs and samples survive.
-        with TemporaryDirectory(prefix="query-cache-", dir=self.args.output_dir) as directory:
-            cache = Path(directory) / "cache"
-            require(not cache.exists(), "WORKLOAD_CACHE_NOT_FRESH")
-            with self.client(cache) as first:
-                self.attach(first)
-                initial, cold = self.measure(first, query)
-                quality = validate_result(initial, query, oracle, self.rows, self.routes, self.identity)
-                require(first(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
-            resident = self.evict(cache)
-            with self.client(cache) as restarted:
-                self.attach(restarted)
-                again, disk = self.measure(restarted, query)
-                require(again == initial, "WORKLOAD_NVME_RESULT_CHANGED")
-                again, ram = self.measure(restarted, query)
-                require(again == initial, "WORKLOAD_RAM_RESULT_CHANGED")
-                require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
-            disk.update(resident)
+    def pair(self, query, record):
+        with recording(record):
+            record["stage"] = "oracle"
+            oracle = oracle_for(query, self.rows, self.routes)
+            # At most one private cache device alive at once; logs and samples survive.
+            record["stage"] = "cold_cache"
+            workers = record["workers"] = {}
+            with TemporaryDirectory(prefix="query-cache-", dir=self.args.output_dir) as directory:
+                cache = Path(directory) / "cache"
+                require(not cache.exists(), "WORKLOAD_CACHE_NOT_FRESH")
+                record["stage"] = "cold_attach"
+                with self.prepared_client(cache, workers.setdefault("cold", {})) as first:
+                    record["stage"] = "cold_query"
+                    cold = record["cold"] = {}
+                    initial = self.measure(first, query, cold)
+                    record["stage"] = "cold_validation"
+                    try:
+                        record["quality"] = validate_result(initial, query, oracle, self.rows, self.routes, self.identity)
+                    except BaseException:
+                        cold["observed_result"] = initial
+                        raise
+                    record["stage"] = "cold_close"
+                    require(first(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+                record["stage"] = "nvme_eviction"
+                disk = record["nvme_restart"] = {}
+                self.evict(cache, disk)
+                record["stage"] = "nvme_attach"
+                with self.prepared_client(cache, workers.setdefault("nvme_restart", {})) as restarted:
+                    record["stage"] = "nvme_query"
+                    again = self.measure(restarted, query, disk)
+                    record["stage"] = "nvme_validation"
+                    compare_result(again, initial, disk, "WORKLOAD_NVME_RESULT_CHANGED")
+                    record["stage"] = "ram_query"
+                    ram = record["same_process_repeat"] = {}
+                    again = self.measure(restarted, query, ram)
+                    record["stage"] = "ram_validation"
+                    compare_result(again, initial, ram, "WORKLOAD_RAM_RESULT_CHANGED")
+                    record["stage"] = "ram_close"
+                    require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
 
-            # Independently prove the physical tier for *each* latency pair,
-            # on the same private cache after its second orderly close.
-            # Ptrace timings never enter the primary uninstrumented summary.
-            proof_resident = self.evict(cache)
-            trace = DeviceReadTrace(
-                self.args.strace, cache / "blocks", self.args.output_dir / f"trace-query-{query.number}",
-            )
-            with self.client(cache, trace) as proved:
-                self.attach(proved)
-                mark = trace.mark()
-                again, proof_disk = self.measure(proved, query)
-                require(again == initial, "WORKLOAD_NVME_PROOF_RESULT_CHANGED")
-                proof_disk.update(trace.since(mark))
-                mark = trace.mark()
-                again, proof_ram = self.measure(proved, query)
-                require(again == initial, "WORKLOAD_RAM_PROOF_RESULT_CHANGED")
-                proof_ram.update(trace.since(mark))
-                require(proved(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
-            proof_disk.update(proof_resident)
-        require_no_pins(self.server.bound.backend)
-        return initial, {
-            "query_id": query.number, "group": query.group, "category": query.category,
-            "quality": quality, "cold": cold, "nvme_restart": disk, "same_process_repeat": ram,
-            "tier_proof": {
-                **pair_gate(cold, disk, ram, proof_disk, proof_ram),
-                "nvme_restart": proof_disk, "same_process_repeat": proof_ram,
-            },
-        }
-
-    def batch(self, sql, queries, references):
-        start = perf_counter_ns()
-        results = [self.measure(sql, query) for query in queries]
-        wall = perf_counter_ns() - start
-        for query, (result, _) in zip(queries, results):
-            require(result == references[query.number], "WORKLOAD_TRACE_RESULT_CHANGED")
-        samples = [sample for _, sample in results]
-        return {
-            "wall_ns": wall, "closed_loop_qps": round(len(queries) * 1e9 / wall, 4),
-            "query_ids": [query.number for query in queries],
-            "summary": summarize(samples), "samples": samples,
-        }
-
-    def trace_workload(self, hot, references, *, traced=False):
-        with TemporaryDirectory(prefix="trace-cache-", dir=self.args.output_dir) as directory:
-            cache = Path(directory) / "cache"
-            with self.client(cache) as first:
-                self.attach(first)
-                cold = self.batch(first, hot, references)
-                require(first(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
-            resident = self.evict(cache)
-            trace = DeviceReadTrace(
-                self.args.strace, cache / "blocks", self.args.output_dir / "trace-hot-device",
-            ) if traced else None
-            with self.client(cache, trace) as restarted:
-                self.attach(restarted)
-                mark = trace.mark() if trace else None
-                disk = self.batch(restarted, hot, references)
-                if trace:
-                    disk.update(trace.since(mark))
+                # Independently prove the physical tier for *each* latency
+                # pair, on the same cache after its second orderly close.
+                # Ptrace timings never enter the uninstrumented summary.
+                record["stage"] = "proof_eviction"
+                proof = record["tier_proof"] = {}
+                proof_disk = proof["nvme_restart"] = {}
+                self.evict(cache, proof_disk)
+                trace = DeviceReadTrace(
+                    self.args.strace, cache / "blocks", self.args.output_dir / f"trace-query-{query.number}",
+                )
+                record["stage"] = "proof_attach"
+                with self.prepared_client(cache, workers.setdefault("proof_nvme_restart", {}), trace) as proved:
                     mark = trace.mark()
-                ram = self.batch(restarted, hot * HOT_REPEATS, references)
-                if trace:
-                    ram.update(trace.since(mark))
-                require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
-            disk.update(resident)
-        require_no_pins(self.server.bound.backend)
-        return {
-            "cold_start_trace": cold, "nvme_start_replay": disk, "ram_steady_replay": ram,
-            "tier_gate": trace_gate(cold, disk, ram, traced=traced),
-        }
+                    record["stage"] = "proof_nvme_query"
+                    again = self.measure(proved, query, proof_disk)
+                    record["stage"] = "proof_nvme_device"
+                    proof_disk.update(trace.since(mark))
+                    record["stage"] = "proof_nvme_validation"
+                    compare_result(again, initial, proof_disk, "WORKLOAD_NVME_PROOF_RESULT_CHANGED")
+                    mark = trace.mark()
+                    record["stage"] = "proof_ram_query"
+                    proof_ram = proof["same_process_repeat"] = {}
+                    again = self.measure(proved, query, proof_ram)
+                    record["stage"] = "proof_ram_device"
+                    proof_ram.update(trace.since(mark))
+                    record["stage"] = "proof_ram_validation"
+                    compare_result(again, initial, proof_ram, "WORKLOAD_RAM_PROOF_RESULT_CHANGED")
+                    record["stage"] = "proof_close"
+                    require(proved(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+            record["stage"] = "pin_check"
+            require_no_pins(self.server.bound.backend)
+            record["stage"] = "tier_gate"
+            proof.update(pair_gate(cold, disk, ram, proof_disk, proof_ram, workers))
+            return initial
 
+    def batch(self, sql, queries, references, record, stage, observation):
+        record["stage"] = stage
+        samples = observation["samples"] = []
+        observation["query_ids"] = [query.number for query in queries]
+        results = []
+        start = perf_counter_ns()
+        try:
+            for query in queries:
+                sample = {"query_id": query.number}
+                samples.append(sample)
+                results.append(self.measure(sql, query, sample))
+        finally:
+            observation["wall_ns"] = perf_counter_ns() - start
+            observation["completed_queries"] = len(results)
+        wall = observation["wall_ns"]
+        observation.update(closed_loop_qps=round(len(queries) * 1e9 / wall, 4), summary=summarize(samples))
+        record["stage"] = stage + "_validation"
+        for query, result, sample in zip(queries, results, samples):
+            compare_result(result, references[query.number], sample, "WORKLOAD_TRACE_RESULT_CHANGED")
 
-def pair_gate(cold, disk, ram, proof_disk, proof_ram):
+    def trace_workload(self, hot, references, record, *, traced=False):
+        with recording(record):
+            record["stage"] = "cold_start_cache"
+            workers = record["workers"] = {}
+            with TemporaryDirectory(prefix="trace-cache-", dir=self.args.output_dir) as directory:
+                cache = Path(directory) / "cache"
+                record["stage"] = "cold_start_attach"
+                with self.prepared_client(cache, workers.setdefault("cold_start", {})) as first:
+                    cold = record["cold_start_trace"] = {}
+                    self.batch(first, hot, references, record, "cold_start_trace", cold)
+                    record["stage"] = "cold_start_close"
+                    require(first(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+                record["stage"] = "nvme_start_eviction"
+                disk = record["nvme_start_replay"] = {}
+                self.evict(cache, disk)
+                trace = DeviceReadTrace(
+                    self.args.strace, cache / "blocks", self.args.output_dir / "trace-hot-device",
+                ) if traced else None
+                record["stage"] = "nvme_start_attach"
+                with self.prepared_client(cache, workers.setdefault("nvme_start", {}), trace) as restarted:
+                    mark = trace.mark() if trace else None
+                    self.batch(restarted, hot, references, record, "nvme_start_replay", disk)
+                    if trace:
+                        record["stage"] = "nvme_start_device"
+                        disk.update(trace.since(mark))
+                        mark = trace.mark()
+                    ram = record["ram_steady_replay"] = {}
+                    self.batch(restarted, hot * HOT_REPEATS, references, record, "ram_steady_replay", ram)
+                    if trace:
+                        record["stage"] = "ram_steady_device"
+                        ram.update(trace.since(mark))
+                    record["stage"] = "trace_close"
+                    require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+            record["stage"] = "pin_check"
+            require_no_pins(self.server.bound.backend)
+            record["stage"] = "tier_gate"
+            record["tier_gate"] = trace_gate(cold, disk, ram, workers, traced=traced)
+
+def worker_gate(name, worker, samples, *, traced=False):
     failed = []
+    startup, total = worker["startup"], worker["worker_total"]
+    origin_fields = ("s3_range_get_attempts", "s3_range_gets", "s3_bytes")
+    if any(startup[key] != 0 for key in origin_fields):
+        failed.append(name + "_startup_origin")
+    if any(total[key] != sum(sample[key] for sample in samples) for key in origin_fields):
+        failed.append(name + "_offclock_origin")
+    if traced and (startup["logical_device_read_calls"] != 0 or startup["logical_device_read_bytes"] != 0):
+        failed.append(name + "_startup_device")
+    return failed
+
+
+def pair_gate(cold, disk, ram, proof_disk, proof_ram, workers):
+    failed = []
+    failed.extend(worker_gate("cold", workers["cold"], [cold]))
+    failed.extend(worker_gate("nvme_restart", workers["nvme_restart"], [disk, ram]))
+    failed.extend(worker_gate("proof_nvme_restart", workers["proof_nvme_restart"], [proof_disk, proof_ram], traced=True))
     if not all(cold["by_role"][role]["requests"] > 0 for role in ("source", "index")):
         failed.append("cold_origin_roles")
+    for phase, sample in (
+        ("cold", cold), ("nvme_restart", disk), ("same_process_repeat", ram),
+        ("proof_nvme_restart", proof_disk), ("proof_same_process_repeat", proof_ram),
+    ):
+        if sample["s3_range_get_attempts"] != sample["s3_range_gets"]:
+            failed.append(phase + "_failed_origin_attempt")
     for phase, sample in (("nvme_restart", disk), ("proof_nvme_restart", proof_disk)):
         if sample["resident_cache_file_pages_before_restart"] != 0:
             failed.append(phase + "_resident_pages")
@@ -485,12 +695,17 @@ def pair_gate(cold, disk, ram, proof_disk, proof_ram):
     return {"passed": not failed, "failed_checks": failed}
 
 
-def trace_gate(cold, disk, ram, *, traced):
+def trace_gate(cold, disk, ram, workers, *, traced):
     # Preserve the observed samples and explicit failure reasons rather than
     # throwing before the caller can store an otherwise valid trace result.
     failed = []
+    failed.extend(worker_gate("cold_start", workers["cold_start"], cold["samples"]))
+    failed.extend(worker_gate("nvme_start", workers["nvme_start"], disk["samples"] + ram["samples"], traced=traced))
     if not all(cold["samples"][0]["by_role"][role]["requests"] > 0 for role in ("source", "index")):
         failed.append("first_cold_origin_roles")
+    for phase, batch in (("cold_start", cold), ("nvme_start", disk), ("ram_steady", ram)):
+        if any(sample["s3_range_get_attempts"] != sample["s3_range_gets"] for sample in batch["samples"]):
+            failed.append(phase + "_failed_origin_attempt")
     if disk["resident_cache_file_pages_before_restart"] != 0:
         failed.append("nvme_resident_pages")
     if disk["summary"]["s3_range_gets"] != 0:
@@ -526,8 +741,9 @@ def summarize_pairs(pairs):
     }
 
 
-def exercise(args, services, store, rows, routes, order, queries, report, deadline):
-    backend = Backend(services.dsn, "r6_cache_workload", store)
+def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline):
+    report["stage"] = "metadata_initialize"
+    backend = Backend(metadata_dsn, "r6_cache_workload", store)
     backend.initialize(str(uuid4()), str(uuid4()))
     metadata = TypedMetadata(backend)
     metadata.initialize(1)
@@ -535,25 +751,32 @@ def exercise(args, services, store, rows, routes, order, queries, report, deadli
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
+            report["stage"] = "snapshot"
             data_path, identity, report["snapshot"] = build_snapshot(
-                args, services, server, store, rows, routes, order, deadline,
+                args, metadata_dsn, server, rows, routes, order, deadline,
             )
             store.query_only = True
-            workload = Workload(args, services, server, store, data_path, identity, rows, routes, deadline)
+            workload = Workload(args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline)
+            report["stage"] = "paired_queries"
             report["pairs"] = []
             references = {}
             for query in queries:
-                oracle = oracle_for(query, rows, routes)
-                result, pair = workload.pair(query, oracle)
+                pair = {"query_id": query.number, "group": query.group, "category": query.category}
                 report["pairs"].append(pair)
+                result = workload.pair(query, pair)
                 if query.number < HOT_QUERIES:
                     references[query.number] = result
                 if len(report["pairs"]) % 10 == 0 or len(report["pairs"]) == len(queries):
                     print(f"Paired queries: {len(report['pairs'])}/{len(queries)}", flush=True)
             report["paired_summary"] = summarize_pairs(report["pairs"])
             hot = queries[:HOT_QUERIES]
-            report["throughput"] = workload.trace_workload(hot, references)
-            report["throughput_tier_proof"] = workload.trace_workload(hot, references, traced=True)
+            report["stage"] = "throughput"
+            report["throughput"] = {}
+            workload.trace_workload(hot, references, report["throughput"])
+            report["stage"] = "throughput_tier_proof"
+            report["throughput_tier_proof"] = {}
+            workload.trace_workload(hot, references, report["throughput_tier_proof"], traced=True)
+            report["stage"] = "final_pin_check"
             require_no_pins(backend)
             # Include the final SQL cache close and worker shutdown; service
             # and object cleanup still run even when the budget is exhausted.
@@ -599,23 +822,27 @@ def run(args):
     report = {
         "schema": 1, "status": "running", "dataset": FILE_SHA256, "dimension": DIMENSION,
         "top_k": TOP_K, "query_count": args.query_count, "cache_budget_bytes": CACHE_BYTES,
-        "cache_nvme": nvme_device(args.output_dir),
         "hot_query_ids": list(range(HOT_QUERIES)), "hot_repeats": HOT_REPEATS,
         "minimum_recall_at_10": MINIMUM_RECALL,
         "provider": "minio-https-sts", "client_model": "serial-closed-loop",
         "signed_postgres_required": True,
         "session_seconds": SESSION_SECONDS, "measurement_budget_seconds": MEASUREMENT_SECONDS,
-        "native_artifacts": native_fingerprints(args),
-        "environment": {
+        "metadata_timeouts": {"connect_seconds": PG_CONNECT_SECONDS, "statement_ms": PG_STATEMENT_MS},
+    }
+    try:
+        report["stage"] = "environment"
+        report["cache_nvme"] = nvme_device(args.output_dir)
+        report["native_artifacts"] = native_fingerprints(args)
+        report["environment"] = {
             "kernel": platform.release(), "machine": platform.machine(), "python": platform.python_version(),
             "postgres": subprocess.check_output([args.pg_bin / "postgres", "--version"], text=True, timeout=5).strip(),
             "strace": subprocess.check_output([args.strace, "--version"], text=True, timeout=5).splitlines()[0],
-        },
-        "runner_sha256": file_fingerprint(Path(__file__).resolve())["sha256"],
-    }
-    try:
+        }
+        report["runner_sha256"] = file_fingerprint(Path(__file__).resolve())["sha256"]
+        report["stage"] = "dataset"
         rows, routes, order = make_rows(read_fvecs(args.data_dir / BASE_FILE, BASE_ROWS))
         queries = make_queries(read_fvecs(args.data_dir / QUERY_FILE, QUERY_ROWS), args.query_count)
+        report["stage"] = "services"
         with Services(
             args.output_dir / "services", args.pg_bin, args.minio, args.object_data_dir,
             s3_tls=True, private_socket=True,
@@ -628,25 +855,36 @@ def run(args):
             prefixes = RunPrefixes.fresh()
             broker = minio_broker(services, prefixes, duration_seconds=SESSION_SECONDS)
             audit = AuditRun(services.root_client, services.bucket, prefixes)
-            with patch.dict(os.environ, {"SSL_CERT_FILE": str(services.s3_ca)}), audit:
-                store = AuditedObjects(broker, services.bucket, prefixes.broker)
-                sealed = exercise(
-                    args, services, store, rows, routes, order, queries, report,
-                    monotonic() + MEASUREMENT_SECONDS,
-                )
-                inventory = audit.inventory()
-                require(
-                    len(sealed) == 3 and {(v.key, v.version) for v in inventory} == sealed
-                    and all(v.latest and not v.marker for v in inventory),
-                    "WORKLOAD_OBJECT_INVENTORY",
-                )
-            report["cleanup"] = {"exact_versions_deleted": audit.cleaned, "remaining_versions": 0}
+            report["stage"] = "audit_enter"
+            try:
+                with patch.dict(os.environ, {"SSL_CERT_FILE": str(services.s3_ca)}), audit:
+                    store = WorkloadObjects(broker, services.bucket, prefixes.broker)
+                    metadata_dsn = bounded_metadata_dsn(services.dsn)
+                    deadline = monotonic() + MEASUREMENT_SECONDS
+                    report["stage"] = "measurement_session"
+                    with measurement_watchdog(services.pg, deadline, report):
+                        sealed = exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline)
+                    report["stage"] = "object_inventory"
+                    inventory = audit.inventory()
+                    require(
+                        len(sealed) == 3 and {(v.key, v.version) for v in inventory} == sealed
+                        and all(v.latest and not v.marker for v in inventory),
+                        "WORKLOAD_OBJECT_INVENTORY",
+                    )
+                    report["stage"] = "object_cleanup"
+            finally:
+                if audit.cleaned is not None:
+                    report["cleanup"] = {"exact_versions_deleted": audit.cleaned, "remaining_versions": 0}
+                else:
+                    report["cleanup"] = {"status": "not_verified"}
+            report["stage"] = "service_cleanup"
             report["minio_sha256"] = services.minio_sha256
             report["cpu_affinity"] = {
                 "fixture": cpus, "postgres": sorted(os.sched_getaffinity(services.pg.pid)),
                 "minio": sorted(os.sched_getaffinity(services.s3.pid)),
             }
             require(all(value == cpus for value in report["cpu_affinity"].values()), "WORKLOAD_CPU_AFFINITY")
+        report["stage"] = "artifact_identity"
         require(native_fingerprints(args) == report["native_artifacts"], "WORKLOAD_NATIVE_ARTIFACT_CHANGED")
         require(file_fingerprint(Path(__file__).resolve())["sha256"] == report["runner_sha256"], "WORKLOAD_RUNNER_CHANGED")
         summary = report["paired_summary"]["all"]
@@ -664,10 +902,14 @@ def run(args):
             report["status"] = "tier-gate-failed"
         else:
             report["status"] = "passed"
-    except BaseException:
+    except BaseException as error:
         report["status"] = "failed"
+        report["failure"] = failure_details(report.get("stage", "prepare"), error)
         raise
     finally:
+        report.pop("stage", None)
+        if "pairs" in report:
+            report["completed_pairs"] = sum(pair.get("state") == "complete" for pair in report["pairs"])
         report["elapsed_seconds"] = round(monotonic() - started, 3)
         (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({"status": report["status"], "paired_summary": report["paired_summary"]}))
@@ -692,7 +934,7 @@ def workload_environment():
 
 def main():
     # This fixture relies on parent integration guards implemented with
-    # assertions, including private secrets, no full GET and mincore.
+    # assertions, including private secrets, no full GET and trace parsing.
     require(__debug__, "WORKLOAD_REQUIRES_ASSERTIONS")
     args = parse_args()
     with workload_environment():

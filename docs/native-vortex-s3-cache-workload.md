@@ -45,7 +45,13 @@ F/T 按精确扫描单独校验：所有距离严格小于实际第十名的 eli
 ### 延迟：逐查询配对，不把 trace 成本混入计时
 
 每条独立查询拥有一个全新的私有缓存目录。只测量 SQL 调用自提交到完整响应
-返回的单调时钟时间；进程启动、ATTACH、构造 SQL、正确性 oracle、外部缓存目录准备、缓存关闭及 OS 页逐出都在计时之外。SQL 内部 Foyer 初始化或恢复、PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。
+返回的单调时钟时间；进程启动、ATTACH、构造 SQL、正确性 oracle、外部缓存
+目录准备、缓存关闭及 OS 页逐出都在计时之外。SQL 内部 Foyer 初始化或恢复、
+PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。独立记录每个 worker
+的启动／ATTACH 和完整生命周期 origin 计数；启动不得回源，完整生命周期计数
+必须与被测查询合计吻合，禁止在非计时阶段预暖或额外回源。Range GET 记录
+精确范围 adapter 尝试次数及成功、验证过的 HTTP 206 响应／字节；任何未成功
+的尝试也拒绝资格，不能把它误当成零回源。
 
 1. **冷读**：空应用缓存，必须真实读取已封存 source 和 index 的 S3 ranges，
    记录请求数、字节及按对象角色拆分。
@@ -55,11 +61,17 @@ F/T 按精确扫描单独校验：所有距离严格小于实际第十名的 eli
 3. **同进程热读**：立即重复同一查询，结果一致、S3 请求仍为 0。
 4. **独立物理分层证据**：再次有序关闭、逐出同一私有缓存文件页，
    用 strace 跟踪新进程的全部线程，仅统计该 Foyer device 的逻辑
-   read/pread/readv 请求。逐条要求重启首查实际读取 device，随后同进程
-   重复读取 device 为 0；两次 S3 请求均为 0。每条查询都有独立证据；
+   read/pread/readv 请求。启动／ATTACH 阶段不得读取 device；逐条要求重启
+   首查实际读取 device，随后同进程重复读取 device 为 0；两次 S3 请求均为
+   0。每条查询都有独立证据；
    使用 ptrace 的时间绝不进入主延迟统计。若物理门槛失败（包括 advisory
    逐出后 `mincore` 仍有驻留页或暖读回源），报告保留已测样本、实际页数
    和具名失败检查，完成统计后拒绝资格，而非将其当成纯 NVMe/RAM 命中。
+
+配对与 trace 样本在各阶段完成后立即登记；若结果错误、transport 中断或设备
+异常必须中止，报告仍含当前查询／batch、已完成的原始计时和 I/O、可观察的
+设备值、阶段及安全的失败代码。未返回完整响应的尝试单独记录已用时与所观测
+I/O，不当作有效延迟样本；不完整运行不得获得完整资格统计。
 
 p50/p95/p99 使用最近秩（nearest-rank）定义，从未取整的原始纳秒计算。
 同时报告全部查询及过滤/不过滤子组的样本量、均值、S3 次数与字节。
@@ -97,9 +109,12 @@ QPS 及 20 条 RAM 样本不是生产 p99 估计；尾延迟主表使用 100 条
   prefix-scoped STS 角色。在专用 MinIO bucket 内只创建已登记的三个
   版本；全部 worker 退出后由独立 root audit 精确版本清理。
   benchmark 使用最长 1 小时的临时 session、45 分钟测量会话预算；会话内所有
-  SQL（包括 worker 的启动检查、ATTACH 和缓存关闭）的完整响应等待均受同一
-  绝对期限约束，返回后再次检查，最终 worker 关闭后仍核对期限；清理继续执行。
-  不刷新或换用其他凭据。入口强制已签名 scanner、Python assertions 生效并去除
+  SQL（包括 worker 的启动检查、ATTACH 和缓存关闭）非阻塞分块提交与完整
+  响应等待均受同一绝对期限约束，传输超时后终止该 worker；最终关闭后仍核对
+  期限。直接 PostgreSQL 和 broker 使用显式 5 秒连接、10 秒 statement timeout；
+  deadline watchdog 到期只停止本次自有 PostgreSQL，避免长时阻塞直连 metadata
+  请求；独立 MinIO audit 与服务清理继续执行。不刷新或换用其他凭据。入口强制
+  已签名 scanner、Python assertions 生效并去除
   ambient native 故障注入标志；所有子进程（包括版本与设备探测）在清洁环境中
   运行。没有真实 AWS 入口。
 - MinIO 为本机 loopback 服务，server-side 文件页可因发布仍然热；
