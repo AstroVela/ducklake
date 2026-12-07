@@ -2,15 +2,19 @@
 """Offline guards for the S3 qualification fixture, not an AWS emulator."""
 
 import argparse
+from contextlib import closing
 import copy
+import io
+import json
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-import boto3
+from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 HERE = Path(__file__).resolve().parent
@@ -19,11 +23,33 @@ sys.path.insert(0, str(HERE))
 import test_vane_vortex_s3_qualification as q
 from test_vane_vortex_remote_static_b_sql import sql_environment
 from vortex_remote_backend import ContractError, S3Objects, s3_client_config
+import vortex_static_b_broker as production_broker
 
 
 BUCKET = "vortex-r6-qualification-fixture"
 ACCOUNT = "123456789012"
 PREFIXES = q.RunPrefixes("0123456789abcdef" * 2)
+
+FIXTURE_CREDENTIALS = {
+    "aws_access_key_id": "ASIAFIXTUREEXAMPLE",
+    "aws_secret_access_key": "fixture-secret",
+    "aws_session_token": "fixture-session-token",
+}
+
+
+def aws_args(**kwargs):
+    values = dict(
+        bucket=BUCKET, expected_account=ACCOUNT, region="us-east-1",
+        confirm_dedicated_bucket=True, broker_profile="broker", audit_profile="auditor",
+        broker_role_name="fixture-broker", audit_role_name="fixture-auditor",
+        credentials_file=Path("/unused-fixture-credentials"),
+    )
+    values.update(kwargs)
+    return argparse.Namespace(**values)
+
+
+def session_text(name, values):
+    return f"[{name}]\n" + "".join(f"{key} = {value}\n" for key, value in values.items())
 
 
 class AuditClient:
@@ -125,18 +151,215 @@ class QualificationGuards(unittest.TestCase):
             q.aws_policies("production-bucket")
         with self.assertRaisesRegex(ContractError, "^BAD_QUALIFICATION_RUN$"):
             q.RunPrefixes("../another-run")
-        args = argparse.Namespace(
-            bucket=BUCKET, expected_account=ACCOUNT, confirm_dedicated_bucket=False,
-            broker_profile="broker", audit_profile="auditor",
-        )
-        with patch.object(q.boto3, "Session") as session:
+        args = aws_args(confirm_dedicated_bucket=False)
+        with patch.object(q, "load_session_profiles") as profiles, patch.object(q, "aws_session") as session:
             with self.assertRaisesRegex(ContractError, "^DEDICATED_AWS_BUCKET_CONFIRMATION_REQUIRED$"):
                 q.aws_clients(args)
             args.confirm_dedicated_bucket = True
             args.audit_profile = args.broker_profile
             with self.assertRaisesRegex(ContractError, "^DISTINCT_AWS_ROLES_REQUIRED$"):
                 q.aws_clients(args)
+            args.audit_profile = "auditor"
+            args.audit_role_name = args.broker_role_name
+            with self.assertRaisesRegex(ContractError, "^DISTINCT_AWS_ROLES_REQUIRED$"):
+                q.aws_clients(args)
+            args.audit_role_name = "../other"
+            with self.assertRaisesRegex(ContractError, "^BAD_AWS_ROLE_NAME$"):
+                q.aws_clients(args)
+            profiles.assert_not_called()
             session.assert_not_called()
+
+    def test_explicit_credential_file_has_no_provider_or_default_fallback(self):
+        broker = FIXTURE_CREDENTIALS
+        auditor = dict(broker, aws_access_key_id="ASIAFIXTUREAUDITOR", aws_session_token="fixture-audit-token")
+        good = session_text("broker", broker) + session_text("auditor", auditor)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "credentials"
+            path.write_text(good)
+            path.chmod(0o600)
+            self.assertEqual(q.load_session_profiles(path, ("broker", "auditor")), [broker, auditor])
+            with self.assertRaisesRegex(ContractError, "^AWS_PROFILE_REQUIRED$"):
+                q.load_session_profiles(path, ("default", "auditor"))
+            with self.assertRaisesRegex(ContractError, "^AWS_PROFILE_REQUIRED$"):
+                q.load_session_profiles(path, ("broker", "other"))
+            path.chmod(0o644)
+            with self.assertRaisesRegex(ContractError, "^AWS_CREDENTIALS_FILE_NOT_PRIVATE$"):
+                q.load_session_profiles(path, ("broker", "auditor"))
+            path.chmod(0o600)
+            for text, code in (
+                (session_text("DEFAULT", broker) + good, "AWS_CREDENTIAL_DEFAULTS_UNSUPPORTED"),
+                (good.replace("aws_session_token", "source_profile", 1), "AWS_EXPLICIT_SESSION_FIELDS_REQUIRED"),
+                (good.replace(broker["aws_session_token"], "", 1), "AWS_TEMPORARY_CREDENTIALS_REQUIRED"),
+                ("not-an-ini-file fixture-secret", "AWS_CREDENTIALS_FILE_INVALID"),
+            ):
+                with self.subTest(code=code):
+                    path.write_text(text)
+                    with self.assertRaisesRegex(ContractError, "^" + code + "$"):
+                        q.load_session_profiles(path, ("broker", "auditor"))
+
+    def test_aws_static_session_ignores_ambient_profiles_and_endpoints(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config"
+            path.write_text("[profile ambient]\nrole_arn = arn:aws:iam::000000000000:role/other\n"
+                            "credential_source = Ec2InstanceMetadata\nendpoint_url = https://other.invalid\n")
+            with patch.dict(os.environ, {
+                "AWS_PROFILE": "ambient",
+                "AWS_DEFAULT_PROFILE": "ambient",
+                "AWS_CONFIG_FILE": str(path),
+                "AWS_SHARED_CREDENTIALS_FILE": str(path),
+                "AWS_ENDPOINT_URL": "https://other.invalid",
+                "AWS_SESSION_TOKEN": "other-token",
+                "AWS_USE_FIPS_ENDPOINT": "true",
+                "AWS_USE_DUALSTACK_ENDPOINT": "true",
+            }):
+                session = q.aws_session("us-east-1", FIXTURE_CREDENTIALS)
+                self.assertIn("us-east-1", session.get_available_regions("s3", partition_name="aws"))
+                credentials = session.get_credentials().get_frozen_credentials()
+                self.assertEqual(credentials.access_key, FIXTURE_CREDENTIALS["aws_access_key_id"])
+                self.assertEqual(credentials.secret_key, FIXTURE_CREDENTIALS["aws_secret_access_key"])
+                self.assertEqual(credentials.token, FIXTURE_CREDENTIALS["aws_session_token"])
+                for name, config in (("s3", s3_client_config()), ("sts", q.sts_config())):
+                    endpoint = f"https://{name}.us-east-1.amazonaws.com"
+                    with closing(session.client(name, endpoint_url=endpoint, verify=True, config=q.aws_endpoint_config(config))) as client:
+                        self.assertEqual(client.meta.endpoint_url, endpoint)
+
+    def test_aws_preflight_verifies_both_named_roles_before_bucket_access(self):
+        credentials = [FIXTURE_CREDENTIALS, dict(FIXTURE_CREDENTIALS, aws_access_key_id="ASIAFIXTUREAUDITOR")]
+        sessions = [Mock(), Mock()]
+        sts = [Mock(), Mock()]
+        s3 = [Mock(), Mock()]
+        args = aws_args()
+        for session, identity, objects, role in zip(
+            sessions, sts, s3, (args.broker_role_name, args.audit_role_name),
+        ):
+            session.get_available_regions.return_value = ["us-east-1"]
+            session.client.side_effect = lambda name, identity=identity, objects=objects, **_: (
+                identity if name == "sts" else objects
+            )
+            identity.get_caller_identity.return_value = {
+                "Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/{role}/test-session",
+            }
+        s3[1].head_bucket.return_value = {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-east-1"}}}
+        s3[1].get_bucket_policy.return_value = {"Policy": json.dumps(q.aws_policies(BUCKET)["bucket_tls"])}
+        s3[1].get_bucket_encryption.return_value = {
+            "ServerSideEncryptionConfiguration": {"Rules": [
+                {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}},
+            ]},
+        }
+        s3[1].get_object_lock_configuration.side_effect = ClientError(
+            {"Error": {"Code": "ObjectLockConfigurationNotFoundError"}}, "GetObjectLockConfiguration",
+        )
+        with patch.object(q, "load_session_profiles", return_value=credentials) as load, patch.object(
+            q, "aws_session", side_effect=sessions,
+        ) as session:
+            self.assertEqual(q.aws_clients(args), tuple(s3))
+            load.assert_called_once_with(args.credentials_file, ("broker", "auditor"))
+            self.assertEqual([call.args for call in session.call_args_list], [("us-east-1", c) for c in credentials])
+        s3[1].get_object_lock_configuration.assert_called_once_with(Bucket=BUCKET, ExpectedBucketOwner=ACCOUNT)
+        s3[1].get_bucket_encryption.assert_called_once_with(Bucket=BUCKET, ExpectedBucketOwner=ACCOUNT)
+        for session in sessions:
+            self.assertEqual([call.args[0] for call in session.client.call_args_list], ["sts", "s3"])
+            self.assertTrue(all(call.kwargs["verify"] is True for call in session.client.call_args_list))
+        for session in sessions:
+            session.client.reset_mock()
+        sts[1].get_caller_identity.return_value["Arn"] = f"arn:aws:sts::{ACCOUNT}:assumed-role/other/test-session"
+        with patch.object(q, "load_session_profiles", return_value=credentials), patch.object(
+            q, "aws_session", side_effect=sessions,
+        ):
+            with self.assertRaisesRegex(ContractError, "^AWS_ROLE_MISMATCH$"):
+                q.aws_clients(args)
+        for session in sessions:
+            self.assertEqual([call.args[0] for call in session.client.call_args_list], ["sts"])
+
+    def test_aws_object_lock_fails_closed(self):
+        client = Mock()
+        client.get_object_lock_configuration.return_value = {"ObjectLockConfiguration": {"ObjectLockEnabled": "Enabled"}}
+        with self.assertRaisesRegex(ContractError, "^AWS_OBJECT_LOCK_UNSUPPORTED$"):
+            q.require_unlocked_bucket(client, BUCKET, ACCOUNT)
+        client.get_object_lock_configuration.assert_called_once_with(Bucket=BUCKET, ExpectedBucketOwner=ACCOUNT)
+        client.get_object_lock_configuration.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "GetObjectLockConfiguration")
+        with self.assertRaises(ClientError):
+            q.require_unlocked_bucket(client, BUCKET, ACCOUNT)
+
+    def test_aws_sse_s3_bucket_is_explicitly_verified(self):
+        client = Mock()
+        for algorithm in ("AES256", "aws:kms", "aws:kms:dsse"):
+            client.get_bucket_encryption.return_value = {
+                "ServerSideEncryptionConfiguration": {"Rules": [
+                    {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": algorithm}},
+                ]},
+            }
+            if algorithm == "AES256":
+                q.require_sse_s3_bucket(client, BUCKET, ACCOUNT)
+            else:
+                with self.assertRaisesRegex(ContractError, "^AWS_SSE_S3_REQUIRED$"):
+                    q.require_sse_s3_bucket(client, BUCKET, ACCOUNT)
+        self.assertEqual(client.get_bucket_encryption.call_count, 3)
+        self.assertTrue(all(
+            call.kwargs == {"Bucket": BUCKET, "ExpectedBucketOwner": ACCOUNT}
+            for call in client.get_bucket_encryption.call_args_list
+        ))
+        client.get_bucket_encryption.return_value = {}
+        with self.assertRaisesRegex(ContractError, "^AWS_SSE_S3_REQUIRED$"):
+            q.require_sse_s3_bucket(client, BUCKET, ACCOUNT)
+
+    def test_auditor_has_only_required_bucket_and_object_permissions(self):
+        statements = q.aws_policies(BUCKET)["auditor"]["Statement"]
+        actions = {action for statement in statements for action in statement["Action"]}
+        self.assertEqual(actions, {
+            "s3:ListBucket", "s3:GetBucketPolicy", "s3:GetBucketObjectLockConfiguration",
+            "s3:GetEncryptionConfiguration", "s3:ListBucketVersions",
+            "s3:DeleteObjectVersion", "s3:PutObject",
+        })
+        for statement in statements:
+            if "s3:DeleteObjectVersion" in statement["Action"]:
+                self.assertEqual(statement["Condition"], q.explicit_version_condition())
+                self.assertEqual(
+                    set(statement["Resource"]),
+                    {"arn:aws:s3:::" + BUCKET + "/" + q.ROOT + root + "/*" for root in ("broker", "control")},
+                )
+            if "s3:PutObject" in statement["Action"]:
+                self.assertEqual(statement["Resource"], ["arn:aws:s3:::" + BUCKET + "/" + q.ROOT + "control/*"])
+
+    def test_expected_s3_error_rejects_unrelated_or_unbounded_responses(self):
+        ticket = q.Ticket("PUT", "fixture", "https://fixture.invalid/?X-Amz-Security-Token=fixture", ())
+        cases = (
+            (400, b"<Error><Code>BadDigest</Code></Error>", None),
+            (400, b"<Error><Code>RequestTimeout</Code></Error>", "QUALIFICATION_S3_ERROR_CODE"),
+            (403, b"<Error><Code>BadDigest</Code></Error>", "QUALIFICATION_S3_ERROR_STATUS"),
+            (400, b"not XML", "QUALIFICATION_S3_ERROR_XML"),
+            (400, b"x" * (q.MAX_ERROR_BYTES + 1), "QUALIFICATION_S3_ERROR_BUDGET"),
+        )
+        for status, data, error in cases:
+            with self.subTest(error=error):
+                response = io.BytesIO(data)
+                response.status = status
+                with patch.object(q, "_send_once", return_value=response) as send:
+                    if error is None:
+                        q.expect_s3_error(ticket, b"fixture", 400, "BadDigest")
+                    else:
+                        with self.assertRaisesRegex(ContractError, "^" + error + "$"):
+                            q.expect_s3_error(ticket, b"fixture", 400, "BadDigest")
+                    send.assert_called_once_with(ticket, b"fixture")
+
+    def test_production_broker_uses_explicit_nondefault_signing_region(self):
+        endpoint = "https://s3.us-west-2.amazonaws.com"
+        argv = ["broker", "--socket", "/unused", "--pg-schema", "fixture", "--bucket", BUCKET,
+                "--prefix", PREFIXES.broker, "--s3-endpoint", endpoint, "--s3-region", "us-west-2"]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {"AWS_DEFAULT_REGION": "us-east-1"}):
+            with patch.object(q.boto3, "client", side_effect=ContractError("FIXTURE_STOP")) as create:
+                with self.assertRaisesRegex(ContractError, "^FIXTURE_STOP$"):
+                    production_broker.main()
+            call = create.call_args
+            self.assertEqual(call.args, ("s3",))
+            self.assertEqual(call.kwargs["region_name"], "us-west-2")
+            self.assertEqual(call.kwargs["endpoint_url"], endpoint)
+            session = q.aws_session("us-east-1", FIXTURE_CREDENTIALS)
+            with closing(session.client(*call.args, **call.kwargs)) as client:
+                store = S3Objects(client, BUCKET, PREFIXES.broker)
+                ticket = store.ticket(PREFIXES.broker + "object", version="fixture-version")
+                query = parse_qs(urlsplit(ticket.url).query)
+                self.assertIn("/us-west-2/s3/aws4_request", query["X-Amz-Credential"][0])
 
     def test_role_identity_and_tls_policy(self):
         arn = f"arn:aws:sts::{ACCOUNT}:assumed-role/broker/test-session"
@@ -164,10 +387,10 @@ class QualificationGuards(unittest.TestCase):
     def test_signed_aws_wire_profile_without_network(self):
         # Synthetic credentials only; this proves local URL/header construction,
         # not any Amazon service result.
-        client = boto3.client(
-            "s3", endpoint_url="https://s3.us-east-1.amazonaws.com", region_name="us-east-1",
-            aws_access_key_id="ASIAFIXTUREEXAMPLE", aws_secret_access_key="fixture-secret",
-            aws_session_token="fixture-session-token", config=s3_client_config(),
+        session = q.aws_session("us-east-1", FIXTURE_CREDENTIALS)
+        client = session.client(
+            "s3", endpoint_url="https://s3.us-east-1.amazonaws.com", verify=True,
+            config=q.aws_endpoint_config(s3_client_config()),
         )
         store = S3Objects(client, BUCKET, PREFIXES.broker)
         key = PREFIXES.broker + "object"

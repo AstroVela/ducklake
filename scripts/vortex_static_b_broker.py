@@ -413,12 +413,13 @@ def main():
     from vortex_remote_backend import Backend, S3Objects, s3_client_config
 
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("socket", "pg-schema", "s3-endpoint", "bucket", "prefix"):
+    for name in ("socket", "pg-schema", "s3-endpoint", "s3-region", "bucket", "prefix"):
         parser.add_argument("--" + name, required=True)
     args = parser.parse_args()
     client = boto3.client(
         "s3",
         endpoint_url=args.s3_endpoint,
+        region_name=args.s3_region,
         config=s3_client_config(),
     )
     backend = Backend(

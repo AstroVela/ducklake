@@ -574,7 +574,8 @@ def check_broker_restart(path, backend, context, services):
         DUCKLAKE_VORTEX_PG_DSN=services.dsn,
         AWS_ACCESS_KEY_ID="r6-admin",
         AWS_SECRET_ACCESS_KEY=services.secret,
-        AWS_DEFAULT_REGION="us-east-1",
+        # The production CLI's explicit signing region must win.
+        AWS_DEFAULT_REGION="us-west-2",
     )
     for variable in ("AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"):
         env.pop(variable, None)
@@ -588,6 +589,8 @@ def check_broker_restart(path, backend, context, services):
         "r6_static_b",
         "--s3-endpoint",
         services.endpoint,
+        "--s3-region",
+        "us-east-1",
         "--bucket",
         services.bucket,
         "--prefix",
