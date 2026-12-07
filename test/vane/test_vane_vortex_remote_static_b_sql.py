@@ -167,6 +167,26 @@ def read_sql_line(stream, pending, deadline):
 
 
 @contextmanager
+def private_sql_home():
+    context = TemporaryDirectory(prefix="r6-sql-home-")
+    home = Path(context.__enter__())
+    try:
+        yield home
+    except BaseException as primary:
+        try:
+            context.__exit__(type(primary), primary, primary.__traceback__)
+        except BaseException as cleanup:
+            primary.sql_home_cleanup = cleanup
+        raise
+    else:
+        try:
+            context.__exit__(None, None, None)
+        except BaseException as cleanup:
+            cleanup.sql_home_cleanup_only = True
+            raise
+
+
+@contextmanager
 def sql_client(
     executable,
     socket,
@@ -179,8 +199,7 @@ def sql_client(
     absolute_deadline=None,
     command_prefix=(),
 ):
-    with ExitStack() as stack:
-        home = Path(stack.enter_context(TemporaryDirectory(prefix="r6-sql-home-")))
+    with private_sql_home() as home:
         env = sql_environment(socket, cache, home)
         if extra_env:
             assert not ({"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"} & extra_env.keys())

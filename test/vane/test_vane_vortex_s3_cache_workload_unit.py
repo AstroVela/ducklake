@@ -24,7 +24,9 @@ sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
 from vortex_remote_backend import ContractError
-from test_vane_vortex_remote_static_b_sql import CompleteSQLResponseError, SQLWorkerCleanupError, read_sql_line, sql_client
+from test_vane_vortex_remote_static_b_sql import (
+    CompleteSQLResponseError, SQLWorkerCleanupError, private_sql_home, read_sql_line, sql_client,
+)
 
 
 def origin_sample(gets=0, size=0, *, attempts=None):
@@ -635,6 +637,19 @@ class WorkloadTests(unittest.TestCase):
             self.assertEqual(counts["logical_device_read_bytes"], 4096)
             self.assertEqual(counts["ambiguous_device_events"], 1)  # completion outside response window
 
+    def test_device_return_value_uses_trailing_delimiter_not_literal_path(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = w.DeviceReadTrace(Path("/usr/bin/strace"), root / "blocks", root / "trace")
+            log = root / "trace.1"
+            log.write_bytes(
+                b'1.000020000 pread64(5</tmp/run = 0 sample/blocks>, "x", 8192, 0) = 8192 <0.000001000>\n'
+                b'1.000030000 pread64(5</tmp/run = 2 sample/blocks>, "x", 4096, 0) = 4096 <0.000001000>\n'
+                b'1.000040000 pread64(5</tmp/run = 2 sample/blocks>, "x", 4096, 0) = -1 EIO (Input/output error) <0.000001000>\n'
+            )
+            counts = trace.between({}, trace.mark())
+            self.assertEqual(counts, {"logical_device_read_calls": 3, "logical_device_read_bytes": 12288})
+
     def test_zero_and_failed_read_completion_cannot_cross_response_boundary(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1060,6 +1075,68 @@ class WorkloadTests(unittest.TestCase):
         finally:
             broker.close()
             auditor.close()
+
+    def test_shared_owned_service_stop_records_early_and_forced_exit_codes(self):
+        from vortex_remote_services import LocalPostgres
+        local = object.__new__(LocalPostgres)
+        clean, early, forced = Mock(pid=1), Mock(pid=2), Mock(pid=3)
+        clean.poll.return_value = None
+        clean.wait.return_value = 0
+        early.poll.return_value = 7
+        forced.poll.return_value = None
+        forced.wait.side_effect = (subprocess.TimeoutExpired("fixture", 15), -signal.SIGKILL)
+        local.processes = [clean, early, forced]
+        local.logs, local.process_exit_observations = [], []
+        local.stop_processes()
+        by_pid = {item["pid"]: item for item in local.process_exit_observations}
+        self.assertEqual(by_pid[1], {"pid": 1, "before_stop": None, "terminate_requested": True,
+                                     "kill_requested": False, "exit_code": 0})
+        self.assertEqual(by_pid[2], {"pid": 2, "before_stop": 7, "terminate_requested": False,
+                                     "kill_requested": False, "exit_code": 7})
+        self.assertEqual(by_pid[3], {"pid": 3, "before_stop": None, "terminate_requested": True,
+                                     "kill_requested": True, "exit_code": -signal.SIGKILL})
+        early.terminate.assert_not_called()
+        forced.kill.assert_called_once()
+
+    def test_benchmark_service_exit_gate_rejects_early_exit_and_unexpected_kill(self):
+        records = [
+            {"role": "postgres", "before_stop": None, "terminate_requested": True, "kill_requested": False, "exit_code": 0},
+            {"role": "minio", "before_stop": None, "terminate_requested": True, "kill_requested": False, "exit_code": -signal.SIGTERM},
+        ]
+        w.require_orderly_service_exits(records)
+        for change in ({"before_stop": 0, "terminate_requested": False}, {"exit_code": 7},
+                       {"kill_requested": True, "exit_code": -signal.SIGKILL}):
+            malformed = copy.deepcopy(records)
+            malformed[0].update(change)
+            with self.assertRaisesRegex(ContractError, "WORKLOAD_SERVICE_EXIT"):
+                w.require_orderly_service_exits(malformed)
+
+    def test_cache_and_private_home_cleanup_do_not_replace_query_failure(self):
+        cache = Mock()
+        cache.__enter__ = Mock(return_value="/private/cache")
+        cache.__exit__ = Mock(side_effect=OSError(5, "fixture cleanup error"))
+        record = {}
+        with self.assertRaisesRegex(ContractError, "WORKLOAD_PRIMARY"):
+            with w.recording(record):
+                record["stage"] = "query"
+                with w.preserved_exit(cache, record, "cache_cleanup", "cache_cleanup_failure"):
+                    raise ContractError("WORKLOAD_PRIMARY")
+        self.assertEqual(record["failure"]["check"], "WORKLOAD_PRIMARY")
+        self.assertEqual(record["cache_cleanup_failure"], {"stage": "cache_cleanup", "type": "OSError", "errno": 5})
+        home = Mock()
+        home.__enter__ = Mock(return_value="/private/home")
+        home.__exit__ = Mock(side_effect=OSError(39, "fixture home cleanup error"))
+        with patch("test_vane_vortex_remote_static_b_sql.TemporaryDirectory", return_value=home):
+            with self.assertRaisesRegex(ContractError, "WORKLOAD_PRIMARY") as caught:
+                with private_sql_home():
+                    raise ContractError("WORKLOAD_PRIMARY")
+            details = w.failure_details("query", caught.exception)
+            self.assertEqual(details["check"], "WORKLOAD_PRIMARY")
+            self.assertEqual(details["home_cleanup"], {"stage": "sql_home_cleanup", "type": "OSError", "errno": 39})
+            with self.assertRaises(OSError) as caught:
+                with private_sql_home():
+                    pass
+            self.assertEqual(w.failure_details("worker", caught.exception)["check"], "SQL_HOME_CLEANUP")
 
     def test_nested_fixture_cleanup_preserves_primary_and_distinct_failures(self):
         outer, inner = Mock(), Mock()

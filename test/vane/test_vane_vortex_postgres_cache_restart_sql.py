@@ -44,7 +44,7 @@ CLOSE_CACHE = "SELECT closed FROM ducklake_vortex_close_remote_cache()"
 DEVICE_SYSCALLS = ("read", "readv", "pread64", "preadv", "preadv2")
 READ_START = tuple((name + "(").encode() for name in DEVICE_SYSCALLS)
 READ_RESUME = tuple(("<... " + name + " resumed>").encode() for name in DEVICE_SYSCALLS)
-READ_RESULT = re.compile(rb" = (-?[0-9]+)(?:\s|$)")
+READ_RESULT = re.compile(rb"(-?[0-9]+)(?: [A-Z][A-Z0-9_]+(?: \([^\n]*\))?)?")
 TRACE_TIMESTAMP = re.compile(rb"^([0-9]+)\.([0-9]{1,9})\s+")
 TRACE_DURATION = re.compile(rb" <([0-9]+)\.([0-9]{1,9})>$")
 
@@ -120,14 +120,18 @@ class DeviceReadTrace:
                     assert body.startswith(READ_RESUME), body
                     if time_window is not None:
                         ambiguous += 1
-                result = READ_RESULT.search(body)
+                duration = TRACE_DURATION.search(body)
+                assert duration is not None, "Device read lacks syscall duration"
+                # -y includes the literal device path before the return
+                # value. Parse the actual trailing delimiter, never the
+                # first ` = n ` fragment in a path or decoded argument.
+                _, delimiter, result_text = body[:duration.start()].rpartition(b") = ")
+                result = READ_RESULT.fullmatch(result_text) if delimiter else None
                 assert result is not None, body
                 size += max(0, int(result.group(1)))
                 # Check every completed syscall, even a zero-byte or failed
                 # read: it still must not cross a query/gap boundary.
                 if started:
-                    duration = TRACE_DURATION.search(body)
-                    assert duration is not None, "Device read lacks syscall duration"
                     event_ns += trace_ns(*duration.groups())
                 check_timestamp(event_ns)
         counts = {"logical_device_read_calls": calls, "logical_device_read_bytes": size}

@@ -311,6 +311,11 @@ def failure_details(stage, error):
     kill_failure = getattr(error, "sql_worker_kill_failure", None)
     if kill_failure is not None:
         details["worker_kill_failure"] = failure_details("sql_worker_kill", kill_failure)
+    home_cleanup = getattr(error, "sql_home_cleanup", None)
+    if home_cleanup is not None:
+        details["home_cleanup"] = failure_details("sql_home_cleanup", home_cleanup)
+    if getattr(error, "sql_home_cleanup_only", False):
+        details["check"] = "SQL_HOME_CLEANUP"
     return details
 
 
@@ -727,6 +732,36 @@ def preserved_exit(context, report, cleanup_stage, cleanup_failure_key):
             report["stage"] = previous
 
 
+def require_orderly_service_exits(observations):
+    require(len(observations) == 2 and {item["role"] for item in observations} == {"postgres", "minio"},
+            "WORKLOAD_SERVICE_EXIT_INVENTORY")
+    require(all(
+        item.get("before_stop") is None and item["terminate_requested"] and not item["kill_requested"]
+        and item.get("exit_code") in (0, -signal.SIGTERM) and "stop_error_type" not in item
+        for item in observations
+    ), "WORKLOAD_SERVICE_EXIT")
+
+
+@contextmanager
+def observed_services(context, report):
+    try:
+        with preserved_exit(context, report, "service_cleanup", "service_cleanup_failure") as services:
+            yield services
+    finally:
+        roles = {}
+        for role, name in (("postgres", "pg"), ("minio", "s3")):
+            process = getattr(context, name, None)
+            if process is not None:
+                roles[process.pid] = role
+        observations = [
+            {**item, "role": roles.get(item["pid"], "unknown")}
+            for item in context.process_exit_observations
+        ]
+        report["service_exit_observations"] = observations
+    report["stage"] = "service_exit"
+    require_orderly_service_exits(observations)
+
+
 @contextmanager
 def recorded_audit(audit, report):
     """Preserve the primary failure before independent exact cleanup."""
@@ -1052,7 +1087,8 @@ class Workload:
             # At most one private cache device alive at once; logs and samples survive.
             record["stage"] = "cold_cache"
             workers = record["workers"] = {}
-            with TemporaryDirectory(prefix="query-cache-", dir=self.args.output_dir) as directory:
+            cache_context = TemporaryDirectory(prefix="query-cache-", dir=self.args.output_dir)
+            with preserved_exit(cache_context, record, "cache_cleanup", "cache_cleanup_failure") as directory:
                 cache = Path(directory) / "cache"
                 require(not cache.exists(), "WORKLOAD_CACHE_NOT_FRESH")
                 record["stage"] = "cold_attach"
@@ -1167,7 +1203,8 @@ class Workload:
         with recording(record):
             record["stage"] = "cold_start_cache"
             workers = record["workers"] = {}
-            with TemporaryDirectory(prefix="trace-cache-", dir=self.args.output_dir) as directory:
+            cache_context = TemporaryDirectory(prefix="trace-cache-", dir=self.args.output_dir)
+            with preserved_exit(cache_context, record, "cache_cleanup", "cache_cleanup_failure") as directory:
                 cache = Path(directory) / "cache"
                 record["stage"] = "cold_start_attach"
                 with self.prepared_client(cache, workers.setdefault("cold_start", {})) as first:
@@ -1445,7 +1482,7 @@ def run(args):
             args.output_dir / "services", args.pg_bin, args.minio, args.object_data_dir,
             s3_tls=True, private_socket=True,
         )
-        with preserved_exit(service_context, report, "service_cleanup", "service_cleanup_failure") as services:
+        with observed_services(service_context, report) as services:
             report["tls_negative_controls"] = check_minio_tls(services)
             report["metadata_transport"] = services.assert_private_transport()
             object_dev = services.object_root.stat().st_dev

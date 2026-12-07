@@ -93,6 +93,9 @@ worker 最终成功计数，原计数不覆盖；完整通过还要求观测成�
 不完整运行不得获得完整资格统计。独立 audit 若清理失败，单独记录清理阶段与安全
 错误码，保留在进入 audit 清理之前的主失败，且不声称版本已经回收。broker 或
 服务退出异常同样独立登记；未确认 broker handler join 时不声称最终 origin 对账完成。
+本机 PostgreSQL／MinIO 自有进程的实际 teardown 前 poll、terminate/kill 请求及最终
+退出码一并保留；正常资格要求二者都未提前退出、未被强制 kill，并受控结束。
+私有 cache 目录或 worker HOME 删除失败也独立登记，不替换原查询错误。
 
 p50/p95/p99 使用最近秩（nearest-rank）定义，从未取整的原始纳秒计算。
 同时报告全部查询及过滤/不过滤子组的样本量、均值、S3 次数与字节。
