@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -175,12 +176,15 @@ def validate_result(result, query, oracle, rows, routes, identity):
         require(all(hit[key] == row[key] for key in BUSINESS), "WORKLOAD_WRONG_VISIBLE_DATA")
         require(query.category is None or row["category"] == query.category, "WORKLOAD_FILTER_MISMATCH")
         distance = hit["distance"]
+        expected_distance = score(row["embedding"], query.point)
+        # JSON may spell a Float32 with a shorter decimal representation;
+        # compare the actual returned Float32 bits to the independent score.
         require(
-            math.isfinite(distance) and distance >= 0
-            and math.isclose(distance, score(row["embedding"], query.point), rel_tol=1e-5, abs_tol=1e-4),
+            type(distance) in (int, float) and math.isfinite(distance) and distance >= 0
+            and F32.unpack(F32.pack(distance))[0] == expected_distance,
             "WORKLOAD_DISTANCE_MISMATCH",
         )
-        distances.append(distance)
+        distances.append(expected_distance)
         seen.add(row_id)
         ranked_routes[routes[row_id]] += 1
     require(distances == sorted(distances), "WORKLOAD_RANK_ORDER")
@@ -325,12 +329,14 @@ class Workload:
         attach(sql, self.services.dsn, "lake", self.data_path, "native_meta", self.identity["snapshot_id"])
 
     def measure(self, sql, query):
-        require(monotonic() < self.deadline, "WORKLOAD_TIME_BUDGET")
         statement = query.statement()
+        remaining = self.deadline - monotonic()
+        require(remaining > 0, "WORKLOAD_TIME_BUDGET")
         mark = len(self.store.ranges)
         start = perf_counter_ns()
-        response = sql(statement)
+        response = sql(statement, timeout=min(90, remaining))
         latency = perf_counter_ns() - start
+        require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
         ranges = self.store.ranges[mark:]
         counts = {role: {"requests": 0, "bytes": 0} for role in ("source", "index")}
         for key, version, _, length in ranges:
@@ -363,15 +369,14 @@ class Workload:
                 self.attach(first)
                 initial, cold = self.measure(first, query)
                 quality = validate_result(initial, query, oracle, self.rows, self.routes, self.identity)
-                require(all(item["requests"] > 0 for item in cold["by_role"].values()), "WORKLOAD_COLD_ORIGIN_MISSING")
                 require(first(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             resident = self.evict(cache)
             with self.client(cache) as restarted:
                 self.attach(restarted)
                 again, disk = self.measure(restarted, query)
-                require(again == initial and disk["s3_range_gets"] == 0, "WORKLOAD_NVME_REPEAT")
+                require(again == initial, "WORKLOAD_NVME_RESULT_CHANGED")
                 again, ram = self.measure(restarted, query)
-                require(again == initial and ram["s3_range_gets"] == 0, "WORKLOAD_RAM_REPEAT")
+                require(again == initial, "WORKLOAD_RAM_RESULT_CHANGED")
                 require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             disk.update(resident)
 
@@ -386,23 +391,35 @@ class Workload:
                 self.attach(proved)
                 mark = trace.mark()
                 again, proof_disk = self.measure(proved, query)
-                require(again == initial and proof_disk["s3_range_gets"] == 0, "WORKLOAD_NVME_PROOF_REPEAT")
+                require(again == initial, "WORKLOAD_NVME_PROOF_RESULT_CHANGED")
                 proof_disk.update(trace.since(mark))
                 mark = trace.mark()
                 again, proof_ram = self.measure(proved, query)
-                require(again == initial and proof_ram["s3_range_gets"] == 0, "WORKLOAD_RAM_PROOF_REPEAT")
+                require(again == initial, "WORKLOAD_RAM_PROOF_RESULT_CHANGED")
                 proof_ram.update(trace.since(mark))
                 require(proved(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             proof_disk.update(proof_resident)
         require_no_pins(self.server.bound.backend)
-        tier_passed = (
-            proof_disk["logical_device_read_calls"] > 0 and proof_disk["logical_device_read_bytes"] > 0
-            and proof_ram["logical_device_read_calls"] == 0 and proof_ram["logical_device_read_bytes"] == 0
-        )
+        failed = []
+        if not all(cold["by_role"][role]["requests"] > 0 for role in ("source", "index")):
+            failed.append("cold_origin_roles")
+        for phase, sample in (
+            ("nvme_restart", disk), ("same_process_repeat", ram),
+            ("proof_nvme_restart", proof_disk), ("proof_same_process_repeat", proof_ram),
+        ):
+            if sample["s3_range_gets"] != 0:
+                failed.append(phase + "_origin")
+        if proof_disk["logical_device_read_calls"] <= 0 or proof_disk["logical_device_read_bytes"] <= 0:
+            failed.append("proof_nvme_device")
+        if proof_ram["logical_device_read_calls"] != 0 or proof_ram["logical_device_read_bytes"] != 0:
+            failed.append("proof_ram_device")
         return initial, {
             "query_id": query.number, "group": query.group, "category": query.category,
             "quality": quality, "cold": cold, "nvme_restart": disk, "same_process_repeat": ram,
-            "tier_proof": {"passed": tier_passed, "nvme_restart": proof_disk, "same_process_repeat": proof_ram},
+            "tier_proof": {
+                "passed": not failed, "failed_checks": failed,
+                "nvme_restart": proof_disk, "same_process_repeat": proof_ram,
+            },
         }
 
     def batch(self, sql, queries, references):
@@ -424,7 +441,6 @@ class Workload:
             with self.client(cache) as first:
                 self.attach(first)
                 cold = self.batch(first, hot, references)
-                require(cold["summary"]["s3_range_gets"] > 0, "WORKLOAD_TRACE_COLD_ORIGIN_MISSING")
                 require(first(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             resident = self.evict(cache)
             trace = DeviceReadTrace(
@@ -434,20 +450,37 @@ class Workload:
                 self.attach(restarted)
                 mark = trace.mark() if trace else None
                 disk = self.batch(restarted, hot, references)
-                require(disk["summary"]["s3_range_gets"] == 0, "WORKLOAD_TRACE_NVME_ORIGIN")
                 if trace:
                     disk.update(trace.since(mark))
-                    require(disk["logical_device_read_calls"] > 0 and disk["logical_device_read_bytes"] > 0, "WORKLOAD_TRACE_NVME_PROOF")
                     mark = trace.mark()
                 ram = self.batch(restarted, hot * HOT_REPEATS, references)
-                require(ram["summary"]["s3_range_gets"] == 0, "WORKLOAD_TRACE_RAM_ORIGIN")
                 if trace:
                     ram.update(trace.since(mark))
-                    require(ram["logical_device_read_calls"] == 0 and ram["logical_device_read_bytes"] == 0, "WORKLOAD_TRACE_RAM_PROOF")
                 require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             disk.update(resident)
         require_no_pins(self.server.bound.backend)
-        return {"cold_start_trace": cold, "nvme_start_replay": disk, "ram_steady_replay": ram}
+        return {
+            "cold_start_trace": cold, "nvme_start_replay": disk, "ram_steady_replay": ram,
+            "tier_gate": trace_gate(cold, disk, ram, traced=traced),
+        }
+
+
+def trace_gate(cold, disk, ram, *, traced):
+    # Preserve the observed samples and explicit failure reasons rather than
+    # throwing before the caller can store an otherwise valid trace result.
+    failed = []
+    if not all(cold["samples"][0]["by_role"][role]["requests"] > 0 for role in ("source", "index")):
+        failed.append("first_cold_origin_roles")
+    if disk["summary"]["s3_range_gets"] != 0:
+        failed.append("nvme_origin")
+    if ram["summary"]["s3_range_gets"] != 0:
+        failed.append("ram_origin")
+    if traced:
+        if disk["logical_device_read_calls"] <= 0 or disk["logical_device_read_bytes"] <= 0:
+            failed.append("nvme_device")
+        if ram["logical_device_read_calls"] != 0 or ram["logical_device_read_bytes"] != 0:
+            failed.append("ram_device")
+    return {"passed": not failed, "failed_checks": failed}
 
 
 def summarize_pairs(pairs):
@@ -504,13 +537,22 @@ def exercise(args, services, store, rows, routes, order, queries, report, deadli
             thread.join()
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("driver", "pack", "pg-bin", "minio", "postgres-extension", "data-dir", "output-dir", "object-data-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--strace", type=Path, default=shutil.which("strace"))
     parser.add_argument("--query-count", type=int, choices=(8, 16, 32, 64, 100), default=100)
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def literal_output_path(path):
+    resolved = path.resolve()
+    require(not any(ch in str(resolved) for ch in "*?[]{}\\"), "WORKLOAD_LITERAL_OUTPUT_PATH")
+    return resolved
+
+
+def run(args):
     cpus = sorted(os.sched_getaffinity(0))
     require(len(cpus) == 2, "WORKLOAD_REQUIRES_TWO_CPUS")
     require(args.strace is not None and os.access(args.strace, os.X_OK), "WORKLOAD_STRACE_REQUIRED")
@@ -523,7 +565,7 @@ def main():
         )) and args.postgres_extension.is_file() and args.data_dir.is_dir(),
         "WORKLOAD_EXECUTABLE_INPUT",
     )
-    args.output_dir = args.output_dir.resolve()
+    args.output_dir = literal_output_path(args.output_dir)
     args.output_dir.mkdir(mode=0o700)
     require(shutil.disk_usage(args.output_dir).free >= 1024 * MIB, "WORKLOAD_FREE_DISK_BUDGET")
     started = monotonic()
@@ -534,6 +576,7 @@ def main():
         "hot_query_ids": list(range(HOT_QUERIES)), "hot_repeats": HOT_REPEATS,
         "minimum_recall_at_10": MINIMUM_RECALL,
         "provider": "minio-https-sts", "client_model": "serial-closed-loop",
+        "signed_postgres_required": True,
         "session_seconds": SESSION_SECONDS, "measurement_budget_seconds": MEASUREMENT_SECONDS,
         "native_artifacts": native_fingerprints(args),
         "environment": {
@@ -544,49 +587,53 @@ def main():
         "runner_sha256": file_fingerprint(Path(__file__).resolve())["sha256"],
     }
     try:
-        with qualification_environment():
-            os.environ.update(
-                RAYON_NUM_THREADS="2", OMP_NUM_THREADS="1", OMP_THREAD_LIMIT="1",
-                GOMAXPROCS="2", MALLOC_ARENA_MAX="2",
-            )
-            rows, routes, order = make_rows(read_fvecs(args.data_dir / BASE_FILE, BASE_ROWS))
-            queries = make_queries(read_fvecs(args.data_dir / QUERY_FILE, QUERY_ROWS), args.query_count)
-            with Services(
-                args.output_dir / "services", args.pg_bin, args.minio, args.object_data_dir,
-                s3_tls=True, private_socket=True,
-            ) as services:
-                report["tls_negative_controls"] = check_minio_tls(services)
-                report["metadata_transport"] = services.assert_private_transport()
-                object_dev = services.object_root.stat().st_dev
-                report["minio_object_device"] = f"{os.major(object_dev)}:{os.minor(object_dev)}"
-                report["minio_and_cache_share_device"] = object_dev == args.output_dir.stat().st_dev
-                prefixes = RunPrefixes.fresh()
-                broker = minio_broker(services, prefixes, duration_seconds=SESSION_SECONDS)
-                audit = AuditRun(services.root_client, services.bucket, prefixes)
-                with patch.dict(os.environ, {"SSL_CERT_FILE": str(services.s3_ca)}), audit:
-                    store = AuditedObjects(broker, services.bucket, prefixes.broker)
-                    sealed = exercise(
-                        args, services, store, rows, routes, order, queries, report,
-                        monotonic() + MEASUREMENT_SECONDS,
-                    )
-                    inventory = audit.inventory()
-                    require(
-                        len(sealed) == 3 and {(v.key, v.version) for v in inventory} == sealed
-                        and all(v.latest and not v.marker for v in inventory),
-                        "WORKLOAD_OBJECT_INVENTORY",
-                    )
-                report["cleanup"] = {"exact_versions_deleted": audit.cleaned, "remaining_versions": 0}
-                report["minio_sha256"] = services.minio_sha256
-                report["cpu_affinity"] = {
-                    "fixture": cpus, "postgres": sorted(os.sched_getaffinity(services.pg.pid)),
-                    "minio": sorted(os.sched_getaffinity(services.s3.pid)),
-                }
-                require(all(value == cpus for value in report["cpu_affinity"].values()), "WORKLOAD_CPU_AFFINITY")
+        rows, routes, order = make_rows(read_fvecs(args.data_dir / BASE_FILE, BASE_ROWS))
+        queries = make_queries(read_fvecs(args.data_dir / QUERY_FILE, QUERY_ROWS), args.query_count)
+        with Services(
+            args.output_dir / "services", args.pg_bin, args.minio, args.object_data_dir,
+            s3_tls=True, private_socket=True,
+        ) as services:
+            report["tls_negative_controls"] = check_minio_tls(services)
+            report["metadata_transport"] = services.assert_private_transport()
+            object_dev = services.object_root.stat().st_dev
+            report["minio_object_device"] = f"{os.major(object_dev)}:{os.minor(object_dev)}"
+            report["minio_and_cache_share_device"] = object_dev == args.output_dir.stat().st_dev
+            prefixes = RunPrefixes.fresh()
+            broker = minio_broker(services, prefixes, duration_seconds=SESSION_SECONDS)
+            audit = AuditRun(services.root_client, services.bucket, prefixes)
+            with patch.dict(os.environ, {"SSL_CERT_FILE": str(services.s3_ca)}), audit:
+                store = AuditedObjects(broker, services.bucket, prefixes.broker)
+                sealed = exercise(
+                    args, services, store, rows, routes, order, queries, report,
+                    monotonic() + MEASUREMENT_SECONDS,
+                )
+                inventory = audit.inventory()
+                require(
+                    len(sealed) == 3 and {(v.key, v.version) for v in inventory} == sealed
+                    and all(v.latest and not v.marker for v in inventory),
+                    "WORKLOAD_OBJECT_INVENTORY",
+                )
+            report["cleanup"] = {"exact_versions_deleted": audit.cleaned, "remaining_versions": 0}
+            report["minio_sha256"] = services.minio_sha256
+            report["cpu_affinity"] = {
+                "fixture": cpus, "postgres": sorted(os.sched_getaffinity(services.pg.pid)),
+                "minio": sorted(os.sched_getaffinity(services.s3.pid)),
+            }
+            require(all(value == cpus for value in report["cpu_affinity"].values()), "WORKLOAD_CPU_AFFINITY")
         require(native_fingerprints(args) == report["native_artifacts"], "WORKLOAD_NATIVE_ARTIFACT_CHANGED")
+        require(file_fingerprint(Path(__file__).resolve())["sha256"] == report["runner_sha256"], "WORKLOAD_RUNNER_CHANGED")
         summary = report["paired_summary"]["all"]
-        if summary["quality"]["below_0_8"]:
+        report["gates"] = {
+            "recall": summary["quality"]["below_0_8"] == 0,
+            "physical_tier": (
+                summary["physical_tier_proof"]["failed"] == 0
+                and report["throughput"]["tier_gate"]["passed"]
+                and report["throughput_tier_proof"]["tier_gate"]["passed"]
+            ),
+        }
+        if not report["gates"]["recall"]:
             report["status"] = "recall-gate-failed"
-        elif summary["physical_tier_proof"]["failed"]:
+        elif not report["gates"]["physical_tier"]:
             report["status"] = "tier-gate-failed"
         else:
             report["status"] = "passed"
@@ -598,6 +645,31 @@ def main():
         (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({"status": report["status"], "paired_summary": report["paired_summary"]}))
     require(report["status"] == "passed", "WORKLOAD_QUALIFICATION_GATE")
+
+
+@contextmanager
+def workload_environment():
+    # The benchmark must not inherit the parent's credentials or the
+    # native integration driver's deliberate fault/admission gates.
+    with qualification_environment():
+        for name in tuple(os.environ):
+            if name.startswith("DUCKLAKE_VORTEX_TEST_"):
+                os.environ.pop(name)
+        os.environ.update(
+            RAYON_NUM_THREADS="2", OMP_NUM_THREADS="1", OMP_THREAD_LIMIT="1",
+            GOMAXPROCS="2", MALLOC_ARENA_MAX="2",
+            DUCKLAKE_VORTEX_TEST_REQUIRE_SIGNED_POSTGRES="1",
+        )
+        yield
+
+
+def main():
+    # This fixture relies on parent integration guards implemented with
+    # assertions, including private secrets, no full GET and mincore.
+    require(__debug__, "WORKLOAD_REQUIRES_ASSERTIONS")
+    args = parse_args()
+    with workload_environment():
+        run(args)
 
 
 if __name__ == "__main__":

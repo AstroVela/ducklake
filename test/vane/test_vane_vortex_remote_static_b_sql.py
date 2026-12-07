@@ -113,6 +113,24 @@ def sql_environment(socket, cache, home):
     )
 
 
+def read_sql_line(stream, pending, deadline):
+    # Waiting for the first byte is not a response deadline: a native
+    # driver may write a JSON line in multiple pipe writes.
+    search_from = 0
+    while True:
+        newline = pending.find(b"\n", search_from)
+        if newline >= 0:
+            line = bytes(pending[:newline])
+            del pending[:newline + 1]
+            return line.decode("utf-8")
+        search_from = len(pending)
+        remaining = deadline - time.monotonic()
+        assert remaining > 0 and select.select([stream], [], [], remaining)[0], "SQL did not answer"
+        chunk = os.read(stream.fileno(), 64 * 1024)
+        assert chunk, "SQL worker closed stdout before a complete response"
+        pending.extend(chunk)
+
+
 @contextmanager
 def sql_client(
     executable,
@@ -141,17 +159,21 @@ def sql_client(
             command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            text=True,
             env=env,
         ))
         if interrupt_pid is not None:
             interrupt_pid.append(child.pid)
 
-        def query(sql, error=None, *, allow_success=False):
-            child.stdin.write(sql + "\n")
+        pending = bytearray()
+
+        def query(sql, error=None, *, allow_success=False, timeout=None):
+            seconds = query_timeout if timeout is None else min(query_timeout, timeout)
+            assert seconds > 0, "SQL did not answer"
+            deadline = time.monotonic() + seconds
+            child.stdin.write((sql + "\n").encode("utf-8"))
             child.stdin.flush()
-            assert select.select([child.stdout], [], [], query_timeout)[0], "SQL did not answer"
-            line = child.stdout.readline().rstrip("\n")
+            line = read_sql_line(child.stdout, pending, deadline)
+            assert time.monotonic() <= deadline, "SQL did not answer"
             status, _, result = line.partition(" ")
             if error and (status != "OK" or not allow_success):
                 assert status == "ERROR" and error in result, line

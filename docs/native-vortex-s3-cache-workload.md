@@ -43,8 +43,7 @@ snapshot/revision/file 身份、B/F/T eligible 与最终 ranked 路由。独立 
 ### 延迟：逐查询配对，不把 trace 成本混入计时
 
 每条独立查询拥有一个全新的私有缓存目录。只测量 SQL 调用自提交到完整响应
-返回的单调时钟时间；进程启动、ATTACH、构造 SQL、正确性 oracle、缓存关闭
-及 OS 页逐出都在计时之外。
+返回的单调时钟时间；进程启动、ATTACH、构造 SQL、正确性 oracle、外部缓存目录准备、缓存关闭及 OS 页逐出都在计时之外。SQL 内部 Foyer 初始化或恢复、PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。
 
 1. **冷读**：空应用缓存，必须真实读取已封存 source 和 index 的 S3 ranges，
    记录请求数、字节及按对象角色拆分。
@@ -57,12 +56,12 @@ snapshot/revision/file 身份、B/F/T eligible 与最终 ranked 路由。独立 
    read/pread/readv 请求。逐条要求重启首查实际读取 device，随后同进程
    重复读取 device 为 0；两次 S3 请求均为 0。每条查询都有独立证据；
    使用 ptrace 的时间绝不进入主延迟统计。若物理证据失败，报告保留
-   所有样本并标记资格失败，而非将其当成纯 RAM 命中。
+   所有样本和失败检查（包括暖读回源）并标记资格失败，而非将其当成纯 RAM 命中。
 
 p50/p95/p99 使用最近秩（nearest-rank）定义，从未取整的原始纳秒计算。
 同时报告全部查询及过滤/不过滤子组的样本量、均值、S3 次数与字节。
 逐查询的 serial service QPS 是样本数除以各 SQL 服务时间之和，**不包含**
-逐查询重建进程和 cache setup，不是多客户端吞吐上限。
+逐查询重建进程、ATTACH 和 SQL 外部缓存目录准备/关闭/逐出；包含 SQL 内缓存初始化或恢复，不是多客户端吞吐上限。
 
 ### 吞吐：固定热集合的闭环 trace
 
@@ -71,7 +70,7 @@ p50/p95/p99 使用最近秩（nearest-rank）定义，从未取整的原始纳�
 - fresh cache 上执行一次 trace（4 次），记录 **cold-start trace** 闭环 QPS。
   除首查外后续可能受益于前面填充的缓存，并非四次都完全冷。
 - 有序关闭、确认 OS 缓存页逐出、重新启动并按同样顺序 replay（4 次），
-  记录 **NVMe-start replay**；必须全程无 S3，后面的查询可能已从 RAM 命中。
+  记录 **NVMe-start replay**；必须全程无 S3，后面的查询可能已从 RAM 命中；cold-start 首查必须同时读取 source 和 index。
 - 同进程连续重放 5 轮（20 次），记录 **RAM steady replay** 闭环 QPS。
 - 另用同样的 trace 做独立 instrumented trial，重启 replay 必须实际读 device，
   全部 20 次 steady replay 的 device reads 与 S3 请求必须为 0。
@@ -94,15 +93,14 @@ QPS 及 20 条 RAM 样本不是生产 p99 估计；尾延迟主表使用 100 条
   DuckDB secret 目录、固定复制并校验的 MinIO binary、TLS 和独立
   prefix-scoped STS 角色。在专用 MinIO bucket 内只创建已登记的三个
   版本；全部 worker 退出后由独立 root audit 精确版本清理。
-  benchmark 使用最长 1 小时的临时 session、45 分钟测量预算，不刷新或
-  换用其他凭据。没有真实 AWS 入口。
+  benchmark 使用最长 1 小时的临时 session、45 分钟测量预算，每条 SQL 的完整响应等待受剩余预算约束，返回后再次检查，不刷新或换用其他凭据。入口强制已签名 scanner、Python assertions 生效并去除 ambient native 故障注入标志；所有子进程（包括版本与设备探测）在清洁环境中运行。没有真实 AWS 入口。
 - MinIO 为本机 loopback 服务，server-side 文件页可因发布仍然热；
   application-cache cold 不等于 MinIO server cold，也不等于云网络访问。
   设备读统计是逻辑文件读取，不是物理 NVMe sector counters。
 
 Linux 上安装 [isolated fixture dependencies](../test/vane/requirements-remote-backend.txt)，
 使用与当前分支对应的原生 driver、packer、已签名 PostgreSQL scanner、固定
-MinIO 和 PostgreSQL。准备 R5 文档中固定 hash 的 SIFT 输入。fresh 目录：
+MinIO 和 PostgreSQL。准备 R5 文档中固定 hash 的 SIFT 输入。fresh 目录（报告路径必须是字面路径，不含 SQL glob 元字符）：
 
 ```bash
 cpus="$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')"

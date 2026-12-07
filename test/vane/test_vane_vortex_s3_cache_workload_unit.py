@@ -4,9 +4,12 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -15,6 +18,7 @@ sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
 from vortex_remote_backend import ContractError
+from test_vane_vortex_remote_static_b_sql import read_sql_line
 
 
 class WorkloadTests(unittest.TestCase):
@@ -90,7 +94,9 @@ class WorkloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "WORKLOAD_WRONG_VISIBLE_DATA"):
             w.validate_result(wrong, query, oracle, rows, routes, identity)
         wrong = copy.deepcopy(result)
-        wrong["hits"][1]["distance"] += 9
+        # Smaller than the old absolute/relative tolerance but different
+        # Float32 bits: this must not qualify.
+        wrong["hits"][1]["distance"] += 0.000005
         with self.assertRaisesRegex(ContractError, "WORKLOAD_DISTANCE_MISMATCH"):
             w.validate_result(wrong, query, oracle, rows, routes, identity)
         wrong = copy.deepcopy(result)
@@ -144,7 +150,8 @@ class WorkloadTests(unittest.TestCase):
         workload.object_roles = {("source", "v1"): "source", ("index", "v2"): "index"}
         query = w.Query(0, [0.0] * w.DIMENSION, None)
 
-        def sql(_):
+        def sql(_, *, timeout):
+            self.assertEqual(timeout, 90)
             workload.store.ranges.extend([("source", "v1", 0, 12), ("index", "v2", 4, 8)])
             return '{"hits":[],"diagnostics":"{}"}'
 
@@ -154,6 +161,80 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(sample["s3_range_gets"], 2)
         self.assertEqual(sample["s3_bytes"], 20)
         self.assertEqual(sample["by_role"]["index"], {"requests": 1, "bytes": 8})
+
+    def test_trace_gate_preserves_cold_role_and_warm_failure_reasons(self):
+        cold = {
+            "samples": [
+                {"by_role": {"source": {"requests": 0}, "index": {"requests": 1}}},
+                {"by_role": {"source": {"requests": 2}, "index": {"requests": 1}}},
+            ],
+            "summary": {"s3_range_gets": 4},
+        }
+        disk = {"summary": {"s3_range_gets": 1}, "logical_device_read_calls": 2, "logical_device_read_bytes": 4096}
+        ram = {"summary": {"s3_range_gets": 0}, "logical_device_read_calls": 1, "logical_device_read_bytes": 4096}
+        self.assertEqual(
+            w.trace_gate(cold, disk, ram, traced=True),
+            {"passed": False, "failed_checks": ["first_cold_origin_roles", "nvme_origin", "ram_device"]},
+        )
+        self.assertEqual(ram["logical_device_read_bytes"], 4096)
+        self.assertEqual(cold["summary"]["s3_range_gets"], 4)
+
+    def test_query_deadline_is_checked_after_return_and_bounds_timeout(self):
+        workload = object.__new__(w.Workload)
+        workload.deadline = 10
+        workload.store = Mock()
+        workload.store.ranges = []
+        workload.object_roles = {}
+        query = w.Query(0, [0.0] * w.DIMENSION, None)
+        sql = Mock(return_value='{"hits":[],"diagnostics":"{}"}')
+        with patch.object(w, "monotonic", side_effect=(9.5, 10.1)), patch.object(w, "perf_counter_ns", side_effect=(1, 2)):
+            with self.assertRaisesRegex(ContractError, "WORKLOAD_TIME_BUDGET"):
+                workload.measure(sql, query)
+        self.assertEqual(sql.call_args.kwargs["timeout"], 0.5)
+
+    def test_pipe_reader_preserves_lines_and_times_out_incomplete_response(self):
+        reader, writer = os.pipe()
+        try:
+            with os.fdopen(reader, "rb", buffering=0) as stream:
+                os.write(writer, b"OK first\nOK second\n")
+                pending = bytearray()
+                self.assertEqual(read_sql_line(stream, pending, time.monotonic() + 2), "OK first")
+                self.assertEqual(read_sql_line(stream, pending, time.monotonic() + 2), "OK second")
+                os.write(writer, b"OK incomplete")
+                with self.assertRaisesRegex(AssertionError, "SQL did not answer"):
+                    read_sql_line(stream, pending, time.monotonic() + 0.02)
+        finally:
+            os.close(writer)
+
+    def test_literal_paths_reject_glob_before_creating_output(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(w.literal_output_path(root / "valid"), root / "valid")
+            for name in ("a*", "a?", "a[0]", "a{1}", "a\\b"):
+                with self.assertRaisesRegex(ContractError, "WORKLOAD_LITERAL_OUTPUT_PATH"):
+                    w.literal_output_path(root / name)
+                self.assertFalse((root / name).exists())
+
+    def test_environment_isolated_and_signature_forced_before_any_child(self):
+        ambient = {
+            "AWS_SESSION_TOKEN": "fixture", "PGSERVICE": "fixture", "SSLKEYLOGFILE": "fixture",
+            "DUCKLAKE_VORTEX_TEST_ADMISSION_GATE": "/fixture/gate",
+            "DUCKLAKE_VORTEX_TEST_HOLDER_ADMISSION_GATE": "/fixture/holder",
+            "DUCKLAKE_VORTEX_TEST_INTERRUPT": "1",
+            "DUCKLAKE_VORTEX_TEST_REQUIRE_SIGNED_POSTGRES": "0",
+        }
+        with patch.dict(os.environ, ambient):
+            with w.workload_environment():
+                self.assertFalse((set(ambient) - {"DUCKLAKE_VORTEX_TEST_REQUIRE_SIGNED_POSTGRES"}) & os.environ.keys())
+                self.assertEqual(os.environ["DUCKLAKE_VORTEX_TEST_REQUIRE_SIGNED_POSTGRES"], "1")
+                self.assertEqual(os.environ["GOMAXPROCS"], "2")
+                result = subprocess.run(
+                    [sys.executable, "-O", "-B", "-I", str(HERE / "test_vane_vortex_s3_cache_workload.py"), "--help"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("WORKLOAD_REQUIRES_ASSERTIONS", result.stderr)
+            self.assertTrue(all(os.environ[name] == value for name, value in ambient.items()))
 
     def test_invalid_minio_session_budget_is_rejected_before_client_creation(self):
         from test_vane_vortex_s3_qualification import minio_broker
