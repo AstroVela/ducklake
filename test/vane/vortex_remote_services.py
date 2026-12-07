@@ -235,11 +235,13 @@ class Services(LocalPostgres):
         self, root, pg_bin, minio, object_root, *, postgres_tls=False, s3_tls=False, private_socket=False,
     ):
         super().__init__(root, pg_bin, postgres_tls=postgres_tls, private_socket=private_socket)
-        self.minio, self.object_root = minio, object_root
+        # The file whose bytes are hash-pinned must be the file Popen
+        # executes, even when argparse receives a relative executable path.
+        self.minio, self.object_root = minio.resolve(strict=True), object_root
         self.s3_tls = s3_tls
         self.owns_object_root = False
         digest = hashlib.sha256()
-        with minio.open("rb") as binary:
+        with self.minio.open("rb") as binary:
             while chunk := binary.read(1024 * 1024):
                 digest.update(chunk)
         if digest.hexdigest() != MINIO_SHA:

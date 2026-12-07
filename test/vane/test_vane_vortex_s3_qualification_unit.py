@@ -178,9 +178,15 @@ class QualificationGuards(unittest.TestCase):
                 "MINIO_UPDATE": "on", "MINIO_ROOT_USER": "ambient", "MINIO_ROOT_PASSWORD": "ambient",
                 "MINIO_SITE_REGION": "ambient", "AWS_SESSION_TOKEN": "ambient",
             }):
-                services = local_services.Services(
-                    root / "services", root / "pg-bin", binary, root / "objects", private_socket=True,
-                )
+                cwd = Path.cwd()
+                try:
+                    os.chdir(root)
+                    services = local_services.Services(
+                        root / "services", root / "pg-bin", Path("minio"), root / "objects", private_socket=True,
+                    )
+                finally:
+                    os.chdir(cwd)
+            self.assertEqual(services.minio, binary.resolve())
             self.assertEqual(services.env["MINIO_UPDATE"], "off")
             self.assertEqual(services.env["MINIO_ROOT_USER"], "r6-admin")
             self.assertEqual(services.env["MINIO_ROOT_PASSWORD"], services.secret)
