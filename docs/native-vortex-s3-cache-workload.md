@@ -86,7 +86,9 @@ PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。独立记录�
 若日志本身不完整或边界观测异常，另记并不覆盖原失败。SQL 完整 ERROR 响应与传输失败分别标记；worker EOF 关闭的非零
 状态或超时另记，不覆盖原查询／校验异常；传输失败时也记录实际退出码和
 是否请求 coordinator kill，区分自行崩溃与受控中断。失败尝试的已用时和所观测 I/O
-不当作有效延迟。每次 origin attempt 有独立 token，样本记录起止 event 游标；
+不当作有效延迟。每次 origin attempt 有独立 token，样本记录起止 event 游标；起停时钟与 origin event
+游标在同一短锁内原子采样，attempt/success 也在该锁内登记（不持锁执行网络或 trace I/O），
+避免停表后才到达的成功响应被计入原应答。
 中止后已派发的 GET 可能仍完成，保留原观测并在 handler 全部退出后按 attempt
 关联补记各 query（包括完整运行但 soft tier gate 失败、batch 结果校验失败）／
 worker 最终成功计数，原计数不覆盖；完整通过还要求观测成功 token 集与该样本

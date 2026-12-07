@@ -13,7 +13,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
-from threading import Event
+from threading import Event, Lock, Thread
 import unittest
 from unittest.mock import Mock, patch
 
@@ -213,7 +213,7 @@ class WorkloadTests(unittest.TestCase):
     def test_measurement_counts_only_this_query_and_exact_object_versions(self):
         workload = object.__new__(w.Workload)
         workload.deadline = 100
-        workload.store = Mock()
+        workload.store = Mock(origin_lock=Lock())
         workload.store.origin_events = origin_events(("old", "v", 0, 99))
         workload.object_roles = {("source", "v1"): "source", ("index", "v2"): "index"}
         query = w.Query(0, [0.0] * w.DIMENSION, None)
@@ -308,7 +308,7 @@ class WorkloadTests(unittest.TestCase):
 
     def test_prepared_client_records_entire_worker_and_prequery_activity(self):
         workload = object.__new__(w.Workload)
-        workload.store = Mock(origin_events=[])
+        workload.store = Mock(origin_lock=Lock(), origin_events=[])
         workload.object_roles = {("source", "v"): "source"}
         workload.client = Mock(return_value=nullcontext(Mock()))
         trace = Mock()
@@ -397,10 +397,67 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(record["batch"]["samples"][1]["observed_result"], "wrong")
         self.assertEqual(record["batch"]["samples"][1]["expected_result"], "second")
 
+    def test_origin_success_racing_stop_clock_is_not_in_response_cursor(self):
+        for fail in (False, True):
+            with self.subTest(failed=fail):
+                workload = object.__new__(w.Workload)
+                workload.deadline = 100
+                store = object.__new__(w.WorkloadObjects)
+                store.origin_lock, store.origin_events = Lock(), []
+                workload.store = store
+                workload.object_roles = {("source", "v"): "source"}
+                token, entry = object(), ("source", "v", 0, 4)
+                go, attempting, done = Event(), Event(), Event()
+
+                def late_success():
+                    go.wait()
+                    attempting.set()
+                    store.record_origin("success", token, entry)
+                    done.set()
+
+                thread = Thread(target=late_success)
+                thread.start()
+                ticks = iter((10, 100))
+
+                def clock():
+                    stamp = next(ticks)
+                    if stamp == 100:
+                        # Called while the stop clock/cursor lock is owned;
+                        # a broker completion is ready but cannot append yet.
+                        go.set()
+                        self.assertTrue(attempting.wait(1))
+                        self.assertFalse(done.is_set())
+                    return stamp
+
+                def sql(*_, **__):
+                    store.record_origin("attempt", token, entry)
+                    if fail:
+                        raise ContractError("WORKLOAD_PRIMARY")
+                    return "{}"
+
+                sample = {}
+                try:
+                    with patch.object(w, "monotonic", return_value=1), patch.object(w, "perf_counter_ns", side_effect=clock):
+                        if fail:
+                            with self.assertRaisesRegex(ContractError, "WORKLOAD_PRIMARY"):
+                                workload.measure(sql, w.Query(0, [0.0] * w.DIMENSION, None), sample)
+                        else:
+                            workload.measure(sql, w.Query(0, [0.0] * w.DIMENSION, None), sample)
+                finally:
+                    go.set(); thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+                self.assertTrue(done.is_set())
+                self.assertEqual(sample["s3_range_get_attempts"], 1)
+                self.assertEqual(sample["s3_range_gets"], 0)
+                report = {"pairs": [{"cold": sample}]}
+                workload.finish_origin_accounting(report, 0, sample["origin_event_end"], complete=False)
+                self.assertEqual(sample["origin_after_broker_join"]["s3_range_gets"], 1)
+                self.assertTrue(sample["origin_attribution_changed"])
+
     def test_failed_sql_attempt_retains_observed_origin_without_valid_latency(self):
         workload = object.__new__(w.Workload)
         workload.deadline = 100
-        workload.store = Mock(origin_events=[])
+        workload.store = Mock(origin_lock=Lock(), origin_events=[])
         workload.object_roles = {("source", "v"): "source"}
         query = w.Query(0, [0.0] * w.DIMENSION, None)
         request = ("source", "v", 0, 4)
@@ -435,7 +492,7 @@ class WorkloadTests(unittest.TestCase):
         workload.object_roles = {("source", "v"): "source"}
         request = ("source", "v", 0, 4)
         first, second = object(), object()
-        workload.store = Mock(origin_events=[
+        workload.store = Mock(origin_lock=Lock(), origin_events=[
             ("attempt", first, request), ("attempt", second, request),
             ("success", second, request), ("success", first, request),
         ])
@@ -457,7 +514,7 @@ class WorkloadTests(unittest.TestCase):
         workload.object_roles = {("source", "v"): "source"}
         request = ("source", "v", 0, 4)
         first, second = object(), object()
-        workload.store = Mock(origin_events=[
+        workload.store = Mock(origin_lock=Lock(), origin_events=[
             ("attempt", first, request), ("attempt", second, request),
             ("success", second, request), ("success", first, request),
         ])
@@ -481,7 +538,7 @@ class WorkloadTests(unittest.TestCase):
         workload.object_roles = {("source", "v"): "source", ("index", "v"): "index"}
         first, second = object(), object()
         a_range, b_range = ("source", "v", 0, 4), ("index", "v", 0, 4)
-        workload.store = Mock(origin_events=[
+        workload.store = Mock(origin_lock=Lock(), origin_events=[
             ("attempt", first, a_range), ("attempt", second, b_range),
             ("success", first, a_range), ("success", second, b_range),
         ])
@@ -507,7 +564,7 @@ class WorkloadTests(unittest.TestCase):
     def test_broker_join_reconciles_every_origin_event_outside_workers(self):
         workload = object.__new__(w.Workload)
         workload.object_roles = {("source", "v"): "source"}
-        workload.store = Mock(origin_events=origin_events(("source", "v", 0, 4), ("source", "v", 4, 8)))
+        workload.store = Mock(origin_lock=Lock(), origin_events=origin_events(("source", "v", 0, 4), ("source", "v", 4, 8)))
         report = {
             "pairs": [{"workers": {"cold": {"worker_total": origin_sample(1, 4)}}}],
             "throughput": {"workers": {}}, "throughput_tier_proof": {"workers": {}},
@@ -694,7 +751,7 @@ class WorkloadTests(unittest.TestCase):
             )
             workload = object.__new__(w.Workload)
             workload.deadline = time.monotonic() + 10
-            workload.store = Mock(origin_events=[])
+            workload.store = Mock(origin_lock=Lock(), origin_events=[])
             workload.object_roles = {}
             sample = {}
             with sql_client(Path(sys.executable), root / "socket", root / "cache", driver) as sql:
@@ -792,7 +849,7 @@ class WorkloadTests(unittest.TestCase):
             timeline = w.DeviceTimeline(trace)
             workload = object.__new__(w.Workload)
             workload.deadline = time.monotonic() + 10
-            workload.store = Mock(origin_events=[])
+            workload.store = Mock(origin_lock=Lock(), origin_events=[])
             workload.object_roles = {}
             q = w.Query(0, [0.0] * w.DIMENSION, None)
 
@@ -826,7 +883,7 @@ class WorkloadTests(unittest.TestCase):
             timeline = w.DeviceTimeline(trace)
             workload = object.__new__(w.Workload)
             workload.deadline = time.monotonic() + 10
-            workload.store = Mock(origin_events=[])
+            workload.store = Mock(origin_lock=Lock(), origin_events=[])
             workload.object_roles = {}
 
             def sql(*_, **__):
@@ -922,7 +979,7 @@ class WorkloadTests(unittest.TestCase):
     def test_query_deadline_is_checked_after_return_and_bounds_timeout(self):
         workload = object.__new__(w.Workload)
         workload.deadline = 10
-        workload.store = Mock()
+        workload.store = Mock(origin_lock=Lock())
         workload.store.origin_events = []
         workload.object_roles = {}
         query = w.Query(0, [0.0] * w.DIMENSION, None)

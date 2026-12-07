@@ -425,15 +425,15 @@ def decode_device_intervals(timeline, intervals, record, *, primary_failed):
 @contextmanager
 def device_observation(timeline, sample, record=None, stage="device_observation", *, gap=None):
     if timeline is None:
-        yield (lambda: None, lambda *_: None)
+        yield (lambda *_: None, lambda *_: None)
         return
     frozen_end = frozen_clock = None
     intervals = []
     gap_interval = None
 
-    def begin():
+    def begin(boundary=None):
         # Actual Python submission boundary, after the per-TID stat sweep.
-        clock = trace_boundary()
+        clock = trace_boundary() if boundary is None else boundary
         if gap_interval is not None:
             gap_interval.finish = clock
         timeline.clock = clock
@@ -848,6 +848,13 @@ class WorkloadObjects(AuditedObjects):
         super().__init__(*args)
         self.origin_guard = origin_guard
         self.origin_events = []
+        self.origin_lock = Lock()
+
+    def record_origin(self, kind, token, entry):
+        # Only append under the same short lock as query clock/cursor
+        # sampling. Never hold it across network or trace I/O.
+        with self.origin_lock:
+            self.origin_events.append((kind, token, entry))
 
     def read_range_once(self, key, version, etag, size, offset, length):
         # A single append-only event stream gives one cursor for attempts
@@ -855,12 +862,12 @@ class WorkloadObjects(AuditedObjects):
         # after the native SQL worker has already been cancelled.
         entry = (key, version, offset, length)
         token = object()
-        self.origin_events.append(("attempt", token, entry))
+        self.record_origin("attempt", token, entry)
         # Handler threads do not inherit the main thread's ContextVar; bind
         # the same session guard around the actual shared range adapter.
         with http_request_guard(self.origin_guard):
             data = super().read_range_once(key, version, etag, size, offset, length)
-        self.origin_events.append(("success", token, entry))
+        self.record_origin("success", token, entry)
         return data
 
 
@@ -882,7 +889,16 @@ class Workload:
         attach(sql, self.metadata_dsn, "lake", self.data_path, "native_meta", self.identity["snapshot_id"])
 
     def range_mark(self):
-        return len(self.store.origin_events)
+        with self.store.origin_lock:
+            return len(self.store.origin_events)
+
+    def query_boundary(self, timeline):
+        # One linearized clock + origin cursor sample. A late GET cannot
+        # append success between the SQL stop clock and the event cursor.
+        with self.store.origin_lock:
+            clock = trace_boundary() if timeline is not None else None
+            stamp = clock.monotonic_ns if clock is not None else perf_counter_ns()
+            return stamp, clock, len(self.store.origin_events)
 
     def populate_origin_counts(self, attempts, ranges, sample):
         sample["s3_range_get_attempts"] = attempts
@@ -897,10 +913,11 @@ class Workload:
             counts[role]["bytes"] += length
 
     def observe_ranges(self, mark, sample, end=None):
-        if end is None:
-            end = self.range_mark()
+        with self.store.origin_lock:
+            if end is None:
+                end = len(self.store.origin_events)
+            events = self.store.origin_events[mark:end]
         sample.update(origin_event_start=mark, origin_event_end=end)
-        events = self.store.origin_events[mark:end]
         self.populate_origin_counts(
             sum(kind == "attempt" for kind, _, _ in events),
             [entry for kind, _, entry in events if kind == "success"], sample,
@@ -945,16 +962,13 @@ class Workload:
         query_stage = record["stage"] if record is not None else None
         try:
             with device_observation(timeline, sample, record, device_stage, gap=gap) as (begin, freeze):
-                mark = self.range_mark()
-                begin_clock = begin()
-                start = begin_clock.monotonic_ns if begin_clock is not None else perf_counter_ns()
+                start, begin_clock, mark = self.query_boundary(timeline)
+                begin(begin_clock)
                 try:
                     response = sql(statement, timeout=min(90, remaining))
                 except BaseException as error:
-                    error_clock = trace_boundary() if timeline is not None else None
-                    stop = error_clock.monotonic_ns if error_clock is not None else perf_counter_ns()
+                    stop, error_clock, end = self.query_boundary(timeline)
                     elapsed = stop - start
-                    end = self.range_mark()
                     # The failed response/transport boundary is just as
                     # important as the successful one. Freeze before any
                     # error-report bookkeeping, without masking the error.
@@ -969,11 +983,9 @@ class Workload:
                     if complete:
                         sample.update(response_status=error.status, response_error_code=error.code)
                     raise
-                response_clock = trace_boundary() if timeline is not None else None
-                stop = response_clock.monotonic_ns if response_clock is not None else perf_counter_ns()
+                stop, response_clock, end = self.query_boundary(timeline)
                 latency = stop - start
                 response_returned = True
-                end = self.range_mark()
                 freeze(response_clock)
             if record is not None:
                 record["stage"] = query_stage
