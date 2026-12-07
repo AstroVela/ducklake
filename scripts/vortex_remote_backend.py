@@ -95,6 +95,7 @@ def s3_client_config(*, read_timeout=5):
             "addressing_style": "path",
             "us_east_1_regional_endpoint": "regional",
             "use_accelerate_endpoint": False,
+            "payload_signing_enabled": True,
         },
         use_dualstack_endpoint=False,
         use_fips_endpoint=False,
@@ -161,7 +162,8 @@ def _send_once(ticket, body=None, *, connect_timeout=30, read_timeout=30):
     require(parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1"), "HTTPS_REQUIRED")
     if parsed.scheme == "https":
         context = ssl.create_default_context()
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
         connection = http.client.HTTPSConnection(
             parsed.hostname, parsed.port, timeout=connect_timeout, context=context
         )

@@ -739,7 +739,7 @@ def main():
                 "postgres": services.pg_port,
                 "minio": services.s3_port,
                 "pg_version": subprocess.check_output([str(args.pg_bin / "postgres"), "--version"], text=True).strip(),
-                "minio_sha256": B.sha(args.minio.read_bytes()),
+                "minio_sha256": services.minio_sha256,
                 "affinity": {
                     "postgres": sorted(os.sched_getaffinity(services.pg.pid)),
                     "minio": sorted(os.sched_getaffinity(services.s3.pid)),

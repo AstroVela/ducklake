@@ -9,6 +9,8 @@ import io
 import json
 import os
 from pathlib import Path
+import ssl
+import stat
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -57,6 +59,12 @@ def aws_args(**kwargs):
 
 def session_text(name, values):
     return f"[{name}]\n" + "".join(f"{key} = {value}\n" for key, value in values.items())
+
+
+class RawBody(io.BytesIO):
+    def stream(self, amt=None, decode_content=False):
+        while data := self.read(amt or 8192):
+            yield data
 
 
 class AuditClient:
@@ -186,12 +194,35 @@ class QualificationGuards(unittest.TestCase):
                     )
                 finally:
                     os.chdir(cwd)
-            self.assertEqual(services.minio, binary.resolve())
+            self.assertEqual(services.minio_source, binary.resolve())
+            self.assertEqual(services.minio, services.root / "minio-bin")
             self.assertEqual(services.env["MINIO_UPDATE"], "off")
             self.assertEqual(services.env["MINIO_ROOT_USER"], "r6-admin")
             self.assertEqual(services.env["MINIO_ROOT_PASSWORD"], services.secret)
             self.assertNotIn("MINIO_SITE_REGION", services.env)
             self.assertNotIn("AWS_SESSION_TOKEN", services.env)
+            services.root.mkdir(mode=0o700)
+            with patch.object(local_services, "MINIO_SHA", digest):
+                services.prepare_minio()
+                binary.write_bytes(b"replacement-in-shared-cache")
+                self.assertEqual(services.minio.read_bytes(), b"fixture-minio")
+                self.assertEqual(services.minio_sha256, digest)
+                self.assertEqual(stat.S_IMODE(services.minio.stat().st_mode), 0o500)
+            services.__exit__(None, None, None)
+            self.assertFalse(services.minio.exists())
+
+    def test_minio_rejects_storage_endpoint_expansion_before_startup(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(local_services, "port") as port:
+                with self.assertRaisesRegex(AssertionError, "literal object directory"):
+                    local_services.Services(
+                        root / "services", root / "pg-bin", root / "unused",
+                        root / "disk{1...4}", private_socket=True,
+                    )
+                port.assert_not_called()
+            self.assertFalse((root / "disk1").exists())
+            self.assertFalse((root / "services").exists())
 
     def test_private_postgres_dsn_is_a_socket_not_a_tcp_endpoint(self):
         with TemporaryDirectory() as directory:
@@ -204,6 +235,8 @@ class QualificationGuards(unittest.TestCase):
             # A Unix socket needs no separate PostgreSQL TLS mode.
             with self.assertRaisesRegex(AssertionError, "only Unix sockets"):
                 q.LocalPostgres(root, Path("/unused"), private_socket=True, postgres_tls=True)
+            with self.assertRaisesRegex(AssertionError, "single literal socket directory"):
+                q.LocalPostgres(root / "comma,dir", Path("/unused"), private_socket=True)
 
     def test_aws_scope_and_profiles_are_explicit(self):
         with self.assertRaisesRegex(ContractError, "^DEDICATED_AWS_BUCKET_REQUIRED$"):
@@ -429,6 +462,7 @@ class QualificationGuards(unittest.TestCase):
             config_path.write_text(
                 "[profile fixture]\nregion = us-east-1\ns3 =\n"
                 "    use_accelerate_endpoint = true\n    addressing_style = virtual\n"
+                "    payload_signing_enabled = false\n"
             )
             credentials_path = Path(directory) / "credentials"
             credentials_path.write_text(session_text("fixture", FIXTURE_CREDENTIALS))
@@ -464,6 +498,7 @@ class QualificationGuards(unittest.TestCase):
                 ) as client:
                     region_probe.assert_not_called()
                     self.assertIs(client.meta.config.s3["use_accelerate_endpoint"], False)
+                    self.assertIs(client.meta.config.s3["payload_signing_enabled"], True)
                     self.assertEqual(client.meta.config.s3["addressing_style"], "path")
                     store = S3Objects(client, BUCKET, PREFIXES.broker)
                     key = PREFIXES.broker + "object"
@@ -473,13 +508,36 @@ class QualificationGuards(unittest.TestCase):
                     self.assertIn("/us-west-2/s3/aws4_request", query["X-Amz-Credential"][0])
                     self.assertEqual(url.netloc, "s3.us-west-2.amazonaws.com")
                     self.assertEqual(url.path, "/" + BUCKET + "/" + key)
+                    signed_payloads = []
+
+                    def reply(request, **unused):
+                        signed_payloads.append(request.headers["X-Amz-Content-SHA256"])
+                        return AWSResponse(
+                            request.url, 404, {}, RawBody(b"<Error><Code>NoSuchKey</Code></Error>"),
+                        )
+
+                    client.meta.events.register("before-send.s3.GetObject", reply)
+                    self.assertIsNone(store.read(key))
+                    self.assertEqual(signed_payloads, [hashlib.sha256(b"").hexdigest().encode()])
+
+    def test_tls_floor_preserves_stricter_default_context(self):
+        for floor, expected in (
+            (ssl.TLSVersion.MINIMUM_SUPPORTED, ssl.TLSVersion.TLSv1_2),
+            (ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_3),
+        ):
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.minimum_version = floor
+            connection = Mock()
+            connection.getresponse.return_value.status = 200
+            with patch("vortex_remote_backend.ssl.create_default_context", return_value=context), patch(
+                "vortex_remote_backend.http.client.HTTPSConnection", return_value=connection,
+            ) as connect:
+                with q._send_once(q.Ticket("GET", "fixture", "https://fixture.invalid/", ())) as response:
+                    self.assertEqual(response.status, 200)
+                self.assertIs(connect.call_args.kwargs["context"], context)
+            self.assertEqual(context.minimum_version, expected)
 
     def test_region_errors_cannot_trigger_sdk_resend_probe_or_resign(self):
-        class Raw(io.BytesIO):
-            def stream(self, amt=None, decode_content=False):
-                while data := self.read(amt or 8192):
-                    yield data
-
         cases = (
             ("head_bucket", 301, {"x-amz-bucket-region": "us-west-2"}, b"", {}),
             ("put_object", 307, {}, b"<Error><Code>TemporaryRedirect</Code></Error>",
@@ -503,8 +561,8 @@ class QualificationGuards(unittest.TestCase):
                         # Do not permit network even if the SDK wrongly tries
                         # an implicit HeadBucket or a second write.
                         if len(calls) > 1:
-                            return AWSResponse(request.url, 200, {"x-amz-bucket-region": "us-west-2"}, Raw(b""))
-                        return AWSResponse(request.url, status, headers, Raw(body))
+                            return AWSResponse(request.url, 200, {"x-amz-bucket-region": "us-west-2"}, RawBody(b""))
+                        return AWSResponse(request.url, status, headers, RawBody(body))
 
                     client.meta.events.register("before-send.s3", reply)
                     with self.assertRaises(ClientError) as error:

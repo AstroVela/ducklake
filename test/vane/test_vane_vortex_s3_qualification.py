@@ -743,6 +743,7 @@ def run_qualification(args):
             with patch.dict(os.environ, {"SSL_CERT_FILE": str(services.s3_ca)}):
                 report = qualify(args, services, services.bucket, broker, services.root_client, prefixes)
             report["tls_negative_controls"] = tls
+            report["minio_sha256"] = services.minio_sha256
             report["cpu_affinity"] = {
                 "fixture": cpus,
                 "postgres": sorted(os.sched_getaffinity(services.pg.pid)),

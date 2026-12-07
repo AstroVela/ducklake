@@ -103,6 +103,10 @@ class LocalPostgres:
             # does not consume a TCP port and cannot collide across fixtures.
             self.pg_port = 5432
             self.pg_socket = self.root / "pg-socket"
+            # PostgreSQL and libpq interpret commas as a list of socket
+            # directories/hosts. Never start or probe an expanded path.
+            if any(ch in str(self.pg_socket) for ch in (",", '"', "\r", "\n")):
+                raise AssertionError("Private PostgreSQL requires a single literal socket directory")
             self.dsn = make_conninfo(
                 host=str(self.pg_socket), port=self.pg_port, user="r6", dbname="postgres",
                 sslmode="disable", gssencmode="disable",
@@ -235,17 +239,19 @@ class Services(LocalPostgres):
         self, root, pg_bin, minio, object_root, *, postgres_tls=False, s3_tls=False, private_socket=False,
     ):
         super().__init__(root, pg_bin, postgres_tls=postgres_tls, private_socket=private_socket)
-        # The file whose bytes are hash-pinned must be the file Popen
-        # executes, even when argparse receives a relative executable path.
-        self.minio, self.object_root = minio.resolve(strict=True), object_root
+        # MinIO storage arguments support endpoint expansion. The fixture
+        # owns exactly one new literal directory, not a multi-drive pattern.
+        self.object_root = object_root.absolute()
+        if any(ch in str(self.object_root) for ch in ("{", "}")):
+            raise AssertionError("MinIO qualification requires a literal object directory")
+        # Copy and validate a private executable before any MinIO launch.
+        # The source may be a relative path or a shared tool-cache file.
+        self.minio_source = minio.resolve(strict=True)
+        self.minio = self.root / "minio-bin"
+        self.minio_sha256 = None
+        self.owns_minio = False
         self.s3_tls = s3_tls
         self.owns_object_root = False
-        digest = hashlib.sha256()
-        with self.minio.open("rb") as binary:
-            while chunk := binary.read(1024 * 1024):
-                digest.update(chunk)
-        if digest.hexdigest() != MINIO_SHA:
-            raise AssertionError("Test service executable differs from repository pin")
         self.s3_port, self.console_port = port(), port()
         scheme = "https" if s3_tls else "http"
         self.endpoint = f"{scheme}://127.0.0.1:{self.s3_port}"
@@ -259,6 +265,21 @@ class Services(LocalPostgres):
             MINIO_ROOT_USER="r6-admin", MINIO_ROOT_PASSWORD=self.secret, MINIO_UPDATE="off",
         )
         self.s3_ca = None
+
+    def prepare_minio(self):
+        # The new service root is 0700. Hash the actual private copy, not
+        # the potentially replaced source, and use it for every restart.
+        with self.minio_source.open("rb") as source, self.minio.open("xb") as target:
+            self.owns_minio = True
+            shutil.copyfileobj(source, target, 1024 * 1024)
+        digest = hashlib.sha256()
+        with self.minio.open("rb") as binary:
+            while chunk := binary.read(1024 * 1024):
+                digest.update(chunk)
+        if digest.hexdigest() != MINIO_SHA:
+            raise AssertionError("Test service executable differs from repository pin")
+        self.minio.chmod(0o500)
+        self.minio_sha256 = digest.hexdigest()
 
     def tls_certificate(self):
         certs = self.root / "minio-certs"
@@ -283,6 +304,8 @@ class Services(LocalPostgres):
         return certs
 
     def start_s3(self):
+        if self.minio_sha256 != MINIO_SHA:
+            raise AssertionError("MinIO executable was not prepared and verified")
         certs = self.root / "minio-certs"
         certs.mkdir(mode=0o700, exist_ok=True)
         if self.s3_tls:
@@ -311,6 +334,7 @@ class Services(LocalPostgres):
         try:
             self.object_root.mkdir(mode=0o700)
             self.owns_object_root = True
+            self.prepare_minio()
             self.start_s3()
             self.root_client = client(
                 self.endpoint, "r6-admin", self.secret,
@@ -337,3 +361,6 @@ class Services(LocalPostgres):
         if self.owns_object_root:
             shutil.rmtree(self.object_root)
             self.owns_object_root = False
+        if self.owns_minio:
+            self.minio.unlink()
+            self.owns_minio = False
