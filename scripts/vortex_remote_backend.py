@@ -16,6 +16,7 @@ import ssl
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
+from botocore.config import Config
 from botocore.exceptions import ClientError
 import psycopg
 from psycopg import sql
@@ -60,6 +61,20 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def s3_client_config(*, read_timeout=5):
+    """One SigV4 request profile for general-purpose versioned S3 buckets."""
+    return Config(
+        signature_version="s3v4",
+        retries={"total_max_attempts": 1},
+        connect_timeout=5,
+        read_timeout=read_timeout,
+        s3={"addressing_style": "path", "us_east_1_regional_endpoint": "regional"},
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required",
+        ignore_configured_endpoint_urls=True,
+    )
+
+
 @dataclass(frozen=True)
 class Ticket:
     method: str
@@ -73,8 +88,10 @@ def _send_once(ticket, body=None, *, connect_timeout=30, read_timeout=30):
     parsed = urlsplit(ticket.url)
     require(parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1"), "HTTPS_REQUIRED")
     if parsed.scheme == "https":
+        context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         connection = http.client.HTTPSConnection(
-            parsed.hostname, parsed.port, timeout=connect_timeout, context=ssl.create_default_context()
+            parsed.hostname, parsed.port, timeout=connect_timeout, context=context
         )
     else:
         connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=connect_timeout)
@@ -110,7 +127,9 @@ class S3Objects:
         self.client, self.bucket, self.prefix = client, bucket, prefix
 
     def profile(self):
-        require(self.client.get_bucket_versioning(Bucket=self.bucket).get("Status") == "Enabled", "VERSIONING_REQUIRED")
+        versioning = self.client.get_bucket_versioning(Bucket=self.bucket)
+        require(versioning.get("Status") == "Enabled", "VERSIONING_REQUIRED")
+        require(versioning.get("MFADelete") != "Enabled", "MFA_DELETE_UNSUPPORTED")
         try:
             rules = self.client.get_bucket_lifecycle_configuration(Bucket=self.bucket).get("Rules", [])
         except ClientError as error:
@@ -145,7 +164,9 @@ class S3Objects:
         url = self.client.generate_presigned_url(operation, Params=params, ExpiresIn=300)
         query = parse_qs(urlsplit(url).query)
         signed = set(query.get("X-Amz-SignedHeaders", [""])[0].split(";"))
-        require({"host", *[k.lower() for k in headers]} <= signed, "REQUIRED_HEADERS_NOT_SIGNED")
+        expected = {"host", *[k.lower() for k in headers]}
+        require(expected <= signed, "REQUIRED_HEADERS_NOT_SIGNED")
+        require(signed == expected, "UNSUPPORTED_SIGNED_HEADER")
         require(version is None or query.get("versionId") == [version], f"{method}_VERSION_NOT_BOUND")
         return Ticket(method, key, url, tuple(sorted(headers.items())))
 

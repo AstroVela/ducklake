@@ -91,8 +91,17 @@ class AuditedObjects(S3Objects):
 
 
 def sql_environment(socket, cache):
+    # The native SQL worker receives a broker socket, not the broker's
+    # cloud credentials or an AWS credential-provider configuration.
+    env = {
+        name: value for name, value in os.environ.items()
+        if not name.startswith(("AWS_", "MINIO_ROOT_")) and name not in ("BOTO_CONFIG", "BOTO_PATH")
+    }
     return dict(
-        os.environ,
+        env,
+        AWS_CONFIG_FILE=os.devnull,
+        AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+        AWS_EC2_METADATA_DISABLED="true",
         DUCKLAKE_VORTEX_BROKER_SOCKET=str(socket),
         DUCKLAKE_VORTEX_CACHE_DIRECTORY=str(cache),
     )

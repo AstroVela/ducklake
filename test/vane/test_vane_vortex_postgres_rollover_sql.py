@@ -609,8 +609,7 @@ def check_retention_guards(args, services, backend, store, attached, writer, dat
     writer(f"DETACH {alias}")
 
 
-def exercise(args, services):
-    store = AuditedObjects(services.root_client, services.bucket, "rollover/")
+def exercise(args, services, store):
     backend = Backend(services.dsn, "r6_rollover", store)
     backend.initialize(str(uuid4()), str(uuid4()))
     metadata = TypedMetadata(backend)
@@ -682,7 +681,8 @@ def main():
     with Services(
         args.output_dir / "services", args.pg_bin, args.minio, args.object_data_dir
     ) as services:
-        report = exercise(args, services)
+        store = AuditedObjects(services.root_client, services.bucket, "rollover/")
+        report = exercise(args, services, store)
     (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
 

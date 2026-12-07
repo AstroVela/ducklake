@@ -5,6 +5,7 @@ import os
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import time
 import urllib.request
@@ -37,38 +38,39 @@ def wait_ready(check, process, seconds=30):
         time.sleep(0.05)
 
 
-def client(endpoint, access, secret):
+def client(endpoint, access, secret, *, session_token=None, verify=None):
     return boto3.client(
         "s3",
         endpoint_url=endpoint,
         region_name="us-east-1",
         aws_access_key_id=access,
         aws_secret_access_key=secret,
+        aws_session_token=session_token,
+        verify=verify,
         config=Config(
             signature_version="s3v4",
             retries={"total_max_attempts": 1},
             s3={"addressing_style": "path"},
             request_checksum_calculation="when_required",
+            proxies={},
             connect_timeout=5,
             read_timeout=30,
         ),
     )
 
 
-class Services:
-    def __init__(self, root, pg_bin, minio, object_root, *, postgres_tls=False):
-        self.root, self.pg_bin, self.minio, self.object_root = root, pg_bin, minio, object_root
+class LocalPostgres:
+    """A fresh local metadata database, also used with an explicitly remote S3."""
+
+    def __init__(self, root, pg_bin, *, postgres_tls=False):
+        self.root, self.pg_bin = root, pg_bin
         self.postgres_tls = postgres_tls
         self.processes, self.logs = [], []
-        for executable, expected in ((minio, MINIO_SHA),):
-            if hashlib.sha256(executable.read_bytes()).hexdigest() != expected:
-                raise AssertionError("Test service executable differs from repository pin")
-        self.pg_port, self.s3_port, self.console_port = port(), port(), port()
-        self.dsn = f"host=127.0.0.1 port={self.pg_port} user=r6 dbname=postgres sslmode=disable gssencmode=disable"
-        self.endpoint = f"http://127.0.0.1:{self.s3_port}"
-        self.secret = secrets.token_hex(24)
-        self.bucket = "vortex-r6-" + secrets.token_hex(8)
-        self.env = dict(os.environ, MINIO_ROOT_USER="r6-admin", MINIO_ROOT_PASSWORD=self.secret)
+        self.pg_port = port()
+        self.dsn = (
+            f"host=127.0.0.1 port={self.pg_port} user=r6 dbname=postgres "
+            "sslmode=disable gssencmode=disable"
+        )
 
     def spawn(self, command, name, env=None):
         log = (self.root / name).open("ab")
@@ -109,49 +111,132 @@ class Services:
 
         wait_ready(ready, self.pg)
 
+    def __enter__(self):
+        self.root.mkdir(mode=0o700)
+        try:
+            with (self.root / "initdb.log").open("wb") as log:
+                subprocess.run(
+                    [
+                        str(self.pg_bin / "initdb"),
+                        "-D",
+                        str(self.root / "pg"),
+                        "-U",
+                        "r6",
+                        "--auth=trust",
+                        "--no-locale",
+                        "--encoding=UTF8",
+                    ],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    check=True,
+                    timeout=60,
+                )
+            self.start_pg()
+            return self
+        except BaseException:
+            self.stop_processes()
+            raise
+
+    def stop_processes(self):
+        failure = None
+        for p in reversed(self.processes):
+            try:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait(timeout=15)
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+        for log in self.logs:
+            log.close()
+        if failure is not None:
+            raise failure
+
+    def __exit__(self, *args):
+        self.stop_processes()
+
+
+class Services(LocalPostgres):
+    def __init__(self, root, pg_bin, minio, object_root, *, postgres_tls=False, s3_tls=False):
+        super().__init__(root, pg_bin, postgres_tls=postgres_tls)
+        self.minio, self.object_root = minio, object_root
+        self.s3_tls = s3_tls
+        self.owns_object_root = False
+        with minio.open("rb") as binary:
+            if hashlib.file_digest(binary, "sha256").hexdigest() != MINIO_SHA:
+                raise AssertionError("Test service executable differs from repository pin")
+        self.s3_port, self.console_port = port(), port()
+        scheme = "https" if s3_tls else "http"
+        self.endpoint = f"{scheme}://127.0.0.1:{self.s3_port}"
+        self.secret = secrets.token_hex(24)
+        self.bucket = "vortex-r6-" + secrets.token_hex(8)
+        self.env = {
+            name: value for name, value in os.environ.items()
+            if not name.startswith(("MINIO_", "AWS_"))
+        }
+        self.env.update(MINIO_ROOT_USER="r6-admin", MINIO_ROOT_PASSWORD=self.secret)
+        self.s3_ca = None
+
+    def tls_certificate(self):
+        certs = self.root / "minio-certs"
+        certs.mkdir(mode=0o700, exist_ok=True)
+        cert, key = certs / "public.crt", certs / "private.key"
+        if not cert.exists():
+            with (self.root / "minio-tls.log").open("wb") as log:
+                subprocess.run(
+                    [
+                        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-days", "1", "-subj", "/CN=127.0.0.1",
+                        "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-out", str(cert), "-keyout", str(key),
+                    ],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    check=True,
+                    timeout=15,
+                )
+            key.chmod(0o600)
+        self.s3_ca = cert
+        return certs
+
     def start_s3(self):
-        self.s3 = self.spawn(
-            [
-                self.minio,
-                "server",
-                "--address",
-                f"127.0.0.1:{self.s3_port}",
-                "--console-address",
-                f"127.0.0.1:{self.console_port}",
-                self.object_root,
-            ],
-            "minio.log",
-            self.env,
+        certs = self.root / "minio-certs"
+        certs.mkdir(mode=0o700, exist_ok=True)
+        if self.s3_tls:
+            self.tls_certificate()
+        # Even HTTP-only fixtures must not load a user's ~/.minio certs.
+        command = [self.minio, "server", "--certs-dir", certs]
+        command += [
+            "--address", f"127.0.0.1:{self.s3_port}",
+            "--console-address", f"127.0.0.1:{self.console_port}",
+            self.object_root,
+        ]
+        self.s3 = self.spawn(command, "minio.log", self.env)
+        context = ssl.create_default_context(cafile=str(self.s3_ca)) if self.s3_tls else None
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context)
         )
 
         def ready():
-            with urllib.request.urlopen(self.endpoint + "/minio/health/ready", timeout=1) as r:
+            with opener.open(self.endpoint + "/minio/health/ready", timeout=1) as r:
                 return r.status == 200
 
         wait_ready(ready, self.s3)
 
     def __enter__(self):
-        self.root.mkdir(mode=0o700)
-        self.object_root.mkdir(mode=0o700)
+        super().__enter__()
         try:
-            subprocess.run(
-                [
-                    str(self.pg_bin / "initdb"),
-                    "-D",
-                    str(self.root / "pg"),
-                    "-U",
-                    "r6",
-                    "--auth=trust",
-                    "--no-locale",
-                    "--encoding=UTF8",
-                ],
-                stdout=(self.root / "initdb.log").open("wb"),
-                stderr=subprocess.STDOUT,
-                check=True,
-            )
-            self.start_pg()
+            self.object_root.mkdir(mode=0o700)
+            self.owns_object_root = True
             self.start_s3()
-            self.root_client = client(self.endpoint, "r6-admin", self.secret)
+            self.root_client = client(
+                self.endpoint, "r6-admin", self.secret,
+                verify=str(self.s3_ca) if self.s3_tls else None,
+            )
             self.root_client.create_bucket(Bucket=self.bucket)
             self.root_client.put_bucket_versioning(Bucket=self.bucket, VersioningConfiguration={"Status": "Enabled"})
             return self
@@ -168,14 +253,8 @@ class Services:
         self.start_s3()
 
     def __exit__(self, *args):
-        for p in reversed(self.processes):
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait(timeout=15)
-        for log in self.logs:
-            log.close()
-        shutil.rmtree(self.object_root)
+        super().__exit__(*args)
+        # Never remove the owned directory while service shutdown is unknown.
+        if self.owns_object_root:
+            shutil.rmtree(self.object_root)
+            self.owns_object_root = False
