@@ -14,7 +14,10 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+import boto3
+from botocore.awsrequest import AWSResponse
 from botocore.exceptions import ClientError
+from botocore.loaders import Loader
 from botocore.stub import Stubber
 
 HERE = Path(__file__).resolve().parent
@@ -24,6 +27,7 @@ import test_vane_vortex_s3_qualification as q
 from test_vane_vortex_remote_static_b_sql import sql_environment
 from vortex_remote_backend import ContractError, S3Objects, s3_client_config
 import vortex_static_b_broker as production_broker
+from vortex_remote_services import client as local_service_client
 
 
 BUCKET = "vortex-r6-qualification-fixture"
@@ -152,7 +156,7 @@ class QualificationGuards(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "^BAD_QUALIFICATION_RUN$"):
             q.RunPrefixes("../another-run")
         args = aws_args(confirm_dedicated_bucket=False)
-        with patch.object(q, "load_session_profiles") as profiles, patch.object(q, "aws_session") as session:
+        with patch.object(q, "load_session_profiles") as profiles, patch.object(q, "fixed_sdk_session") as session:
             with self.assertRaisesRegex(ContractError, "^DEDICATED_AWS_BUCKET_CONFIRMATION_REQUIRED$"):
                 q.aws_clients(args)
             args.confirm_dedicated_bucket = True
@@ -211,8 +215,19 @@ class QualificationGuards(unittest.TestCase):
                 "AWS_SESSION_TOKEN": "other-token",
                 "AWS_USE_FIPS_ENDPOINT": "true",
                 "AWS_USE_DUALSTACK_ENDPOINT": "true",
-            }):
-                session = q.aws_session("us-east-1", FIXTURE_CREDENTIALS)
+                "AWS_CSM_ENABLED": "true",
+                "AWS_CSM_HOST": "127.0.0.1",
+                "AWS_CSM_PORT": "12345",
+                "AWS_DATA_PATH": str(path.parent),
+                "BOTOCORE_EXPERIMENTAL__PLUGINS": "fixture=unwanted_fixture_plugin",
+            }), patch("botocore.monitoring.SocketPublisher") as monitoring, patch(
+                "botocore.session.load_client_plugins",
+            ) as plugins:
+                session = q.fixed_sdk_session("us-east-1", FIXTURE_CREDENTIALS)
+                models = session._session.get_component("data_loader").search_paths
+                self.assertIn(Loader.BUILTIN_DATA_PATH, models)
+                self.assertNotIn(Loader.CUSTOMER_DATA_PATH, models)
+                self.assertNotIn(str(path.parent), models)
                 self.assertIn("us-east-1", session.get_available_regions("s3", partition_name="aws"))
                 credentials = session.get_credentials().get_frozen_credentials()
                 self.assertEqual(credentials.access_key, FIXTURE_CREDENTIALS["aws_access_key_id"])
@@ -220,8 +235,15 @@ class QualificationGuards(unittest.TestCase):
                 self.assertEqual(credentials.token, FIXTURE_CREDENTIALS["aws_session_token"])
                 for name, config in (("s3", s3_client_config()), ("sts", q.sts_config())):
                     endpoint = f"https://{name}.us-east-1.amazonaws.com"
-                    with closing(session.client(name, endpoint_url=endpoint, verify=True, config=q.aws_endpoint_config(config))) as client:
+                    with closing(session.client(name, endpoint_url=endpoint, verify=True, config=q.explicit_endpoint_config(config))) as client:
                         self.assertEqual(client.meta.endpoint_url, endpoint)
+                # The same isolated session constructor is used by the MinIO
+                # root/admin clients and its STS broker sessions.
+                with closing(local_service_client("http://127.0.0.1:1", "fixture", "fixture-secret")) as local:
+                    self.assertEqual(local.meta.endpoint_url, "http://127.0.0.1:1")
+                self.assertIsNone(session._session._get_internal_component("monitor"))
+                monitoring.assert_not_called()
+                plugins.assert_not_called()
 
     def test_aws_preflight_verifies_both_named_roles_before_bucket_access(self):
         credentials = [FIXTURE_CREDENTIALS, dict(FIXTURE_CREDENTIALS, aws_access_key_id="ASIAFIXTUREAUDITOR")]
@@ -250,11 +272,12 @@ class QualificationGuards(unittest.TestCase):
             {"Error": {"Code": "ObjectLockConfigurationNotFoundError"}}, "GetObjectLockConfiguration",
         )
         with patch.object(q, "load_session_profiles", return_value=credentials) as load, patch.object(
-            q, "aws_session", side_effect=sessions,
-        ) as session:
+            q, "fixed_sdk_session", side_effect=sessions,
+        ) as session, patch.object(q, "pin_s3_region", side_effect=lambda client: client) as pin:
             self.assertEqual(q.aws_clients(args), tuple(s3))
             load.assert_called_once_with(args.credentials_file, ("broker", "auditor"))
             self.assertEqual([call.args for call in session.call_args_list], [("us-east-1", c) for c in credentials])
+            self.assertEqual([call.args[0] for call in pin.call_args_list], s3)
         s3[1].get_object_lock_configuration.assert_called_once_with(Bucket=BUCKET, ExpectedBucketOwner=ACCOUNT)
         s3[1].get_bucket_encryption.assert_called_once_with(Bucket=BUCKET, ExpectedBucketOwner=ACCOUNT)
         for session in sessions:
@@ -264,7 +287,7 @@ class QualificationGuards(unittest.TestCase):
             session.client.reset_mock()
         sts[1].get_caller_identity.return_value["Arn"] = f"arn:aws:sts::{ACCOUNT}:assumed-role/other/test-session"
         with patch.object(q, "load_session_profiles", return_value=credentials), patch.object(
-            q, "aws_session", side_effect=sessions,
+            q, "fixed_sdk_session", side_effect=sessions,
         ):
             with self.assertRaisesRegex(ContractError, "^AWS_ROLE_MISMATCH$"):
                 q.aws_clients(args)
@@ -346,20 +369,112 @@ class QualificationGuards(unittest.TestCase):
         endpoint = "https://s3.us-west-2.amazonaws.com"
         argv = ["broker", "--socket", "/unused", "--pg-schema", "fixture", "--bucket", BUCKET,
                 "--prefix", PREFIXES.broker, "--s3-endpoint", endpoint, "--s3-region", "us-west-2"]
-        with patch.object(sys, "argv", argv), patch.dict(os.environ, {"AWS_DEFAULT_REGION": "us-east-1"}):
-            with patch.object(q.boto3, "client", side_effect=ContractError("FIXTURE_STOP")) as create:
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {
+            "AWS_DEFAULT_REGION": "us-east-1", "AWS_CSM_ENABLED": "true",
+        }):
+            with patch.object(boto3, "Session") as create:
+                create.return_value.client.side_effect = ContractError("FIXTURE_STOP")
                 with self.assertRaisesRegex(ContractError, "^FIXTURE_STOP$"):
                     production_broker.main()
-            call = create.call_args
+            core = create.call_args.kwargs["botocore_session"]
+            self.assertIs(core.get_config_variable("csm_enabled"), False)
+            self.assertIs(core.get_config_variable("ignore_configured_endpoint_urls"), True)
+            call = create.return_value.client.call_args
             self.assertEqual(call.args, ("s3",))
             self.assertEqual(call.kwargs["region_name"], "us-west-2")
             self.assertEqual(call.kwargs["endpoint_url"], endpoint)
-            session = q.aws_session("us-east-1", FIXTURE_CREDENTIALS)
+            session = q.fixed_sdk_session("us-east-1", FIXTURE_CREDENTIALS)
             with closing(session.client(*call.args, **call.kwargs)) as client:
                 store = S3Objects(client, BUCKET, PREFIXES.broker)
                 ticket = store.ticket(PREFIXES.broker + "object", version="fixture-version")
                 query = parse_qs(urlsplit(ticket.url).query)
                 self.assertIn("/us-west-2/s3/aws4_request", query["X-Amz-Credential"][0])
+
+    def test_region_errors_cannot_trigger_sdk_resend_probe_or_resign(self):
+        class Raw(io.BytesIO):
+            def stream(self, amt=None, decode_content=False):
+                while data := self.read(amt or 8192):
+                    yield data
+
+        cases = (
+            ("head_bucket", 301, {"x-amz-bucket-region": "us-west-2"}, b"", {}),
+            ("put_object", 307, {}, b"<Error><Code>TemporaryRedirect</Code></Error>",
+             {"Key": PREFIXES.broker + "object", "Body": b"fixture"}),
+            ("put_object", 400, {}, b"<Error><Code>AuthorizationHeaderMalformed</Code><Region>us-west-2</Region></Error>",
+             {"Key": PREFIXES.broker + "object", "Body": b"fixture"}),
+        )
+        for operation, status, headers, body, kwargs in cases:
+            with self.subTest(operation=operation, status=status):
+                session = q.fixed_sdk_session("us-east-1", FIXTURE_CREDENTIALS)
+                with closing(session.client(
+                    "s3", endpoint_url="https://s3.us-east-1.amazonaws.com", verify=True,
+                    config=q.explicit_endpoint_config(s3_client_config()),
+                )) as client:
+                    q.pin_s3_region(client)
+                    store = S3Objects(client, BUCKET, PREFIXES.broker)
+                    calls = []
+
+                    def reply(request, **unused):
+                        calls.append((request.method, urlsplit(request.url).netloc))
+                        # Do not permit network even if the SDK wrongly tries
+                        # an implicit HeadBucket or a second write.
+                        if len(calls) > 1:
+                            return AWSResponse(request.url, 200, {"x-amz-bucket-region": "us-west-2"}, Raw(b""))
+                        return AWSResponse(request.url, status, headers, Raw(body))
+
+                    client.meta.events.register("before-send.s3", reply)
+                    with self.assertRaises(ClientError) as error:
+                        getattr(client, operation)(Bucket=BUCKET, **kwargs)
+                    self.assertEqual(error.exception.response["ResponseMetadata"]["HTTPStatusCode"], status)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][1], "s3.us-east-1.amazonaws.com")
+                    ticket = store.ticket(PREFIXES.broker + "object", version="fixture-version")
+                    query = parse_qs(urlsplit(ticket.url).query)
+                    self.assertIn("/us-east-1/s3/aws4_request", query["X-Amz-Credential"][0])
+                    self.assertEqual(urlsplit(ticket.url).netloc, "s3.us-east-1.amazonaws.com")
+
+    def test_region_pinning_fails_closed_if_sdk_registration_differs(self):
+        session = q.fixed_sdk_session("us-east-1", FIXTURE_CREDENTIALS)
+        with closing(session.client(
+            "s3", endpoint_url="https://s3.us-east-1.amazonaws.com", verify=True,
+            config=q.explicit_endpoint_config(s3_client_config()),
+        )) as client:
+            # Only a local SDK event registry is modified; no request is sent.
+            events = client.meta.events
+            event = "before-endpoint-resolution.s3"
+            handlers = events._emitter._handlers.prefix_search(event)
+            handler, = (callback for callback in handlers if getattr(callback, "__name__", "") == "redirect_from_cache")
+            events.unregister(event, handler=handler)
+            with self.assertRaisesRegex(ContractError, "^S3_REGION_REDIRECTOR_UNEXPECTED$"):
+                q.pin_s3_region(client)
+
+    def test_aws_auditor_payload_negative_controls_bind_owned_version_and_account(self):
+        session = q.fixed_sdk_session("us-east-1", FIXTURE_CREDENTIALS)
+        key, version = PREFIXES.broker + "object", "fixture-version"
+        with closing(session.client(
+            "s3", endpoint_url="https://s3.us-east-1.amazonaws.com", verify=True,
+            config=q.explicit_endpoint_config(s3_client_config()),
+        )) as client, Stubber(client) as stub:
+            audit = q.AuditRun(client, BUCKET, PREFIXES, ACCOUNT)
+            for exact in (None, version):
+                params = {"Bucket": BUCKET, "Key": key, "ExpectedBucketOwner": ACCOUNT}
+                if exact is not None:
+                    params["VersionId"] = exact
+                stub.add_client_error("get_object", "AccessDenied", http_status_code=403, expected_params=params)
+            with patch.object(q, "expect_s3_error") as rejected:
+                q.check_auditor_payload_denied(audit, key, version)
+            self.assertEqual(rejected.call_count, 2)
+            for call, exact in zip(rejected.call_args_list, (None, version)):
+                ticket, body, status, code = call.args
+                q.check_ticket(ticket)
+                self.assertEqual(ticket.method, "GET")
+                self.assertEqual(ticket.key, key)
+                self.assertEqual(dict(ticket.headers), {"x-amz-expected-bucket-owner": ACCOUNT})
+                self.assertEqual((body, status, code), (None, 403, "AccessDenied"))
+                params = parse_qs(urlsplit(ticket.url).query)
+                self.assertEqual(params.get("versionId"), [exact] if exact else None)
+                self.assertIn("x-amz-expected-bucket-owner", params["X-Amz-SignedHeaders"][0])
+            stub.assert_no_pending_responses()
 
     def test_role_identity_and_tls_policy(self):
         arn = f"arn:aws:sts::{ACCOUNT}:assumed-role/broker/test-session"
@@ -387,10 +502,10 @@ class QualificationGuards(unittest.TestCase):
     def test_signed_aws_wire_profile_without_network(self):
         # Synthetic credentials only; this proves local URL/header construction,
         # not any Amazon service result.
-        session = q.aws_session("us-east-1", FIXTURE_CREDENTIALS)
+        session = q.fixed_sdk_session("us-east-1", FIXTURE_CREDENTIALS)
         client = session.client(
             "s3", endpoint_url="https://s3.us-east-1.amazonaws.com", verify=True,
-            config=q.aws_endpoint_config(s3_client_config()),
+            config=q.explicit_endpoint_config(s3_client_config()),
         )
         store = S3Objects(client, BUCKET, PREFIXES.broker)
         key = PREFIXES.broker + "object"

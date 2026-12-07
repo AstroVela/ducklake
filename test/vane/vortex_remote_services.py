@@ -2,17 +2,23 @@
 
 import hashlib
 import os
+from pathlib import Path
 import secrets
 import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import time
 import urllib.request
 
 import boto3
 import psycopg
 from botocore.config import Config
+# Standalone component fixtures also load this module by file location under
+# python -I. Resolve the same production SDK contract in either invocation.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from vortex_remote_backend import pin_s3_region, pinned_sdk_core
 
 MINIO_SHA = "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f"
 
@@ -38,25 +44,47 @@ def wait_ready(check, process, seconds=30):
         time.sleep(0.05)
 
 
+def fixed_sdk_session(region, credentials):
+    """Explicit test credentials, bundled service models, no ambient providers.
+
+    Both the local services and AWS qualification use this constructor.
+    Caller identity verification and subsequent requests use the same
+    non-refreshing credential session. Local jobs do not emit cloud metrics.
+    """
+    core = pinned_sdk_core()
+    config = core.get_component("config_store")
+    for name, value in (
+        ("profile", None), ("config_file", os.devnull),
+        ("credentials_file", os.devnull), ("defaults_mode", "standard"),
+    ):
+        config.set_config_variable(name, value)
+    return boto3.Session(botocore_session=core, region_name=region, **credentials)
+
+
+def explicit_endpoint_config(config):
+    return config.merge(Config(
+        proxies={}, use_dualstack_endpoint=False, use_fips_endpoint=False,
+        defaults_mode="standard", account_id_endpoint_mode="disabled",
+        ignore_configured_endpoint_urls=True,
+    ))
+
+
 def client(endpoint, access, secret, *, session_token=None, verify=None):
-    return boto3.client(
-        "s3",
-        endpoint_url=endpoint,
-        region_name="us-east-1",
-        aws_access_key_id=access,
-        aws_secret_access_key=secret,
-        aws_session_token=session_token,
-        verify=verify,
-        config=Config(
+    session = fixed_sdk_session("us-east-1", {
+        "aws_access_key_id": access, "aws_secret_access_key": secret,
+        "aws_session_token": session_token,
+    })
+    return pin_s3_region(session.client(
+        "s3", endpoint_url=endpoint, verify=verify,
+        config=explicit_endpoint_config(Config(
             signature_version="s3v4",
-            retries={"total_max_attempts": 1},
+            retries={"mode": "standard", "total_max_attempts": 1},
             s3={"addressing_style": "path"},
             request_checksum_calculation="when_required",
-            proxies={},
             connect_timeout=5,
             read_timeout=30,
-        ),
-    )
+        )),
+    ))
 
 
 class LocalPostgres:

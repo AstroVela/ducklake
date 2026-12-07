@@ -8,6 +8,7 @@ All mutations and cleanup are confined to fresh, fixture-owned run prefixes.
 import argparse
 import base64
 import configparser
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import json
@@ -22,10 +23,8 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 
-import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
-from botocore.session import Session as BotocoreSession
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
@@ -39,11 +38,12 @@ from vortex_remote_backend import (
     Ticket,
     _send_once,
     dispatch,
+    pin_s3_region,
     require,
     s3_client_config,
     sha,
 )
-from vortex_remote_services import LocalPostgres, Services
+from vortex_remote_services import LocalPostgres, Services, explicit_endpoint_config, fixed_sdk_session
 
 
 ROOT = "vortex-r6-qualification/"
@@ -251,16 +251,31 @@ def expect_s3_error(ticket, body, status, code):
         require(error.tag == "Error" and error.findtext("Code") == code, "QUALIFICATION_S3_ERROR_CODE")
 
 
-def expect_signed_denied(store, operation, method, key, *, version=None):
+def expect_signed_denied(store, operation, method, key, *, version=None, expected_owner=None):
     # Only the qualification's own disposable key is used. The low-level signer
     # deliberately does not apply the DELETE-ticket guard, so we can verify the
     # S3-side permission independently of the broker's local validation.
     store.key(key)
-    params = {"Bucket": store.bucket, "Key": key}
+    params, headers = {"Bucket": store.bucket, "Key": key}, {}
     if version is not None:
         params["VersionId"] = version
-    ticket = store._signed_ticket(operation, method, params, {})
+    if expected_owner is not None:
+        params["ExpectedBucketOwner"] = expected_owner
+        headers["x-amz-expected-bucket-owner"] = expected_owner
+    ticket = store._signed_ticket(operation, method, params, headers)
     expect_s3_error(ticket, None, 403, "AccessDenied")
+
+
+def check_auditor_payload_denied(audit, key, version):
+    # AWS roles may have additional policies beyond the generated template.
+    # Verify actual absence of payload read authority on our own broker data.
+    # The local MinIO root auditor deliberately has a different role.
+    require(audit.expected_owner is not None and key.startswith(audit.prefixes.broker), "QUALIFICATION_SCOPE_MISMATCH")
+    expect_denied(audit.call, method="get_object", Key=key)
+    expect_denied(audit.call, method="get_object", Key=key, VersionId=version)
+    store = S3Objects(audit.client, audit.bucket, audit.prefixes.broker)
+    for exact in (None, version):
+        expect_signed_denied(store, "get_object", "GET", key, version=exact, expected_owner=audit.expected_owner)
 
 
 def check_versions(audit, key, expected):
@@ -322,6 +337,8 @@ def check_s3_contract(store, audit, provider):
         "QUALIFICATION_FIRST_PUT",
     )
     check_versions(audit, key, [(first["version"], True, False)])
+    if provider == "aws":
+        check_auditor_payload_denied(audit, key, first["version"])
     require(store.read_exact_once(key, first["version"]) == first, "QUALIFICATION_EXACT_GET")
     for offset, length in ((0, 1), (RANGE_BLOCK_BYTES - 3, 17), (len(body) - 7, 7)):
         require(
@@ -390,6 +407,7 @@ def check_s3_contract(store, audit, provider):
         "iam_outside_prefix_read_write_delete": "denied",
         "iam_unversioned_and_null_delete": "denied",
         "iam_wire_forms": ["sdk-header", "presigned-query"],
+        "auditor_payload_read": "denied" if provider == "aws" else "not-qualified-local-root-audit",
         "broker_version_listing": list_versions,
         "checksum_mismatch_and_conditional_replay": "rejected",
         "checksum_service_error": checksum_error,
@@ -401,31 +419,35 @@ def check_s3_contract(store, audit, provider):
 
 def sts_config():
     return Config(
-        signature_version="v4", retries={"total_max_attempts": 1},
+        signature_version="v4", retries={"mode": "standard", "total_max_attempts": 1},
         connect_timeout=5, read_timeout=5, ignore_configured_endpoint_urls=True,
     )
 
 
 def minio_broker(services, prefixes):
-    sts = boto3.client(
-        "sts", endpoint_url=services.endpoint, region_name="us-east-1",
-        aws_access_key_id="r6-admin", aws_secret_access_key=services.secret,
-        verify=str(services.s3_ca), config=sts_config().merge(Config(proxies={})),
-    )
-    # Scope the temporary session to this run, not to the root S3 account.
-    credentials = sts.assume_role(
-        RoleArn="arn:aws:iam::000000000000:role/vortex-r6-fixture",
-        RoleSessionName="vortex-r6-fixture",
-        Policy=json.dumps(broker_policy(services.bucket, prefixes.broker, minio=True), separators=(",", ":")),
-        DurationSeconds=900,
-    )["Credentials"]
-    return boto3.client(
-        "s3", endpoint_url=services.endpoint, region_name="us-east-1",
-        aws_access_key_id=credentials["AccessKeyId"],
-        aws_secret_access_key=credentials["SecretAccessKey"],
-        aws_session_token=credentials["SessionToken"],
-        verify=str(services.s3_ca), config=s3_client_config().merge(Config(proxies={})),
-    )
+    root = fixed_sdk_session("us-east-1", {
+        "aws_access_key_id": "r6-admin", "aws_secret_access_key": services.secret,
+    })
+    with closing(root.client(
+        "sts", endpoint_url=services.endpoint, verify=str(services.s3_ca),
+        config=explicit_endpoint_config(sts_config()),
+    )) as sts:
+        # Scope the temporary session to this run, not to the root S3 account.
+        credentials = sts.assume_role(
+            RoleArn="arn:aws:iam::000000000000:role/vortex-r6-fixture",
+            RoleSessionName="vortex-r6-fixture",
+            Policy=json.dumps(broker_policy(services.bucket, prefixes.broker, minio=True), separators=(",", ":")),
+            DurationSeconds=900,
+        )["Credentials"]
+    session = fixed_sdk_session("us-east-1", {
+        "aws_access_key_id": credentials["AccessKeyId"],
+        "aws_secret_access_key": credentials["SecretAccessKey"],
+        "aws_session_token": credentials["SessionToken"],
+    })
+    return pin_s3_region(session.client(
+        "s3", endpoint_url=services.endpoint, verify=str(services.s3_ca),
+        config=explicit_endpoint_config(s3_client_config()),
+    ))
 
 
 def tls_probe(url):
@@ -516,27 +538,6 @@ def load_session_profiles(path, names):
     return result
 
 
-def aws_session(region, credentials):
-    # Disable the ambient shared config even when AWS_PROFILE names an
-    # existing provider. The verified STS identity and S3 client use the
-    # same non-refreshing explicit session, never a credential chain.
-    core = BotocoreSession()
-    config = core.get_component("config_store")
-    for name, value in (
-        ("profile", None), ("config_file", os.devnull),
-        ("credentials_file", os.devnull), ("defaults_mode", "standard"),
-    ):
-        config.set_config_variable(name, value)
-    return boto3.Session(botocore_session=core, region_name=region, **credentials)
-
-
-def aws_endpoint_config(config):
-    return config.merge(Config(
-        proxies={}, use_dualstack_endpoint=False, use_fips_endpoint=False,
-        defaults_mode="standard", account_id_endpoint_mode="disabled",
-    ))
-
-
 def require_unlocked_bucket(auditor, bucket, account):
     # A qualification bucket must be freely collectible. Even an enabled
     # Object Lock configuration without default retention is out of scope.
@@ -567,7 +568,7 @@ def aws_clients(args):
     require(names[0] != names[1] and roles[0] != roles[1], "DISTINCT_AWS_ROLES_REQUIRED")
     require(all(AWS_ROLE_NAME.fullmatch(role) for role in roles), "BAD_AWS_ROLE_NAME")
     credentials = load_session_profiles(args.credentials_file, names)
-    sessions = [aws_session(args.region, values) for values in credentials]
+    sessions = [fixed_sdk_session(args.region, values) for values in credentials]
     require(
         args.region in sessions[0].get_available_regions("s3", partition_name="aws"),
         "AWS_COMMERCIAL_REGION_REQUIRED",
@@ -576,11 +577,15 @@ def aws_clients(args):
     s3_endpoint = f"https://s3.{args.region}.amazonaws.com"
     sts_endpoint = f"https://sts.{args.region}.amazonaws.com"
     for session, role in zip(sessions, roles):
-        sts = session.client("sts", endpoint_url=sts_endpoint, verify=True, config=aws_endpoint_config(sts_config()))
-        principal = role_principal(sts.get_caller_identity(), args.expected_account)
+        with closing(session.client(
+            "sts", endpoint_url=sts_endpoint, verify=True, config=explicit_endpoint_config(sts_config()),
+        )) as sts:
+            principal = role_principal(sts.get_caller_identity(), args.expected_account)
         require(principal == f"arn:aws:sts::{args.expected_account}:assumed-role/{role}", "AWS_ROLE_MISMATCH")
     broker, auditor = [
-        session.client("s3", endpoint_url=s3_endpoint, verify=True, config=aws_endpoint_config(s3_client_config()))
+        pin_s3_region(session.client(
+            "s3", endpoint_url=s3_endpoint, verify=True, config=explicit_endpoint_config(s3_client_config()),
+        ))
         for session in sessions
     ]
     head = auditor.head_bucket(Bucket=args.bucket, ExpectedBucketOwner=args.expected_account)
@@ -605,7 +610,7 @@ def qualify(args, services, bucket, broker, auditor, prefixes, *, expected_owner
         "provider": args.provider, "bucket": bucket, "run_id": prefixes.run_id,
         "broker_prefix": prefixes.broker, "control_prefix": prefixes.control,
     }), flush=True)
-    audit = AuditRun(auditor, bucket, prefixes, expected_owner)
+    audit = AuditRun(pin_s3_region(auditor), bucket, prefixes, expected_owner)
     with audit:
         protocol = check_s3_contract(store, audit, args.provider)
         native_dir = args.output_dir / "native-rollover"

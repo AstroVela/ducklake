@@ -18,6 +18,9 @@ import uuid
 
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from botocore.loaders import Loader
+from botocore.session import Session as BotocoreSession
+from botocore.utils import S3RegionRedirectorv2
 import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
@@ -61,11 +64,31 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class _PinnedSDKSession(BotocoreSession):
+    """The locked SDK may not install ambient optional client plugins."""
+
+    def _register_client_plugins(self, client):
+        return None
+
+
+def pinned_sdk_core():
+    # Shared by the deployed broker and the explicit qualification sessions.
+    # Service models and request hooks are part of the locked wire profile.
+    core = _PinnedSDKSession()
+    config = core.get_component("config_store")
+    config.set_config_variable("csm_enabled", False)
+    config.set_config_variable("ignore_configured_endpoint_urls", True)
+    core.register_component("data_loader", Loader(
+        extra_search_paths=[Loader.BUILTIN_DATA_PATH], include_default_search_paths=False,
+    ))
+    return core
+
+
 def s3_client_config(*, read_timeout=5):
     """One SigV4 request profile for general-purpose versioned S3 buckets."""
     return Config(
         signature_version="s3v4",
-        retries={"total_max_attempts": 1},
+        retries={"mode": "standard", "total_max_attempts": 1},
         connect_timeout=5,
         read_timeout=read_timeout,
         s3={"addressing_style": "path", "us_east_1_regional_endpoint": "regional"},
@@ -73,6 +96,47 @@ def s3_client_config(*, read_timeout=5):
         response_checksum_validation="when_required",
         ignore_configured_endpoint_urls=True,
     )
+
+
+def pin_s3_region(client):
+    """Disable the pinned SDK's separate S3 region retry/discovery path.
+
+    total_max_attempts=1 alone does not disable S3RegionRedirectorv2. Remove
+    its three registrations before use, including the cache that can change
+    future presigns. This is the locked botocore contract, not a best-effort
+    compatibility shim. Fail closed if the event registration changes.
+    """
+    require(client.meta.config.retries.get("total_max_attempts") == 1, "SDK_RETRIES_MUST_BE_DISABLED")
+    require(client.meta.config.signature_version == "s3v4", "SIGV4_REQUIRED")
+    events = client.meta.events
+    registration = (
+        ("needs-retry.s3", "redirect_from_error"),
+        ("before-parameter-build.s3", "annotate_request_context"),
+        ("before-endpoint-resolution.s3", "redirect_from_cache"),
+    )
+    # The current SDK registers bound methods without unique IDs. The pinned
+    # dispatcher exposes them through this trie; unregister the actual methods
+    # via its event API, not a global monkeypatch of SDK behavior.
+    def handlers(event):
+        return [
+            callback for callback in events._emitter._handlers.prefix_search(event)
+            if isinstance(getattr(callback, "__self__", None), S3RegionRedirectorv2)
+        ]
+    current = [handlers(event) for event, _ in registration]
+    if getattr(client, "_vortex_s3_region_pinned", False):
+        require(not any(current), "S3_REGION_REDIRECTOR_ACTIVE")
+        return client
+    require(all(len(callbacks) == 1 for callbacks in current), "S3_REGION_REDIRECTOR_UNEXPECTED")
+    redirector = current[0][0].__self__
+    require(
+        all(callbacks[0] == getattr(redirector, name) for callbacks, (_, name) in zip(current, registration)),
+        "S3_REGION_REDIRECTOR_UNEXPECTED",
+    )
+    for callbacks, (event, _) in zip(current, registration):
+        events.unregister(event, handler=callbacks[0])
+    require(not any(handlers(event) for event, _ in registration), "S3_REGION_REDIRECTOR_ACTIVE")
+    client._vortex_s3_region_pinned = True
+    return client
 
 
 @dataclass(frozen=True)
@@ -122,9 +186,7 @@ class S3Objects:
             "HTTPS_REQUIRED",
         )
         require(re.fullmatch(r"[a-z0-9/-]+/", prefix), "BAD_PREFIX")
-        require(client.meta.config.retries.get("total_max_attempts") == 1, "SDK_RETRIES_MUST_BE_DISABLED")
-        require(client.meta.config.signature_version == "s3v4", "SIGV4_REQUIRED")
-        self.client, self.bucket, self.prefix = client, bucket, prefix
+        self.client, self.bucket, self.prefix = pin_s3_region(client), bucket, prefix
 
     def profile(self):
         versioning = self.client.get_bucket_versioning(Bucket=self.bucket)
