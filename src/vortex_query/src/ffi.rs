@@ -461,7 +461,7 @@ fn finish_remote(
         let check = |stage: &str| check_remote(control, context, stage);
         if close {
             if let Some(lease) = output.remote.take() {
-                remote::finish(&lease.broker, true, &check)?;
+                remote::finish(&lease, true, &check)?;
             }
             Ok(())
         } else {
@@ -469,7 +469,7 @@ fn finish_remote(
                 .remote
                 .as_ref()
                 .ok_or_else(|| vortex_err!("Static B ReadView is closed"))?;
-            remote::finish(&lease.broker, false, &check)
+            remote::finish(lease, false, &check)
         }
     }));
     let error = match result {
@@ -501,6 +501,23 @@ pub unsafe extern "C" fn ducklake_vortex_remote_close(
     context: *mut c_void,
 ) -> u8 {
     finish_remote(output, true, control, context)
+}
+
+/// Close the process-owned remote cache after quiescing SQL work.
+/// Returns an owned result (free with ducklake_vortex_query_free).
+#[unsafe(no_mangle)]
+pub extern "C" fn ducklake_vortex_remote_shutdown() -> *mut Output {
+    let result = catch_unwind(AssertUnwindSafe(remote::close_node));
+    Box::into_raw(Box::new(match result {
+        Ok(Ok(())) => Output {
+            hits: vec![],
+            diagnostics: CString::default(),
+            error: None,
+            remote: None,
+        },
+        Ok(Err(error)) => Output::error(error.to_string()),
+        Err(_) => Output::error("Static B cache close panicked".to_owned()),
+    }))
 }
 
 #[repr(C)]

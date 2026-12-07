@@ -108,13 +108,15 @@ def sql_client(
     interrupt_pid=None,
     extra_env=None,
     query_timeout=60,
+    command_prefix=(),
 ):
     env = sql_environment(socket, cache)
     if extra_env:
         env.update(extra_env)
     if interrupt_pid is not None:
         env["DUCKLAKE_VORTEX_TEST_INTERRUPT"] = "1"
-    command = [str(executable)]
+    assert not command_prefix or interrupt_pid is None, "A wrapper changes the child PID"
+    command = [*map(str, command_prefix), str(executable)]
     if postgres_extension is not None:
         command.append(str(postgres_extension))
     with subprocess.Popen(
