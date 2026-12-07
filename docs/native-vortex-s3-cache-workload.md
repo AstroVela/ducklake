@@ -68,7 +68,8 @@ PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。独立记录�
    gap 的 trace 游标，不读取／解析 trace payload；待对应 SQL 返回后才解码
    gap，避免解析期间的后台设备预读被归入被测阶段。逐查询在完整 SQL 响应处、
    throughput 在测量循环墙钟结束处固定 trace 结束偏移，先于 JSON 解析（逐查）、
-   汇总及结果对照，后续读取计入非计时间隔。各 TID 的 log offset 并非原子
+   汇总及结果对照；instrumented 试验的起停表与 trace 采用同一份 wall／monotonic
+   boundary 采样（无单独 perf stop 后的调度窗口），后续读取计入非计时间隔。各 TID 的 log offset 并非原子
    取样，因此同时用 strace 公共 Unix 纳秒时间戳和 syscall duration 校验调用
    与完成时刻的实际时间窗口（包括零字节或失败 syscall）；split／unfinished
    记录、跨边界、近边缘或时钟异常的事件不得用作正证明，有任何歧义即拒绝资格。逐条要求重启首查实际读取 device，随后同进程重复
@@ -95,7 +96,8 @@ worker 最终成功计数，原计数不覆盖；完整通过还要求观测成�
 服务退出异常同样独立登记；未确认 broker handler join 时不声称最终 origin 对账完成。
 本机 PostgreSQL／MinIO 自有进程的实际 teardown 前 poll、terminate/kill 请求及最终
 退出码一并保留；正常资格要求二者都未提前退出、未被强制 kill，并受控结束。
-私有 cache 目录或 worker HOME 删除失败也独立登记，不替换原查询错误。
+私有 cache 目录或 worker HOME 删除失败也独立登记，不替换原查询错误；服务
+启动失败后的 cleanup 也保留最初启动根因。
 
 p50/p95/p99 使用最近秩（nearest-rank）定义，从未取整的原始纳秒计算。
 同时报告全部查询及过滤/不过滤子组的样本量、均值、S3 次数与字节。
@@ -156,7 +158,9 @@ QPS 及 20 条 RAM 样本不是生产 p99 估计；尾延迟主表使用 100 条
 Linux 上安装 [isolated fixture dependencies](../test/vane/requirements-remote-backend.txt)，
 使用与当前分支对应的原生 driver、packer、已签名 PostgreSQL scanner、固定
 MinIO 和 PostgreSQL，以及支持 `--absolute-timestamps=unix,ns` 和
-`--syscall-times=ns` 的 strace（本地为 6.8）。准备 R5 文档中固定 hash 的 SIFT 输入。fresh 目录（报告路径必须是字面路径，不含 SQL glob 元字符）：
+`--syscall-times=ns` 的 strace（本地为 6.8）。准备 R5 文档中固定 hash 的 SIFT 输入。fresh 目录（报告路径须符合原生 Vortex
+`LocalWritePath` 的未转义本地 ASCII 约束，不含空格、控制字符、非 ASCII 或 SQL
+glob 元字符；入口在创建目录前拒绝不符合者）：
 
 ```bash
 cpus="$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')"

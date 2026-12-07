@@ -208,8 +208,11 @@ class LocalPostgres:
             if self.private_socket:
                 self.assert_private_transport()
             return self
-        except BaseException:
-            self.stop_processes()
+        except BaseException as primary:
+            try:
+                self.stop_processes()
+            except BaseException as cleanup:
+                primary.service_startup_cleanup = cleanup
             raise
 
     def stop_processes(self):
@@ -354,8 +357,11 @@ class Services(LocalPostgres):
             self.root_client.create_bucket(Bucket=self.bucket)
             self.root_client.put_bucket_versioning(Bucket=self.bucket, VersioningConfiguration={"Status": "Enabled"})
             return self
-        except BaseException:
-            self.__exit__(None, None, None)
+        except BaseException as primary:
+            try:
+                self.__exit__(type(primary), primary, primary.__traceback__)
+            except BaseException as cleanup:
+                primary.service_startup_cleanup = cleanup
             raise
 
     def restart(self):

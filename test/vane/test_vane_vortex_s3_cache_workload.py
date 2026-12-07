@@ -316,6 +316,9 @@ def failure_details(stage, error):
         details["home_cleanup"] = failure_details("sql_home_cleanup", home_cleanup)
     if getattr(error, "sql_home_cleanup_only", False):
         details["check"] = "SQL_HOME_CLEANUP"
+    startup_cleanup = getattr(error, "service_startup_cleanup", None)
+    if startup_cleanup is not None:
+        details["service_startup_cleanup"] = failure_details("service_startup_cleanup", startup_cleanup)
     return details
 
 
@@ -384,6 +387,8 @@ class DeviceTimeline:
         sample["device_trace_end_offsets"] = {path.name: offset for path, offset in end.items()}
         sample["device_trace_wall_start_ns"] = begin.wall_ns
         sample["device_trace_wall_end_ns"] = finish.wall_ns
+        sample["device_trace_monotonic_start_ns"] = begin.monotonic_ns
+        sample["device_trace_monotonic_end_ns"] = finish.monotonic_ns
         elapsed = finish.monotonic_ns - begin.monotonic_ns
         wall_elapsed = finish.wall_ns - begin.wall_ns
         drift = abs(wall_elapsed - elapsed)
@@ -432,6 +437,7 @@ def device_observation(timeline, sample, record=None, stage="device_observation"
         if gap_interval is not None:
             gap_interval.finish = clock
         timeline.clock = clock
+        return clock
 
     def freeze(boundary=None):
         nonlocal frozen_end, frozen_clock
@@ -940,13 +946,14 @@ class Workload:
         try:
             with device_observation(timeline, sample, record, device_stage, gap=gap) as (begin, freeze):
                 mark = self.range_mark()
-                begin()
-                start = perf_counter_ns()
+                begin_clock = begin()
+                start = begin_clock.monotonic_ns if begin_clock is not None else perf_counter_ns()
                 try:
                     response = sql(statement, timeout=min(90, remaining))
                 except BaseException as error:
-                    elapsed = perf_counter_ns() - start
                     error_clock = trace_boundary() if timeline is not None else None
+                    stop = error_clock.monotonic_ns if error_clock is not None else perf_counter_ns()
+                    elapsed = stop - start
                     end = self.range_mark()
                     # The failed response/transport boundary is just as
                     # important as the successful one. Freeze before any
@@ -962,8 +969,9 @@ class Workload:
                     if complete:
                         sample.update(response_status=error.status, response_error_code=error.code)
                     raise
-                latency = perf_counter_ns() - start
                 response_clock = trace_boundary() if timeline is not None else None
+                stop = response_clock.monotonic_ns if response_clock is not None else perf_counter_ns()
+                latency = stop - start
                 response_returned = True
                 end = self.range_mark()
                 freeze(response_clock)
@@ -1167,8 +1175,8 @@ class Workload:
         observation["query_ids"] = [query.number for query in queries]
         results = []
         with device_observation(timeline, observation, record, stage + "_device", gap=gap) as (begin, freeze):
-            begin()
-            start = perf_counter_ns()
+            begin_clock = begin()
+            start = begin_clock.monotonic_ns if begin_clock is not None else perf_counter_ns()
             primary_failed = False
             try:
                 for query in queries:
@@ -1179,8 +1187,9 @@ class Workload:
                 primary_failed = True
                 raise
             finally:
-                wall = perf_counter_ns() - start
                 end_clock = trace_boundary() if timeline is not None else None
+                stop = end_clock.monotonic_ns if end_clock is not None else perf_counter_ns()
+                wall = stop - start
                 try:
                     freeze(end_clock)
                 except BaseException as trace_error:
@@ -1433,7 +1442,12 @@ def parse_args():
 
 def literal_output_path(path):
     resolved = path.resolve()
-    require(not any(ch in str(resolved) for ch in "*?[]{}\\"), "WORKLOAD_LITERAL_OUTPUT_PATH")
+    value = str(resolved)
+    # Native LocalWritePath requires unescaped local ASCII; the JSON
+    # reader additionally treats brackets as glob metacharacters.
+    require("://" not in value and all(
+        0x20 < ord(ch) < 0x7f and ch not in '*?[]"#%<>`{}\\' for ch in value
+    ), "WORKLOAD_LITERAL_OUTPUT_PATH")
     return resolved
 
 

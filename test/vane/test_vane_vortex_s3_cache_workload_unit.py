@@ -816,6 +816,7 @@ class WorkloadTests(unittest.TestCase):
             self.assertEqual(sample["logical_device_read_calls"], 1)
             self.assertEqual(after["logical_device_read_calls"], 1)
             self.assertEqual(sample["device_trace_end_offsets"], after["device_trace_start_offsets"])
+            self.assertEqual(sample["latency_ns"], sample["device_trace_monotonic_end_ns"] - sample["device_trace_monotonic_start_ns"])
 
     def test_failed_query_freezes_trace_before_error_report_bookkeeping(self):
         with TemporaryDirectory() as directory:
@@ -850,6 +851,7 @@ class WorkloadTests(unittest.TestCase):
             self.assertEqual(sample["logical_device_read_calls"], 1)
             self.assertEqual(tail["logical_device_read_calls"], 1)
             self.assertEqual(sample["device_trace_end_offsets"], tail["device_trace_start_offsets"])
+            self.assertEqual(sample["attempt_elapsed_ns"], sample["device_trace_monotonic_end_ns"] - sample["device_trace_monotonic_start_ns"])
 
     def test_failed_batch_freezes_trace_at_wall_stop_before_report_updates(self):
         with TemporaryDirectory() as directory:
@@ -883,6 +885,7 @@ class WorkloadTests(unittest.TestCase):
             self.assertEqual(batch["logical_device_read_calls"], 1)
             self.assertEqual(tail["logical_device_read_calls"], 1)
             self.assertEqual(batch["device_trace_end_offsets"], tail["device_trace_start_offsets"])
+            self.assertEqual(batch["wall_ns"], batch["device_trace_monotonic_end_ns"] - batch["device_trace_monotonic_start_ns"])
 
     def test_batch_device_boundary_precedes_validation(self):
         with TemporaryDirectory() as directory:
@@ -914,6 +917,7 @@ class WorkloadTests(unittest.TestCase):
             self.assertEqual(batch["logical_device_read_calls"], 2)
             self.assertEqual(after["logical_device_read_calls"], 2)
             self.assertEqual(batch["device_trace_end_offsets"], after["device_trace_start_offsets"])
+            self.assertEqual(batch["wall_ns"], batch["device_trace_monotonic_end_ns"] - batch["device_trace_monotonic_start_ns"])
 
     def test_query_deadline_is_checked_after_return_and_bounds_timeout(self):
         workload = object.__new__(w.Workload)
@@ -1076,6 +1080,33 @@ class WorkloadTests(unittest.TestCase):
             broker.close()
             auditor.close()
 
+    def test_service_startup_cleanup_keeps_original_startup_failure(self):
+        from vortex_remote_services import LocalPostgres, Services
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            pg = LocalPostgres(root / "pg-fixture", root, private_socket=True)
+            pg.start_pg = Mock(side_effect=ContractError("WORKLOAD_STARTUP"))
+            pg.stop_processes = Mock(side_effect=OSError(5, "fixture stop error"))
+            with patch("vortex_remote_services.subprocess.run"):
+                with self.assertRaisesRegex(ContractError, "WORKLOAD_STARTUP") as caught:
+                    pg.__enter__()
+            details = w.failure_details("services", caught.exception)
+            self.assertEqual(details["check"], "WORKLOAD_STARTUP")
+            self.assertEqual(details["service_startup_cleanup"], {
+                "stage": "service_startup_cleanup", "type": "OSError", "errno": 5,
+            })
+            svc = object.__new__(Services)
+            svc.object_root = root / "objects"
+            svc.owns_object_root = False
+            svc.prepare_minio = Mock(side_effect=ContractError("WORKLOAD_MINIO_STARTUP"))
+            svc.__exit__ = Mock(side_effect=OSError(39, "fixture remove error"))
+            with patch.object(LocalPostgres, "__enter__", return_value=svc):
+                with self.assertRaisesRegex(ContractError, "WORKLOAD_MINIO_STARTUP") as caught:
+                    svc.__enter__()
+            details = w.failure_details("services", caught.exception)
+            self.assertEqual(details["check"], "WORKLOAD_MINIO_STARTUP")
+            self.assertEqual(details["service_startup_cleanup"]["errno"], 39)
+
     def test_shared_owned_service_stop_records_early_and_forced_exit_codes(self):
         from vortex_remote_services import LocalPostgres
         local = object.__new__(LocalPostgres)
@@ -1184,8 +1215,8 @@ class WorkloadTests(unittest.TestCase):
     def test_literal_paths_reject_glob_before_creating_output(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            self.assertEqual(w.literal_output_path(root / "valid"), root / "valid")
-            for name in ("a*", "a?", "a[0]", "a{1}", "a\\b"):
+            self.assertEqual(w.literal_output_path(root / "valid=0"), root / "valid=0")
+            for name in ("a*", "a?", "a[0]", "a{1}", "a\\b", "run = 0 sample", "猫", 'a"b', "a#b", "a%b", "a<b", "a>b", "a`b", "a\x01b"):
                 with self.assertRaisesRegex(ContractError, "WORKLOAD_LITERAL_OUTPUT_PATH"):
                     w.literal_output_path(root / name)
                 self.assertFalse((root / name).exists())
