@@ -1,0 +1,129 @@
+# R6 MinIO 三级缓存负载验收
+
+本轮以 [R6 MinIO/S3 资格](native-vortex-s3-qualification.md) 的
+`b5c16775` 为基线，在真实 HTTPS MinIO 和 PostgreSQL-backed DuckLake
+原生 SQL 路径上测量 S3 冷读、NVMe 重启首查与同进程 RAM 热读。沿用已发布的
+SPFresh 静态 B、Vortex block cache 和 R6 version/pin 契约；不修改 C++ / Rust、
+缓存大小或 posting 路由，不添加兼容层或对象存储 fallback。
+
+这是一项可复现的**单节点、两核、单客户端闭环**基准。不是生产并发容量、远端
+网络 RTT、AWS、HA 或硬件 NVMe sector-level I/O 的资格证明。
+
+[总 roadmap](ducklake-vortex-design-roadmap.md) · [单查询重启验收](native-vortex-remote-static-b.md#sql-worker-restart)
+
+## 固定输入
+
+使用 [R5 已核验的 SIFT-Small](native-vortex-siftsmall-recall.md)，10,000 条
+128 维库向量和 100 条独立查询向量。执行入口直接读取两个固定 SHA-256 的
+`.fvecs` 文件，不下载数据。业务 ID 保留原始行号；以
+`SHA256("r6-cache-layout:" + little-endian uint32 id)` 排序物理布局。
+类别为独立 hash 派生的 8 类（约 12.5% 每类），payload 为独立 SHA-256
+十六进制值。
+
+| 来源 | 行数 |
+| --- | ---: |
+| S3 上已发布的 B | 9,800 |
+| 同节点 Vortex F 文件 | 192 |
+| PostgreSQL 内联 T | 8 |
+
+先发布 B，再写入 F 和 T，之后不再修改业务数据。普通 SQL 全表扫描核对可见
+业务值与固定输入完全一致。所有被测查询 `ATTACH` 同一封存快照，固定 B
+revision、物理文件和表身份。原始独立查询编号 0–99 按顺序执行；偶数查询
+不加过滤，奇数查询按预先定义的类别轮换。烟雾测试使用相同序列的前缀，不按
+召回、I/O 或延迟选择、删除或更换查询。
+
+Top-K 为 10。每条结果检查 ID 唯一、可见业务值、过滤、平方 L2 距离、排序、
+snapshot/revision/file 身份、B/F/T eligible 与最终 ranked 路由。独立 oracle
+按验证过的 Float32 库向量计算精确距离，考虑截断处并列，沿用 R5 的
+`recall@10 >= 0.8` 门槛；低召回样本仍保留在统计中，验收返回失败。
+三种缓存状态和吞吐重放必须返回相同的完整 SQL 查询结果。
+
+## 测量契约
+
+### 延迟：逐查询配对，不把 trace 成本混入计时
+
+每条独立查询拥有一个全新的私有缓存目录。只测量 SQL 调用自提交到完整响应
+返回的单调时钟时间；进程启动、ATTACH、构造 SQL、正确性 oracle、缓存关闭
+及 OS 页逐出都在计时之外。
+
+1. **冷读**：空应用缓存，必须真实读取已封存 source 和 index 的 S3 ranges，
+   记录请求数、字节及按对象角色拆分。
+2. **NVMe 重启首查**：有序关闭 SQL worker 并排空 Foyer。对本次私有缓存的
+   `blocks` 文件执行 fsync、POSIX_FADV_DONTNEED 和 mincore，确认设备文件
+   驻留页为 0。新 SQL 进程重开同一目录，首查结果一致、S3 请求为 0。
+3. **同进程热读**：立即重复同一查询，结果一致、S3 请求仍为 0。
+4. **独立物理分层证据**：再次有序关闭、逐出同一私有缓存文件页，
+   用 strace 跟踪新进程的全部线程，仅统计该 Foyer device 的逻辑
+   read/pread/readv 请求。逐条要求重启首查实际读取 device，随后同进程
+   重复读取 device 为 0；两次 S3 请求均为 0。每条查询都有独立证据；
+   使用 ptrace 的时间绝不进入主延迟统计。若物理证据失败，报告保留
+   所有样本并标记资格失败，而非将其当成纯 RAM 命中。
+
+p50/p95/p99 使用最近秩（nearest-rank）定义，从未取整的原始纳秒计算。
+同时报告全部查询及过滤/不过滤子组的样本量、均值、S3 次数与字节。
+逐查询的 serial service QPS 是样本数除以各 SQL 服务时间之和，**不包含**
+逐查询重建进程和 cache setup，不是多客户端吞吐上限。
+
+### 吞吐：固定热集合的闭环 trace
+
+另外固定编号 0、1、2、3 四条查询，不依赖上面的结果或性能进行挑选：
+
+- fresh cache 上执行一次 trace（4 次），记录 **cold-start trace** 闭环 QPS。
+  除首查外后续可能受益于前面填充的缓存，并非四次都完全冷。
+- 有序关闭、确认 OS 缓存页逐出、重新启动并按同样顺序 replay（4 次），
+  记录 **NVMe-start replay**；必须全程无 S3，后面的查询可能已从 RAM 命中。
+- 同进程连续重放 5 轮（20 次），记录 **RAM steady replay** 闭环 QPS。
+- 另用同样的 trace 做独立 instrumented trial，重启 replay 必须实际读 device，
+  全部 20 次 steady replay 的 device reads 与 S3 请求必须为 0。
+
+闭环 QPS 是查询次数除以从第一条提交前到最后一条收完的实际墙钟时间，包含
+循环、SQL 构造、解析及轻量样本采集开销；结果对照在这段计时之后。没有并行
+SQL 客户端、open-loop 到达率或饱和负载测试。四条 trace 的 cold/NVMe
+QPS 及 20 条 RAM 样本不是生产 p99 估计；尾延迟主表使用 100 条独立配对。
+
+## 资源、隔离与复现
+
+- 固定两个 CPU，串行；PostgreSQL 和 MinIO 继承并核对实际 affinity。
+- 当前 RAM 16 MiB / NVMe 64 MiB / 4 KiB block / 单进程最多两个 origin
+  reads，沿用原生固定配置。逐项使用私有缓存目录，进程退出后移除本次
+  目录，峰值不随查询数量线性增长。strace 日志和 JSON 样本保留；每次设备文件大小核对不超过 64 MiB。运行前后重新核对 driver、packer、scanner 的字节数和 SHA-256；报告记录内核、PostgreSQL/strace 版本、cache block device/文件系统及 MinIO 文件是否位于同一设备。
+- 要求 cache 路径位于 Linux sysfs 可解析的直接 NVMe block device，
+  不把 overlay 或未知磁盘当成 NVMe。仅逐出本次私有 device 文件页，
+  不执行全局 drop_caches。
+- 使用 #124 的私有 PostgreSQL Unix socket、各 worker 私有空
+  DuckDB secret 目录、固定复制并校验的 MinIO binary、TLS 和独立
+  prefix-scoped STS 角色。在专用 MinIO bucket 内只创建已登记的三个
+  版本；全部 worker 退出后由独立 root audit 精确版本清理。
+  benchmark 使用最长 1 小时的临时 session、45 分钟测量预算，不刷新或
+  换用其他凭据。没有真实 AWS 入口。
+- MinIO 为本机 loopback 服务，server-side 文件页可因发布仍然热；
+  application-cache cold 不等于 MinIO server cold，也不等于云网络访问。
+  设备读统计是逻辑文件读取，不是物理 NVMe sector counters。
+
+Linux 上安装 [isolated fixture dependencies](../test/vane/requirements-remote-backend.txt)，
+使用与当前分支对应的原生 driver、packer、已签名 PostgreSQL scanner、固定
+MinIO 和 PostgreSQL。准备 R5 文档中固定 hash 的 SIFT 输入。fresh 目录：
+
+```bash
+cpus="$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')"
+export RAYON_NUM_THREADS=2 OMP_NUM_THREADS=1 OMP_THREAD_LIMIT=1 GOMAXPROCS=2
+export DUCKLAKE_VORTEX_TEST_REQUIRE_SIGNED_POSTGRES=1
+taskset -c "$cpus" python -I test/vane/test_vane_vortex_s3_cache_workload_unit.py
+taskset -c "$cpus" python -I test/vane/test_vane_vortex_s3_cache_workload.py \
+  --driver /absolute/path/to/ducklake_vortex_static_b_driver \
+  --pack /absolute/path/to/ducklake-vortex-static-b-pack \
+  --postgres-extension /absolute/path/to/postgres_scanner.duckdb_extension \
+  --pg-bin /absolute/path/to/postgresql/bin --minio /absolute/path/to/minio \
+  --data-dir /absolute/path/to/siftsmall-input --query-count 100 \
+  --output-dir /absolute/nvme/path/to/new-report \
+  --object-data-dir /absolute/path/to/new-minio-objects
+```
+
+`--query-count 8` 用于 smoke；正式表使用全部 100 条。CI 仅运行离线
+guard 单测，不上传 SIFT 数据、不在每个 PR 运行长时性能负载或使用 timing
+threshold。验收报告为 `report.json`，保留原始配对、物理证据和 trace
+吞吐样本。
+
+## 本地基准
+
+完整 100-query 固定负载结果待本轮实测填入。

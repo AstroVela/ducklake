@@ -381,7 +381,7 @@ B 换代验收使用真实 DuckLake compaction、快照过期和物理文件清�
 在同一 R6 adapter 上新增显式 MinIO 与 AWS 资格入口。隔离 MinIO 的 HTTPS、短期 STS session、前缀权限、条件写、checksum、精确版本读／GC 及原生 B 换代已通过；换代前后两次原生 Top-5 与普通 SQL 一致，均实际包含 3 条 B、1 条 F、1 条 PostgreSQL 内联 T，并验证同一 T 跨换代可见；验收记录 MinIO 与 AWS 的删除／版本列表授权差异，不将本地结果当作 AWS 证明。[S3 资格与复现](native-vortex-s3-qualification.md)
 
 1. 在专用 AWS bucket 与角色可用后执行真实 AWS 资格（本轮仅提交入口和权限模板）。
-2. 在代表性负载下测量三种缓存状态的尾延迟、吞吐和 I/O。
+2. 固定 SIFT-Small 的 128 维 B/F/T 负载，逐查询配对测量三种缓存状态的尾延迟、S3 I/O 与单客户端闭环吞吐。[三级缓存负载验收](native-vortex-s3-cache-workload.md)；随后再做生产并发与网络负载。
 3. 按固定 ReadView 验收多节点查询和全局 top-k。
 
 ## 12. 文档与实现导航

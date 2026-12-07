@@ -102,8 +102,8 @@ def stage_request(attached, context, unit, bundle, expected, request_id):
     return request
 
 
-def stage_base(attached, capture, pack, root, expected):
-    binding = pack_binding(source_identity(capture, 16))
+def stage_base(attached, capture, pack, root, expected, *, dimension=16):
+    binding = pack_binding(source_identity(capture, dimension))
     source = Path(capture["file"]["uri"])
     root.mkdir(mode=0o700, exist_ok=True)
     binding_file = root / "binding.json"
@@ -116,11 +116,11 @@ def stage_base(attached, capture, pack, root, expected):
     context = (name, binding["table_uuid"], binding["schema_hash"])
     data = source.read_bytes()
     source_id = f"native-file-{capture['file']['id']}"
-    unit = attached.register_attachment(capture, name, 16, source_id, data, 1)
-    assert attached.register_attachment(capture, name, 16, source_id, data, 1) == unit
+    unit = attached.register_attachment(capture, name, dimension, source_id, data, 1)
+    assert attached.register_attachment(capture, name, dimension, source_id, data, 1) == unit
     different = bytes([data[0] ^ 1]) + data[1:]
     try:
-        attached.register_attachment(capture, name, 16, source_id, different, 1)
+        attached.register_attachment(capture, name, dimension, source_id, different, 1)
     except ContractError as error:
         assert str(error) == "DUCKLAKE_SOURCE_REPLAY_CONFLICT"
     else:
