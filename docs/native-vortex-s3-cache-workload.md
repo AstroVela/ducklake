@@ -64,7 +64,9 @@ PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。独立记录�
    用 strace 跟踪新进程的全部线程，仅统计该 Foyer device 的逻辑
    read/pread/readv 请求。连续 trace 游标覆盖启动、首查前、两段查询之间、
    最后查询后至缓存关闭前等区间，启动及所有这些非计时间隔不得读 device；
-   close／worker 退出的设备读另记，不混入查询。逐查询在完整 SQL 响应处、
+   close／worker 退出的设备读另记，不混入查询。提交查询或 CLOSE 前只保留
+   gap 的 trace 游标，不读取／解析 trace payload；待对应 SQL 返回后才解码
+   gap，避免解析期间的后台设备预读被归入被测阶段。逐查询在完整 SQL 响应处、
    throughput 在测量循环墙钟结束处固定 trace 结束偏移，先于 JSON 解析（逐查）、
    汇总及结果对照，后续读取计入非计时间隔。逐条要求重启首查实际读取 device，
    随后同进程重复读取 device 为 0；两次 S3 请求均为 0。每条查询
@@ -77,9 +79,11 @@ PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。独立记录�
 异常必须中止，报告仍含当前查询／batch、已完成的原始计时和 I/O、可观察的
 设备值、阶段及安全的失败代码。traced SQL／batch 的失败路径也保留可读的
 设备增量及阶段起止 trace 文件偏移；若日志本身不完整，另记观测异常且不覆盖
-原失败。SQL 完整 ERROR 响应与传输失败分别标记；失败尝试的已用时和所观测
-I/O 不当作有效延迟。中止后已派发的 broker GET 可能仍完成，保留中止时观测
-并在 handler 全部退出后补记失败查询／worker 的最终 origin 成功计数。不完整
+原失败。SQL 完整 ERROR 响应与传输失败分别标记；worker EOF 关闭的非零
+状态或超时另记，不覆盖原查询／校验异常。失败尝试的已用时和所观测 I/O
+不当作有效延迟。每次 origin attempt 有独立 token，样本记录起止 event 游标；
+中止后已派发的 GET 可能仍完成，保留原观测并在 handler 全部退出后按 attempt
+关联补记失败运行的各 query（包括 batch 结果校验失败）／worker 最终成功计数。不完整
 运行不得获得完整资格统计。独立 audit 若清理失败，单独记录清理阶段与安全
 错误码，保留在进入 audit 清理之前的主失败，且不声称版本已经回收。
 
@@ -123,8 +127,11 @@ QPS 及 20 条 RAM 样本不是生产 p99 估计；尾延迟主表使用 100 条
   响应等待均受同一绝对期限约束，传输超时后终止该 worker；最终关闭后仍核对
   期限。直接 PostgreSQL 和 broker 使用显式 5 秒连接、10 秒 statement timeout；
   deadline watchdog 到期停止本次自有 PostgreSQL，并 shutdown 本会话已登记的
-  raw S3 HTTP(S) socket（即使 body 持续零星到达也不能拖过绝对期限）；不停止
-  MinIO，独立 audit client 不受该 guard 影响，精确版本与服务清理继续执行。
+  raw S3 HTTP(S) 与 broker SDK socket。二者在 TCP connect／TLS handshake 前
+  注册，同一 deadline 也覆盖 SDK profile、快照 seal 的 StreamingBody；即使
+  body 持续零星到达也不能拖过期限。SDK 专用 pool 不修改独立 audit client，
+  只保留有限的 socket duplicate（最多 64），结束时全部释放；不停止 MinIO，
+  精确版本与服务清理继续执行。
   不刷新或换用其他凭据。入口强制
   已签名 scanner、Python assertions 生效并去除
   ambient native 故障注入标志；所有子进程（包括版本与设备探测）在清洁环境中

@@ -46,7 +46,11 @@ def worker_for(samples, *, traced=False):
 
 
 def origin_events(*entries):
-    return [(kind, entry) for entry in entries for kind in ("attempt", "success")]
+    events = []
+    for entry in entries:
+        token = object()
+        events.extend((("attempt", token, entry), ("success", token, entry)))
+    return events
 
 
 class WorkloadTests(unittest.TestCase):
@@ -386,9 +390,10 @@ class WorkloadTests(unittest.TestCase):
         workload.object_roles = {("source", "v"): "source"}
         query = w.Query(0, [0.0] * w.DIMENSION, None)
         request = ("source", "v", 0, 4)
+        token = object()
 
         def sql(*_, **__):
-            workload.store.origin_events.append(("attempt", request))
+            workload.store.origin_events.append(("attempt", token, request))
             raise AssertionError("SQL did not answer")
 
         sample = {}
@@ -400,17 +405,38 @@ class WorkloadTests(unittest.TestCase):
         self.assertNotIn("latency_ns", sample)
         self.assertEqual(sample["s3_range_get_attempts"], 1)
         self.assertEqual(sample["s3_range_gets"], 0)
-        worker = {"worker_total": origin_sample(0, 0, attempts=1)}
-        workload.failed_worker = (0, worker)
+        worker = {"worker_total": {**origin_sample(0, 0, attempts=1), "origin_event_start": 0, "origin_event_end": 1}}
         # The HTTP read completes only after the aborted worker was sampled.
-        workload.store.origin_events.append(("success", request))
-        report = {}
+        workload.store.origin_events.append(("success", token, request))
+        report = {"pairs": [{"cold": sample, "workers": {"cold": worker}}]}
         workload.finish_origin_accounting(report, 0, 1, complete=False)
         self.assertEqual(sample["s3_range_gets"], 0)  # original abort-time observation
         self.assertEqual(sample["origin_after_broker_join"]["s3_range_gets"], 1)
         self.assertEqual(worker["origin_after_broker_join"]["s3_bytes"], 4)
         self.assertEqual(report["origin_accounting"]["during_broker_shutdown"]["s3_range_get_attempts"], 0)
         self.assertEqual(report["origin_accounting"]["during_broker_shutdown"]["s3_range_gets"], 1)
+
+    def test_broker_join_attributes_late_identical_ranges_to_each_returned_sample(self):
+        workload = object.__new__(w.Workload)
+        workload.object_roles = {("source", "v"): "source"}
+        request = ("source", "v", 0, 4)
+        first, second = object(), object()
+        workload.store = Mock(origin_events=[
+            ("attempt", first, request), ("attempt", second, request),
+            ("success", second, request), ("success", first, request),
+        ])
+        a, b = {}, {}
+        workload.observe_ranges(0, a, 1)
+        workload.observe_ranges(1, b, 3)
+        # Both SQL calls returned; a later batch validation rejects the
+        # first result. Same key/offset does not conflate distinct attempts.
+        report = {"throughput": {"cold_start_trace": {"samples": [a, b]}}}
+        workload.finish_origin_accounting(report, 0, 3, complete=False)
+        self.assertEqual(a["s3_range_gets"], 0)
+        self.assertEqual(b["s3_range_gets"], 1)
+        self.assertEqual(a["origin_after_broker_join"]["s3_range_gets"], 1)
+        self.assertEqual(b["origin_after_broker_join"]["s3_range_gets"], 1)
+        self.assertEqual(a["origin_after_broker_join"]["s3_range_get_attempts"], 1)
 
     def test_broker_join_reconciles_every_origin_event_outside_workers(self):
         workload = object.__new__(w.Workload)
@@ -479,6 +505,28 @@ class WorkloadTests(unittest.TestCase):
             self.assertEqual(trace.between({log: len(line)}, end)["logical_device_read_calls"], 2)
             self.assertEqual(trace.since(end)["logical_device_read_calls"], 1)
 
+    def test_trace_gap_payload_is_not_decoded_before_sql_or_close_submission(self):
+        trace = Mock()
+        trace.mark.return_value = {}
+        timeline = w.DeviceTimeline(trace)
+        submitted = False
+
+        def decode(*_):
+            self.assertTrue(submitted)
+            return {"logical_device_read_calls": 0, "logical_device_read_bytes": 0}
+
+        trace.between.side_effect = decode
+        record = {"stage": "query"}
+        with w.device_observation(timeline, {}, record, "query_device", gap={}):
+            self.assertEqual(trace.between.call_count, 0)
+            submitted = True
+        self.assertEqual(trace.between.call_count, 2)
+        submitted = False
+        with w.device_gap_before_close(timeline, {}, record, "before_close"):
+            self.assertEqual(trace.between.call_count, 2)
+            submitted = True
+        self.assertEqual(trace.between.call_count, 3)
+
     def test_complete_sql_error_is_recorded_as_complete_but_not_valid_latency(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -506,6 +554,30 @@ class WorkloadTests(unittest.TestCase):
             self.assertNotIn("latency_ns", sample)
             self.assertEqual(w.failure_details("query", caught.exception), {
                 "stage": "query", "type": "CompleteSQLResponseError", "check": "SQL_ERROR_RESPONSE", "response_status": "ERROR",
+            })
+
+    def test_worker_nonzero_eof_keeps_primary_sql_error(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            driver = root / "error-exit.py"
+            driver.write_text(
+                "import os, sys\n"
+                "sys.stdin.readline()\n"
+                "print('OK ' + os.path.join(os.environ['HOME'], '.duckdb', 'stored_secrets'), flush=True)\n"
+                "sys.stdin.readline()\n"
+                "print('OK 0', flush=True)\n"
+                "for sql in sys.stdin:\n"
+                "    print('ERROR fixture rejection', flush=True)\n"
+                "sys.exit(7)\n"
+            )
+            with self.assertRaisesRegex(CompleteSQLResponseError, "fixture rejection") as caught:
+                with sql_client(Path(sys.executable), root / "socket", root / "cache", driver) as sql:
+                    sql("SELECT fixture")
+            details = w.failure_details("query", caught.exception)
+            self.assertEqual(details["check"], "SQL_ERROR_RESPONSE")
+            self.assertEqual(details["worker_cleanup"], {
+                "stage": "sql_worker_cleanup", "type": "SQLWorkerCleanupError",
+                "check": "SQL_WORKER_EXIT_NONZERO", "exit_code": 7,
             })
 
     def test_query_device_boundary_precedes_json_and_origin_validation(self):
@@ -676,17 +748,59 @@ class WorkloadTests(unittest.TestCase):
         connected.fileno.return_value = 17
         interrupter = Mock()
         with patch.object(w.socket, "fromfd", return_value=interrupter) as duplicate:
-            with guard.connected(connected):
-                self.assertEqual(guard.expire(), 1)
-                interrupter.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            token = guard.register(connected)
+            self.assertEqual(guard.expire(), 1)
+            interrupter.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            guard.release(token)
             duplicate.assert_called_once_with(17, socket.AF_INET, socket.SOCK_STREAM, 0)
             self.assertEqual(len(guard.sockets), 0)
             interrupter.close.assert_called_once_with()
             with self.assertRaisesRegex(ContractError, "WORKLOAD_TIME_BUDGET"):
-                with guard.connected(connected):
-                    pass
+                guard.register(connected)
             with self.assertRaisesRegex(ContractError, "WORKLOAD_TIME_BUDGET"):
                 guard.remaining()
+
+    def test_origin_socket_is_registered_before_tcp_connect_and_sdk_retention_is_bounded(self):
+        guard = w.OriginDeadline(time.monotonic() + 10)
+        guard.SDK_SOCKET_LIMIT = 1
+        connection = Mock(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0)
+        connection.fileno.return_value = 17
+        first, second = Mock(), Mock()
+
+        def connect(address):
+            self.assertEqual(address, ("127.0.0.1", 1234))
+            self.assertIn(first, guard.sockets)
+
+        connection.connect.side_effect = connect
+        with patch.object(w.socket, "socket", return_value=connection), patch.object(w.socket, "fromfd", side_effect=(first, second)):
+            self.assertIs(guard.sdk_socket(("127.0.0.1", 1234), 5, None, ()), connection)
+            with self.assertRaisesRegex(ContractError, "WORKLOAD_SDK_SOCKET_BUDGET"):
+                guard.sdk_socket(("127.0.0.1", 1234), 5, None, ())
+            second.close.assert_called_once()
+        self.assertEqual(guard.sdk_peak, 1)
+        guard.release_sdk_sockets()
+        self.assertEqual(len(guard.sockets), 0)
+        first.close.assert_called_once()
+
+    def test_guarded_sdk_pool_is_private_to_the_broker_client(self):
+        from vortex_remote_services import fixed_sdk_session, explicit_endpoint_config
+        from vortex_remote_backend import s3_client_config
+        credentials = {"aws_access_key_id": "fixture", "aws_secret_access_key": "fixture"}
+        session = fixed_sdk_session("us-east-1", credentials)
+        kwargs = dict(endpoint_url="https://127.0.0.1:1", config=explicit_endpoint_config(s3_client_config()))
+        broker = session.client("s3", **kwargs)
+        auditor = session.client("s3", **kwargs)
+        original = broker._endpoint.http_session._pool_classes_by_scheme.copy()
+        report = {}
+        try:
+            with w.guarded_sdk_client(broker, w.OriginDeadline(time.monotonic() + 10), report):
+                self.assertNotEqual(broker._endpoint.http_session._pool_classes_by_scheme, original)
+                self.assertEqual(auditor._endpoint.http_session._pool_classes_by_scheme, original)
+            self.assertEqual(broker._endpoint.http_session._pool_classes_by_scheme, original)
+            self.assertEqual(report["sdk_guard"]["retained_after_close"], 0)
+        finally:
+            broker.close()
+            auditor.close()
 
     def test_audit_failure_keeps_primary_failure_and_exact_cleanup_state(self):
         audit = Mock(cleaned=None)

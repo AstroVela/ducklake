@@ -37,7 +37,7 @@ from test_vane_vortex_postgres_cache_restart_sql import (
     origins,
 )
 from test_vane_vortex_remote_static_b_sql import (
-    AuditedObjects, CompleteSQLResponseError, literal, require_no_pins, sql_client,
+    AuditedObjects, CompleteSQLResponseError, SQLWorkerCleanupError, literal, require_no_pins, sql_client,
 )
 from test_vane_vortex_s3_qualification import (
     AuditRun,
@@ -286,6 +286,10 @@ def failure_details(stage, error):
     if isinstance(error, CompleteSQLResponseError):
         details["check"] = error.code
         details["response_status"] = error.status
+    elif isinstance(error, SQLWorkerCleanupError):
+        details["check"] = error.code
+        if error.exit_code is not None:
+            details["exit_code"] = error.exit_code
     elif isinstance(error, AssertionError) and error.args:
         codes = {
             "SQL did not answer": "SQL_RESPONSE_DEADLINE",
@@ -299,6 +303,9 @@ def failure_details(stage, error):
         details["errno"] = error.errno
     if isinstance(error, json.JSONDecodeError):
         details["json_error_position"] = error.pos
+    cleanup = getattr(error, "sql_worker_cleanup", None)
+    if cleanup is not None:
+        details["worker_cleanup"] = failure_details("sql_worker_cleanup", cleanup)
     return details
 
 
@@ -325,14 +332,40 @@ class DeviceTimeline:
         self.trace = trace
         self.cursor = trace.mark()
 
-    def collect(self, sample, end=None):
+    def reserve(self, sample, end=None):
+        # At a submission boundary only take the cursor, never open or parse
+        # trace payloads. Otherwise the live worker could prewarm while the
+        # parser runs and that off-clock read would be attributed to SQL.
         start = self.cursor
         if end is None:
             end = self.trace.mark()
         self.cursor = end
+        return start, end, sample
+
+    def decode(self, interval):
+        start, end, sample = interval
         sample["device_trace_start_offsets"] = {path.name: offset for path, offset in start.items()}
         sample["device_trace_end_offsets"] = {path.name: offset for path, offset in end.items()}
         sample.update(self.trace.between(start, end))
+
+    def collect(self, sample, end=None):
+        self.decode(self.reserve(sample, end))
+
+
+def decode_device_intervals(timeline, intervals, record, *, primary_failed):
+    failure = None
+    for interval, label in intervals:
+        try:
+            timeline.decode(interval)
+        except BaseException as error:
+            interval[2]["device_observation_failure"] = failure_details(label, error)
+            if failure is None:
+                failure = (label, error)
+    if failure is not None and not primary_failed:
+        label, error = failure
+        if record is not None:
+            record["stage"] = label
+        raise error
 
 
 @contextmanager
@@ -341,6 +374,7 @@ def device_observation(timeline, sample, record=None, stage="device_observation"
         yield lambda: None
         return
     frozen_end = None
+    intervals = []
 
     def freeze():
         nonlocal frozen_end
@@ -350,33 +384,46 @@ def device_observation(timeline, sample, record=None, stage="device_observation"
             record["stage"] = stage
         frozen_end = timeline.trace.mark()
 
-    def collect(target, label, *, primary_failed, end=None):
-        try:
-            timeline.collect(target, end)
-        except BaseException as error:
-            target["device_observation_failure"] = failure_details(label, error)
-            if not primary_failed:
-                raise
-
     if gap is not None:
-        # Close the previous stage's cursor immediately before this one.
-        # Even a device read between ATTACH and query or between queries
-        # must end up either in an explicit gap or a measured envelope.
         previous = record["stage"]
         record["stage"] = stage + "_pre_gap"
-        collect(gap, stage + "_pre_gap", primary_failed=False)
+        intervals.append((timeline.reserve(gap), stage + "_pre_gap"))
         record["stage"] = previous
+
+    def finish(*, primary_failed):
+        try:
+            intervals.append((timeline.reserve(sample, frozen_end), stage))
+        except BaseException as error:
+            sample["device_observation_failure"] = failure_details(stage, error)
+            decode_device_intervals(timeline, intervals, record, primary_failed=True)
+            if not primary_failed:
+                raise
+            return
+        decode_device_intervals(timeline, intervals, record, primary_failed=primary_failed)
+
     try:
         yield freeze
     except BaseException:
-        # Preserve already observed I/O on SQL/batch failure, and do not
-        # replace the primary exception if the trace itself is incomplete.
-        collect(sample, stage, primary_failed=True, end=frozen_end)
+        finish(primary_failed=True)
         raise
     else:
         if record is not None:
             record["stage"] = stage
-        collect(sample, stage, primary_failed=False, end=frozen_end)
+        finish(primary_failed=False)
+
+
+@contextmanager
+def device_gap_before_close(timeline, sample, record, stage):
+    # Reserve immediately before CLOSE, decode only after CLOSE returns.
+    record["stage"] = stage
+    interval = timeline.reserve(sample)
+    try:
+        yield
+    except BaseException:
+        decode_device_intervals(timeline, [(interval, stage)], record, primary_failed=True)
+        raise
+    else:
+        decode_device_intervals(timeline, [(interval, stage)], record, primary_failed=False)
 
 
 def compare_result(actual, expected, sample, code):
@@ -395,12 +442,16 @@ def bounded_metadata_dsn(dsn):
 
 
 class OriginDeadline:
-    """One session-owned interrupter for all in-flight raw S3 HTTP sockets."""
+    """One session-owned interrupter for raw and SDK local S3 sockets."""
+
+    SDK_SOCKET_LIMIT = 64
 
     def __init__(self, deadline):
         self.deadline = deadline
         self.lock = Lock()
         self.sockets = set()
+        self.sdk_sockets = set()
+        self.sdk_peak = 0
         self.expired = False
 
     def remaining(self):
@@ -409,21 +460,70 @@ class OriginDeadline:
             require(not self.expired and remaining > 0, "WORKLOAD_TIME_BUDGET")
             return remaining
 
-    @contextmanager
-    def connected(self, sock):
-        # Keep a raw duplicate: HTTPResponse may own the live file object
-        # after HTTPConnection.sock is cleared for Connection: close. A
-        # shutdown on the duplicate wakes even a trickling TLS body read.
+    def register(self, sock, *, sdk=False):
+        # Raw duplicate survives TLS wrapping and HTTP Connection: close,
+        # including an SDK StreamingBody whose pool connection was detached.
         interrupter = socket.fromfd(sock.fileno(), sock.family, sock.type, sock.proto)
         try:
             with self.lock:
                 require(not self.expired and monotonic() < self.deadline, "WORKLOAD_TIME_BUDGET")
+                if sdk:
+                    require(len(self.sdk_sockets) < self.SDK_SOCKET_LIMIT, "WORKLOAD_SDK_SOCKET_BUDGET")
+                    self.sdk_sockets.add(interrupter)
+                    self.sdk_peak = max(self.sdk_peak, len(self.sdk_sockets))
                 self.sockets.add(interrupter)
-            yield
-        finally:
-            with self.lock:
-                self.sockets.discard(interrupter)
+            return interrupter
+        except BaseException:
             interrupter.close()
+            raise
+
+    def release(self, interrupter):
+        with self.lock:
+            self.sockets.discard(interrupter)
+            self.sdk_sockets.discard(interrupter)
+        interrupter.close()
+
+    def open_socket(self, address, timeout, source_address, options=(), *, sdk=False):
+        # This provider is deliberately local: no DNS or alternate endpoint.
+        # Install a cancellable raw socket before TCP connect/TLS handshake.
+        require(address[0] == "127.0.0.1", "WORKLOAD_ORIGIN_NOT_LOOPBACK")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        interrupter = None
+        try:
+            interrupter = self.register(sock, sdk=sdk)
+            for option in options or ():
+                sock.setsockopt(*option)
+            if source_address is not None:
+                require(source_address[0] in ("", "127.0.0.1"), "WORKLOAD_ORIGIN_SOURCE_NOT_LOOPBACK")
+                sock.bind(source_address)
+            remaining = self.remaining()
+            sock.settimeout(remaining if timeout is None else min(timeout, remaining))
+            sock.connect(address)
+            remaining = self.remaining()
+            sock.settimeout(remaining if timeout is None else min(timeout, remaining))
+            return sock, interrupter
+        except BaseException:
+            sock.close()
+            if interrupter is not None:
+                self.release(interrupter)
+            raise
+
+    def raw_socket(self, address, timeout, source_address, lifetime):
+        sock, interrupter = self.open_socket(address, timeout, source_address)
+        lifetime.callback(self.release, interrupter)
+        return sock
+
+    def sdk_socket(self, address, timeout, source_address, options):
+        # Retain the bounded duplicate until the *owned* SDK client closes;
+        # an HTTP pool's Connection: close can precede StreamingBody.read().
+        sock, _ = self.open_socket(address, timeout, source_address, options, sdk=True)
+        return sock
+
+    def release_sdk_sockets(self):
+        with self.lock:
+            owned = tuple(self.sdk_sockets)
+        for interrupter in owned:
+            self.release(interrupter)
 
     def expire(self):
         with self.lock:
@@ -441,6 +541,68 @@ class OriginDeadline:
             if failure is not None:
                 raise failure
             return len(self.sockets)
+
+
+@contextmanager
+def guarded_sdk_client(client, guard, report):
+    """Install a private connection pool on the locked benchmark SDK client."""
+    from botocore.awsrequest import (
+        AWSHTTPConnection, AWSHTTPConnectionPool, AWSHTTPSConnection, AWSHTTPSConnectionPool,
+    )
+    from botocore.httpsession import URLLib3Session
+
+    session = client._endpoint.http_session
+    require(type(session) is URLLib3Session, "WORKLOAD_SDK_TRANSPORT_UNEXPECTED")
+    require(session._proxy_config.proxy_url_for(client.meta.endpoint_url) is None, "WORKLOAD_SDK_PROXY_UNSUPPORTED")
+    expected = {"http": AWSHTTPConnectionPool, "https": AWSHTTPSConnectionPool}
+    require(session._pool_classes_by_scheme == expected, "WORKLOAD_SDK_POOL_UNEXPECTED")
+    # Discard any prior connections before installing the owned pool. Do not
+    # mutate a shared botocore/urllib3 class or the independent audit client.
+    session.close()
+
+    def guarded_connection(base):
+        class Guarded(base):
+            def _new_conn(self):
+                return guard.sdk_socket(
+                    (self._dns_host, self.port), self.timeout, self.source_address, self.socket_options,
+                )
+
+            def request(self, *args, **kwargs):
+                guard.remaining()  # Includes pooled socket reuse.
+                return super().request(*args, **kwargs)
+
+        return Guarded
+
+    pools = {
+        "http": type("WorkloadHTTPPool", (AWSHTTPConnectionPool,), {"ConnectionCls": guarded_connection(AWSHTTPConnection)}),
+        "https": type("WorkloadHTTPSPool", (AWSHTTPSConnectionPool,), {"ConnectionCls": guarded_connection(AWSHTTPSConnection)}),
+    }
+    session._pool_classes_by_scheme = pools
+    session._manager.pool_classes_by_scheme = pools
+
+    def cleanup():
+        try:
+            session.close()
+        finally:
+            session._pool_classes_by_scheme = expected
+            session._manager.pool_classes_by_scheme = expected
+            guard.release_sdk_sockets()
+            report["sdk_guard"] = {
+                "retained_socket_limit": guard.SDK_SOCKET_LIMIT,
+                "retained_socket_peak": guard.sdk_peak,
+                "retained_after_close": len(guard.sdk_sockets),
+            }
+
+    try:
+        yield
+    except BaseException:
+        try:
+            cleanup()
+        except BaseException as error:
+            report["sdk_cleanup_failure"] = failure_details("sdk_cleanup", error)
+        raise
+    else:
+        cleanup()
 
 
 @contextmanager
@@ -582,12 +744,13 @@ class WorkloadObjects(AuditedObjects):
         # and validated 206 successes, including a response that finishes
         # after the native SQL worker has already been cancelled.
         entry = (key, version, offset, length)
-        self.origin_events.append(("attempt", entry))
+        token = object()
+        self.origin_events.append(("attempt", token, entry))
         # Handler threads do not inherit the main thread's ContextVar; bind
         # the same session guard around the actual shared range adapter.
         with http_request_guard(self.origin_guard):
             data = super().read_range_once(key, version, etag, size, offset, length)
-        self.origin_events.append(("success", entry))
+        self.origin_events.append(("success", token, entry))
         return data
 
 
@@ -596,7 +759,6 @@ class Workload:
         self.args, self.metadata_dsn, self.server, self.store = args, metadata_dsn, server, store
         self.data_path, self.identity, self.rows, self.routes = data_path, identity, rows, routes
         self.deadline = deadline
-        self.failed_measurement = self.failed_worker = None
         self.object_roles = origins(server.bound.backend)
 
     def client(self, cache, trace=None):
@@ -612,12 +774,8 @@ class Workload:
     def range_mark(self):
         return len(self.store.origin_events)
 
-    def observe_ranges(self, mark, sample, end=None):
-        if end is None:
-            end = self.range_mark()
-        events = self.store.origin_events[mark:end]
-        ranges = [entry for kind, entry in events if kind == "success"]
-        sample["s3_range_get_attempts"] = sum(kind == "attempt" for kind, _ in events)
+    def populate_origin_counts(self, attempts, ranges, sample):
+        sample["s3_range_get_attempts"] = attempts
         sample["s3_range_gets"] = len(ranges)
         sample["s3_bytes"] = sum(length for _, _, _, length in ranges)
         counts = {role: {"requests": 0, "bytes": 0} for role in ("source", "index")}
@@ -627,6 +785,16 @@ class Workload:
             role = self.object_roles[key, version]
             counts[role]["requests"] += 1
             counts[role]["bytes"] += length
+
+    def observe_ranges(self, mark, sample, end=None):
+        if end is None:
+            end = self.range_mark()
+        sample.update(origin_event_start=mark, origin_event_end=end)
+        events = self.store.origin_events[mark:end]
+        self.populate_origin_counts(
+            sum(kind == "attempt" for kind, _, _ in events),
+            [entry for kind, _, entry in events if kind == "success"], sample,
+        )
 
     @contextmanager
     def range_observation(self, mark, sample):
@@ -649,17 +817,13 @@ class Workload:
         mark = self.range_mark()
         total = observation["worker_total"] = {}
         shutdown_device = observation.setdefault("shutdown_device", {}) if timeline else {}
-        try:
-            with self.range_observation(mark, total), device_observation(timeline, shutdown_device, stage="shutdown_device"):
-                with ExitStack() as stack:
-                    startup = observation["startup"] = {}
-                    with self.range_observation(mark, startup), device_observation(timeline, startup, stage="startup_device"):
-                        sql = stack.enter_context(self.client(cache, timeline.trace if timeline else None))
-                        self.attach(sql)
-                    yield sql
-        except BaseException:
-            self.failed_worker = (mark, observation)
-            raise
+        with self.range_observation(mark, total), device_observation(timeline, shutdown_device, stage="shutdown_device"):
+            with ExitStack() as stack:
+                startup = observation["startup"] = {}
+                with self.range_observation(mark, startup), device_observation(timeline, startup, stage="startup_device"):
+                    sql = stack.enter_context(self.client(cache, timeline.trace if timeline else None))
+                    self.attach(sql)
+                yield sql
 
     def measure(self, sql, query, sample, *, timeline=None, record=None, device_stage=None, gap=None):
         statement = query.statement()
@@ -701,12 +865,33 @@ class Workload:
             if response_returned:
                 sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
             if mark is not None:
-                self.failed_measurement = (mark, sample)
                 try:
                     self.observe_ranges(mark, sample, end)
                 except BaseException as error:
                     sample["range_observation_failure"] = failure_details("origin_observation", error)
             raise
+
+    @staticmethod
+    def origin_observations(report):
+        for pair in report.get("pairs", []):
+            for phase in PHASES:
+                if phase in pair:
+                    yield pair[phase], pair[phase]
+            proof = pair.get("tier_proof", {})
+            for phase in ("nvme_restart", "same_process_repeat"):
+                if phase in proof:
+                    yield proof[phase], proof[phase]
+            for worker in pair.get("workers", {}).values():
+                if "worker_total" in worker:
+                    yield worker["worker_total"], worker
+        for name in ("throughput", "throughput_tier_proof"):
+            trace = report.get(name, {})
+            for phase in ("cold_start_trace", "nvme_start_replay", "ram_steady_replay"):
+                for sample in trace.get(phase, {}).get("samples", []):
+                    yield sample, sample
+            for worker in trace.get("workers", {}).values():
+                if "worker_total" in worker:
+                    yield worker["worker_total"], worker
 
     def finish_origin_accounting(self, report, initial_mark, shutdown_mark, *, complete):
         # RemoteSearchServer.__exit__ has shut down peers and joined all
@@ -730,10 +915,21 @@ class Workload:
         ):
             retain(start, accounting.setdefault(name, {}), stop)
         if not complete:
-            for failed in (self.failed_measurement, self.failed_worker):
-                if failed is not None:
-                    mark, observation = failed
-                    retain(mark, observation.setdefault("origin_after_broker_join", {}), end)
+            # A response can finish after its caller has returned. Link each
+            # success to the exact attempt token, not merely the same key or
+            # the last worker. This also covers a later result-validation
+            # failure and a batch containing several identical range reads.
+            successes = {token: entry for kind, token, entry in self.store.origin_events[:end] if kind == "success"}
+            for interval, observation in self.origin_observations(report):
+                if "origin_event_start" not in interval or "origin_event_end" not in interval:
+                    continue
+                start, stop = interval["origin_event_start"], interval["origin_event_end"]
+                tokens = [token for kind, token, _ in self.store.origin_events[start:stop] if kind == "attempt"]
+                final = observation["origin_after_broker_join"] = {}
+                try:
+                    self.populate_origin_counts(len(tokens), [successes[token] for token in tokens if token in successes], final)
+                except BaseException as error:
+                    final["range_observation_failure"] = failure_details("broker_join_origin", error)
             return
         workers = [worker for pair in report["pairs"] for worker in pair["workers"].values()]
         workers.extend(
@@ -825,10 +1021,9 @@ class Workload:
                     )
                     record["stage"] = "proof_ram_validation"
                     compare_result(again, initial, proof_ram, "WORKLOAD_RAM_PROOF_RESULT_CHANGED")
-                    record["stage"] = "proof_before_close_device"
-                    timeline.collect(gaps.setdefault("before_close", {}))
-                    record["stage"] = "proof_close"
-                    require(proved(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+                    with device_gap_before_close(timeline, gaps.setdefault("before_close", {}), record, "proof_before_close_device"):
+                        record["stage"] = "proof_close"
+                        require(proved(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             record["stage"] = "pin_check"
             require_no_pins(self.server.bound.backend)
             record["stage"] = "tier_gate"
@@ -891,10 +1086,12 @@ class Workload:
                         timeline=timeline, gap=gaps.setdefault("between_phases", {}),
                     )
                     if timeline:
-                        record["stage"] = "trace_before_close_device"
-                        timeline.collect(gaps.setdefault("before_close", {}))
-                    record["stage"] = "trace_close"
-                    require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+                        with device_gap_before_close(timeline, gaps.setdefault("before_close", {}), record, "trace_before_close_device"):
+                            record["stage"] = "trace_close"
+                            require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+                    else:
+                        record["stage"] = "trace_close"
+                        require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             record["stage"] = "pin_check"
             require_no_pins(self.server.bound.backend)
             record["stage"] = "tier_gate"
@@ -1128,7 +1325,11 @@ def run(args):
                 origin_guard = OriginDeadline(deadline)
                 store = WorkloadObjects(broker, services.bucket, prefixes.broker, origin_guard=origin_guard)
                 report["stage"] = "measurement_session"
-                with measurement_watchdog(services.pg, deadline, report, origin_guard), http_request_guard(origin_guard):
+                with (
+                    measurement_watchdog(services.pg, deadline, report, origin_guard),
+                    guarded_sdk_client(broker, origin_guard, report),
+                    http_request_guard(origin_guard),
+                ):
                     sealed = exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline)
                 report["stage"] = "object_inventory"
                 inventory = audit.inventory()

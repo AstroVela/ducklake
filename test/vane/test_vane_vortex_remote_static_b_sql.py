@@ -122,6 +122,13 @@ class CompleteSQLResponseError(AssertionError):
         self.status = status if status in ("OK", "ERROR") else None
 
 
+class SQLWorkerCleanupError(AssertionError):
+    def __init__(self, code, exit_code=None):
+        super().__init__(code)
+        self.code = code
+        self.exit_code = exit_code
+
+
 def write_sql_line(stream, payload, deadline):
     # The child can stop reading after returning the previous response. A
     # large SQL statement may not fit in a pipe, so writes are also bounded.
@@ -183,17 +190,14 @@ def sql_client(
         command = [*map(str, command_prefix), str(executable)]
         if postgres_extension is not None:
             command.append(str(postgres_extension))
-        child = stack.enter_context(subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            env=env,
-        ))
+        # Own the process explicitly: Popen.__exit__ would perform another
+        # unbounded wait after a failed bounded shutdown.
+        child = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
+        )
         if interrupt_pid is not None:
             interrupt_pid.append(child.pid)
 
-        # No buffered writes: a deadline can interrupt a partially sent line.
-        os.set_blocking(child.stdin.fileno(), False)
         pending = bytearray()
         transport_failed = False
 
@@ -226,7 +230,32 @@ def sql_client(
                 raise CompleteSQLResponseError(line, code, status)
             return result
 
+        def close_worker():
+            close_error = None
+            try:
+                try:
+                    child.stdin.close()
+                except BaseException as error:
+                    close_error = error
+                try:
+                    code = child.wait(timeout=15)
+                except subprocess.TimeoutExpired as error:
+                    child.kill()
+                    try:
+                        child.wait(timeout=15)
+                    except subprocess.TimeoutExpired as final:
+                        raise SQLWorkerCleanupError("SQL_WORKER_KILL_TIMEOUT") from final
+                    raise SQLWorkerCleanupError("SQL_WORKER_SHUTDOWN_TIMEOUT", child.returncode) from error
+                if not transport_failed and code != 0:
+                    raise SQLWorkerCleanupError("SQL_WORKER_EXIT_NONZERO", code)
+                if close_error is not None:
+                    raise close_error
+            finally:
+                child.stdout.close()
+
         try:
+            # No buffered writes: a deadline can interrupt a partially sent line.
+            os.set_blocking(child.stdin.fileno(), False)
             # Verify the actual native secret manager before any caller can
             # issue ATTACH. A private home is set before startup so even
             # extension initialization cannot load the user's default secret.
@@ -234,16 +263,16 @@ def sql_client(
             assert Path(query("SELECT current_setting('secret_directory')")) == secret_directory
             assert query("SELECT count(*) FROM duckdb_secrets()") == "0"
             yield query
-        finally:
-            child.stdin.close()
+        except BaseException as primary:
             try:
-                code = child.wait(timeout=15)
-                if not transport_failed:
-                    assert code == 0
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
-                raise
+                close_worker()
+            except BaseException as cleanup:
+                # Keep the first SQL/validation failure. The benchmark
+                # records the separate shutdown outcome, not a replacement.
+                primary.sql_worker_cleanup = cleanup
+            raise
+        else:
+            close_worker()
 
 
 def publish(bound, context, snapshot, sql, pack, root):

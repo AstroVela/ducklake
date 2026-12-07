@@ -5,7 +5,7 @@ for one registered key, checksum and condition (or one exact DELETE version).
 No operation retries, schema migration, local storage or alternate backend.
 """
 
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import base64
@@ -188,17 +188,23 @@ def _send_once(ticket, body=None, *, connect_timeout=30, read_timeout=30):
         )
     else:
         connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=connect_timeout)
-    try:
-        connection.connect()
-        with (guard.connected(connection.sock) if guard is not None else nullcontext()):
+    with ExitStack() as registered:
+        if guard is not None:
+            # The raw socket must be registered before TCP/TLS setup, not
+            # only after HTTPSConnection.connect() completes its handshake.
+            connection._create_connection = lambda address, timeout, source: guard.raw_socket(
+                address, timeout, source, registered,
+            )
+        try:
+            connection.connect()
             if guard is not None:
                 read_timeout = min(read_timeout, guard.remaining())
             connection.sock.settimeout(read_timeout)
             connection.request(ticket.method, parsed.path + "?" + parsed.query, body=body, headers=dict(ticket.headers))
             with closing(connection.getresponse()) as response:
                 yield response
-    finally:
-        connection.close()
+        finally:
+            connection.close()
 
 
 def dispatch(ticket, body=None):
