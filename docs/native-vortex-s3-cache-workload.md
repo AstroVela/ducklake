@@ -184,4 +184,78 @@ threshold。验收报告为 `report.json`，保留原始配对、物理证据和
 
 ## 本地基准
 
-完整 100-query 固定负载结果待本轮实测填入。
+正式结果为 `minio-https-sts` 的完整 100-query 串行测试，
+代码提交 `5cbdaf77328f1807dc9f7a87395963fd3f2a6683`，原始 `report.json` SHA-256
+`73bea130f991404190f99b60f6f0f208aa2994553a7dfbabc6cea4518bb81cc9`。从数据 hash 检核到隔离服务退出与精确清理共
+602.678 s。原生 worker／packer／已签名 scanner 在
+运行前后指纹一致，实际 fixture、PostgreSQL、MinIO affinity 均为
+`[6, 7]`；Linux `6.17.0-35-generic`，`postgres (PostgreSQL) 15.13`，
+Python `3.12.3`，`strace -- version 6.8`；
+缓存位于 `nvme0n1p2`（259:2，ext4）。
+MinIO 与缓存共享同一块设备，通信为本机 HTTPS。
+固定 snapshot `5`、B revision `1`，
+source 1,637,928 bytes、index bundle 18,296,832 bytes；
+最终精确删除 3 个对象版本，残留 0。
+
+本次 runner SHA-256 为 `77d3de08c969ff1ba2b8d9b4add986b6b509aa56fdd0a225efaabe3154a8e0ee`；固定 MinIO binary SHA-256
+为 `7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f`。
+
+| 原生工件 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| driver | 340,725,232 | `4f7970c4363a653b6f9f8cdecec628b13809673dff30b26e2802beb8281c922b` |
+| pack | 72,260,720 | `41aeb8df14a59798599294f074bb8c127827b0bc17c74f4e4d431b712742497a` |
+| postgres_extension | 1,690,846 | `f015ffcd46d3a2a5734312a250df44787371aefb79e625c3acd99794c8acb222` |
+
+### 逐查询配对（每阶段 100 条，无 strace）
+
+| 缓存状态 | p50 (ms) | p95 (ms) | p99 (ms) | 平均 (ms) | Serial service QPS | S3 Range GET | S3 bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S3 冷读 | 1762.636 | 2267.913 | 2432.663 | 1786.627 | 0.5597 | 7,770 | 415,721,376 |
+| NVMe 重启首查 | 695.828 | 853.203 | 1045.312 | 705.691 | 1.4170 | 0 | 0 |
+| 同进程 RAM 热读 | 599.598 | 779.254 | 842.595 | 613.916 | 1.6289 | 0 | 0 |
+
+冷读 range 中 source 为 768 次／161,130,400 bytes，
+index 为 7,002 次／254,590,976 bytes，
+每条冷读都覆盖两类对象；adapter 尝试数与成功范围 GET 数相等，没有失败尝试。
+304 个被测 worker 的启动／ATTACH 均为 0 次 origin 尝试；完整 worker I/O 与
+逐查询计数吻合；broker handler 全部退出后的测量会话总计也完全对账，
+未归属 origin 尝试／成功／字节均为 0。101 个 instrumented 重启的启动／ATTACH
+及所有连续游标非计时 gap 均为 0 次逻辑 device read；跨 TID 公共纳秒时间戳
+未发现边界歧义，逐 attempt 最终归属无变化。两个热阶段未发起新的范围读取。
+
+| 查询子组 | 样本 | 最低 Recall@10 | 平均 Recall@10 | 冷读 p95 (ms) | NVMe p95 (ms) | RAM p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 全部 | 100 | 0.800 | 0.991 | 2267.913 | 853.203 | 779.254 |
+| 不过滤 | 50 | 0.900 | 0.998 | 2252.474 | 803.166 | 761.367 |
+| 类别过滤 | 50 | 0.800 | 0.984 | 2317.358 | 920.215 | 786.242 |
+
+100/100 条达到 Recall@10 门槛，18 条查询最终 Top-10 命中 F，3 条命中 T。
+100/100 条独立物理分层证据通过：每次重启前 cache file 驻留页均为 0；
+独立跟踪中每条 NVMe 首查 939–1,117 次逻辑 device read
+（中位 1,032.0），每条返回 7,598,080–9,052,160 bytes，
+合计 103,749 次／840,314,880 bytes；每条 RAM 重查均为 0 次／0 bytes。
+两种 traced warm 状态的 S3 Range GET 也全部为 0。
+
+### 固定热集合闭环吞吐（无 strace）
+
+| Trace | 样本 | Closed-loop QPS | S3 Range GET | S3 bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Cold-start | 4 | 0.6491 | 221 | 6,344,232 |
+| NVMe-start replay | 4 | 1.4491 | 0 | 0 |
+| RAM steady replay | 20 | 1.5016 | 0 | 0 |
+
+独立跟踪的 NVMe replay 返回 1,575 次／12,791,808 bytes，
+RAM steady 的 20 次查询为 0 次／0 bytes；两段 S3 Range GET 均为 0。
+
+在此固定本地负载下，NVMe 和 RAM 相对冷读的 p95 分别缩短
+62.4% 和 65.6%。
+但 RAM 热读 p95 仍为 779.254 ms，不能视为低延迟生产 serving 目标已经达成；
+下一步先分解热路径中的 PostgreSQL／ReadView、SPFresh 搜索、业务数据物化和 F/T 合并开销，
+再在受控资源下验证并发、较大工作集、真实远程网络和 cache 资源边界。
+真实 AWS、HA、跨节点 ReadView 和全局 top-k 均不在本次证明范围。
+
+同一代码修订的本地负对照：真实 PostgreSQL 被锁阻塞的查询约 1.016 s 退出；raw TLS body、SDK seal StreamingBody、停滞 TLS handshake 分别在 0.451、0.454、0.351 s 中断，独立 SDK 随后仍可读。本次正向测量 broker SDK duplicate 峰值 1／上限 64，结束释放后剩余 0。
+
+收尾候选 `21e187725127654cb7e49428e0aff9b6fb554138` 相对上述 100-query 代码仅修复 service/cache/HOME 退出证据和 trace 返回字段字面路径解析，未改被测 SQL、缓存路由、计时或原生工件。为降低重复长测的资源消耗，使用该候选 parser 重新核验上述原始 101 traced worker 的 707 个时间区间（计数与字节一致、无歧义），并在合法 native 路径的真实 8-query smoke 上验证所有门槛及两项自有服务受控退出（minio=0、postgres=0）。另用实际 strace/pread 对含 ` = 0 ` 的独立设备文件路径验证返回 8,192 bytes；benchmark output 路径遵守原生未转义 ASCII 限制。正式 100-query 数值仍为上面的实测提交，不冒充最终候选重新计时。该收尾候选的 PostgreSQL、MinIO、原生及共享 backend 回归全部串行通过。
+
+最终可执行修订 `50633a232b254778bd58c856bc1a48459410d57d` 进一步让 instrumented 起停表与 strace 共用时间边界，预拒绝原生不支持的 output 路径，并保留服务启动失败的清理次因；未改变主 uninstrumented SQL 计时。对原始 100-query 物证的 202 个已计时 trace 窗口，两端以各自 wall span 与原计时差加原 margin 做保守收紧（最大额外 margin 22,801 ns），全部 707 个区间重判的设备计数、字节和零歧义门槛仍完全一致。最终代码的 8-query real smoke 通过共享时间边界校验、两服务 exit 0，非法路径在创建目录／服务前拒绝。这样保留确切的 100-query 实测来源，也避免为纯物证边界和清理修复反复重复长负载。
