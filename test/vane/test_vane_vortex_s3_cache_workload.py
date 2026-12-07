@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import math
@@ -13,11 +14,12 @@ import platform
 from pathlib import Path
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, perf_counter_ns
 from unittest.mock import patch
 from uuid import uuid4
@@ -46,7 +48,7 @@ from test_vane_vortex_s3_qualification import (
 )
 from vortex_bound_catalog import BoundCatalog
 from vortex_postgres_metadata import TypedMetadata
-from vortex_remote_backend import Backend, ContractError, require
+from vortex_remote_backend import Backend, ContractError, http_request_guard, require
 from vortex_remote_services import Services
 from vortex_static_b_broker import RemoteSearchServer
 
@@ -323,8 +325,10 @@ class DeviceTimeline:
         self.trace = trace
         self.cursor = trace.mark()
 
-    def collect(self, sample):
-        start, end = self.cursor, self.trace.mark()
+    def collect(self, sample, end=None):
+        start = self.cursor
+        if end is None:
+            end = self.trace.mark()
         self.cursor = end
         sample["device_trace_start_offsets"] = {path.name: offset for path, offset in start.items()}
         sample["device_trace_end_offsets"] = {path.name: offset for path, offset in end.items()}
@@ -334,12 +338,21 @@ class DeviceTimeline:
 @contextmanager
 def device_observation(timeline, sample, record=None, stage="device_observation", *, gap=None):
     if timeline is None:
-        yield
+        yield lambda: None
         return
+    frozen_end = None
 
-    def collect(target, label, *, primary_failed):
+    def freeze():
+        nonlocal frozen_end
+        # Fix the boundary before any result validation, JSON decoding or
+        # summary work; later reads belong to the next explicit gap.
+        if record is not None:
+            record["stage"] = stage
+        frozen_end = timeline.trace.mark()
+
+    def collect(target, label, *, primary_failed, end=None):
         try:
-            timeline.collect(target)
+            timeline.collect(target, end)
         except BaseException as error:
             target["device_observation_failure"] = failure_details(label, error)
             if not primary_failed:
@@ -354,16 +367,16 @@ def device_observation(timeline, sample, record=None, stage="device_observation"
         collect(gap, stage + "_pre_gap", primary_failed=False)
         record["stage"] = previous
     try:
-        yield
+        yield freeze
     except BaseException:
         # Preserve already observed I/O on SQL/batch failure, and do not
         # replace the primary exception if the trace itself is incomplete.
-        collect(sample, stage, primary_failed=True)
+        collect(sample, stage, primary_failed=True, end=frozen_end)
         raise
     else:
         if record is not None:
             record["stage"] = stage
-        collect(sample, stage, primary_failed=False)
+        collect(sample, stage, primary_failed=False, end=frozen_end)
 
 
 def compare_result(actual, expected, sample, code):
@@ -381,13 +394,62 @@ def bounded_metadata_dsn(dsn):
     )
 
 
+class OriginDeadline:
+    """One session-owned interrupter for all in-flight raw S3 HTTP sockets."""
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.lock = Lock()
+        self.sockets = set()
+        self.expired = False
+
+    def remaining(self):
+        with self.lock:
+            remaining = self.deadline - monotonic()
+            require(not self.expired and remaining > 0, "WORKLOAD_TIME_BUDGET")
+            return remaining
+
+    @contextmanager
+    def connected(self, sock):
+        # Keep a raw duplicate: HTTPResponse may own the live file object
+        # after HTTPConnection.sock is cleared for Connection: close. A
+        # shutdown on the duplicate wakes even a trickling TLS body read.
+        interrupter = socket.fromfd(sock.fileno(), sock.family, sock.type, sock.proto)
+        try:
+            with self.lock:
+                require(not self.expired and monotonic() < self.deadline, "WORKLOAD_TIME_BUDGET")
+                self.sockets.add(interrupter)
+            yield
+        finally:
+            with self.lock:
+                self.sockets.discard(interrupter)
+            interrupter.close()
+
+    def expire(self):
+        with self.lock:
+            self.expired = True
+            failure = None
+            for interrupter in self.sockets:
+                try:
+                    interrupter.shutdown(socket.SHUT_RDWR)
+                except OSError as error:
+                    # A disconnected/closed peer is already awake. Other
+                    # errors are evidence of a failed cancellation, not a
+                    # successful interruption; still try every active socket.
+                    if error.errno not in (errno.ENOTCONN, errno.EBADF) and failure is None:
+                        failure = error
+            if failure is not None:
+                raise failure
+            return len(self.sockets)
+
+
 @contextmanager
-def measurement_watchdog(pg, deadline, report):
+def measurement_watchdog(pg, deadline, report, origin_guard=None):
     # The direct psycopg calls (including pin checks and broker handlers)
     # are not subprocess SQL calls. Per-connection/statement limits bound
-    # ordinary waits; a deadline watchdog also stops the *owned* PostgreSQL
-    # on session expiry, waking connections even if its server stops replying.
-    # MinIO stays alive so independent audit cleanup still runs.
+    # ordinary waits; a single deadline watchdog interrupts the scoped raw
+    # S3 sockets and stops the *owned* PostgreSQL. MinIO and the independent
+    # audit client stay alive so exact-version cleanup can still run.
     stop = Event()
     state = {"fired": False}
     report["measurement_watchdog"] = state
@@ -396,6 +458,11 @@ def measurement_watchdog(pg, deadline, report):
         if stop.wait(max(0, deadline - monotonic())):
             return
         state["fired"] = True
+        if origin_guard is not None:
+            try:
+                state["origin_sockets_interrupted"] = origin_guard.expire()
+            except BaseException as error:
+                state["origin_interrupt_failure"] = failure_details("origin_watchdog", error)
         try:
             if pg.poll() is None:
                 pg.send_signal(signal.SIGQUIT)  # PostgreSQL immediate shutdown.
@@ -415,6 +482,34 @@ def measurement_watchdog(pg, deadline, report):
         stop.set()
         thread.join()
     require(not state["fired"] and monotonic() <= deadline, "WORKLOAD_TIME_BUDGET")
+
+
+@contextmanager
+def recorded_audit(audit, report):
+    """Preserve the primary failure before independent exact cleanup."""
+    try:
+        audit.__enter__()
+        try:
+            yield
+        except BaseException as primary:
+            report["primary_failure"] = failure_details(report.get("stage", "measurement"), primary)
+            try:
+                audit.__exit__(type(primary), primary, primary.__traceback__)
+            except BaseException as cleanup:
+                report["audit_cleanup_failure"] = failure_details("object_cleanup", cleanup)
+            raise
+        else:
+            report["stage"] = "object_cleanup"
+            try:
+                audit.__exit__(None, None, None)
+            except BaseException as cleanup:
+                report["audit_cleanup_failure"] = failure_details("object_cleanup", cleanup)
+                raise
+    finally:
+        if audit.cleaned is not None:
+            report["cleanup"] = {"exact_versions_deleted": audit.cleaned, "remaining_versions": 0}
+        else:
+            report["cleanup"] = {"status": "not_verified"}
 
 
 def write_rows(path, rows, order, routes, route):
@@ -477,8 +572,9 @@ def build_snapshot(args, metadata_dsn, server, rows, routes, order, deadline):
 
 
 class WorkloadObjects(AuditedObjects):
-    def __init__(self, *args):
+    def __init__(self, *args, origin_guard):
         super().__init__(*args)
+        self.origin_guard = origin_guard
         self.origin_events = []
 
     def read_range_once(self, key, version, etag, size, offset, length):
@@ -487,7 +583,10 @@ class WorkloadObjects(AuditedObjects):
         # after the native SQL worker has already been cancelled.
         entry = (key, version, offset, length)
         self.origin_events.append(("attempt", entry))
-        data = super().read_range_once(key, version, etag, size, offset, length)
+        # Handler threads do not inherit the main thread's ContextVar; bind
+        # the same session guard around the actual shared range adapter.
+        with http_request_guard(self.origin_guard):
+            data = super().read_range_once(key, version, etag, size, offset, length)
         self.origin_events.append(("success", entry))
         return data
 
@@ -562,24 +661,36 @@ class Workload:
             self.failed_worker = (mark, observation)
             raise
 
-    def measure(self, sql, query, sample):
+    def measure(self, sql, query, sample, *, timeline=None, record=None, device_stage=None, gap=None):
         statement = query.statement()
         remaining = self.deadline - monotonic()
         require(remaining > 0, "WORKLOAD_TIME_BUDGET")
-        mark = self.range_mark()
+        mark = end = None
+        latency = None
+        response_returned = False
+        query_stage = record["stage"] if record is not None else None
         try:
-            with self.range_observation(mark, sample):
+            with device_observation(timeline, sample, record, device_stage, gap=gap) as freeze:
+                mark = self.range_mark()
                 start = perf_counter_ns()
                 try:
                     response = sql(statement, timeout=min(90, remaining))
                 except BaseException as error:
+                    elapsed = perf_counter_ns() - start
+                    end = self.range_mark()
                     complete = isinstance(error, CompleteSQLResponseError)
-                    sample.update(response_complete=complete, attempt_elapsed_ns=perf_counter_ns() - start)
+                    sample.update(response_complete=complete, attempt_elapsed_ns=elapsed)
                     if complete:
                         sample.update(response_status=error.status, response_error_code=error.code)
                     raise
                 latency = perf_counter_ns() - start
-                sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
+                response_returned = True
+                end = self.range_mark()
+                freeze()
+            if record is not None:
+                record["stage"] = query_stage
+            sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
+            self.observe_ranges(mark, sample, end)
             require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
             try:
                 return json.loads(response)
@@ -587,7 +698,14 @@ class Workload:
                 sample["response_bytes"] = len(response.encode("utf-8"))
                 raise
         except BaseException:
-            self.failed_measurement = (mark, sample)
+            if response_returned:
+                sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
+            if mark is not None:
+                self.failed_measurement = (mark, sample)
+                try:
+                    self.observe_ranges(mark, sample, end)
+                except BaseException as error:
+                    sample["range_observation_failure"] = failure_details("origin_observation", error)
             raise
 
     def finish_origin_accounting(self, report, initial_mark, shutdown_mark, *, complete):
@@ -693,14 +811,18 @@ class Workload:
                 gaps = worker["device_gaps"] = {}
                 with self.prepared_client(cache, worker, timeline) as proved:
                     record["stage"] = "proof_nvme_query"
-                    with device_observation(timeline, proof_disk, record, "proof_nvme_device", gap=gaps.setdefault("before_first", {})):
-                        again = self.measure(proved, query, proof_disk)
+                    again = self.measure(
+                        proved, query, proof_disk, timeline=timeline, record=record,
+                        device_stage="proof_nvme_device", gap=gaps.setdefault("before_first", {}),
+                    )
                     record["stage"] = "proof_nvme_validation"
                     compare_result(again, initial, proof_disk, "WORKLOAD_NVME_PROOF_RESULT_CHANGED")
                     record["stage"] = "proof_ram_query"
                     proof_ram = proof["same_process_repeat"] = {}
-                    with device_observation(timeline, proof_ram, record, "proof_ram_device", gap=gaps.setdefault("between_phases", {})):
-                        again = self.measure(proved, query, proof_ram)
+                    again = self.measure(
+                        proved, query, proof_ram, timeline=timeline, record=record,
+                        device_stage="proof_ram_device", gap=gaps.setdefault("between_phases", {}),
+                    )
                     record["stage"] = "proof_ram_validation"
                     compare_result(again, initial, proof_ram, "WORKLOAD_RAM_PROOF_RESULT_CHANGED")
                     record["stage"] = "proof_before_close_device"
@@ -713,21 +835,24 @@ class Workload:
             proof.update(pair_gate(cold, disk, ram, proof_disk, proof_ram, workers))
             return initial
 
-    def batch(self, sql, queries, references, record, stage, observation):
+    def batch(self, sql, queries, references, record, stage, observation, *, timeline=None, gap=None):
         record["stage"] = stage
         samples = observation["samples"] = []
         observation["query_ids"] = [query.number for query in queries]
         results = []
-        start = perf_counter_ns()
-        try:
-            for query in queries:
-                sample = {"query_id": query.number}
-                samples.append(sample)
-                results.append(self.measure(sql, query, sample))
-        finally:
-            observation["wall_ns"] = perf_counter_ns() - start
-            observation["completed_queries"] = len(results)
+        with device_observation(timeline, observation, record, stage + "_device", gap=gap) as freeze:
+            start = perf_counter_ns()
+            try:
+                for query in queries:
+                    sample = {"query_id": query.number}
+                    samples.append(sample)
+                    results.append(self.measure(sql, query, sample))
+            finally:
+                observation["wall_ns"] = perf_counter_ns() - start
+                observation["completed_queries"] = len(results)
+            freeze()
         wall = observation["wall_ns"]
+        record["stage"] = stage + "_summary"
         observation.update(closed_loop_qps=round(len(queries) * 1e9 / wall, 4), summary=summarize(samples))
         record["stage"] = stage + "_validation"
         for query, result, sample in zip(queries, results, samples):
@@ -756,11 +881,15 @@ class Workload:
                 worker = workers["nvme_start"] = {}
                 gaps = worker.setdefault("device_gaps", {}) if timeline else {}
                 with self.prepared_client(cache, worker, timeline) as restarted:
-                    with device_observation(timeline, disk, record, "nvme_start_device", gap=gaps.setdefault("before_first", {})):
-                        self.batch(restarted, hot, references, record, "nvme_start_replay", disk)
+                    self.batch(
+                        restarted, hot, references, record, "nvme_start_replay", disk,
+                        timeline=timeline, gap=gaps.setdefault("before_first", {}),
+                    )
                     ram = record["ram_steady_replay"] = {}
-                    with device_observation(timeline, ram, record, "ram_steady_device", gap=gaps.setdefault("between_phases", {})):
-                        self.batch(restarted, hot * HOT_REPEATS, references, record, "ram_steady_replay", ram)
+                    self.batch(
+                        restarted, hot * HOT_REPEATS, references, record, "ram_steady_replay", ram,
+                        timeline=timeline, gap=gaps.setdefault("between_phases", {}),
+                    )
                     if timeline:
                         record["stage"] = "trace_before_close_device"
                         timeline.collect(gaps.setdefault("before_close", {}))
@@ -993,27 +1122,21 @@ def run(args):
             broker = minio_broker(services, prefixes, duration_seconds=SESSION_SECONDS)
             audit = AuditRun(services.root_client, services.bucket, prefixes)
             report["stage"] = "audit_enter"
-            try:
-                with patch.dict(os.environ, {"SSL_CERT_FILE": str(services.s3_ca)}), audit:
-                    store = WorkloadObjects(broker, services.bucket, prefixes.broker)
-                    metadata_dsn = bounded_metadata_dsn(services.dsn)
-                    deadline = monotonic() + MEASUREMENT_SECONDS
-                    report["stage"] = "measurement_session"
-                    with measurement_watchdog(services.pg, deadline, report):
-                        sealed = exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline)
-                    report["stage"] = "object_inventory"
-                    inventory = audit.inventory()
-                    require(
-                        len(sealed) == 3 and {(v.key, v.version) for v in inventory} == sealed
-                        and all(v.latest and not v.marker for v in inventory),
-                        "WORKLOAD_OBJECT_INVENTORY",
-                    )
-                    report["stage"] = "object_cleanup"
-            finally:
-                if audit.cleaned is not None:
-                    report["cleanup"] = {"exact_versions_deleted": audit.cleaned, "remaining_versions": 0}
-                else:
-                    report["cleanup"] = {"status": "not_verified"}
+            with patch.dict(os.environ, {"SSL_CERT_FILE": str(services.s3_ca)}), recorded_audit(audit, report):
+                metadata_dsn = bounded_metadata_dsn(services.dsn)
+                deadline = monotonic() + MEASUREMENT_SECONDS
+                origin_guard = OriginDeadline(deadline)
+                store = WorkloadObjects(broker, services.bucket, prefixes.broker, origin_guard=origin_guard)
+                report["stage"] = "measurement_session"
+                with measurement_watchdog(services.pg, deadline, report, origin_guard), http_request_guard(origin_guard):
+                    sealed = exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline)
+                report["stage"] = "object_inventory"
+                inventory = audit.inventory()
+                require(
+                    len(sealed) == 3 and {(v.key, v.version) for v in inventory} == sealed
+                    and all(v.latest and not v.marker for v in inventory),
+                    "WORKLOAD_OBJECT_INVENTORY",
+                )
             report["stage"] = "service_cleanup"
             report["minio_sha256"] = services.minio_sha256
             report["cpu_affinity"] = {
@@ -1042,7 +1165,10 @@ def run(args):
             report["status"] = "passed"
     except BaseException as error:
         report["status"] = "failed"
-        report["failure"] = failure_details(report.get("stage", "prepare"), error)
+        observed = failure_details(report.get("stage", "prepare"), error)
+        report["failure"] = report.get("primary_failure", observed)
+        if report["failure"] != observed:
+            report["outer_failure"] = observed
         raise
     finally:
         report.pop("stage", None)

@@ -64,8 +64,10 @@ PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。独立记录�
    用 strace 跟踪新进程的全部线程，仅统计该 Foyer device 的逻辑
    read/pread/readv 请求。连续 trace 游标覆盖启动、首查前、两段查询之间、
    最后查询后至缓存关闭前等区间，启动及所有这些非计时间隔不得读 device；
-   close／worker 退出的设备读另记，不混入查询。逐条要求重启首查实际读取
-   device，随后同进程重复读取 device 为 0；两次 S3 请求均为 0。每条查询
+   close／worker 退出的设备读另记，不混入查询。逐查询在完整 SQL 响应处、
+   throughput 在测量循环墙钟结束处固定 trace 结束偏移，先于 JSON 解析（逐查）、
+   汇总及结果对照，后续读取计入非计时间隔。逐条要求重启首查实际读取 device，
+   随后同进程重复读取 device 为 0；两次 S3 请求均为 0。每条查询
    都有独立证据；
    使用 ptrace 的时间绝不进入主延迟统计。若物理门槛失败（包括 advisory
    逐出后 `mincore` 仍有驻留页或暖读回源），报告保留已测样本、实际页数
@@ -78,7 +80,8 @@ PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。独立记录�
 原失败。SQL 完整 ERROR 响应与传输失败分别标记；失败尝试的已用时和所观测
 I/O 不当作有效延迟。中止后已派发的 broker GET 可能仍完成，保留中止时观测
 并在 handler 全部退出后补记失败查询／worker 的最终 origin 成功计数。不完整
-运行不得获得完整资格统计。
+运行不得获得完整资格统计。独立 audit 若清理失败，单独记录清理阶段与安全
+错误码，保留在进入 audit 清理之前的主失败，且不声称版本已经回收。
 
 p50/p95/p99 使用最近秩（nearest-rank）定义，从未取整的原始纳秒计算。
 同时报告全部查询及过滤/不过滤子组的样本量、均值、S3 次数与字节。
@@ -119,8 +122,10 @@ QPS 及 20 条 RAM 样本不是生产 p99 估计；尾延迟主表使用 100 条
   SQL（包括 worker 的启动检查、ATTACH 和缓存关闭）非阻塞分块提交与完整
   响应等待均受同一绝对期限约束，传输超时后终止该 worker；最终关闭后仍核对
   期限。直接 PostgreSQL 和 broker 使用显式 5 秒连接、10 秒 statement timeout；
-  deadline watchdog 到期只停止本次自有 PostgreSQL，避免长时阻塞直连 metadata
-  请求；独立 MinIO audit 与服务清理继续执行。不刷新或换用其他凭据。入口强制
+  deadline watchdog 到期停止本次自有 PostgreSQL，并 shutdown 本会话已登记的
+  raw S3 HTTP(S) socket（即使 body 持续零星到达也不能拖过绝对期限）；不停止
+  MinIO，独立 audit client 不受该 guard 影响，精确版本与服务清理继续执行。
+  不刷新或换用其他凭据。入口强制
   已签名 scanner、Python assertions 生效并去除
   ambient native 故障注入标志；所有子进程（包括版本与设备探测）在清洁环境中
   运行。没有真实 AWS 入口。

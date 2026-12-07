@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import signal
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -366,8 +367,7 @@ class WorkloadTests(unittest.TestCase):
         timeline = w.DeviceTimeline(trace)
         with self.assertRaisesRegex(ContractError, "WORKLOAD_TRACE_RESULT_CHANGED"):
             with w.recording(record):
-                with w.device_observation(timeline, record["batch"], record, "batch_device"):
-                    workload.batch(Mock(), queries, expected, record, "batch", record["batch"])
+                workload.batch(Mock(), queries, expected, record, "batch", record["batch"], timeline=timeline)
         self.assertEqual(record["failure"]["stage"], "batch_validation")
         self.assertEqual(record["batch"]["device_trace_start_offsets"], {"trace.17": 32})
         self.assertEqual(record["batch"]["logical_device_read_calls"], 3)
@@ -508,6 +508,71 @@ class WorkloadTests(unittest.TestCase):
                 "stage": "query", "type": "CompleteSQLResponseError", "check": "SQL_ERROR_RESPONSE", "response_status": "ERROR",
             })
 
+    def test_query_device_boundary_precedes_json_and_origin_validation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = w.DeviceReadTrace(Path("/usr/bin/strace"), root / "blocks", root / "trace")
+            log = root / "trace.17"
+            line = b"read(7, \"x\", 4096) = 4096\n"
+            timeline = w.DeviceTimeline(trace)
+            workload = object.__new__(w.Workload)
+            workload.deadline = time.monotonic() + 10
+            workload.store = Mock(origin_events=[])
+            workload.object_roles = {}
+            q = w.Query(0, [0.0] * w.DIMENSION, None)
+
+            def sql(*_, **__):
+                with log.open("ab") as out:
+                    out.write(line)
+                return "{}"
+
+            def decode(_):
+                with log.open("ab") as out:
+                    out.write(line)
+                return {}
+
+            sample, before, after = {}, {}, {}
+            record = {"stage": "query"}
+            with patch.object(w.json, "loads", side_effect=decode):
+                self.assertEqual(workload.measure(sql, q, sample, timeline=timeline, record=record,
+                                                  device_stage="query_device", gap=before), {})
+            timeline.collect(after)
+            self.assertEqual(before["logical_device_read_calls"], 0)
+            self.assertEqual(sample["logical_device_read_calls"], 1)
+            self.assertEqual(after["logical_device_read_calls"], 1)
+            self.assertEqual(sample["device_trace_end_offsets"], after["device_trace_start_offsets"])
+
+    def test_batch_device_boundary_precedes_validation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = w.DeviceReadTrace(Path("/usr/bin/strace"), root / "blocks", root / "trace")
+            log = root / "trace.17"
+            line = b"read(7, \"x\", 4096) = 4096\n"
+            timeline = w.DeviceTimeline(trace)
+            workload = object.__new__(w.Workload)
+            queries = [w.Query(i, [0.0] * w.DIMENSION, None) for i in range(2)]
+
+            def measure(_, query, sample):
+                with log.open("ab") as out:
+                    out.write(line)
+                sample.update(latency_ns=10, **origin_sample())
+                return query.number
+
+            def validate(*_):
+                with log.open("ab") as out:
+                    out.write(line)
+
+            workload.measure = measure
+            batch, before, after = {}, {}, {}
+            record = {"stage": "batch"}
+            with patch.object(w, "compare_result", side_effect=validate):
+                workload.batch(Mock(), queries, {0: 0, 1: 1}, record, "batch", batch, timeline=timeline, gap=before)
+            timeline.collect(after)
+            self.assertEqual(before["logical_device_read_calls"], 0)
+            self.assertEqual(batch["logical_device_read_calls"], 2)
+            self.assertEqual(after["logical_device_read_calls"], 2)
+            self.assertEqual(batch["device_trace_end_offsets"], after["device_trace_start_offsets"])
+
     def test_query_deadline_is_checked_after_return_and_bounds_timeout(self):
         workload = object.__new__(w.Workload)
         workload.deadline = 10
@@ -604,6 +669,52 @@ class WorkloadTests(unittest.TestCase):
             pass
         self.assertFalse(report["measurement_watchdog"]["fired"])
         pg.send_signal.assert_not_called()
+
+    def test_origin_deadline_shuts_down_duplicate_socket_and_rejects_new_requests(self):
+        guard = w.OriginDeadline(time.monotonic() + 10)
+        connected = Mock(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0)
+        connected.fileno.return_value = 17
+        interrupter = Mock()
+        with patch.object(w.socket, "fromfd", return_value=interrupter) as duplicate:
+            with guard.connected(connected):
+                self.assertEqual(guard.expire(), 1)
+                interrupter.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            duplicate.assert_called_once_with(17, socket.AF_INET, socket.SOCK_STREAM, 0)
+            self.assertEqual(len(guard.sockets), 0)
+            interrupter.close.assert_called_once_with()
+            with self.assertRaisesRegex(ContractError, "WORKLOAD_TIME_BUDGET"):
+                with guard.connected(connected):
+                    pass
+            with self.assertRaisesRegex(ContractError, "WORKLOAD_TIME_BUDGET"):
+                guard.remaining()
+
+    def test_audit_failure_keeps_primary_failure_and_exact_cleanup_state(self):
+        audit = Mock(cleaned=None)
+        audit.__enter__ = Mock(return_value=audit)
+        audit.__exit__ = Mock(side_effect=ContractError("QUALIFICATION_CLEANUP_INCOMPLETE"))
+        report = {"stage": "snapshot"}
+        with self.assertRaisesRegex(ContractError, "WORKLOAD_PUBLISH_FAILED"):
+            with w.recorded_audit(audit, report):
+                raise ContractError("WORKLOAD_PUBLISH_FAILED")
+        self.assertEqual(report["primary_failure"], {
+            "stage": "snapshot", "type": "ContractError", "check": "WORKLOAD_PUBLISH_FAILED",
+        })
+        self.assertEqual(report["audit_cleanup_failure"], {
+            "stage": "object_cleanup", "type": "ContractError", "check": "QUALIFICATION_CLEANUP_INCOMPLETE",
+        })
+        self.assertEqual(report["cleanup"], {"status": "not_verified"})
+        report = {"stage": "object_inventory"}
+        with self.assertRaisesRegex(ContractError, "QUALIFICATION_CLEANUP_INCOMPLETE"):
+            with w.recorded_audit(audit, report):
+                pass
+        self.assertEqual(report["stage"], "object_cleanup")
+        self.assertNotIn("primary_failure", report)
+        audit.__enter__.side_effect = ContractError("QUALIFICATION_PREFIX_NOT_EMPTY")
+        audit.__exit__.reset_mock()
+        with self.assertRaisesRegex(ContractError, "QUALIFICATION_PREFIX_NOT_EMPTY"):
+            with w.recorded_audit(audit, {"stage": "audit_enter"}):
+                self.fail("Colliding prefix entered")
+        audit.__exit__.assert_not_called()
 
     def test_literal_paths_reject_glob_before_creating_output(self):
         with TemporaryDirectory() as directory:
