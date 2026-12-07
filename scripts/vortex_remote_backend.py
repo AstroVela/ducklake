@@ -5,7 +5,8 @@ for one registered key, checksum and condition (or one exact DELETE version).
 No operation retries, schema migration, local storage or alternate backend.
 """
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import base64
 import hashlib
@@ -156,8 +157,26 @@ class Ticket:
     headers: tuple = field(repr=False)
 
 
+# A caller with an absolute request budget may register the actual connected
+# socket for cancellation. The scoped guard is thread-local; ordinary serving
+# and independent audit clients do not acquire an implicit global deadline.
+_HTTP_REQUEST_GUARD = ContextVar("vortex_http_request_guard", default=None)
+
+
+@contextmanager
+def http_request_guard(guard):
+    token = _HTTP_REQUEST_GUARD.set(guard)
+    try:
+        yield
+    finally:
+        _HTTP_REQUEST_GUARD.reset(token)
+
+
 @contextmanager
 def _send_once(ticket, body=None, *, connect_timeout=30, read_timeout=30):
+    guard = _HTTP_REQUEST_GUARD.get()
+    if guard is not None:
+        connect_timeout = min(connect_timeout, guard.remaining())
     parsed = urlsplit(ticket.url)
     require(parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1"), "HTTPS_REQUIRED")
     if parsed.scheme == "https":
@@ -169,14 +188,23 @@ def _send_once(ticket, body=None, *, connect_timeout=30, read_timeout=30):
         )
     else:
         connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=connect_timeout)
-    try:
-        connection.connect()
-        connection.sock.settimeout(read_timeout)
-        connection.request(ticket.method, parsed.path + "?" + parsed.query, body=body, headers=dict(ticket.headers))
-        with closing(connection.getresponse()) as response:
-            yield response
-    finally:
-        connection.close()
+    with ExitStack() as registered:
+        if guard is not None:
+            # The raw socket must be registered before TCP/TLS setup, not
+            # only after HTTPSConnection.connect() completes its handshake.
+            connection._create_connection = lambda address, timeout, source: guard.raw_socket(
+                address, timeout, source, registered,
+            )
+        try:
+            connection.connect()
+            if guard is not None:
+                read_timeout = min(read_timeout, guard.remaining())
+            connection.sock.settimeout(read_timeout)
+            connection.request(ticket.method, parsed.path + "?" + parsed.query, body=body, headers=dict(ticket.headers))
+            with closing(connection.getresponse()) as response:
+                yield response
+        finally:
+            connection.close()
 
 
 def dispatch(ticket, body=None):

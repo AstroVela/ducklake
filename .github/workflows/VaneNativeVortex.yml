@@ -184,6 +184,8 @@ jobs:
           cpus="$(python -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')"
           taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_s3_qualification_unit.py \
             2>&1 | tee build/logs/r6-s3-qualification-unit.log
+          taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_s3_cache_workload_unit.py \
+            2>&1 | tee build/logs/r6-cache-workload-unit.log
           taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_remote_static_b_sql.py \
             --driver "$PWD/build/runtime/ducklake_vortex_static_b_driver" \
             --pack "$PWD/build/runtime/cargo/build/x86_64-unknown-linux-gnu/ci/ducklake-vortex-static-b-pack" \

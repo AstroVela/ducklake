@@ -88,4 +88,6 @@ Native PostgreSQL compaction, replacement publication and file cleanup have a cr
 
 The shared MinIO/AWS S3 qualification exercises the native rollover with HTTPS and short-lived role credentials. MinIO passes locally; AWS has a separate opt-in entrypoint and is not yet qualified. [S3 qualification](native-vortex-s3-qualification.md)
 
-The remaining remote checks include real AWS object version and permission behavior, and cold, NVMe and RAM latency and throughput under representative workloads.
+A separate fixed SIFT-Small workload qualifies paired cold/NVMe/RAM query latency and serial trace throughput against real MinIO, with independent per-query tier proof. [R6 cache workload](native-vortex-s3-cache-workload.md)
+
+Real AWS object version and permission behavior, production network/concurrency performance and distributed serving remain separate qualifications.

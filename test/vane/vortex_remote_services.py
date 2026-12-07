@@ -96,6 +96,7 @@ class LocalPostgres:
         self.root, self.pg_bin = root.resolve(), pg_bin
         self.postgres_tls, self.private_socket = postgres_tls, private_socket
         self.processes, self.logs = [], []
+        self.process_exit_observations = []
         if private_socket:
             if postgres_tls:
                 raise AssertionError("Private PostgreSQL qualification uses only Unix sockets")
@@ -207,22 +208,35 @@ class LocalPostgres:
             if self.private_socket:
                 self.assert_private_transport()
             return self
-        except BaseException:
-            self.stop_processes()
+        except BaseException as primary:
+            try:
+                self.stop_processes()
+            except BaseException as cleanup:
+                primary.service_startup_cleanup = cleanup
             raise
 
     def stop_processes(self):
         failure = None
         for p in reversed(self.processes):
+            observed = {"pid": p.pid, "terminate_requested": False, "kill_requested": False}
+            self.process_exit_observations.append(observed)
             try:
-                if p.poll() is None:
+                before = p.poll()
+                observed["before_stop"] = before
+                if before is None:
+                    observed["terminate_requested"] = True
                     p.terminate()
                     try:
-                        p.wait(timeout=15)
+                        code = p.wait(timeout=15)
                     except subprocess.TimeoutExpired:
+                        observed["kill_requested"] = True
                         p.kill()
-                        p.wait(timeout=15)
+                        code = p.wait(timeout=15)
+                else:
+                    code = before
+                observed["exit_code"] = code
             except BaseException as error:
+                observed["stop_error_type"] = type(error).__name__
                 if failure is None:
                     failure = error
         for log in self.logs:
@@ -343,8 +357,11 @@ class Services(LocalPostgres):
             self.root_client.create_bucket(Bucket=self.bucket)
             self.root_client.put_bucket_versioning(Bucket=self.bucket, VersioningConfiguration={"Status": "Enabled"})
             return self
-        except BaseException:
-            self.__exit__(None, None, None)
+        except BaseException as primary:
+            try:
+                self.__exit__(type(primary), primary, primary.__traceback__)
+            except BaseException as cleanup:
+                primary.service_startup_cleanup = cleanup
             raise
 
     def restart(self):

@@ -44,7 +44,13 @@ CLOSE_CACHE = "SELECT closed FROM ducklake_vortex_close_remote_cache()"
 DEVICE_SYSCALLS = ("read", "readv", "pread64", "preadv", "preadv2")
 READ_START = tuple((name + "(").encode() for name in DEVICE_SYSCALLS)
 READ_RESUME = tuple(("<... " + name + " resumed>").encode() for name in DEVICE_SYSCALLS)
-READ_RESULT = re.compile(rb" = (-?[0-9]+)(?:\s|$)")
+READ_RESULT = re.compile(rb"(-?[0-9]+)(?: [A-Z][A-Z0-9_]+(?: \([^\n]*\))?)?")
+TRACE_TIMESTAMP = re.compile(rb"^([0-9]+)\.([0-9]{1,9})\s+")
+TRACE_DURATION = re.compile(rb" <([0-9]+)\.([0-9]{1,9})>$")
+
+
+def trace_ns(seconds, fraction):
+    return int(seconds) * 1_000_000_000 + int(fraction.ljust(9, b"0"))
 
 
 class DeviceReadTrace:
@@ -58,6 +64,7 @@ class DeviceReadTrace:
         # interleaved records; -P restricts tracing to this private device.
         return (
             self.executable, "--kill-on-exit", "-ff", "-qq", "-s", "1", "-y",
+            "--absolute-timestamps=unix,ns", "--syscall-times=ns",
             "-e", "trace=" + ",".join(DEVICE_SYSCALLS),
             "-P", self.device, "-o", self.prefix,
         )
@@ -69,29 +76,72 @@ class DeviceReadTrace:
         return {path: path.stat().st_size for path in self.logs()}
 
     def since(self, mark):
-        calls = size = 0
-        for path in self.logs():
+        return self.between(mark, self.mark())
+
+    def between(self, mark, end, *, time_window=None):
+        """Count a bounded trace interval and optionally reject wall-time edge ambiguity."""
+        calls = size = ambiguous = 0
+        assert set(mark) <= set(end), "Device trace log disappeared"
+
+        def check_timestamp(event_ns):
+            nonlocal ambiguous
+            if time_window is not None:
+                begin, finish, margin = time_window
+                if not begin + margin <= event_ns <= finish - margin:
+                    ambiguous += 1
+
+        for path, stop in end.items():
+            start = mark.get(path, 0)
+            assert stop >= start, "Device trace log shrank"
             with path.open("rb") as log:
-                log.seek(mark.get(path, 0))
-                payload = log.read()
+                log.seek(start)
+                payload = log.read(stop - start)
+            assert len(payload) == stop - start, "Device trace log shrank"
             assert not payload or payload.endswith(b"\n"), "Incomplete device trace record"
             for line in payload.splitlines():
-                if line.startswith((b"---", b"+++")):
+                timestamp = TRACE_TIMESTAMP.match(line)
+                assert timestamp is not None, "Device trace lacks a common wall timestamp"
+                event_ns = trace_ns(*timestamp.groups())
+                body = line[timestamp.end():].rstrip()
+                if body.startswith((b"---", b"+++")):
                     continue
-                if line.startswith(READ_START):
+                started = body.startswith(READ_START)
+                if started:
                     calls += 1
-                    if line.endswith(b"<unfinished ...>"):
+                    check_timestamp(event_ns)
+                    if body.endswith(b"<unfinished ...>"):
+                        # An unfinished read may span an entire later SQL
+                        # interval. Qualification rejects split records
+                        # rather than using an unpaired entry as evidence.
+                        if time_window is not None:
+                            ambiguous += 1
                         continue
                 else:
-                    assert line.startswith(READ_RESUME), line
-                result = READ_RESULT.search(line)
-                assert result is not None, line
+                    assert body.startswith(READ_RESUME), body
+                    if time_window is not None:
+                        ambiguous += 1
+                duration = TRACE_DURATION.search(body)
+                assert duration is not None, "Device read lacks syscall duration"
+                # -y includes the literal device path before the return
+                # value. Parse the actual trailing delimiter, never the
+                # first ` = n ` fragment in a path or decoded argument.
+                _, delimiter, result_text = body[:duration.start()].rpartition(b") = ")
+                result = READ_RESULT.fullmatch(result_text) if delimiter else None
+                assert result is not None, body
                 size += max(0, int(result.group(1)))
-        return {"logical_device_read_calls": calls, "logical_device_read_bytes": size}
+                # Check every completed syscall, even a zero-byte or failed
+                # read: it still must not cross a query/gap boundary.
+                if started:
+                    event_ns += trace_ns(*duration.groups())
+                check_timestamp(event_ns)
+        counts = {"logical_device_read_calls": calls, "logical_device_read_bytes": size}
+        if time_window is not None:
+            counts["ambiguous_device_events"] = ambiguous
+        return counts
 
 
 def evict_cache_file_pages(path):
-    """Flush and evict only this test's closed Foyer device, then check it with mincore."""
+    """Flush and advise eviction of this private device; return actual mincore residency."""
     mincore = ctypes.CDLL(None, use_errno=True).mincore
     mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
     mincore.restype = ctypes.c_int
@@ -109,11 +159,7 @@ def evict_cache_file_pages(path):
                     raise OSError(error, os.strerror(error))
             finally:
                 del start
-        resident = sum(bool(page & 1) for page in residency)
-        assert resident == 0, (
-            f"{resident} cache device pages were resident before restart"
-        )
-        return resident
+        return sum(bool(page & 1) for page in residency)
 
 
 def origins(backend):
@@ -160,6 +206,7 @@ def trial(args, services, server, store, data_path, capture, revision, oracle, r
     # The driver drains the asynchronous Foyer writes on orderly EOF.
     device = cache / "blocks"
     resident = evict_cache_file_pages(device)
+    assert resident == 0, f"{resident} cache device pages were resident before restart"
     trace = None if trace_prefix is None else DeviceReadTrace(args.strace, device, trace_prefix)
     with sql_client(
         args.driver, server.path, cache, args.postgres_extension,

@@ -480,7 +480,8 @@ def sts_config():
     )
 
 
-def minio_broker(services, prefixes):
+def minio_broker(services, prefixes, *, duration_seconds=900):
+    require(type(duration_seconds) is int and 900 <= duration_seconds <= 3600, "BAD_MINIO_SESSION_DURATION")
     root = fixed_sdk_session("us-east-1", {
         "aws_access_key_id": "r6-admin", "aws_secret_access_key": services.secret,
     })
@@ -493,7 +494,7 @@ def minio_broker(services, prefixes):
             RoleArn="arn:aws:iam::000000000000:role/vortex-r6-fixture",
             RoleSessionName="vortex-r6-fixture",
             Policy=json.dumps(broker_policy(services.bucket, prefixes.broker, minio=True), separators=(",", ":")),
-            DurationSeconds=900,
+            DurationSeconds=duration_seconds,
         )["Credentials"]
     session = fixed_sdk_session("us-east-1", {
         "aws_access_key_id": credentials["AccessKeyId"],

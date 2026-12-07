@@ -113,6 +113,79 @@ def sql_environment(socket, cache, home):
     )
 
 
+class CompleteSQLResponseError(AssertionError):
+    """The worker returned a complete line, but it is not an accepted response."""
+
+    def __init__(self, message, code, status=None):
+        super().__init__(message)
+        self.code = code
+        self.status = status if status in ("OK", "ERROR") else None
+
+
+class SQLWorkerCleanupError(AssertionError):
+    def __init__(self, code, exit_code=None, *, kill_requested=None):
+        super().__init__(code)
+        self.code = code
+        self.exit_code = exit_code
+        self.kill_requested = kill_requested
+
+
+def write_sql_line(stream, payload, deadline):
+    # The child can stop reading after returning the previous response. A
+    # large SQL statement may not fit in a pipe, so writes are also bounded.
+    data = memoryview(payload)
+    while data:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0 and select.select([], [stream], [], remaining)[1], "SQL did not accept the statement"
+        try:
+            written = os.write(stream.fileno(), data)
+        except BlockingIOError:
+            continue
+        assert written > 0, "SQL worker did not accept the statement"
+        data = data[written:]
+
+
+def read_sql_line(stream, pending, deadline):
+    # Waiting for the first byte is not a response deadline: a native
+    # driver may write a JSON line in multiple pipe writes.
+    search_from = 0
+    while True:
+        newline = pending.find(b"\n", search_from)
+        if newline >= 0:
+            line = bytes(pending[:newline])
+            del pending[:newline + 1]
+            try:
+                return line.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise CompleteSQLResponseError("SQL response was not UTF-8", "SQL_RESPONSE_ENCODING") from error
+        search_from = len(pending)
+        remaining = deadline - time.monotonic()
+        assert remaining > 0 and select.select([stream], [], [], remaining)[0], "SQL did not answer"
+        chunk = os.read(stream.fileno(), 64 * 1024)
+        assert chunk, "SQL worker closed stdout before a complete response"
+        pending.extend(chunk)
+
+
+@contextmanager
+def private_sql_home():
+    context = TemporaryDirectory(prefix="r6-sql-home-")
+    home = Path(context.__enter__())
+    try:
+        yield home
+    except BaseException as primary:
+        try:
+            context.__exit__(type(primary), primary, primary.__traceback__)
+        except BaseException as cleanup:
+            primary.sql_home_cleanup = cleanup
+        raise
+    else:
+        try:
+            context.__exit__(None, None, None)
+        except BaseException as cleanup:
+            cleanup.sql_home_cleanup_only = True
+            raise
+
+
 @contextmanager
 def sql_client(
     executable,
@@ -123,10 +196,10 @@ def sql_client(
     interrupt_pid=None,
     extra_env=None,
     query_timeout=60,
+    absolute_deadline=None,
     command_prefix=(),
 ):
-    with ExitStack() as stack:
-        home = Path(stack.enter_context(TemporaryDirectory(prefix="r6-sql-home-")))
+    with private_sql_home() as home:
         env = sql_environment(socket, cache, home)
         if extra_env:
             assert not ({"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"} & extra_env.keys())
@@ -137,29 +210,96 @@ def sql_client(
         command = [*map(str, command_prefix), str(executable)]
         if postgres_extension is not None:
             command.append(str(postgres_extension))
-        child = stack.enter_context(subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            env=env,
-        ))
+        # Own the process explicitly: Popen.__exit__ would perform another
+        # unbounded wait after a failed bounded shutdown.
+        child = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
+        )
         if interrupt_pid is not None:
             interrupt_pid.append(child.pid)
 
-        def query(sql, error=None, *, allow_success=False):
-            child.stdin.write(sql + "\n")
-            child.stdin.flush()
-            assert select.select([child.stdout], [], [], query_timeout)[0], "SQL did not answer"
-            line = child.stdout.readline().rstrip("\n")
+        pending = bytearray()
+        transport_failed = False
+        kill_requested = False
+
+        def query(sql, error=None, *, allow_success=False, timeout=None):
+            nonlocal transport_failed, kill_requested
+            assert not transport_failed, "SQL transport already failed"
+            seconds = query_timeout if timeout is None else min(query_timeout, timeout)
+            now = time.monotonic()
+            deadline = now + seconds
+            if absolute_deadline is not None:
+                deadline = min(deadline, absolute_deadline)
+            assert seconds > 0 and deadline > now, "SQL did not answer"
+            try:
+                write_sql_line(child.stdin, (sql + "\n").encode("utf-8"), deadline)
+                line = read_sql_line(child.stdout, pending, deadline)
+                if time.monotonic() > deadline:
+                    raise CompleteSQLResponseError("SQL did not answer", "SQL_RESPONSE_DEADLINE")
+            except BaseException as primary:
+                # Never send EOF to a worker holding an incomplete command,
+                # or reuse a worker whose response no longer has a known boundary.
+                transport_failed = True
+                if child.poll() is None:
+                    kill_requested = True
+                    try:
+                        child.kill()
+                    except BaseException as cleanup:
+                        primary.sql_worker_kill_failure = cleanup
+                raise
             status, _, result = line.partition(" ")
-            if error and (status != "OK" or not allow_success):
-                assert status == "ERROR" and error in result, line
-            else:
-                assert status == "OK", line
+            expected_error = bool(error and (status != "OK" or not allow_success))
+            accepted = status == "ERROR" and error in result if expected_error else status == "OK"
+            if not accepted:
+                code = "SQL_ERROR_RESPONSE" if status == "ERROR" else "SQL_UNEXPECTED_RESPONSE"
+                raise CompleteSQLResponseError(line, code, status)
             return result
 
+        def close_worker():
+            close_error = None
+            try:
+                try:
+                    child.stdin.close()
+                except BaseException as error:
+                    close_error = error
+                grace = 15
+                if absolute_deadline is not None:
+                    grace = max(0, min(grace, absolute_deadline - time.monotonic()))
+                try:
+                    code = child.wait(timeout=grace)
+                except subprocess.TimeoutExpired as error:
+                    # The measurement deadline ends graceful native work;
+                    # only the bounded SIGKILL reap may run afterwards.
+                    expired = absolute_deadline is not None and time.monotonic() >= absolute_deadline
+                    child.kill()
+                    try:
+                        child.wait(timeout=15)
+                    except subprocess.TimeoutExpired as final:
+                        raise SQLWorkerCleanupError("SQL_WORKER_KILL_TIMEOUT", kill_requested=True) from final
+                    check = "SQL_WORKER_SESSION_DEADLINE" if expired else "SQL_WORKER_SHUTDOWN_TIMEOUT"
+                    raise SQLWorkerCleanupError(check, child.returncode, kill_requested=True) from error
+                if transport_failed:
+                    # A broken pipe can mean a self-crash, not a successful
+                    # coordinator kill. Preserve the actual wait status and
+                    # whether a kill was requested, even when the primary
+                    # transport failure is already propagating.
+                    if kill_requested and code == -signal.SIGKILL:
+                        check = "SQL_WORKER_KILL_REQUESTED"
+                    elif code != 0:
+                        check = "SQL_WORKER_EXIT_NONZERO"
+                    else:
+                        check = "SQL_WORKER_EXIT_AFTER_TRANSPORT"
+                    raise SQLWorkerCleanupError(check, code, kill_requested=kill_requested)
+                if code != 0:
+                    raise SQLWorkerCleanupError("SQL_WORKER_EXIT_NONZERO", code)
+                if close_error is not None:
+                    raise close_error
+            finally:
+                child.stdout.close()
+
         try:
+            # No buffered writes: a deadline can interrupt a partially sent line.
+            os.set_blocking(child.stdin.fileno(), False)
             # Verify the actual native secret manager before any caller can
             # issue ATTACH. A private home is set before startup so even
             # extension initialization cannot load the user's default secret.
@@ -167,14 +307,16 @@ def sql_client(
             assert Path(query("SELECT current_setting('secret_directory')")) == secret_directory
             assert query("SELECT count(*) FROM duckdb_secrets()") == "0"
             yield query
-        finally:
-            child.stdin.close()
+        except BaseException as primary:
             try:
-                assert child.wait(timeout=15) == 0
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
-                raise
+                close_worker()
+            except BaseException as cleanup:
+                # Keep the first SQL/validation failure. The benchmark
+                # records the separate shutdown outcome, not a replacement.
+                primary.sql_worker_cleanup = cleanup
+            raise
+        else:
+            close_worker()
 
 
 def publish(bound, context, snapshot, sql, pack, root):
