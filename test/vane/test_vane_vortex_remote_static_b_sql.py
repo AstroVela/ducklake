@@ -141,6 +141,7 @@ def sql_client(
     interrupt_pid=None,
     extra_env=None,
     query_timeout=60,
+    absolute_deadline=None,
     command_prefix=(),
 ):
     with ExitStack() as stack:
@@ -168,8 +169,11 @@ def sql_client(
 
         def query(sql, error=None, *, allow_success=False, timeout=None):
             seconds = query_timeout if timeout is None else min(query_timeout, timeout)
-            assert seconds > 0, "SQL did not answer"
-            deadline = time.monotonic() + seconds
+            now = time.monotonic()
+            deadline = now + seconds
+            if absolute_deadline is not None:
+                deadline = min(deadline, absolute_deadline)
+            assert seconds > 0 and deadline > now, "SQL did not answer"
             child.stdin.write((sql + "\n").encode("utf-8"))
             child.stdin.flush()
             line = read_sql_line(child.stdout, pending, deadline)

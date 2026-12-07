@@ -142,6 +142,7 @@ class Oracle:
     nearer: frozenset
     tied: frozenset
     eligible: dict
+    exact_tail: tuple
 
 
 def oracle_for(query, rows, routes):
@@ -160,6 +161,7 @@ def oracle_for(query, rows, routes):
         frozenset(row_id for distance, row_id in ranked if distance < cutoff),
         frozenset(row_id for distance, row_id in ranked if distance == cutoff),
         eligible,
+        tuple((distance, row_id) for distance, row_id in ranked if routes[row_id] in ("F", "T")),
     )
 
 
@@ -188,6 +190,13 @@ def validate_result(result, query, oracle, rows, routes, identity):
         seen.add(row_id)
         ranked_routes[routes[row_id]] += 1
     require(distances == sorted(distances), "WORKLOAD_RANK_ORDER")
+    # B is approximate, but eligible F/T rows are scanned exactly. A tail
+    # row strictly closer than the actual returned Kth score cannot be
+    # absent even when the overall ANN recall threshold would permit it.
+    require(
+        all(row_id in seen for distance, row_id in oracle.exact_tail if distance < distances[-1]),
+        "WORKLOAD_EXACT_TAIL_MISSING",
+    )
     expected_routes = {
         "b_eligible_rows": oracle.eligible["B"],
         "f_files": 1,
@@ -271,13 +280,16 @@ def insert_rows(sql, path):
     )
 
 
-def build_snapshot(args, services, server, store, rows, routes, order):
+def build_snapshot(args, services, server, store, rows, routes, order, deadline):
     root = args.output_dir
     data_path = root / "native-data"
     files = {route: root / f"rows-{route.lower()}.jsonl" for route in ROUTES}
     for route, path in files.items():
         write_rows(path, rows, order, routes, route)
-    with sql_client(args.driver, server.path, root / "writer-cache", args.postgres_extension) as writer:
+    with sql_client(
+        args.driver, server.path, root / "writer-cache", args.postgres_extension,
+        absolute_deadline=deadline,
+    ) as writer:
         attach(writer, services.dsn, "lake", data_path, "native_meta")
         writer("CREATE TABLE lake.items(id BIGINT,embedding FLOAT[],category VARCHAR,payload VARCHAR)")
         writer("CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'items')")
@@ -322,7 +334,8 @@ class Workload:
     def client(self, cache, trace=None):
         return sql_client(
             self.args.driver, self.server.path, cache, self.args.postgres_extension,
-            command_prefix=() if trace is None else trace.command(), query_timeout=90,
+            command_prefix=() if trace is None else trace.command(),
+            query_timeout=90, absolute_deadline=self.deadline,
         )
 
     def attach(self, sql):
@@ -400,24 +413,11 @@ class Workload:
                 require(proved(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             proof_disk.update(proof_resident)
         require_no_pins(self.server.bound.backend)
-        failed = []
-        if not all(cold["by_role"][role]["requests"] > 0 for role in ("source", "index")):
-            failed.append("cold_origin_roles")
-        for phase, sample in (
-            ("nvme_restart", disk), ("same_process_repeat", ram),
-            ("proof_nvme_restart", proof_disk), ("proof_same_process_repeat", proof_ram),
-        ):
-            if sample["s3_range_gets"] != 0:
-                failed.append(phase + "_origin")
-        if proof_disk["logical_device_read_calls"] <= 0 or proof_disk["logical_device_read_bytes"] <= 0:
-            failed.append("proof_nvme_device")
-        if proof_ram["logical_device_read_calls"] != 0 or proof_ram["logical_device_read_bytes"] != 0:
-            failed.append("proof_ram_device")
         return initial, {
             "query_id": query.number, "group": query.group, "category": query.category,
             "quality": quality, "cold": cold, "nvme_restart": disk, "same_process_repeat": ram,
             "tier_proof": {
-                "passed": not failed, "failed_checks": failed,
+                **pair_gate(cold, disk, ram, proof_disk, proof_ram),
                 "nvme_restart": proof_disk, "same_process_repeat": proof_ram,
             },
         }
@@ -465,12 +465,34 @@ class Workload:
         }
 
 
+def pair_gate(cold, disk, ram, proof_disk, proof_ram):
+    failed = []
+    if not all(cold["by_role"][role]["requests"] > 0 for role in ("source", "index")):
+        failed.append("cold_origin_roles")
+    for phase, sample in (("nvme_restart", disk), ("proof_nvme_restart", proof_disk)):
+        if sample["resident_cache_file_pages_before_restart"] != 0:
+            failed.append(phase + "_resident_pages")
+    for phase, sample in (
+        ("nvme_restart", disk), ("same_process_repeat", ram),
+        ("proof_nvme_restart", proof_disk), ("proof_same_process_repeat", proof_ram),
+    ):
+        if sample["s3_range_gets"] != 0:
+            failed.append(phase + "_origin")
+    if proof_disk["logical_device_read_calls"] <= 0 or proof_disk["logical_device_read_bytes"] <= 0:
+        failed.append("proof_nvme_device")
+    if proof_ram["logical_device_read_calls"] != 0 or proof_ram["logical_device_read_bytes"] != 0:
+        failed.append("proof_ram_device")
+    return {"passed": not failed, "failed_checks": failed}
+
+
 def trace_gate(cold, disk, ram, *, traced):
     # Preserve the observed samples and explicit failure reasons rather than
     # throwing before the caller can store an otherwise valid trace result.
     failed = []
     if not all(cold["samples"][0]["by_role"][role]["requests"] > 0 for role in ("source", "index")):
         failed.append("first_cold_origin_roles")
+    if disk["resident_cache_file_pages_before_restart"] != 0:
+        failed.append("nvme_resident_pages")
     if disk["summary"]["s3_range_gets"] != 0:
         failed.append("nvme_origin")
     if ram["summary"]["s3_range_gets"] != 0:
@@ -513,7 +535,9 @@ def exercise(args, services, store, rows, routes, order, queries, report, deadli
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            data_path, identity, report["snapshot"] = build_snapshot(args, services, server, store, rows, routes, order)
+            data_path, identity, report["snapshot"] = build_snapshot(
+                args, services, server, store, rows, routes, order, deadline,
+            )
             store.query_only = True
             workload = Workload(args, services, server, store, data_path, identity, rows, routes, deadline)
             report["pairs"] = []
@@ -531,6 +555,9 @@ def exercise(args, services, store, rows, routes, order, queries, report, deadli
             report["throughput"] = workload.trace_workload(hot, references)
             report["throughput_tier_proof"] = workload.trace_workload(hot, references, traced=True)
             require_no_pins(backend)
+            # Include the final SQL cache close and worker shutdown; service
+            # and object cleanup still run even when the budget is exhausted.
+            require(monotonic() <= deadline, "WORKLOAD_TIME_BUDGET")
             return set(workload.object_roles)
         finally:
             server.shutdown()

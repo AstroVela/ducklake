@@ -91,7 +91,7 @@ class DeviceReadTrace:
 
 
 def evict_cache_file_pages(path):
-    """Flush and evict only this test's closed Foyer device, then check it with mincore."""
+    """Flush and advise eviction of this private device; return actual mincore residency."""
     mincore = ctypes.CDLL(None, use_errno=True).mincore
     mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
     mincore.restype = ctypes.c_int
@@ -109,11 +109,7 @@ def evict_cache_file_pages(path):
                     raise OSError(error, os.strerror(error))
             finally:
                 del start
-        resident = sum(bool(page & 1) for page in residency)
-        assert resident == 0, (
-            f"{resident} cache device pages were resident before restart"
-        )
-        return resident
+        return sum(bool(page & 1) for page in residency)
 
 
 def origins(backend):
@@ -160,6 +156,7 @@ def trial(args, services, server, store, data_path, capture, revision, oracle, r
     # The driver drains the asynchronous Foyer writes on orderly EOF.
     device = cache / "blocks"
     resident = evict_cache_file_pages(device)
+    assert resident == 0, f"{resident} cache device pages were resident before restart"
     trace = None if trace_prefix is None else DeviceReadTrace(args.strace, device, trace_prefix)
     with sql_client(
         args.driver, server.path, cache, args.postgres_extension,

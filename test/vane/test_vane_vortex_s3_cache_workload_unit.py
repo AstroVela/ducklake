@@ -18,7 +18,7 @@ sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
 from vortex_remote_backend import ContractError
-from test_vane_vortex_remote_static_b_sql import read_sql_line
+from test_vane_vortex_remote_static_b_sql import read_sql_line, sql_client
 
 
 class WorkloadTests(unittest.TestCase):
@@ -116,6 +116,32 @@ class WorkloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "WORKLOAD_READVIEW_CHANGED"):
             w.validate_result(wrong, query, oracle, rows, routes, identity)
 
+    def test_exact_tail_omission_is_not_allowed_by_ann_recall_threshold(self):
+        rows, routes, query, oracle, identity, result = self.fixture()
+        for row_id, route in ((1, "f"), (2, "t")):
+            with self.subTest(route=route):
+                wrong = copy.deepcopy(result)
+                wrong["hits"] = [hit for hit in wrong["hits"] if hit["id"] != row_id]
+                wrong["hits"].append(dict(rows[9], distance=w.score(rows[9]["embedding"], query.point)))
+                diag = json.loads(wrong["diagnostics"])
+                diag["routes"][f"{route}_ranked_rows"] -= 1
+                diag["routes"]["b_ranked_rows"] += 1
+                wrong["diagnostics"] = json.dumps(diag)
+                # This still has 0.9 global recall. F/T must have exact
+                # coverage below the distance of the actual Kth hit.
+                with self.assertRaisesRegex(ContractError, "WORKLOAD_EXACT_TAIL_MISSING"):
+                    w.validate_result(wrong, query, oracle, rows, routes, identity)
+
+    def test_exact_tail_may_be_omitted_only_at_or_above_actual_cutoff(self):
+        rows, routes, query, _, identity, result = self.fixture()
+        routes[9] = "F"  # A same-distance F row tied with the returned Kth hit.
+        oracle = w.oracle_for(query, rows, routes)
+        diag = json.loads(result["diagnostics"])
+        diag["routes"]["b_eligible_rows"] -= 1
+        diag["routes"]["f_eligible_rows"] += 1
+        result["diagnostics"] = json.dumps(diag)
+        self.assertEqual(w.validate_result(result, query, oracle, rows, routes, identity)["recall_at_10"], 1.0)
+
     def test_nearest_rank_and_serial_qps_use_raw_nanoseconds(self):
         self.assertEqual(w.nearest_rank(list(range(1, 101)), 99), 99)
         self.assertEqual(w.nearest_rank([1, 2, 3, 4], 95), 4)
@@ -162,6 +188,26 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(sample["s3_bytes"], 20)
         self.assertEqual(sample["by_role"]["index"], {"requests": 1, "bytes": 8})
 
+    def test_pair_gate_preserves_both_eviction_failures_and_other_observations(self):
+        cold = {"by_role": {"source": {"requests": 1}, "index": {"requests": 1}}}
+        disk = {"resident_cache_file_pages_before_restart": 3, "s3_range_gets": 0}
+        ram = {"s3_range_gets": 0}
+        proof_disk = {
+            "resident_cache_file_pages_before_restart": 7, "s3_range_gets": 1,
+            "logical_device_read_calls": 2, "logical_device_read_bytes": 4096,
+        }
+        proof_ram = {"s3_range_gets": 0, "logical_device_read_calls": 1, "logical_device_read_bytes": 4096}
+        self.assertEqual(w.pair_gate(cold, disk, ram, proof_disk, proof_ram), {
+            "passed": False,
+            "failed_checks": [
+                "nvme_restart_resident_pages", "proof_nvme_restart_resident_pages",
+                "proof_nvme_restart_origin", "proof_ram_device",
+            ],
+        })
+        self.assertEqual(disk["resident_cache_file_pages_before_restart"], 3)
+        self.assertEqual(proof_disk["resident_cache_file_pages_before_restart"], 7)
+        self.assertEqual(proof_ram["logical_device_read_bytes"], 4096)
+
     def test_trace_gate_preserves_cold_role_and_warm_failure_reasons(self):
         cold = {
             "samples": [
@@ -170,12 +216,18 @@ class WorkloadTests(unittest.TestCase):
             ],
             "summary": {"s3_range_gets": 4},
         }
-        disk = {"summary": {"s3_range_gets": 1}, "logical_device_read_calls": 2, "logical_device_read_bytes": 4096}
+        disk = {
+            "summary": {"s3_range_gets": 1}, "resident_cache_file_pages_before_restart": 5,
+            "logical_device_read_calls": 2, "logical_device_read_bytes": 4096,
+        }
         ram = {"summary": {"s3_range_gets": 0}, "logical_device_read_calls": 1, "logical_device_read_bytes": 4096}
         self.assertEqual(
             w.trace_gate(cold, disk, ram, traced=True),
-            {"passed": False, "failed_checks": ["first_cold_origin_roles", "nvme_origin", "ram_device"]},
+            {"passed": False, "failed_checks": [
+                "first_cold_origin_roles", "nvme_resident_pages", "nvme_origin", "ram_device",
+            ]},
         )
+        self.assertEqual(disk["resident_cache_file_pages_before_restart"], 5)
         self.assertEqual(ram["logical_device_read_bytes"], 4096)
         self.assertEqual(cold["summary"]["s3_range_gets"], 4)
 
@@ -205,6 +257,37 @@ class WorkloadTests(unittest.TestCase):
                     read_sql_line(stream, pending, time.monotonic() + 0.02)
         finally:
             os.close(writer)
+
+    def test_sql_session_deadline_applies_to_startup_attach_and_close(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            driver = root / "driver.py"
+            driver.write_text(
+                "import os, sys\n"
+                "for sql in sys.stdin:\n"
+                "    if sql.strip() == \"SELECT current_setting('secret_directory')\":\n"
+                "        value = os.path.join(os.environ['HOME'], '.duckdb', 'stored_secrets')\n"
+                "    elif sql.strip() == 'SELECT count(*) FROM duckdb_secrets()':\n"
+                "        value = '0'\n"
+                "    else:\n"
+                "        value = 'true'\n"
+                "    print('OK ' + value, flush=True)\n"
+            )
+            deadline = time.monotonic() + 30
+            with patch("test_vane_vortex_remote_static_b_sql.read_sql_line", wraps=read_sql_line) as read:
+                with sql_client(
+                    Path(sys.executable), root / "socket", root / "cache", driver,
+                    query_timeout=90, absolute_deadline=deadline,
+                ) as sql:
+                    self.assertEqual(sql("ATTACH fixture"), "true")
+                    self.assertEqual(read.call_count, 3)  # Two startup checks, then ATTACH.
+                    self.assertTrue(all(call.args[2] == deadline for call in read.call_args_list))
+                    self.assertEqual(sql("SELECT 1", timeout=2), "true")
+                    self.assertLess(read.call_args.args[2], deadline)
+                    with patch("test_vane_vortex_remote_static_b_sql.time.monotonic", return_value=deadline + 1):
+                        with self.assertRaisesRegex(AssertionError, "SQL did not answer"):
+                            sql(w.CLOSE_CACHE)
+                    self.assertEqual(read.call_count, 4)  # Expired CLOSE was not dispatched.
 
     def test_literal_paths_reject_glob_before_creating_output(self):
         with TemporaryDirectory() as directory:

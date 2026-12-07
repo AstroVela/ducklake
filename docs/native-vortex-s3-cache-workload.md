@@ -36,6 +36,8 @@ Top-K 为 10。每条结果检查 ID 唯一、可见业务值、过滤、平方 
 snapshot/revision/file 身份、B/F/T eligible 与最终 ranked 路由。独立 oracle
 按验证过的 Float32 库向量计算精确距离，考虑截断处并列，沿用 R5 的
 `recall@10 >= 0.8` 门槛；低召回样本仍保留在统计中，验收返回失败。
+F/T 按精确扫描单独校验：所有距离严格小于实际第十名的 eligible F/T 行都必须
+出现在 Top-K，不能由 B 的 ANN 召回容差放行；实际截断处允许距离并列。
 三种缓存状态和吞吐重放必须返回相同的完整 SQL 查询结果。
 
 ## 测量契约
@@ -55,8 +57,9 @@ snapshot/revision/file 身份、B/F/T eligible 与最终 ranked 路由。独立 
    用 strace 跟踪新进程的全部线程，仅统计该 Foyer device 的逻辑
    read/pread/readv 请求。逐条要求重启首查实际读取 device，随后同进程
    重复读取 device 为 0；两次 S3 请求均为 0。每条查询都有独立证据；
-   使用 ptrace 的时间绝不进入主延迟统计。若物理证据失败，报告保留
-   所有样本和失败检查（包括暖读回源）并标记资格失败，而非将其当成纯 RAM 命中。
+   使用 ptrace 的时间绝不进入主延迟统计。若物理门槛失败（包括 advisory
+   逐出后 `mincore` 仍有驻留页或暖读回源），报告保留已测样本、实际页数
+   和具名失败检查，完成统计后拒绝资格，而非将其当成纯 NVMe/RAM 命中。
 
 p50/p95/p99 使用最近秩（nearest-rank）定义，从未取整的原始纳秒计算。
 同时报告全部查询及过滤/不过滤子组的样本量、均值、S3 次数与字节。
@@ -93,7 +96,12 @@ QPS 及 20 条 RAM 样本不是生产 p99 估计；尾延迟主表使用 100 条
   DuckDB secret 目录、固定复制并校验的 MinIO binary、TLS 和独立
   prefix-scoped STS 角色。在专用 MinIO bucket 内只创建已登记的三个
   版本；全部 worker 退出后由独立 root audit 精确版本清理。
-  benchmark 使用最长 1 小时的临时 session、45 分钟测量预算，每条 SQL 的完整响应等待受剩余预算约束，返回后再次检查，不刷新或换用其他凭据。入口强制已签名 scanner、Python assertions 生效并去除 ambient native 故障注入标志；所有子进程（包括版本与设备探测）在清洁环境中运行。没有真实 AWS 入口。
+  benchmark 使用最长 1 小时的临时 session、45 分钟测量会话预算；会话内所有
+  SQL（包括 worker 的启动检查、ATTACH 和缓存关闭）的完整响应等待均受同一
+  绝对期限约束，返回后再次检查，最终 worker 关闭后仍核对期限；清理继续执行。
+  不刷新或换用其他凭据。入口强制已签名 scanner、Python assertions 生效并去除
+  ambient native 故障注入标志；所有子进程（包括版本与设备探测）在清洁环境中
+  运行。没有真实 AWS 入口。
 - MinIO 为本机 loopback 服务，server-side 文件页可因发布仍然热；
   application-cache cold 不等于 MinIO server cold，也不等于云网络访问。
   设备读统计是逻辑文件读取，不是物理 NVMe sector counters。
