@@ -68,8 +68,11 @@ PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。独立记录�
    gap 的 trace 游标，不读取／解析 trace payload；待对应 SQL 返回后才解码
    gap，避免解析期间的后台设备预读被归入被测阶段。逐查询在完整 SQL 响应处、
    throughput 在测量循环墙钟结束处固定 trace 结束偏移，先于 JSON 解析（逐查）、
-   汇总及结果对照，后续读取计入非计时间隔。逐条要求重启首查实际读取 device，
-   随后同进程重复读取 device 为 0；两次 S3 请求均为 0。每条查询
+   汇总及结果对照，后续读取计入非计时间隔。各 TID 的 log offset 并非原子
+   取样，因此同时用 strace 公共 Unix 纳秒时间戳和 syscall duration 校验调用
+   与返回字节的实际时间窗口：跨边界、近边缘或时钟异常的事件不得用作正证明，
+   有任何歧义即拒绝资格。逐条要求重启首查实际读取 device，随后同进程重复
+   读取 device 为 0；两次 S3 请求均为 0。每条查询
    都有独立证据；
    使用 ptrace 的时间绝不进入主延迟统计。若物理门槛失败（包括 advisory
    逐出后 `mincore` 仍有驻留页或暖读回源），报告保留已测样本、实际页数
@@ -83,8 +86,9 @@ PostgreSQL/ReadView、B/F/T 查询及物化均包含在计时内。独立记录�
 状态或超时另记，不覆盖原查询／校验异常。失败尝试的已用时和所观测 I/O
 不当作有效延迟。每次 origin attempt 有独立 token，样本记录起止 event 游标；
 中止后已派发的 GET 可能仍完成，保留原观测并在 handler 全部退出后按 attempt
-关联补记失败运行的各 query（包括 batch 结果校验失败）／worker 最终成功计数。不完整
-运行不得获得完整资格统计。独立 audit 若清理失败，单独记录清理阶段与安全
+关联补记各 query（包括完整运行但 soft tier gate 失败、batch 结果校验失败）／
+worker 最终成功计数，原计数不覆盖；完整通过还要求逐 attempt 对账一致。
+不完整运行不得获得完整资格统计。独立 audit 若清理失败，单独记录清理阶段与安全
 错误码，保留在进入 audit 清理之前的主失败，且不声称版本已经回收。
 
 p50/p95/p99 使用最近秩（nearest-rank）定义，从未取整的原始纳秒计算。
@@ -124,8 +128,11 @@ QPS 及 20 条 RAM 样本不是生产 p99 估计；尾延迟主表使用 100 条
   版本；全部 worker 退出后由独立 root audit 精确版本清理。
   benchmark 使用最长 1 小时的临时 session、45 分钟测量会话预算；会话内所有
   SQL（包括 worker 的启动检查、ATTACH 和缓存关闭）非阻塞分块提交与完整
-  响应等待均受同一绝对期限约束，传输超时后终止该 worker；最终关闭后仍核对
-  期限。直接 PostgreSQL 和 broker 使用显式 5 秒连接、10 秒 statement timeout；
+  响应等待均受同一绝对期限约束，传输超时后终止该 worker；EOF 优雅关闭
+  等待也取剩余期限与 15 秒中的较小值，到期立即 kill、单独有界回收进程，最终
+  关闭后仍核对期限。快照 packer 启动前核对同一剩余时间，进程 timeout 取
+  剩余预算与 90 秒的较小值。直接 PostgreSQL 和 broker 使用显式 5 秒连接、
+  10 秒 statement timeout；
   deadline watchdog 到期停止本次自有 PostgreSQL，并 shutdown 本会话已登记的
   raw S3 HTTP(S) 与 broker SDK socket。二者在 TCP connect／TLS handshake 前
   注册，同一 deadline 也覆盖 SDK profile、快照 seal 的 StreamingBody；即使
@@ -142,7 +149,8 @@ QPS 及 20 条 RAM 样本不是生产 p99 估计；尾延迟主表使用 100 条
 
 Linux 上安装 [isolated fixture dependencies](../test/vane/requirements-remote-backend.txt)，
 使用与当前分支对应的原生 driver、packer、已签名 PostgreSQL scanner、固定
-MinIO 和 PostgreSQL。准备 R5 文档中固定 hash 的 SIFT 输入。fresh 目录（报告路径必须是字面路径，不含 SQL glob 元字符）：
+MinIO 和 PostgreSQL，以及支持 `--absolute-timestamps=unix,ns` 和
+`--syscall-times=ns` 的 strace（本地为 6.8）。准备 R5 文档中固定 hash 的 SIFT 输入。fresh 目录（报告路径必须是字面路径，不含 SQL glob 元字符）：
 
 ```bash
 cpus="$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')"

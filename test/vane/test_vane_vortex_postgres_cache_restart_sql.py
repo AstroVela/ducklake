@@ -45,6 +45,12 @@ DEVICE_SYSCALLS = ("read", "readv", "pread64", "preadv", "preadv2")
 READ_START = tuple((name + "(").encode() for name in DEVICE_SYSCALLS)
 READ_RESUME = tuple(("<... " + name + " resumed>").encode() for name in DEVICE_SYSCALLS)
 READ_RESULT = re.compile(rb" = (-?[0-9]+)(?:\s|$)")
+TRACE_TIMESTAMP = re.compile(rb"^([0-9]+)\.([0-9]{1,9})\s+")
+TRACE_DURATION = re.compile(rb" <([0-9]+)\.([0-9]{1,9})>$")
+
+
+def trace_ns(seconds, fraction):
+    return int(seconds) * 1_000_000_000 + int(fraction.ljust(9, b"0"))
 
 
 class DeviceReadTrace:
@@ -58,6 +64,7 @@ class DeviceReadTrace:
         # interleaved records; -P restricts tracing to this private device.
         return (
             self.executable, "--kill-on-exit", "-ff", "-qq", "-s", "1", "-y",
+            "--absolute-timestamps=unix,ns", "--syscall-times=ns",
             "-e", "trace=" + ",".join(DEVICE_SYSCALLS),
             "-P", self.device, "-o", self.prefix,
         )
@@ -71,10 +78,18 @@ class DeviceReadTrace:
     def since(self, mark):
         return self.between(mark, self.mark())
 
-    def between(self, mark, end):
-        """Count a bounded trace interval; consecutive cursors have no gaps."""
-        calls = size = 0
+    def between(self, mark, end, *, time_window=None):
+        """Count a bounded trace interval and optionally reject wall-time edge ambiguity."""
+        calls = size = ambiguous = 0
         assert set(mark) <= set(end), "Device trace log disappeared"
+
+        def check_timestamp(event_ns):
+            nonlocal ambiguous
+            if time_window is not None:
+                begin, finish, margin = time_window
+                if not begin + margin <= event_ns <= finish - margin:
+                    ambiguous += 1
+
         for path, stop in end.items():
             start = mark.get(path, 0)
             assert stop >= start, "Device trace log shrank"
@@ -84,18 +99,37 @@ class DeviceReadTrace:
             assert len(payload) == stop - start, "Device trace log shrank"
             assert not payload or payload.endswith(b"\n"), "Incomplete device trace record"
             for line in payload.splitlines():
-                if line.startswith((b"---", b"+++")):
+                timestamp = TRACE_TIMESTAMP.match(line)
+                assert timestamp is not None, "Device trace lacks a common wall timestamp"
+                event_ns = trace_ns(*timestamp.groups())
+                body = line[timestamp.end():].rstrip()
+                if body.startswith((b"---", b"+++")):
                     continue
-                if line.startswith(READ_START):
+                started = body.startswith(READ_START)
+                if started:
                     calls += 1
-                    if line.endswith(b"<unfinished ...>"):
+                    check_timestamp(event_ns)
+                    if body.endswith(b"<unfinished ...>"):
                         continue
                 else:
-                    assert line.startswith(READ_RESUME), line
-                result = READ_RESULT.search(line)
-                assert result is not None, line
-                size += max(0, int(result.group(1)))
-        return {"logical_device_read_calls": calls, "logical_device_read_bytes": size}
+                    assert body.startswith(READ_RESUME), body
+                result = READ_RESULT.search(body)
+                assert result is not None, body
+                returned = max(0, int(result.group(1)))
+                size += returned
+                if returned:
+                    # An unbroken strace line starts at syscall entry; its
+                    # duration places the returned bytes at completion. A
+                    # resumed line is timestamped at the resume/return.
+                    if started:
+                        duration = TRACE_DURATION.search(body)
+                        assert duration is not None, "Device read lacks syscall duration"
+                        event_ns += trace_ns(*duration.groups())
+                    check_timestamp(event_ns)
+        counts = {"logical_device_read_calls": calls, "logical_device_read_bytes": size}
+        if time_window is not None:
+            counts["ambiguous_device_events"] = ambiguous
+        return counts
 
 
 def evict_cache_file_pages(path):

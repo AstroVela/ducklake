@@ -24,7 +24,7 @@ sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
 from vortex_remote_backend import ContractError
-from test_vane_vortex_remote_static_b_sql import CompleteSQLResponseError, read_sql_line, sql_client
+from test_vane_vortex_remote_static_b_sql import CompleteSQLResponseError, SQLWorkerCleanupError, read_sql_line, sql_client
 
 
 def origin_sample(gets=0, size=0, *, attempts=None):
@@ -34,15 +34,23 @@ def origin_sample(gets=0, size=0, *, attempts=None):
 def worker_for(samples, *, traced=False):
     startup = origin_sample()
     if traced:
-        startup.update(logical_device_read_calls=0, logical_device_read_bytes=0)
+        startup.update(logical_device_read_calls=0, logical_device_read_bytes=0, ambiguous_device_events=0)
     total = {key: sum(sample[key] for sample in samples) for key in origin_sample()}
     worker = {"startup": startup, "worker_total": total}
     if traced:
         worker["device_gaps"] = {
-            name: {"logical_device_read_calls": 0, "logical_device_read_bytes": 0}
+            name: {"logical_device_read_calls": 0, "logical_device_read_bytes": 0, "ambiguous_device_events": 0}
             for name in ("before_first", "between_phases", "before_close")
         }
+        worker["shutdown_device"] = {"ambiguous_device_events": 0}
     return worker
+
+
+def trace_line(at=None, duration=1000):
+    timestamp = time.time_ns() if at is None else at
+    sec, nanos = divmod(timestamp, 1_000_000_000)
+    ds, dn = divmod(duration, 1_000_000_000)
+    return f'{sec}.{nanos:09d} read(7, "x", 4096) = 4096 <{ds}.{dn:09d}>\n'.encode()
 
 
 def origin_events(*entries):
@@ -228,9 +236,10 @@ class WorkloadTests(unittest.TestCase):
         ram = origin_sample()
         proof_disk = {
             **origin_sample(1, 4096), "resident_cache_file_pages_before_restart": 7,
-            "logical_device_read_calls": 2, "logical_device_read_bytes": 4096,
+            "logical_device_read_calls": 2, "logical_device_read_bytes": 4096, "ambiguous_device_events": 0,
         }
-        proof_ram = {**origin_sample(), "logical_device_read_calls": 1, "logical_device_read_bytes": 4096}
+        proof_ram = {**origin_sample(), "logical_device_read_calls": 1, "logical_device_read_bytes": 4096,
+                     "ambiguous_device_events": 0}
         workers = {
             "cold": worker_for([cold]), "nvme_restart": worker_for([disk, ram]),
             "proof_nvme_restart": worker_for([proof_disk, proof_ram], traced=True),
@@ -249,6 +258,8 @@ class WorkloadTests(unittest.TestCase):
         disk["s3_range_get_attempts"] = 1
         workers["nvme_restart"] = worker_for([disk, ram])
         self.assertIn("nvme_restart_failed_origin_attempt", w.pair_gate(cold, disk, ram, proof_disk, proof_ram, workers)["failed_checks"])
+        proof_disk["ambiguous_device_events"] = 1
+        self.assertIn("proof_query_trace_boundary", w.pair_gate(cold, disk, ram, proof_disk, proof_ram, workers)["failed_checks"])
 
     def test_trace_gate_preserves_cold_role_and_warm_failure_reasons(self):
         cold = {
@@ -261,10 +272,10 @@ class WorkloadTests(unittest.TestCase):
         disk = {
             "samples": [origin_sample(1, 4096)],
             "summary": {"s3_range_gets": 1}, "resident_cache_file_pages_before_restart": 5,
-            "logical_device_read_calls": 2, "logical_device_read_bytes": 4096,
+            "logical_device_read_calls": 2, "logical_device_read_bytes": 4096, "ambiguous_device_events": 0,
         }
         ram = {"samples": [origin_sample()], "summary": {"s3_range_gets": 0},
-               "logical_device_read_calls": 1, "logical_device_read_bytes": 4096}
+               "logical_device_read_calls": 1, "logical_device_read_bytes": 4096, "ambiguous_device_events": 0}
         workers = {"cold_start": worker_for(cold["samples"]), "nvme_start": worker_for(disk["samples"] + ram["samples"], traced=True)}
         self.assertEqual(
             w.trace_gate(cold, disk, ram, workers, traced=True),
@@ -377,7 +388,8 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(record["batch"]["logical_device_read_calls"], 3)
         self.assertEqual(record["batch"]["logical_device_read_bytes"], 12288)
         self.assertEqual(record["batch"]["device_trace_end_offsets"], {"trace.17": 64})
-        trace.between.assert_called_once_with(mark, end)
+        self.assertEqual(trace.between.call_args.args, (mark, end))
+        self.assertIn("time_window", trace.between.call_args.kwargs)
         self.assertEqual(record["batch"]["completed_queries"], 2)
         self.assertEqual(record["batch"]["summary"]["s3_range_gets"], 2)
         self.assertEqual(record["batch"]["samples"][1]["observed_result"], "wrong")
@@ -438,6 +450,30 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(b["origin_after_broker_join"]["s3_range_gets"], 1)
         self.assertEqual(a["origin_after_broker_join"]["s3_range_get_attempts"], 1)
 
+    def test_soft_complete_gate_keeps_final_per_attempt_attribution(self):
+        workload = object.__new__(w.Workload)
+        workload.object_roles = {("source", "v"): "source"}
+        request = ("source", "v", 0, 4)
+        first, second = object(), object()
+        workload.store = Mock(origin_events=[
+            ("attempt", first, request), ("attempt", second, request),
+            ("success", second, request), ("success", first, request),
+        ])
+        a, b, total = {}, {}, {}
+        workload.observe_ranges(0, a, 1)
+        workload.observe_ranges(1, b, 3)
+        workload.observe_ranges(0, total, 4)
+        report = {"pairs": [], "throughput": {
+            "cold_start_trace": {"samples": [a, b]}, "workers": {"cold": {"worker_total": total}},
+        }, "throughput_tier_proof": {"workers": {}}}
+        workload.finish_origin_accounting(report, 0, 4, complete=True)
+        self.assertEqual(a["s3_range_gets"], 0)
+        self.assertEqual(a["origin_after_broker_join"]["s3_range_gets"], 1)
+        self.assertTrue(a["origin_attribution_changed"])
+        self.assertEqual(report["origin_accounting"]["attempt_attribution_mismatches"], 1)
+        self.assertFalse(report["origin_accounting"]["passed"])
+        self.assertEqual(report["origin_accounting"]["unattributed"], origin_sample())
+
     def test_broker_join_reconciles_every_origin_event_outside_workers(self):
         workload = object.__new__(w.Workload)
         workload.object_roles = {("source", "v"): "source"}
@@ -484,7 +520,7 @@ class WorkloadTests(unittest.TestCase):
             root = Path(directory)
             trace = w.DeviceReadTrace(Path("/usr/bin/strace"), root / "blocks", root / "trace")
             log = root / "trace.17"
-            line = b"read(7, \"x\", 4096) = 4096\n"
+            line = trace_line()
             timeline = w.DeviceTimeline(trace)
             startup, gap, query = {}, {}, {}
             with w.device_observation(timeline, startup):
@@ -511,7 +547,7 @@ class WorkloadTests(unittest.TestCase):
         timeline = w.DeviceTimeline(trace)
         submitted = False
 
-        def decode(*_):
+        def decode(*_, **__):
             self.assertTrue(submitted)
             return {"logical_device_read_calls": 0, "logical_device_read_bytes": 0}
 
@@ -526,6 +562,50 @@ class WorkloadTests(unittest.TestCase):
             self.assertEqual(trace.between.call_count, 2)
             submitted = True
         self.assertEqual(trace.between.call_count, 3)
+
+    def test_non_atomic_tid_offsets_cannot_hide_pre_submission_device_read(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = w.DeviceReadTrace(Path("/usr/bin/strace"), root / "blocks", root / "trace")
+            a, b = root / "trace.1", root / "trace.2"
+            a.touch(); b.touch()
+            timeline = w.DeviceTimeline(trace)
+            original = trace.mark
+            injected = False
+
+            def mark():
+                nonlocal injected
+                if not injected:
+                    injected = True
+                    first = a.stat().st_size
+                    # TID A reads after its own stat but before TID B is
+                    # sampled and before the actual SQL boundary.
+                    with a.open("ab") as out:
+                        out.write(trace_line())
+                    return {a: first, b: b.stat().st_size}
+                return original()
+
+            gap, sample = {}, {}
+            record = {"stage": "query"}
+            with patch.object(trace, "mark", side_effect=mark):
+                with w.device_observation(timeline, sample, record, "query_device", gap=gap) as (begin, freeze):
+                    begin()
+                    freeze()
+            self.assertEqual(gap["logical_device_read_calls"], 0)
+            self.assertEqual(sample["logical_device_read_calls"], 1)
+            self.assertGreater(sample["ambiguous_device_events"], 0)
+
+    def test_device_duration_places_returned_bytes_at_completion(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = w.DeviceReadTrace(Path("/usr/bin/strace"), root / "blocks", root / "trace")
+            log = root / "trace.1"
+            at = 1_000_000_000
+            log.write_bytes(trace_line(at=at + 20_000, duration=100_000))
+            counts = trace.between({}, trace.mark(), time_window=(at, at + 100_000, 5_000))
+            self.assertEqual(counts["logical_device_read_calls"], 1)
+            self.assertEqual(counts["logical_device_read_bytes"], 4096)
+            self.assertEqual(counts["ambiguous_device_events"], 1)  # completion outside response window
 
     def test_complete_sql_error_is_recorded_as_complete_but_not_valid_latency(self):
         with TemporaryDirectory() as directory:
@@ -556,6 +636,28 @@ class WorkloadTests(unittest.TestCase):
                 "stage": "query", "type": "CompleteSQLResponseError", "check": "SQL_ERROR_RESPONSE", "response_status": "ERROR",
             })
 
+    def test_absolute_deadline_ends_graceful_eof_worker_wait(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            driver = root / "stalled-eof.py"
+            driver.write_text(
+                "import os, sys, time\n"
+                "sys.stdin.readline()\n"
+                "print('OK ' + os.path.join(os.environ['HOME'], '.duckdb', 'stored_secrets'), flush=True)\n"
+                "sys.stdin.readline()\n"
+                "print('OK 0', flush=True)\n"
+                "for sql in sys.stdin:\n"
+                "    print('OK true', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            started = time.monotonic()
+            with self.assertRaisesRegex(SQLWorkerCleanupError, "SQL_WORKER_SESSION_DEADLINE") as caught:
+                with sql_client(Path(sys.executable), root / "socket", root / "cache", driver,
+                                query_timeout=90, absolute_deadline=started + 1) as sql:
+                    self.assertEqual(sql(w.CLOSE_CACHE), "true")
+            self.assertLess(time.monotonic() - started, 4)
+            self.assertIsNotNone(caught.exception.exit_code)
+
     def test_worker_nonzero_eof_keeps_primary_sql_error(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -585,7 +687,7 @@ class WorkloadTests(unittest.TestCase):
             root = Path(directory)
             trace = w.DeviceReadTrace(Path("/usr/bin/strace"), root / "blocks", root / "trace")
             log = root / "trace.17"
-            line = b"read(7, \"x\", 4096) = 4096\n"
+            line = trace_line()
             timeline = w.DeviceTimeline(trace)
             workload = object.__new__(w.Workload)
             workload.deadline = time.monotonic() + 10
@@ -619,7 +721,7 @@ class WorkloadTests(unittest.TestCase):
             root = Path(directory)
             trace = w.DeviceReadTrace(Path("/usr/bin/strace"), root / "blocks", root / "trace")
             log = root / "trace.17"
-            line = b"read(7, \"x\", 4096) = 4096\n"
+            line = trace_line()
             timeline = w.DeviceTimeline(trace)
             workload = object.__new__(w.Workload)
             queries = [w.Query(i, [0.0] * w.DIMENSION, None) for i in range(2)]
@@ -859,6 +961,22 @@ class WorkloadTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("WORKLOAD_REQUIRES_ASSERTIONS", result.stderr)
             self.assertTrue(all(os.environ[name] == value for name, value in ambient.items()))
+
+    def test_packer_inherits_absolute_session_budget(self):
+        from test_vane_vortex_postgres_attach_sql import stage_base
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture = {"file": {"uri": str(root / "source")}}
+            module = "test_vane_vortex_postgres_attach_sql"
+            with patch(module + ".source_identity", return_value={}), patch(module + ".pack_binding", return_value={}):
+                with patch(module + ".time.monotonic", return_value=10), patch(module + ".subprocess.run", side_effect=subprocess.TimeoutExpired("pack", .25)) as run:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        stage_base(Mock(), capture, root / "pack", root / "build", 0, absolute_deadline=10.25)
+                    self.assertEqual(run.call_args.kwargs["timeout"], .25)
+                with patch(module + ".time.monotonic", return_value=11), patch(module + ".subprocess.run") as run:
+                    with self.assertRaisesRegex(ContractError, "WORKLOAD_TIME_BUDGET"):
+                        stage_base(Mock(), capture, root / "pack", root / "build", 0, absolute_deadline=10)
+                    run.assert_not_called()
 
     def test_invalid_minio_session_budget_is_rejected_before_client_creation(self):
         from test_vane_vortex_s3_qualification import minio_broker

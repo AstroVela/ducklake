@@ -237,15 +237,22 @@ def sql_client(
                     child.stdin.close()
                 except BaseException as error:
                     close_error = error
+                grace = 15
+                if absolute_deadline is not None:
+                    grace = max(0, min(grace, absolute_deadline - time.monotonic()))
                 try:
-                    code = child.wait(timeout=15)
+                    code = child.wait(timeout=grace)
                 except subprocess.TimeoutExpired as error:
+                    # The measurement deadline ends graceful native work;
+                    # only the bounded SIGKILL reap may run afterwards.
+                    expired = absolute_deadline is not None and time.monotonic() >= absolute_deadline
                     child.kill()
                     try:
                         child.wait(timeout=15)
                     except subprocess.TimeoutExpired as final:
                         raise SQLWorkerCleanupError("SQL_WORKER_KILL_TIMEOUT") from final
-                    raise SQLWorkerCleanupError("SQL_WORKER_SHUTDOWN_TIMEOUT", child.returncode) from error
+                    check = "SQL_WORKER_SESSION_DEADLINE" if expired else "SQL_WORKER_SHUTDOWN_TIMEOUT"
+                    raise SQLWorkerCleanupError(check, child.returncode) from error
                 if not transport_failed and code != 0:
                     raise SQLWorkerCleanupError("SQL_WORKER_EXIT_NONZERO", code)
                 if close_error is not None:

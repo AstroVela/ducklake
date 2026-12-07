@@ -102,15 +102,21 @@ def stage_request(attached, context, unit, bundle, expected, request_id):
     return request
 
 
-def stage_base(attached, capture, pack, root, expected, *, dimension=16):
+def stage_base(attached, capture, pack, root, expected, *, dimension=16, absolute_deadline=None):
     binding = pack_binding(source_identity(capture, dimension))
     source = Path(capture["file"]["uri"])
     root.mkdir(mode=0o700, exist_ok=True)
     binding_file = root / "binding.json"
     binding_file.write_text(json.dumps(binding))
     index = root / "index.bundle"
+    timeout = 90
+    if absolute_deadline is not None:
+        remaining = absolute_deadline - time.monotonic()
+        if remaining <= 0:
+            raise ContractError("WORKLOAD_TIME_BUDGET")
+        timeout = min(timeout, remaining)
     subprocess.run(
-        [str(pack), str(binding_file), str(source), str(index)], check=True, timeout=90
+        [str(pack), str(binding_file), str(source), str(index)], check=True, timeout=timeout
     )
     name = "knn"
     context = (name, binding["table_uuid"], binding["schema_hash"])

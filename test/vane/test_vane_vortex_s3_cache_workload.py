@@ -20,7 +20,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
-from time import monotonic, perf_counter_ns
+from time import monotonic, monotonic_ns, perf_counter_ns, time_ns
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -325,28 +325,67 @@ def recording(record):
         record.pop("stage", None)
 
 
+@dataclass(frozen=True)
+class TraceBoundary:
+    wall_ns: int
+    monotonic_ns: int
+    uncertainty_ns: int
+
+
+def trace_boundary():
+    before = monotonic_ns()
+    wall = time_ns()
+    after = monotonic_ns()
+    return TraceBoundary(wall, (before + after) // 2, after - before)
+
+
+@dataclass
+class DeviceInterval:
+    mark: dict
+    end: dict
+    sample: dict
+    begin: TraceBoundary
+    finish: TraceBoundary
+
+
 class DeviceTimeline:
-    """Contiguous immutable trace intervals from before startup to worker exit."""
+    """Contiguous offsets plus common wall-time validation across all TIDs."""
 
     def __init__(self, trace):
         self.trace = trace
         self.cursor = trace.mark()
+        self.clock = trace_boundary()
 
-    def reserve(self, sample, end=None):
-        # At a submission boundary only take the cursor, never open or parse
-        # trace payloads. Otherwise the live worker could prewarm while the
-        # parser runs and that off-clock read would be attributed to SQL.
-        start = self.cursor
+    def reserve(self, sample, end=None, boundary=None):
+        # At submission only snapshot offsets, never parse payloads. Wall
+        # timestamps later reject events in a non-atomic cross-TID edge.
+        begin, start = self.clock, self.cursor
+        if boundary is None:
+            boundary = trace_boundary()
         if end is None:
             end = self.trace.mark()
-        self.cursor = end
-        return start, end, sample
+        self.cursor, self.clock = end, boundary
+        return DeviceInterval(start, end, sample, begin, boundary)
 
     def decode(self, interval):
-        start, end, sample = interval
-        sample["device_trace_start_offsets"] = {path.name: offset for path, offset in start.items()}
+        mark, end, sample = interval.mark, interval.end, interval.sample
+        begin, finish = interval.begin, interval.finish
+        sample["device_trace_start_offsets"] = {path.name: offset for path, offset in mark.items()}
         sample["device_trace_end_offsets"] = {path.name: offset for path, offset in end.items()}
-        sample.update(self.trace.between(start, end))
+        sample["device_trace_wall_start_ns"] = begin.wall_ns
+        sample["device_trace_wall_end_ns"] = finish.wall_ns
+        elapsed = finish.monotonic_ns - begin.monotonic_ns
+        wall_elapsed = finish.wall_ns - begin.wall_ns
+        drift = abs(wall_elapsed - elapsed)
+        uncertainty = begin.uncertainty_ns + finish.uncertainty_ns
+        require(elapsed >= 0 and wall_elapsed >= 0 and drift <= max(100_000, elapsed // 500 + uncertainty),
+                "WORKLOAD_TRACE_CLOCK_CHANGED")
+        # Both syscall timestamps and Python boundaries use CLOCK_REALTIME.
+        # Conservatively reject near-edge events (clock sampling uncertainty,
+        # measured wall/monotonic drift, and a fixed 5us boundary margin).
+        margin = 5_000 + uncertainty + drift
+        sample["device_trace_boundary_margin_ns"] = margin
+        sample.update(self.trace.between(mark, end, time_window=(begin.wall_ns, finish.wall_ns, margin)))
 
     def collect(self, sample, end=None):
         self.decode(self.reserve(sample, end))
@@ -358,7 +397,7 @@ def decode_device_intervals(timeline, intervals, record, *, primary_failed):
         try:
             timeline.decode(interval)
         except BaseException as error:
-            interval[2]["device_observation_failure"] = failure_details(label, error)
+            interval.sample["device_observation_failure"] = failure_details(label, error)
             if failure is None:
                 failure = (label, error)
     if failure is not None and not primary_failed:
@@ -371,28 +410,36 @@ def decode_device_intervals(timeline, intervals, record, *, primary_failed):
 @contextmanager
 def device_observation(timeline, sample, record=None, stage="device_observation", *, gap=None):
     if timeline is None:
-        yield lambda: None
+        yield (lambda: None, lambda *_: None)
         return
-    frozen_end = None
+    frozen_end = frozen_clock = None
     intervals = []
+    gap_interval = None
 
-    def freeze():
-        nonlocal frozen_end
-        # Fix the boundary before any result validation, JSON decoding or
-        # summary work; later reads belong to the next explicit gap.
+    def begin():
+        # Actual Python submission boundary, after the per-TID stat sweep.
+        clock = trace_boundary()
+        if gap_interval is not None:
+            gap_interval.finish = clock
+        timeline.clock = clock
+
+    def freeze(boundary=None):
+        nonlocal frozen_end, frozen_clock
         if record is not None:
             record["stage"] = stage
+        frozen_clock = trace_boundary() if boundary is None else boundary
         frozen_end = timeline.trace.mark()
 
     if gap is not None:
         previous = record["stage"]
         record["stage"] = stage + "_pre_gap"
-        intervals.append((timeline.reserve(gap), stage + "_pre_gap"))
+        gap_interval = timeline.reserve(gap)
+        intervals.append((gap_interval, stage + "_pre_gap"))
         record["stage"] = previous
 
     def finish(*, primary_failed):
         try:
-            intervals.append((timeline.reserve(sample, frozen_end), stage))
+            intervals.append((timeline.reserve(sample, frozen_end, frozen_clock), stage))
         except BaseException as error:
             sample["device_observation_failure"] = failure_details(stage, error)
             decode_device_intervals(timeline, intervals, record, primary_failed=True)
@@ -402,7 +449,7 @@ def device_observation(timeline, sample, record=None, stage="device_observation"
         decode_device_intervals(timeline, intervals, record, primary_failed=primary_failed)
 
     try:
-        yield freeze
+        yield begin, freeze
     except BaseException:
         finish(primary_failed=True)
         raise
@@ -414,11 +461,15 @@ def device_observation(timeline, sample, record=None, stage="device_observation"
 
 @contextmanager
 def device_gap_before_close(timeline, sample, record, stage):
-    # Reserve immediately before CLOSE, decode only after CLOSE returns.
     record["stage"] = stage
     interval = timeline.reserve(sample)
+
+    def begin_close():
+        clock = trace_boundary()
+        interval.finish = timeline.clock = clock
+
     try:
-        yield
+        yield begin_close
     except BaseException:
         decode_device_intervals(timeline, [(interval, stage)], record, primary_failed=True)
         raise
@@ -705,7 +756,10 @@ def build_snapshot(args, metadata_dsn, server, rows, routes, order, deadline):
         insert_rows(writer, files["B"])
         capture = describe(writer)
         require(capture["file"]["rows"] == B_ROWS, "WORKLOAD_WRONG_BASE_ROWS")
-        request, _, bundle = stage_base(server.attached, capture, args.pack, root / "build", 0, dimension=DIMENSION)
+        request, _, bundle = stage_base(
+            server.attached, capture, args.pack, root / "build", 0,
+            dimension=DIMENSION, absolute_deadline=deadline,
+        )
         revision = server.attached.publish(*request, 1)["revision"]
         require(revision == 1, "WORKLOAD_WRONG_REVISION")
         bundle_bytes = len(bundle)
@@ -834,8 +888,9 @@ class Workload:
         response_returned = False
         query_stage = record["stage"] if record is not None else None
         try:
-            with device_observation(timeline, sample, record, device_stage, gap=gap) as freeze:
+            with device_observation(timeline, sample, record, device_stage, gap=gap) as (begin, freeze):
                 mark = self.range_mark()
+                begin()
                 start = perf_counter_ns()
                 try:
                     response = sql(statement, timeout=min(90, remaining))
@@ -848,9 +903,10 @@ class Workload:
                         sample.update(response_status=error.status, response_error_code=error.code)
                     raise
                 latency = perf_counter_ns() - start
+                response_clock = trace_boundary() if timeline is not None else None
                 response_returned = True
                 end = self.range_mark()
-                freeze()
+                freeze(response_clock)
             if record is not None:
                 record["stage"] = query_stage
             sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
@@ -914,22 +970,28 @@ class Workload:
             ("during_broker_shutdown", shutdown_mark, end),
         ):
             retain(start, accounting.setdefault(name, {}), stop)
+        # A response can finish after its caller has returned. Link each
+        # final success to its attempt token even if all queries returned and
+        # only a soft tier gate failed. Preserve the response-time counters.
+        successes = {token: entry for kind, token, entry in self.store.origin_events[:end] if kind == "success"}
+        fields = ("s3_range_get_attempts", "s3_range_gets", "s3_bytes")
+        attribution_mismatches = 0
+        for interval, observation in self.origin_observations(report):
+            if "origin_event_start" not in interval or "origin_event_end" not in interval:
+                continue
+            start, stop = interval["origin_event_start"], interval["origin_event_end"]
+            tokens = [token for kind, token, _ in self.store.origin_events[start:stop] if kind == "attempt"]
+            final = observation["origin_after_broker_join"] = {}
+            try:
+                self.populate_origin_counts(len(tokens), [successes[token] for token in tokens if token in successes], final)
+                if any(final[key] != interval[key] for key in fields):
+                    observation["origin_attribution_changed"] = True
+                    attribution_mismatches += 1
+            except BaseException as error:
+                final["range_observation_failure"] = failure_details("broker_join_origin", error)
+                attribution_mismatches += 1
+        accounting["attempt_attribution_mismatches"] = attribution_mismatches
         if not complete:
-            # A response can finish after its caller has returned. Link each
-            # success to the exact attempt token, not merely the same key or
-            # the last worker. This also covers a later result-validation
-            # failure and a batch containing several identical range reads.
-            successes = {token: entry for kind, token, entry in self.store.origin_events[:end] if kind == "success"}
-            for interval, observation in self.origin_observations(report):
-                if "origin_event_start" not in interval or "origin_event_end" not in interval:
-                    continue
-                start, stop = interval["origin_event_start"], interval["origin_event_end"]
-                tokens = [token for kind, token, _ in self.store.origin_events[start:stop] if kind == "attempt"]
-                final = observation["origin_after_broker_join"] = {}
-                try:
-                    self.populate_origin_counts(len(tokens), [successes[token] for token in tokens if token in successes], final)
-                except BaseException as error:
-                    final["range_observation_failure"] = failure_details("broker_join_origin", error)
             return
         workers = [worker for pair in report["pairs"] for worker in pair["workers"].values()]
         workers.extend(
@@ -940,7 +1002,7 @@ class Workload:
         totals = accounting["worker_totals"] = {key: sum(w["worker_total"][key] for w in workers) for key in fields}
         final = accounting["after_broker_join"]
         accounting["unattributed"] = {key: final[key] - totals[key] for key in fields}
-        accounting["passed"] = all(value == 0 for value in accounting["unattributed"].values())
+        accounting["passed"] = attribution_mismatches == 0 and all(value == 0 for value in accounting["unattributed"].values())
 
     def evict(self, cache, sample):
         device = cache / "blocks"
@@ -1021,8 +1083,9 @@ class Workload:
                     )
                     record["stage"] = "proof_ram_validation"
                     compare_result(again, initial, proof_ram, "WORKLOAD_RAM_PROOF_RESULT_CHANGED")
-                    with device_gap_before_close(timeline, gaps.setdefault("before_close", {}), record, "proof_before_close_device"):
+                    with device_gap_before_close(timeline, gaps.setdefault("before_close", {}), record, "proof_before_close_device") as begin_close:
                         record["stage"] = "proof_close"
+                        begin_close()
                         require(proved(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             record["stage"] = "pin_check"
             require_no_pins(self.server.bound.backend)
@@ -1035,7 +1098,8 @@ class Workload:
         samples = observation["samples"] = []
         observation["query_ids"] = [query.number for query in queries]
         results = []
-        with device_observation(timeline, observation, record, stage + "_device", gap=gap) as freeze:
+        with device_observation(timeline, observation, record, stage + "_device", gap=gap) as (begin, freeze):
+            begin()
             start = perf_counter_ns()
             try:
                 for query in queries:
@@ -1044,8 +1108,9 @@ class Workload:
                     results.append(self.measure(sql, query, sample))
             finally:
                 observation["wall_ns"] = perf_counter_ns() - start
+                end_clock = trace_boundary() if timeline is not None else None
                 observation["completed_queries"] = len(results)
-            freeze()
+            freeze(end_clock)
         wall = observation["wall_ns"]
         record["stage"] = stage + "_summary"
         observation.update(closed_loop_qps=round(len(queries) * 1e9 / wall, 4), summary=summarize(samples))
@@ -1086,8 +1151,9 @@ class Workload:
                         timeline=timeline, gap=gaps.setdefault("between_phases", {}),
                     )
                     if timeline:
-                        with device_gap_before_close(timeline, gaps.setdefault("before_close", {}), record, "trace_before_close_device"):
+                        with device_gap_before_close(timeline, gaps.setdefault("before_close", {}), record, "trace_before_close_device") as begin_close:
                             record["stage"] = "trace_close"
+                            begin_close()
                             require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
                     else:
                         record["stage"] = "trace_close"
@@ -1112,6 +1178,8 @@ def worker_gate(name, worker, samples, *, traced=False):
             observed = worker["device_gaps"][gap]
             if observed["logical_device_read_calls"] != 0 or observed["logical_device_read_bytes"] != 0:
                 failed.append(name + "_" + gap + "_device")
+        if any(obs["ambiguous_device_events"] for obs in (startup, *worker["device_gaps"].values(), worker["shutdown_device"])):
+            failed.append(name + "_trace_boundary")
     return failed
 
 
@@ -1141,6 +1209,8 @@ def pair_gate(cold, disk, ram, proof_disk, proof_ram, workers):
         failed.append("proof_nvme_device")
     if proof_ram["logical_device_read_calls"] != 0 or proof_ram["logical_device_read_bytes"] != 0:
         failed.append("proof_ram_device")
+    if proof_disk["ambiguous_device_events"] or proof_ram["ambiguous_device_events"]:
+        failed.append("proof_query_trace_boundary")
     return {"passed": not failed, "failed_checks": failed}
 
 
@@ -1166,6 +1236,8 @@ def trace_gate(cold, disk, ram, workers, *, traced):
             failed.append("nvme_device")
         if ram["logical_device_read_calls"] != 0 or ram["logical_device_read_bytes"] != 0:
             failed.append("ram_device")
+        if disk["ambiguous_device_events"] or ram["ambiguous_device_events"]:
+            failed.append("trace_query_boundary")
     return {"passed": not failed, "failed_checks": failed}
 
 
