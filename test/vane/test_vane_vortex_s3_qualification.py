@@ -686,6 +686,7 @@ def qualify(args, services, bucket, broker, auditor, prefixes, *, expected_owner
         "schema": 1, "provider": args.provider, "status": "passed",
         "run_id": prefixes.run_id, "protocol": protocol, "native_rollover": native,
         "metadata_transport": metadata_transport,
+        "native_worker_secrets": "private-empty-home-verified",
         "cleanup": {"exact_versions_deleted": audit.cleaned, "remaining_versions": 0},
     }
 

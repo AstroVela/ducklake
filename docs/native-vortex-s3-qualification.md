@@ -1,6 +1,6 @@
 # R6 S3 qualification: MinIO and AWS
 
-R6 stores immutable Vortex sources, packed SPFresh indexes and publication manifests in a versioned object store. PostgreSQL owns publication, ReadViews and collection eligibility. The query worker uses its broker socket and the broker's bounded, version-pinned reads; the fixture does not pass the broker's cloud SDK credentials or credential-provider configuration to it. Local same-UID processes are not an OS security-isolation deployment. RAM and NVMe remain disposable caches, not authorities for object identity.
+R6 stores immutable Vortex sources, packed SPFresh indexes and publication manifests in a versioned object store. PostgreSQL owns publication, ReadViews and collection eligibility. The query worker uses its broker socket and the broker's bounded, version-pinned reads; the fixture does not pass the broker's cloud SDK credentials or credential-provider configuration to it. Every native SQL worker gets a fresh private home before startup, and its actual DuckDB secret directory and absence of secrets are verified before the first caller query. Local same-UID processes are not an OS security-isolation deployment. RAM and NVMe remain disposable caches, not authorities for object identity.
 
 [Unified roadmap](ducklake-vortex-design-roadmap.md) · [Remote static B and cache restart](native-vortex-remote-static-b.md) · [PostgreSQL attachment and B rollover](native-vortex-postgres-attach.md)
 

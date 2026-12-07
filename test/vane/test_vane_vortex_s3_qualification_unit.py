@@ -652,9 +652,13 @@ class QualificationGuards(unittest.TestCase):
             "AWS_SESSION_TOKEN": "fixture-token", "AWS_PROFILE": "fixture-profile",
             "MINIO_ROOT_PASSWORD": "fixture-password", "BOTO_CONFIG": "fixture-config",
         }
-        with patch.dict(os.environ, injected):
-            env = sql_environment("/tmp/fixture.sock", "/tmp/fixture-cache")
+        with patch.dict(os.environ, dict(injected, HOME="/unused-ambient-home", XDG_CONFIG_HOME="/unused-ambient-config")):
+            env = sql_environment("/tmp/fixture.sock", "/tmp/fixture-cache", "/tmp/private-fixture-home")
         self.assertFalse(set(injected) & env.keys())
+        self.assertEqual(env["HOME"], "/tmp/private-fixture-home")
+        self.assertEqual(env["XDG_CONFIG_HOME"], "/tmp/private-fixture-home/.config")
+        self.assertEqual(env["XDG_DATA_HOME"], "/tmp/private-fixture-home/.local/share")
+        self.assertEqual(env["XDG_CACHE_HOME"], "/tmp/private-fixture-home/.cache")
         self.assertEqual(env["AWS_SHARED_CREDENTIALS_FILE"], os.devnull)
         self.assertEqual(env["AWS_CONFIG_FILE"], os.devnull)
         self.assertEqual(env["AWS_EC2_METADATA_DISABLED"], "true")
