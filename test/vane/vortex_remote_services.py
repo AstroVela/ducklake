@@ -7,6 +7,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -14,6 +15,7 @@ import urllib.request
 
 import boto3
 import psycopg
+from psycopg.conninfo import make_conninfo
 from botocore.config import Config
 # Standalone component fixtures also load this module by file location under
 # python -I. Resolve the same production SDK contract in either invocation.
@@ -90,15 +92,27 @@ def client(endpoint, access, secret, *, session_token=None, verify=None):
 class LocalPostgres:
     """A fresh local metadata database, also used with an explicitly remote S3."""
 
-    def __init__(self, root, pg_bin, *, postgres_tls=False):
-        self.root, self.pg_bin = root, pg_bin
-        self.postgres_tls = postgres_tls
+    def __init__(self, root, pg_bin, *, postgres_tls=False, private_socket=False):
+        self.root, self.pg_bin = root.resolve(), pg_bin
+        self.postgres_tls, self.private_socket = postgres_tls, private_socket
         self.processes, self.logs = [], []
-        self.pg_port = port()
-        self.dsn = (
-            f"host=127.0.0.1 port={self.pg_port} user=r6 dbname=postgres "
-            "sslmode=disable gssencmode=disable"
-        )
+        if private_socket:
+            if postgres_tls:
+                raise AssertionError("Private PostgreSQL qualification uses only Unix sockets")
+            # Each directory is uniquely owned, so the socket's numeric suffix
+            # does not consume a TCP port and cannot collide across fixtures.
+            self.pg_port = 5432
+            self.pg_socket = self.root / "pg-socket"
+            self.dsn = make_conninfo(
+                host=str(self.pg_socket), port=self.pg_port, user="r6", dbname="postgres",
+                sslmode="disable", gssencmode="disable",
+            )
+        else:
+            self.pg_port = port()
+            self.dsn = (
+                f"host=127.0.0.1 port={self.pg_port} user=r6 dbname=postgres "
+                "sslmode=disable gssencmode=disable"
+            )
 
     def spawn(self, command, name, env=None):
         log = (self.root / name).open("ab")
@@ -108,10 +122,11 @@ class LocalPostgres:
         return p
 
     def start_pg(self):
-        command = [
-            self.pg_bin / "postgres", "-D", self.root / "pg", "-p", self.pg_port,
-            "-h", "127.0.0.1", "-k", "",
-        ]
+        command = [self.pg_bin / "postgres", "-D", self.root / "pg", "-p", self.pg_port]
+        if self.private_socket:
+            command.extend(["-h", "", "-k", self.pg_socket, "-c", "unix_socket_permissions=0700"])
+        else:
+            command.extend(["-h", "127.0.0.1", "-k", ""])
         if self.postgres_tls:
             cert, key = self.root / "postgres-test.crt", self.root / "postgres-test.key"
             if not cert.exists():
@@ -139,9 +154,34 @@ class LocalPostgres:
 
         wait_ready(ready, self.pg)
 
+    def assert_private_transport(self):
+        if not self.private_socket:
+            raise AssertionError("Qualification must not expose PostgreSQL TCP")
+        sockets = self.pg_socket / f".s.PGSQL.{self.pg_port}"
+        for path in (self.root, self.pg_socket, sockets):
+            info = path.stat()
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise AssertionError("PostgreSQL socket path is not private to the test UID")
+        if not stat.S_ISSOCK(sockets.stat().st_mode):
+            raise AssertionError("PostgreSQL socket is missing")
+        with psycopg.connect(self.dsn) as c:
+            settings = c.execute(
+                "SELECT current_setting('listen_addresses'), current_setting('unix_socket_directories'), "
+                "current_setting('unix_socket_permissions'), inet_server_addr() IS NULL"
+            ).fetchone()
+        if settings != ("", str(self.pg_socket), "0700", True):
+            raise AssertionError("PostgreSQL private Unix socket transport was not applied")
+        return {"transport": "private-unix-socket", "tcp_listen": False, "socket_permissions": "0700"}
+
     def __enter__(self):
         self.root.mkdir(mode=0o700)
         try:
+            if self.private_socket:
+                self.pg_socket.mkdir(mode=0o700)
+                auth = ["--auth-local=trust", "--auth-host=reject"]
+            else:
+                # Existing isolated fault fixtures require a TCP proxy.
+                auth = ["--auth=trust"]
             with (self.root / "initdb.log").open("wb") as log:
                 subprocess.run(
                     [
@@ -150,7 +190,7 @@ class LocalPostgres:
                         str(self.root / "pg"),
                         "-U",
                         "r6",
-                        "--auth=trust",
+                        *auth,
                         "--no-locale",
                         "--encoding=UTF8",
                     ],
@@ -160,6 +200,8 @@ class LocalPostgres:
                     timeout=60,
                 )
             self.start_pg()
+            if self.private_socket:
+                self.assert_private_transport()
             return self
         except BaseException:
             self.stop_processes()
@@ -189,14 +231,19 @@ class LocalPostgres:
 
 
 class Services(LocalPostgres):
-    def __init__(self, root, pg_bin, minio, object_root, *, postgres_tls=False, s3_tls=False):
-        super().__init__(root, pg_bin, postgres_tls=postgres_tls)
+    def __init__(
+        self, root, pg_bin, minio, object_root, *, postgres_tls=False, s3_tls=False, private_socket=False,
+    ):
+        super().__init__(root, pg_bin, postgres_tls=postgres_tls, private_socket=private_socket)
         self.minio, self.object_root = minio, object_root
         self.s3_tls = s3_tls
         self.owns_object_root = False
+        digest = hashlib.sha256()
         with minio.open("rb") as binary:
-            if hashlib.file_digest(binary, "sha256").hexdigest() != MINIO_SHA:
-                raise AssertionError("Test service executable differs from repository pin")
+            while chunk := binary.read(1024 * 1024):
+                digest.update(chunk)
+        if digest.hexdigest() != MINIO_SHA:
+            raise AssertionError("Test service executable differs from repository pin")
         self.s3_port, self.console_port = port(), port()
         scheme = "https" if s3_tls else "http"
         self.endpoint = f"{scheme}://127.0.0.1:{self.s3_port}"

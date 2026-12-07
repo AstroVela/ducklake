@@ -8,7 +8,7 @@ All mutations and cleanup are confined to fresh, fixture-owned run prefixes.
 import argparse
 import base64
 import configparser
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -278,6 +278,61 @@ def check_auditor_payload_denied(audit, key, version):
         expect_signed_denied(store, "get_object", "GET", key, version=exact, expected_owner=audit.expected_owner)
 
 
+def version_listing_ticket(store):
+    # A separate bounded list request is qualified only on the fixture's
+    # fresh broker prefix. No arbitrary bucket-wide version list is signed.
+    params = {"Bucket": store.bucket, "Prefix": store.prefix, "MaxKeys": 1}
+    url = store.client.generate_presigned_url("list_object_versions", Params=params, ExpiresIn=300)
+    query = parse_qs(urlsplit(url).query, keep_blank_values=True)
+    require(
+        query.get("X-Amz-SignedHeaders") == ["host"] and "versions" in query
+        and query.get("prefix") == [store.prefix] and query.get("max-keys") == ["1"],
+        "QUALIFICATION_VERSION_LIST_SCOPE",
+    )
+    ticket = Ticket("GET", store.prefix, url, ())
+    check_ticket(ticket)
+    return ticket
+
+
+def check_broker_version_listing(store, provider, key, version):
+    params = {"Bucket": store.bucket, "Prefix": store.prefix, "MaxKeys": 1}
+    ticket = version_listing_ticket(store)
+    if provider == "aws":
+        expect_denied(store.client.list_object_versions, **params)
+        expect_s3_error(ticket, None, 403, "AccessDenied")
+        return "denied"
+    result = store.client.list_object_versions(**params)
+    versions = result.get("Versions", [])
+    require(
+        result.get("IsTruncated") is False and not result.get("DeleteMarkers")
+        and len(versions) == 1 and versions[0]["Key"] == key
+        and versions[0]["VersionId"] == version and versions[0]["IsLatest"] is True,
+        "QUALIFICATION_VERSION_INVENTORY_MISMATCH",
+    )
+    with _send_once(ticket) as response:
+        require(response.status == 200, "QUALIFICATION_VERSION_LISTING")
+        data = response.read(MAX_ERROR_BYTES + 1)
+        require(len(data) <= MAX_ERROR_BYTES, "QUALIFICATION_VERSION_LISTING_BUDGET")
+        try:
+            page = ElementTree.fromstring(data)
+        except ElementTree.ParseError:
+            raise ContractError("QUALIFICATION_VERSION_LISTING_XML") from None
+        require(page.tag.rsplit("}", 1)[-1] == "ListVersionsResult", "QUALIFICATION_VERSION_LISTING_XML")
+        items = [child for child in page if child.tag.rsplit("}", 1)[-1] == "Version"]
+        metadata = {child.tag.rsplit("}", 1)[-1]: child.text for child in page}
+        require(
+            len(items) == 1 and "DeleteMarker" not in metadata
+            and metadata.get("Prefix") == store.prefix and metadata.get("IsTruncated") == "false",
+            "QUALIFICATION_VERSION_INVENTORY_MISMATCH",
+        )
+        item = {child.tag.rsplit("}", 1)[-1]: child.text for child in items[0]}
+        require(
+            item.get("Key") == key and item.get("VersionId") == version and item.get("IsLatest") == "true",
+            "QUALIFICATION_VERSION_INVENTORY_MISMATCH",
+        )
+    return "minio-listbucket-coupled"
+
+
 def check_versions(audit, key, expected):
     actual = audit.versions(key)
     require(
@@ -294,7 +349,11 @@ def check_s3_contract(store, audit, provider):
     expect_denied(broker.get_object, Bucket=bucket, Key=control)
     expect_denied(broker.get_object, Bucket=bucket, Key=control, VersionId=control_version)
     expect_denied(broker.put_object, Bucket=bucket, Key=control + "-write", Body=b"test", IfNoneMatch="*")
-    expect_denied(broker.delete_object, Bucket=bucket, Key=control, VersionId=control_version)
+    for version in (None, "null", control_version):
+        params = {"Bucket": bucket, "Key": control}
+        if version is not None:
+            params["VersionId"] = version
+        expect_denied(broker.delete_object, **params)
     # Policies can distinguish SDK header auth from presigned query auth.
     # Verify both, on the same fixture-owned control scope, with the broker's
     # restricted credentials. No auditor credential is used to sign tickets.
@@ -305,21 +364,13 @@ def check_s3_contract(store, audit, provider):
         control_store.ticket(control + "-query-write", data=b"test", condition="*"),
         b"test", 403, "AccessDenied",
     )
-    expect_signed_denied(control_store, "delete_object", "DELETE", control, version=control_version)
+    for version in (None, "null", control_version):
+        expect_signed_denied(control_store, "delete_object", "DELETE", control, version=version)
     check_versions(audit, control, [(control_version, True, False)])
     require(
         not audit.versions(control + "-write") and not audit.versions(control + "-query-write"),
         "QUALIFICATION_UNEXPECTED_CONTROL_WRITE",
     )
-
-    # The pinned MinIO server couples ListBucketVersions to ListBucket.
-    # AWS's policy has a distinct listing permission and is checked separately.
-    if provider == "aws":
-        expect_denied(broker.list_object_versions, Bucket=bucket, Prefix=store.prefix, MaxKeys=1)
-        list_versions = "denied"
-    else:
-        broker.list_object_versions(Bucket=bucket, Prefix=store.prefix, MaxKeys=1)
-        list_versions = "minio-listbucket-coupled"
 
     key = store.prefix + "protocol/payload"
     bad_key = store.prefix + "protocol/bad-checksum"
@@ -337,6 +388,10 @@ def check_s3_contract(store, audit, provider):
         "QUALIFICATION_FIRST_PUT",
     )
     check_versions(audit, key, [(first["version"], True, False)])
+    # The pinned MinIO server couples ListBucketVersions to ListBucket.
+    # The listing must actually return our known version on MinIO; AWS's
+    # distinct listing permission must reject both authentication forms.
+    list_versions = check_broker_version_listing(store, provider, key, first["version"])
     if provider == "aws":
         check_auditor_payload_denied(audit, key, first["version"])
     require(store.read_exact_once(key, first["version"]) == first, "QUALIFICATION_EXACT_GET")
@@ -409,6 +464,7 @@ def check_s3_contract(store, audit, provider):
         "iam_wire_forms": ["sdk-header", "presigned-query"],
         "auditor_payload_read": "denied" if provider == "aws" else "not-qualified-local-root-audit",
         "broker_version_listing": list_versions,
+        "broker_version_listing_wire_forms": ["sdk-header", "presigned-query"],
         "checksum_mismatch_and_conditional_replay": "rejected",
         "checksum_service_error": checksum_error,
         "version_pinned_range_and_full_get": "passed",
@@ -602,6 +658,7 @@ def aws_clients(args):
 
 def qualify(args, services, bucket, broker, auditor, prefixes, *, expected_owner=None):
     require(urlsplit(broker.meta.endpoint_url).scheme == "https", "QUALIFICATION_HTTPS_REQUIRED")
+    metadata_transport = services.assert_private_transport()
     store = S3Objects(broker, bucket, prefixes.broker)
     store.profile()
     # Print only non-secret scope data, which lets an operator identify the
@@ -628,6 +685,7 @@ def qualify(args, services, bucket, broker, auditor, prefixes, *, expected_owner
     return {
         "schema": 1, "provider": args.provider, "status": "passed",
         "run_id": prefixes.run_id, "protocol": protocol, "native_rollover": native,
+        "metadata_transport": metadata_transport,
         "cleanup": {"exact_versions_deleted": audit.cleaned, "remaining_versions": 0},
     }
 
@@ -652,11 +710,23 @@ def parser():
     return result
 
 
-def main():
-    args = parser().parse_args()
-    if args.provider == "aws-policies":
-        print(json.dumps(aws_policies(args.bucket), indent=2))
-        return
+@contextmanager
+def qualification_environment():
+    # Main runs before any fixture threads/services start. The explicit
+    # private PostgreSQL DSN must not be supplemented by libpq environment
+    # defaults (e.g. another host or service), and children do not need any
+    # ambient cloud credentials, SDK configuration or TLS key logging.
+    with patch.dict(os.environ):
+        for name in tuple(os.environ):
+            if name.startswith(("PG", "AWS_", "MINIO_")) or name in (
+                "BOTO_CONFIG", "BOTO_PATH", "BOTOCORE_EXPERIMENTAL__PLUGINS",
+                "SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE", "DUCKLAKE_VORTEX_PG_DSN",
+            ):
+                os.environ.pop(name)
+        yield
+
+
+def run_qualification(args):
     cpus = sorted(os.sched_getaffinity(0))
     require(len(cpus) == 2, "QUALIFICATION_REQUIRES_TWO_CPUS")
     args.output_dir = args.output_dir.resolve()
@@ -665,7 +735,7 @@ def main():
     if args.provider == "minio":
         with Services(
             args.output_dir / "services", args.pg_bin, args.minio, args.object_data_dir,
-            s3_tls=True,
+            s3_tls=True, private_socket=True,
         ) as services:
             tls = check_minio_tls(services)
             broker = minio_broker(services, prefixes)
@@ -679,7 +749,7 @@ def main():
             }
     else:
         broker, auditor = aws_clients(args)
-        with LocalPostgres(args.output_dir / "services", args.pg_bin) as services:
+        with LocalPostgres(args.output_dir / "services", args.pg_bin, private_socket=True) as services:
             report = qualify(args, services, args.bucket, broker, auditor, prefixes, expected_owner=args.expected_account)
             report["region"] = args.region
             report["tls_bucket_policy"] = "verified"
@@ -691,6 +761,15 @@ def main():
     require(all(value == cpus for value in report["cpu_affinity"].values()), "QUALIFICATION_CPU_AFFINITY")
     (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
+
+
+def main():
+    args = parser().parse_args()
+    if args.provider == "aws-policies":
+        print(json.dumps(aws_policies(args.bucket), indent=2))
+        return
+    with qualification_environment():
+        run_qualification(args)
 
 
 if __name__ == "__main__":
