@@ -22,7 +22,6 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
-import boto3
 import psycopg
 
 HERE = Path(__file__).resolve().parent
@@ -593,12 +592,10 @@ def check_reader_get_attempts(h, report, source):
                 require(len(requests) == 1, f"One reader grant sent {len(requests)} HTTP requests ({methods})")
 
     reader = "region-error-reader"
-    client = boto3.client(
-        "s3",
-        endpoint_url=h.s.endpoint,
-        region_name="eu-west-1",
-        aws_access_key_id="r6-admin",
-        aws_secret_access_key=h.s.secret,
+    client = S.fixed_sdk_session("eu-west-1", {
+        "aws_access_key_id": "r6-admin", "aws_secret_access_key": h.s.secret,
+    }).client(
+        "s3", endpoint_url=h.s.endpoint, region_name="eu-west-1",
         config=h.s.root_client.meta.config,
     )
     objects = B.S3Objects(client, h.s.bucket, h.b.objects.prefix)
@@ -1351,7 +1348,7 @@ def main():
         with fixture as services:
             report["services"] = {
                 "postgres": subprocess.check_output([str(args.pg_bin / "postgres"), "--version"], text=True).strip(),
-                "minio_sha256": B.sha(args.minio.read_bytes()),
+                "minio_sha256": services.minio_sha256,
                 "affinity": {
                     "postgres": sorted(os.sched_getaffinity(services.pg.pid)),
                     "minio": sorted(os.sched_getaffinity(services.s3.pid)),

@@ -113,6 +113,8 @@ Vane 原基础 launcher 按独立非 Ray／Ray 进程，在 CPU 6–11 通过 **
 
 ## 后续验收
 
+本文的后续计划保留 #92 时点的历史。当前基线已有原生混合查询、reader session、换代、缓存重启及 MinIO HTTPS／STS 资格；bucket profile 还拒绝 MFA Delete，签名票据只允许实现明确支持的签名头，固定 SDK 的区域重定向／探测与缓存被关闭，broker 使用显式签名 region。真实 AWS 验收尚未运行，见[总 roadmap](ducklake-vortex-design-roadmap.md)与[独立 S3 资格](native-vortex-s3-qualification.md)。
+
 真实 AWS bucket、跨主机网络、TLS／IAM 部署、数据库 HA／掉电持久性、reader 故障回收、UUID／epoch 推进、类型化 DuckLake metadata、原生远程 SQL 与 ANN 仍待验收。
 
 下一项推荐先做 **R6 PostgreSQL 类型化 metadata 与 UUID／epoch 生命周期契约验证**，随后补 reader session fencing／pin 回收并把 broker 边界接到原生调用。满足这些前置条件后再解除 native 限制；固定 ReadView fan-out、读位置等待与分布式 top-k 继续独立验收，R7 SPFresh 在线更新仍未接入。

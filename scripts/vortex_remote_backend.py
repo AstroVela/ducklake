@@ -16,7 +16,11 @@ import ssl
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
+from botocore.config import Config
 from botocore.exceptions import ClientError
+from botocore.loaders import Loader
+from botocore.session import Session as BotocoreSession
+from botocore.utils import S3RegionRedirectorv2
 import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
@@ -60,6 +64,90 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class _PinnedSDKSession(BotocoreSession):
+    """The locked SDK may not install ambient optional client plugins."""
+
+    def _register_client_plugins(self, client):
+        return None
+
+
+def pinned_sdk_core():
+    # Shared by the deployed broker and the explicit qualification sessions.
+    # Service models and request hooks are part of the locked wire profile.
+    core = _PinnedSDKSession()
+    config = core.get_component("config_store")
+    config.set_config_variable("csm_enabled", False)
+    config.set_config_variable("ignore_configured_endpoint_urls", True)
+    core.register_component("data_loader", Loader(
+        extra_search_paths=[Loader.BUILTIN_DATA_PATH], include_default_search_paths=False,
+    ))
+    return core
+
+
+def s3_client_config(*, read_timeout=5):
+    """One SigV4 request profile for general-purpose versioned S3 buckets."""
+    return Config(
+        signature_version="s3v4",
+        retries={"mode": "standard", "total_max_attempts": 1},
+        connect_timeout=5,
+        read_timeout=read_timeout,
+        s3={
+            "addressing_style": "path",
+            "us_east_1_regional_endpoint": "regional",
+            "use_accelerate_endpoint": False,
+            "payload_signing_enabled": True,
+        },
+        use_dualstack_endpoint=False,
+        use_fips_endpoint=False,
+        defaults_mode="standard",
+        account_id_endpoint_mode="disabled",
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required",
+        ignore_configured_endpoint_urls=True,
+    )
+
+
+def pin_s3_region(client):
+    """Disable the pinned SDK's separate S3 region retry/discovery path.
+
+    total_max_attempts=1 alone does not disable S3RegionRedirectorv2. Remove
+    its three registrations before use, including the cache that can change
+    future presigns. This is the locked botocore contract, not a best-effort
+    compatibility shim. Fail closed if the event registration changes.
+    """
+    require(client.meta.config.retries.get("total_max_attempts") == 1, "SDK_RETRIES_MUST_BE_DISABLED")
+    require(client.meta.config.signature_version == "s3v4", "SIGV4_REQUIRED")
+    events = client.meta.events
+    registration = (
+        ("needs-retry.s3", "redirect_from_error"),
+        ("before-parameter-build.s3", "annotate_request_context"),
+        ("before-endpoint-resolution.s3", "redirect_from_cache"),
+    )
+    # The current SDK registers bound methods without unique IDs. The pinned
+    # dispatcher exposes them through this trie; unregister the actual methods
+    # via its event API, not a global monkeypatch of SDK behavior.
+    def handlers(event):
+        return [
+            callback for callback in events._emitter._handlers.prefix_search(event)
+            if isinstance(getattr(callback, "__self__", None), S3RegionRedirectorv2)
+        ]
+    current = [handlers(event) for event, _ in registration]
+    if getattr(client, "_vortex_s3_region_pinned", False):
+        require(not any(current), "S3_REGION_REDIRECTOR_ACTIVE")
+        return client
+    require(all(len(callbacks) == 1 for callbacks in current), "S3_REGION_REDIRECTOR_UNEXPECTED")
+    redirector = current[0][0].__self__
+    require(
+        all(callbacks[0] == getattr(redirector, name) for callbacks, (_, name) in zip(current, registration)),
+        "S3_REGION_REDIRECTOR_UNEXPECTED",
+    )
+    for callbacks, (event, _) in zip(current, registration):
+        events.unregister(event, handler=callbacks[0])
+    require(not any(handlers(event) for event, _ in registration), "S3_REGION_REDIRECTOR_ACTIVE")
+    client._vortex_s3_region_pinned = True
+    return client
+
+
 @dataclass(frozen=True)
 class Ticket:
     method: str
@@ -73,8 +161,11 @@ def _send_once(ticket, body=None, *, connect_timeout=30, read_timeout=30):
     parsed = urlsplit(ticket.url)
     require(parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1"), "HTTPS_REQUIRED")
     if parsed.scheme == "https":
+        context = ssl.create_default_context()
+        if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
         connection = http.client.HTTPSConnection(
-            parsed.hostname, parsed.port, timeout=connect_timeout, context=ssl.create_default_context()
+            parsed.hostname, parsed.port, timeout=connect_timeout, context=context
         )
     else:
         connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=connect_timeout)
@@ -105,12 +196,12 @@ class S3Objects:
             "HTTPS_REQUIRED",
         )
         require(re.fullmatch(r"[a-z0-9/-]+/", prefix), "BAD_PREFIX")
-        require(client.meta.config.retries.get("total_max_attempts") == 1, "SDK_RETRIES_MUST_BE_DISABLED")
-        require(client.meta.config.signature_version == "s3v4", "SIGV4_REQUIRED")
-        self.client, self.bucket, self.prefix = client, bucket, prefix
+        self.client, self.bucket, self.prefix = pin_s3_region(client), bucket, prefix
 
     def profile(self):
-        require(self.client.get_bucket_versioning(Bucket=self.bucket).get("Status") == "Enabled", "VERSIONING_REQUIRED")
+        versioning = self.client.get_bucket_versioning(Bucket=self.bucket)
+        require(versioning.get("Status") == "Enabled", "VERSIONING_REQUIRED")
+        require(versioning.get("MFADelete") != "Enabled", "MFA_DELETE_UNSUPPORTED")
         try:
             rules = self.client.get_bucket_lifecycle_configuration(Bucket=self.bucket).get("Rules", [])
         except ClientError as error:
@@ -145,7 +236,9 @@ class S3Objects:
         url = self.client.generate_presigned_url(operation, Params=params, ExpiresIn=300)
         query = parse_qs(urlsplit(url).query)
         signed = set(query.get("X-Amz-SignedHeaders", [""])[0].split(";"))
-        require({"host", *[k.lower() for k in headers]} <= signed, "REQUIRED_HEADERS_NOT_SIGNED")
+        expected = {"host", *[k.lower() for k in headers]}
+        require(expected <= signed, "REQUIRED_HEADERS_NOT_SIGNED")
+        require(signed == expected, "UNSUPPORTED_SIGNED_HEADER")
         require(version is None or query.get("versionId") == [version], f"{method}_VERSION_NOT_BOUND")
         return Ticket(method, key, url, tuple(sorted(headers.items())))
 

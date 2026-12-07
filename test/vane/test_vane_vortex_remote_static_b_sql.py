@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from unittest.mock import patch
 
@@ -90,9 +91,23 @@ class AuditedObjects(S3Objects):
         return data
 
 
-def sql_environment(socket, cache):
+def sql_environment(socket, cache, home):
+    # The native SQL worker receives a broker socket, not the broker's
+    # credentials or the user's persistent DuckDB default secrets. HOME
+    # is private before the native driver constructs its DuckDB instance.
+    env = {
+        name: value for name, value in os.environ.items()
+        if not name.startswith(("AWS_", "MINIO_ROOT_")) and name not in ("BOTO_CONFIG", "BOTO_PATH")
+    }
     return dict(
-        os.environ,
+        env,
+        HOME=str(home),
+        XDG_CONFIG_HOME=str(Path(home) / ".config"),
+        XDG_DATA_HOME=str(Path(home) / ".local" / "share"),
+        XDG_CACHE_HOME=str(Path(home) / ".cache"),
+        AWS_CONFIG_FILE=os.devnull,
+        AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+        AWS_EC2_METADATA_DISABLED="true",
         DUCKLAKE_VORTEX_BROKER_SOCKET=str(socket),
         DUCKLAKE_VORTEX_CACHE_DIRECTORY=str(cache),
     )
@@ -110,22 +125,25 @@ def sql_client(
     query_timeout=60,
     command_prefix=(),
 ):
-    env = sql_environment(socket, cache)
-    if extra_env:
-        env.update(extra_env)
-    if interrupt_pid is not None:
-        env["DUCKLAKE_VORTEX_TEST_INTERRUPT"] = "1"
-    assert not command_prefix or interrupt_pid is None, "A wrapper changes the child PID"
-    command = [*map(str, command_prefix), str(executable)]
-    if postgres_extension is not None:
-        command.append(str(postgres_extension))
-    with subprocess.Popen(
-        command,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-        env=env,
-    ) as child:
+    with ExitStack() as stack:
+        home = Path(stack.enter_context(TemporaryDirectory(prefix="r6-sql-home-")))
+        env = sql_environment(socket, cache, home)
+        if extra_env:
+            assert not ({"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"} & extra_env.keys())
+            env.update(extra_env)
+        if interrupt_pid is not None:
+            env["DUCKLAKE_VORTEX_TEST_INTERRUPT"] = "1"
+        assert not command_prefix or interrupt_pid is None, "A wrapper changes the child PID"
+        command = [*map(str, command_prefix), str(executable)]
+        if postgres_extension is not None:
+            command.append(str(postgres_extension))
+        child = stack.enter_context(subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env=env,
+        ))
         if interrupt_pid is not None:
             interrupt_pid.append(child.pid)
 
@@ -142,6 +160,12 @@ def sql_client(
             return result
 
         try:
+            # Verify the actual native secret manager before any caller can
+            # issue ATTACH. A private home is set before startup so even
+            # extension initialization cannot load the user's default secret.
+            secret_directory = home / ".duckdb" / "stored_secrets"
+            assert Path(query("SELECT current_setting('secret_directory')")) == secret_directory
+            assert query("SELECT count(*) FROM duckdb_secrets()") == "0"
             yield query
         finally:
             child.stdin.close()
@@ -565,7 +589,8 @@ def check_broker_restart(path, backend, context, services):
         DUCKLAKE_VORTEX_PG_DSN=services.dsn,
         AWS_ACCESS_KEY_ID="r6-admin",
         AWS_SECRET_ACCESS_KEY=services.secret,
-        AWS_DEFAULT_REGION="us-east-1",
+        # The production CLI's explicit signing region must win.
+        AWS_DEFAULT_REGION="us-west-2",
     )
     for variable in ("AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"):
         env.pop(variable, None)
@@ -579,6 +604,8 @@ def check_broker_restart(path, backend, context, services):
         "r6_static_b",
         "--s3-endpoint",
         services.endpoint,
+        "--s3-region",
+        "us-east-1",
         "--bucket",
         services.bucket,
         "--prefix",
@@ -717,12 +744,12 @@ def check_cache_recovery(args, server, store, query, index_key, posting_start):
 
     store.on_range = pause
     try:
-        with subprocess.Popen(
+        with TemporaryDirectory(prefix="r6-sql-home-") as home, subprocess.Popen(
             [str(args.driver)],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             text=True,
-            env=sql_environment(server.path, cache),
+            env=sql_environment(server.path, cache, home),
         ) as child:
             try:
                 child.stdin.write(query + "\n")
