@@ -290,6 +290,8 @@ def failure_details(stage, error):
         details["check"] = error.code
         if error.exit_code is not None:
             details["exit_code"] = error.exit_code
+        if error.kill_requested is not None:
+            details["kill_requested"] = error.kill_requested
     elif isinstance(error, AssertionError) and error.args:
         codes = {
             "SQL did not answer": "SQL_RESPONSE_DEADLINE",
@@ -306,6 +308,9 @@ def failure_details(stage, error):
     cleanup = getattr(error, "sql_worker_cleanup", None)
     if cleanup is not None:
         details["worker_cleanup"] = failure_details("sql_worker_cleanup", cleanup)
+    kill_failure = getattr(error, "sql_worker_kill_failure", None)
+    if kill_failure is not None:
+        details["worker_kill_failure"] = failure_details("sql_worker_kill", kill_failure)
     return details
 
 
@@ -698,26 +703,36 @@ def measurement_watchdog(pg, deadline, report, origin_guard=None):
 
 
 @contextmanager
+def preserved_exit(context, report, cleanup_stage, cleanup_failure_key):
+    """Owned fixture cleanup never replaces an already observed failure."""
+    value = context.__enter__()
+    try:
+        yield value
+    except BaseException as primary:
+        report.setdefault("primary_failure", failure_details(report.get("stage", "measurement"), primary))
+        try:
+            context.__exit__(type(primary), primary, primary.__traceback__)
+        except BaseException as cleanup:
+            report[cleanup_failure_key] = failure_details(cleanup_stage, cleanup)
+        raise
+    else:
+        previous = report.get("stage")
+        report["stage"] = cleanup_stage
+        try:
+            context.__exit__(None, None, None)
+        except BaseException as cleanup:
+            report[cleanup_failure_key] = failure_details(cleanup_stage, cleanup)
+            raise
+        else:
+            report["stage"] = previous
+
+
+@contextmanager
 def recorded_audit(audit, report):
     """Preserve the primary failure before independent exact cleanup."""
     try:
-        audit.__enter__()
-        try:
+        with preserved_exit(audit, report, "object_cleanup", "audit_cleanup_failure"):
             yield
-        except BaseException as primary:
-            report["primary_failure"] = failure_details(report.get("stage", "measurement"), primary)
-            try:
-                audit.__exit__(type(primary), primary, primary.__traceback__)
-            except BaseException as cleanup:
-                report["audit_cleanup_failure"] = failure_details("object_cleanup", cleanup)
-            raise
-        else:
-            report["stage"] = "object_cleanup"
-            try:
-                audit.__exit__(None, None, None)
-            except BaseException as cleanup:
-                report["audit_cleanup_failure"] = failure_details("object_cleanup", cleanup)
-                raise
     finally:
         if audit.cleaned is not None:
             report["cleanup"] = {"exact_versions_deleted": audit.cleaned, "remaining_versions": 0}
@@ -896,7 +911,17 @@ class Workload:
                     response = sql(statement, timeout=min(90, remaining))
                 except BaseException as error:
                     elapsed = perf_counter_ns() - start
+                    error_clock = trace_boundary() if timeline is not None else None
                     end = self.range_mark()
+                    # The failed response/transport boundary is just as
+                    # important as the successful one. Freeze before any
+                    # error-report bookkeeping, without masking the error.
+                    try:
+                        freeze(error_clock)
+                    except BaseException as trace_error:
+                        sample["device_boundary_failure"] = failure_details(device_stage or "query_device", trace_error)
+                    if record is not None:
+                        record["stage"] = query_stage
                     complete = isinstance(error, CompleteSQLResponseError)
                     sample.update(response_complete=complete, attempt_elapsed_ns=elapsed)
                     if complete:
@@ -980,12 +1005,19 @@ class Workload:
             if "origin_event_start" not in interval or "origin_event_end" not in interval:
                 continue
             start, stop = interval["origin_event_start"], interval["origin_event_end"]
-            tokens = [token for kind, token, _ in self.store.origin_events[start:stop] if kind == "attempt"]
+            events = self.store.origin_events[start:stop]
+            tokens = [token for kind, token, _ in events if kind == "attempt"]
+            observed_tokens = {token for kind, token, _ in events if kind == "success"}
+            final_tokens = {token for token in tokens if token in successes}
             final = observation["origin_after_broker_join"] = {}
             try:
-                self.populate_origin_counts(len(tokens), [successes[token] for token in tokens if token in successes], final)
-                if any(final[key] != interval[key] for key in fields):
+                self.populate_origin_counts(len(tokens), [successes[token] for token in tokens if token in final_tokens], final)
+                if observed_tokens != final_tokens or any(final[key] != interval[key] for key in fields):
                     observation["origin_attribution_changed"] = True
+                    observation["origin_success_token_delta"] = {
+                        "other_attempt_successes_observed": len(observed_tokens - final_tokens),
+                        "own_successes_not_yet_observed": len(final_tokens - observed_tokens),
+                    }
                     attribution_mismatches += 1
             except BaseException as error:
                 final["range_observation_failure"] = failure_details("broker_join_origin", error)
@@ -1101,16 +1133,29 @@ class Workload:
         with device_observation(timeline, observation, record, stage + "_device", gap=gap) as (begin, freeze):
             begin()
             start = perf_counter_ns()
+            primary_failed = False
             try:
                 for query in queries:
                     sample = {"query_id": query.number}
                     samples.append(sample)
                     results.append(self.measure(sql, query, sample))
+            except BaseException:
+                primary_failed = True
+                raise
             finally:
-                observation["wall_ns"] = perf_counter_ns() - start
+                wall = perf_counter_ns() - start
                 end_clock = trace_boundary() if timeline is not None else None
-                observation["completed_queries"] = len(results)
-            freeze(end_clock)
+                try:
+                    freeze(end_clock)
+                except BaseException as trace_error:
+                    if not primary_failed:
+                        raise
+                    observation["device_boundary_failure"] = failure_details(stage + "_device", trace_error)
+                finally:
+                    observation["wall_ns"] = wall
+                    observation["completed_queries"] = len(results)
+                    if primary_failed:
+                        record["stage"] = stage
         wall = observation["wall_ns"]
         record["stage"] = stage + "_summary"
         observation.update(closed_loop_qps=round(len(queries) * 1e9 / wall, 4), summary=summarize(samples))
@@ -1271,9 +1316,11 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
     workload = None
     initial_mark = shutdown_mark = None
     try:
-        with RemoteSearchServer(args.output_dir / "workload.sock", BoundCatalog(backend, metadata)) as server:
+        broker_context = RemoteSearchServer(args.output_dir / "workload.sock", BoundCatalog(backend, metadata))
+        with preserved_exit(broker_context, report, "broker_cleanup", "broker_cleanup_failure") as server:
             thread = Thread(target=server.serve_forever)
             thread.start()
+            primary_failed = False
             try:
                 report["stage"] = "snapshot"
                 data_path, identity, report["snapshot"] = build_snapshot(
@@ -1305,15 +1352,31 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
                 require_no_pins(backend)
                 require(monotonic() <= deadline, "WORKLOAD_TIME_BUDGET")
                 sealed = set(workload.object_roles)
+            except BaseException as primary:
+                primary_failed = True
+                report.setdefault("primary_failure", failure_details(report.get("stage", "measurement"), primary))
+                raise
             finally:
                 if initial_mark is not None:
                     shutdown_mark = workload.range_mark()
-                server.shutdown()
-                thread.join()
+                try:
+                    server.shutdown()
+                    thread.join()
+                except BaseException as cleanup:
+                    report["broker_thread_cleanup_failure"] = failure_details("broker_thread_cleanup", cleanup)
+                    if not primary_failed:
+                        report["stage"] = "broker_thread_cleanup"
+                        raise
     except BaseException:
         if shutdown_mark is not None:
             try:
-                workload.finish_origin_accounting(report, initial_mark, shutdown_mark, complete=False)
+                if "broker_cleanup_failure" in report or "broker_thread_cleanup_failure" in report:
+                    # Do not claim the final token inventory is sealed if
+                    # broker teardown itself did not confirm handler join.
+                    accounting = report["origin_accounting"] = {"status": "broker_join_not_verified"}
+                    workload.observe_ranges(initial_mark, accounting.setdefault("before_broker_shutdown", {}), shutdown_mark)
+                else:
+                    workload.finish_origin_accounting(report, initial_mark, shutdown_mark, complete=False)
             except BaseException as error:
                 report["origin_accounting_failure"] = failure_details("broker_join_origin", error)
         raise
@@ -1378,10 +1441,11 @@ def run(args):
         rows, routes, order = make_rows(read_fvecs(args.data_dir / BASE_FILE, BASE_ROWS))
         queries = make_queries(read_fvecs(args.data_dir / QUERY_FILE, QUERY_ROWS), args.query_count)
         report["stage"] = "services"
-        with Services(
+        service_context = Services(
             args.output_dir / "services", args.pg_bin, args.minio, args.object_data_dir,
             s3_tls=True, private_socket=True,
-        ) as services:
+        )
+        with preserved_exit(service_context, report, "service_cleanup", "service_cleanup_failure") as services:
             report["tls_negative_controls"] = check_minio_tls(services)
             report["metadata_transport"] = services.assert_private_transport()
             object_dev = services.object_root.stat().st_dev

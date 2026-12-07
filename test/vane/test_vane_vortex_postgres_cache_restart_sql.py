@@ -110,22 +110,26 @@ class DeviceReadTrace:
                     calls += 1
                     check_timestamp(event_ns)
                     if body.endswith(b"<unfinished ...>"):
+                        # An unfinished read may span an entire later SQL
+                        # interval. Qualification rejects split records
+                        # rather than using an unpaired entry as evidence.
+                        if time_window is not None:
+                            ambiguous += 1
                         continue
                 else:
                     assert body.startswith(READ_RESUME), body
+                    if time_window is not None:
+                        ambiguous += 1
                 result = READ_RESULT.search(body)
                 assert result is not None, body
-                returned = max(0, int(result.group(1)))
-                size += returned
-                if returned:
-                    # An unbroken strace line starts at syscall entry; its
-                    # duration places the returned bytes at completion. A
-                    # resumed line is timestamped at the resume/return.
-                    if started:
-                        duration = TRACE_DURATION.search(body)
-                        assert duration is not None, "Device read lacks syscall duration"
-                        event_ns += trace_ns(*duration.groups())
-                    check_timestamp(event_ns)
+                size += max(0, int(result.group(1)))
+                # Check every completed syscall, even a zero-byte or failed
+                # read: it still must not cross a query/gap boundary.
+                if started:
+                    duration = TRACE_DURATION.search(body)
+                    assert duration is not None, "Device read lacks syscall duration"
+                    event_ns += trace_ns(*duration.groups())
+                check_timestamp(event_ns)
         counts = {"logical_device_read_calls": calls, "logical_device_read_bytes": size}
         if time_window is not None:
             counts["ambiguous_device_events"] = ambiguous

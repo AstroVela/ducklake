@@ -123,10 +123,11 @@ class CompleteSQLResponseError(AssertionError):
 
 
 class SQLWorkerCleanupError(AssertionError):
-    def __init__(self, code, exit_code=None):
+    def __init__(self, code, exit_code=None, *, kill_requested=None):
         super().__init__(code)
         self.code = code
         self.exit_code = exit_code
+        self.kill_requested = kill_requested
 
 
 def write_sql_line(stream, payload, deadline):
@@ -200,9 +201,10 @@ def sql_client(
 
         pending = bytearray()
         transport_failed = False
+        kill_requested = False
 
         def query(sql, error=None, *, allow_success=False, timeout=None):
-            nonlocal transport_failed
+            nonlocal transport_failed, kill_requested
             assert not transport_failed, "SQL transport already failed"
             seconds = query_timeout if timeout is None else min(query_timeout, timeout)
             now = time.monotonic()
@@ -215,12 +217,16 @@ def sql_client(
                 line = read_sql_line(child.stdout, pending, deadline)
                 if time.monotonic() > deadline:
                     raise CompleteSQLResponseError("SQL did not answer", "SQL_RESPONSE_DEADLINE")
-            except BaseException:
+            except BaseException as primary:
                 # Never send EOF to a worker holding an incomplete command,
                 # or reuse a worker whose response no longer has a known boundary.
                 transport_failed = True
                 if child.poll() is None:
-                    child.kill()
+                    kill_requested = True
+                    try:
+                        child.kill()
+                    except BaseException as cleanup:
+                        primary.sql_worker_kill_failure = cleanup
                 raise
             status, _, result = line.partition(" ")
             expected_error = bool(error and (status != "OK" or not allow_success))
@@ -250,10 +256,22 @@ def sql_client(
                     try:
                         child.wait(timeout=15)
                     except subprocess.TimeoutExpired as final:
-                        raise SQLWorkerCleanupError("SQL_WORKER_KILL_TIMEOUT") from final
+                        raise SQLWorkerCleanupError("SQL_WORKER_KILL_TIMEOUT", kill_requested=True) from final
                     check = "SQL_WORKER_SESSION_DEADLINE" if expired else "SQL_WORKER_SHUTDOWN_TIMEOUT"
-                    raise SQLWorkerCleanupError(check, child.returncode) from error
-                if not transport_failed and code != 0:
+                    raise SQLWorkerCleanupError(check, child.returncode, kill_requested=True) from error
+                if transport_failed:
+                    # A broken pipe can mean a self-crash, not a successful
+                    # coordinator kill. Preserve the actual wait status and
+                    # whether a kill was requested, even when the primary
+                    # transport failure is already propagating.
+                    if kill_requested and code == -signal.SIGKILL:
+                        check = "SQL_WORKER_KILL_REQUESTED"
+                    elif code != 0:
+                        check = "SQL_WORKER_EXIT_NONZERO"
+                    else:
+                        check = "SQL_WORKER_EXIT_AFTER_TRANSPORT"
+                    raise SQLWorkerCleanupError(check, code, kill_requested=kill_requested)
+                if code != 0:
                     raise SQLWorkerCleanupError("SQL_WORKER_EXIT_NONZERO", code)
                 if close_error is not None:
                     raise close_error
