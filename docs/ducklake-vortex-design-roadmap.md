@@ -378,7 +378,7 @@ B 换代验收使用真实 DuckLake compaction、快照过期和物理文件清�
 
 同一 10,240 行快照，在两核条件下完成五轮无跟踪原生 SQL 测量，另有一轮独立的设备逻辑读取跟踪。每轮全冷读发出 54–55 次 S3 Range GET，共 3,217,824 字节。有序关闭缓存并确认其文件页全部逐出 RAM 后，新进程首查新增 0 次 S3 请求。独立跟踪记录该首查对缓存设备进行 807 次逻辑读取、返回 6,520,832 字节（含恢复）；同进程热读的设备逻辑读取和 S3 请求均为 0。冷读、NVMe 重启首查和 RAM 热读的无跟踪中位延迟分别为 1,176.042、698.611 和 670.001 ms。[NVMe 重启验收](native-vortex-remote-static-b.md#sql-worker-restart)
 
-在同一 R6 adapter 上新增显式 MinIO 与 AWS 资格入口。隔离 MinIO 的 HTTPS、短期 STS session、前缀权限、条件写、checksum、精确版本读／GC 及原生 B 换代已通过；验收记录 MinIO 与 AWS 的删除／版本列表授权差异，不将本地结果当作 AWS 证明。[S3 资格与复现](native-vortex-s3-qualification.md)
+在同一 R6 adapter 上新增显式 MinIO 与 AWS 资格入口。隔离 MinIO 的 HTTPS、短期 STS session、前缀权限、条件写、checksum、精确版本读／GC 及原生 B 换代已通过；换代前后两次原生 Top-5 与普通 SQL 一致，均实际包含 3 条 B、1 条 F、1 条 PostgreSQL 内联 T，并验证同一 T 跨换代可见；验收记录 MinIO 与 AWS 的删除／版本列表授权差异，不将本地结果当作 AWS 证明。[S3 资格与复现](native-vortex-s3-qualification.md)
 
 1. 在专用 AWS bucket 与角色可用后执行真实 AWS 资格（本轮仅提交入口和权限模板）。
 2. 在代表性负载下测量三种缓存状态的尾延迟、吞吐和 I/O。

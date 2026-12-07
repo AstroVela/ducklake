@@ -63,6 +63,21 @@ def add_fresh(sql, first, difference):
     )
 
 
+INLINE_ROLLOVER_ID = 7000
+
+
+def add_inline_tail(sql, row_id, difference, payload):
+    # Keep this matching T row closer than the surrounding B neighbors,
+    # while both F inserts retain their own distinct closest matches.
+    pivot = row(1170)["embedding"]
+    near = [pivot[0] + difference, *pivot[1:]]
+    sql("CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'items')")
+    sql(
+        f"INSERT INTO lake.items VALUES ({row_id},{near}::FLOAT[],"
+        f"{literal(CATEGORY)},{literal(payload)})"
+    )
+
+
 def active_paths(backend, capture):
     base_dir = Path(capture["file"]["uri"]).parent
     with backend.connect() as c:
@@ -321,10 +336,18 @@ def check_rollover(
     )
     old_objects = generation_objects(backend, old_source, old_generation)
     assert set(old_objects) == {"source", "index", "manifest"}
+    # Keep three adjacent physical files in the compaction regression.
+    # Only the nearer of the two F matches should enter the old top-k.
+    add_fresh(writer, 4000, 100.0)
     add_fresh(writer, 5000, 1.0)
+    add_inline_tail(writer, INLINE_ROLLOVER_ID, 1.5, "inline-rollover")
     old_paths = active_paths(backend, capture)
-    assert len(old_paths) == 2 and all(path.is_file() for path in old_paths.values())
+    assert len(old_paths) == 3 and all(path.is_file() for path in old_paths.values())
     old_hits = native_oracle(old_reader, "lake")
+    assert any(
+        hit["id"] == INLINE_ROLLOVER_ID and hit["payload"] == "inline-rollover"
+        for hit in old_hits
+    )
 
     # The old SQL client pauses after broker admission, not in the middle
     # of a range response. Maintenance and pack/upload have their own
@@ -347,6 +370,7 @@ def check_rollover(
                 ).fetchone()["identity"]
                 assert reader["revision"] == 1
                 snapshot = reader["query"]["snapshot_id"]
+                assert reader["query"]["tail_rows"] == 1
                 assert {file["file"]["id"] for file in reader["query"]["files"]} == set(
                     old_paths
                 )
@@ -359,11 +383,11 @@ def check_rollover(
                 }
 
             check_native_lock_contention(backend, attached, stale, table_uuid, old_source)
-            add_fresh(writer, 6000, 0.5)
+            # Compact the adjacent B/F files before appending another F.
+            # The inline T lies outside the merged physical row interval
+            # and remains visible in both the old and replacement snapshot.
             rewritten_paths = active_paths(backend, capture)
-            assert (
-                len(rewritten_paths) == 3 and old_paths.keys() <= rewritten_paths.keys()
-            )
+            assert rewritten_paths == old_paths
             writer("CALL ducklake_merge_adjacent_files('lake','items')")
             replacement = describe(writer)
             assert replacement["file"]["id"] not in old_paths
@@ -416,15 +440,29 @@ def check_rollover(
                     "REFERENCED", attached.plan_gc, table_uuid, unit, 1, budget
                 )
 
+            # Append a different matching F after publishing the new B.
+            # The current query must merge new B, new F and the same T;
+            # the parked reader still sees its original B/F/T snapshot.
+            add_fresh(writer, 6000, 0.5)
+            current_paths = active_paths(backend, capture)
+            assert len(current_paths) == 2 and replacement["file"]["id"] in current_paths
             store.query_only = True
             mark = len(store.ranges)
             result = json.loads(current(native_search()))
             diagnostics = json.loads(result["diagnostics"])
             assert result["hits"] == native_oracle(current, "lake")
             assert result["hits"][1]["id"] == 6000
+            assert any(
+                hit["id"] == INLINE_ROLLOVER_ID and hit["payload"] == "inline-rollover"
+                for hit in result["hits"]
+            )
             assert diagnostics["index_revision"] == 2
             assert diagnostics["ducklake_data_file_id"] == replacement["file"]["id"]
-            assert diagnostics["routes"]["f_files"] == 0
+            assert diagnostics["routes"]["f_files"] == 1
+            assert diagnostics["routes"]["f_ranked_rows"] == 1
+            assert diagnostics["routes"]["t_visible_rows"] == 1
+            assert diagnostics["routes"]["t_ranked_rows"] == 1
+            assert diagnostics["routes"]["b_ranked_rows"] == 3
             check_ranges(store.ranges[mark:], new_objects)
             assert not pending.done(), (
                 "Old SQL query completed before the new generation was queried"
@@ -435,10 +473,19 @@ def check_rollover(
         held = json.loads(pending.result(timeout=60))
     old_diagnostics = json.loads(held["diagnostics"])
     assert held["hits"] == old_hits and any(hit["id"] == 5000 for hit in held["hits"])
+    assert all(hit["id"] != 6000 for hit in held["hits"])
     assert old_diagnostics["snapshot_id"] == snapshot
     assert old_diagnostics["index_revision"] == 1
     assert old_diagnostics["ducklake_data_file_id"] == capture["file"]["id"]
+    assert old_diagnostics["routes"]["f_files"] == 2
     assert old_diagnostics["routes"]["f_ranked_rows"] == 1
+    assert old_diagnostics["routes"]["t_visible_rows"] == 1
+    assert old_diagnostics["routes"]["t_ranked_rows"] == 1
+    assert old_diagnostics["routes"]["b_ranked_rows"] == 3
+    assert any(
+        hit["id"] == INLINE_ROLLOVER_ID and hit["payload"] == "inline-rollover"
+        for hit in held["hits"]
+    )
     resumed = store.ranges[resume_mark:]
     check_ranges(resumed, old_objects)
     assert {key for key, _, _, _ in resumed} == {
@@ -477,6 +524,9 @@ def check_rollover(
         "new_file_id": replacement["file"]["id"],
         "old_revision": 1,
         "new_revision": 2,
+        "old_routes": old_diagnostics["routes"],
+        "new_routes": diagnostics["routes"],
+        "inline_tail_id": INLINE_ROLLOVER_ID,
         "native_files_collected": len(rewritten_paths),
         "exact_remote_versions_collected": len(old_objects),
         "new_exact_remote_versions_retained": len(new_objects),
