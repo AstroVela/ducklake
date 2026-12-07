@@ -23,7 +23,7 @@ sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
 from vortex_remote_backend import ContractError
-from test_vane_vortex_remote_static_b_sql import read_sql_line, sql_client
+from test_vane_vortex_remote_static_b_sql import CompleteSQLResponseError, read_sql_line, sql_client
 
 
 def origin_sample(gets=0, size=0, *, attempts=None):
@@ -35,7 +35,17 @@ def worker_for(samples, *, traced=False):
     if traced:
         startup.update(logical_device_read_calls=0, logical_device_read_bytes=0)
     total = {key: sum(sample[key] for sample in samples) for key in origin_sample()}
-    return {"startup": startup, "worker_total": total}
+    worker = {"startup": startup, "worker_total": total}
+    if traced:
+        worker["device_gaps"] = {
+            name: {"logical_device_read_calls": 0, "logical_device_read_bytes": 0}
+            for name in ("before_first", "between_phases", "before_close")
+        }
+    return worker
+
+
+def origin_events(*entries):
+    return [(kind, entry) for entry in entries for kind in ("attempt", "success")]
 
 
 class WorkloadTests(unittest.TestCase):
@@ -189,16 +199,13 @@ class WorkloadTests(unittest.TestCase):
         workload = object.__new__(w.Workload)
         workload.deadline = 100
         workload.store = Mock()
-        workload.store.ranges = [("old", "v", 0, 99)]
-        workload.store.range_attempts = workload.store.ranges.copy()
+        workload.store.origin_events = origin_events(("old", "v", 0, 99))
         workload.object_roles = {("source", "v1"): "source", ("index", "v2"): "index"}
         query = w.Query(0, [0.0] * w.DIMENSION, None)
 
         def sql(_, *, timeout):
             self.assertEqual(timeout, 90)
-            reads = [("source", "v1", 0, 12), ("index", "v2", 4, 8)]
-            workload.store.range_attempts.extend(reads)
-            workload.store.ranges.extend(reads)
+            workload.store.origin_events.extend(origin_events(("source", "v1", 0, 12), ("index", "v2", 4, 8)))
             return '{"hits":[],"diagnostics":"{}"}'
 
         sample = {}
@@ -277,29 +284,32 @@ class WorkloadTests(unittest.TestCase):
         # startup was entirely clean.
         worker["startup"].update(origin_sample(), logical_device_read_calls=0, logical_device_read_bytes=0)
         self.assertEqual(w.worker_gate("proof", worker, [query], traced=True), ["proof_offclock_origin"])
+        worker["worker_total"] = origin_sample(2, 12)
+        worker["device_gaps"]["between_phases"].update(logical_device_read_calls=1, logical_device_read_bytes=4096)
+        self.assertEqual(w.worker_gate("proof", worker, [query], traced=True), ["proof_between_phases_device"])
 
     def test_prepared_client_records_entire_worker_and_prequery_activity(self):
         workload = object.__new__(w.Workload)
-        workload.store = Mock(ranges=[], range_attempts=[])
+        workload.store = Mock(origin_events=[])
         workload.object_roles = {("source", "v"): "source"}
         workload.client = Mock(return_value=nullcontext(Mock()))
         trace = Mock()
         trace.mark.return_value = {}
-        trace.since.return_value = {"logical_device_read_calls": 1, "logical_device_read_bytes": 4096}
+        trace.between.return_value = {"logical_device_read_calls": 1, "logical_device_read_bytes": 4096}
         request = ("source", "v", 0, 8)
 
         def origin_read():
-            workload.store.range_attempts.append(request)
-            workload.store.ranges.append(request)
+            workload.store.origin_events.extend(origin_events(request))
 
         workload.attach = Mock(side_effect=lambda _: origin_read())
         observation = {}
-        with workload.prepared_client(Path("cache"), observation, trace):
+        with workload.prepared_client(Path("cache"), observation, w.DeviceTimeline(trace)):
             origin_read()
         self.assertEqual(observation["startup"]["s3_range_gets"], 1)
         self.assertEqual(observation["startup"]["logical_device_read_calls"], 1)
         self.assertEqual(observation["worker_total"]["s3_range_gets"], 2)
-        trace.since.assert_called_once_with({})
+        self.assertEqual(trace.between.call_count, 2)  # startup and shutdown intervals
+
 
     def test_partial_pair_preserves_completed_sample_and_result_failure(self):
         rows, routes, query, _, identity, result = self.fixture()
@@ -349,10 +359,21 @@ class WorkloadTests(unittest.TestCase):
             return "wrong" if query.number else "first"
 
         workload.measure = measure
+        trace = Mock()
+        mark, end = {Path("trace.17"): 32}, {Path("trace.17"): 64}
+        trace.mark.side_effect = (mark, end)
+        trace.between.return_value = {"logical_device_read_calls": 3, "logical_device_read_bytes": 12288}
+        timeline = w.DeviceTimeline(trace)
         with self.assertRaisesRegex(ContractError, "WORKLOAD_TRACE_RESULT_CHANGED"):
             with w.recording(record):
-                workload.batch(Mock(), queries, expected, record, "batch", record["batch"])
+                with w.device_observation(timeline, record["batch"], record, "batch_device"):
+                    workload.batch(Mock(), queries, expected, record, "batch", record["batch"])
         self.assertEqual(record["failure"]["stage"], "batch_validation")
+        self.assertEqual(record["batch"]["device_trace_start_offsets"], {"trace.17": 32})
+        self.assertEqual(record["batch"]["logical_device_read_calls"], 3)
+        self.assertEqual(record["batch"]["logical_device_read_bytes"], 12288)
+        self.assertEqual(record["batch"]["device_trace_end_offsets"], {"trace.17": 64})
+        trace.between.assert_called_once_with(mark, end)
         self.assertEqual(record["batch"]["completed_queries"], 2)
         self.assertEqual(record["batch"]["summary"]["s3_range_gets"], 2)
         self.assertEqual(record["batch"]["samples"][1]["observed_result"], "wrong")
@@ -361,12 +382,13 @@ class WorkloadTests(unittest.TestCase):
     def test_failed_sql_attempt_retains_observed_origin_without_valid_latency(self):
         workload = object.__new__(w.Workload)
         workload.deadline = 100
-        workload.store = Mock(ranges=[], range_attempts=[])
+        workload.store = Mock(origin_events=[])
         workload.object_roles = {("source", "v"): "source"}
         query = w.Query(0, [0.0] * w.DIMENSION, None)
+        request = ("source", "v", 0, 4)
 
         def sql(*_, **__):
-            workload.store.range_attempts.append(("source", "v", 0, 4))
+            workload.store.origin_events.append(("attempt", request))
             raise AssertionError("SQL did not answer")
 
         sample = {}
@@ -378,13 +400,119 @@ class WorkloadTests(unittest.TestCase):
         self.assertNotIn("latency_ns", sample)
         self.assertEqual(sample["s3_range_get_attempts"], 1)
         self.assertEqual(sample["s3_range_gets"], 0)
+        worker = {"worker_total": origin_sample(0, 0, attempts=1)}
+        workload.failed_worker = (0, worker)
+        # The HTTP read completes only after the aborted worker was sampled.
+        workload.store.origin_events.append(("success", request))
+        report = {}
+        workload.finish_origin_accounting(report, 0, 1, complete=False)
+        self.assertEqual(sample["s3_range_gets"], 0)  # original abort-time observation
+        self.assertEqual(sample["origin_after_broker_join"]["s3_range_gets"], 1)
+        self.assertEqual(worker["origin_after_broker_join"]["s3_bytes"], 4)
+        self.assertEqual(report["origin_accounting"]["during_broker_shutdown"]["s3_range_get_attempts"], 0)
+        self.assertEqual(report["origin_accounting"]["during_broker_shutdown"]["s3_range_gets"], 1)
+
+    def test_broker_join_reconciles_every_origin_event_outside_workers(self):
+        workload = object.__new__(w.Workload)
+        workload.object_roles = {("source", "v"): "source"}
+        workload.store = Mock(origin_events=origin_events(("source", "v", 0, 4), ("source", "v", 4, 8)))
+        report = {
+            "pairs": [{"workers": {"cold": {"worker_total": origin_sample(1, 4)}}}],
+            "throughput": {"workers": {}}, "throughput_tier_proof": {"workers": {}},
+        }
+        workload.finish_origin_accounting(report, 0, 4, complete=True)
+        self.assertFalse(report["origin_accounting"]["passed"])
+        self.assertEqual(report["origin_accounting"]["unattributed"], origin_sample(1, 8))
+
+    def test_device_observation_preserves_primary_transport_error_if_trace_is_partial(self):
+        trace = Mock()
+        trace.mark.return_value = {Path("trace.7"): 111}
+        trace.between.side_effect = AssertionError("incomplete device trace")
+        sample = {}
+        record = {"stage": "query"}
+        with self.assertRaisesRegex(ContractError, "WORKLOAD_PRIMARY"):
+            with w.device_observation(w.DeviceTimeline(trace), sample, record, "device"):
+                raise ContractError("WORKLOAD_PRIMARY")
+        self.assertEqual(record["stage"], "query")
+        self.assertEqual(sample["device_trace_start_offsets"], {"trace.7": 111})
+        self.assertEqual(sample["device_observation_failure"], {"stage": "device", "type": "AssertionError"})
+        # With no primary error the same invalid trace is a hard failure.
+        with self.assertRaisesRegex(AssertionError, "incomplete device trace"):
+            with w.device_observation(w.DeviceTimeline(trace), {}, record, "device"):
+                pass
+        self.assertEqual(record["stage"], "device")
+
+    def test_origin_observation_does_not_replace_primary_failure(self):
+        workload = object.__new__(w.Workload)
+        workload.observe_ranges = Mock(side_effect=ContractError("WORKLOAD_UNKNOWN_ORIGIN"))
+        sample = {}
+        with self.assertRaisesRegex(ContractError, "WORKLOAD_PRIMARY"):
+            with workload.range_observation(0, sample):
+                raise ContractError("WORKLOAD_PRIMARY")
+        self.assertEqual(sample["range_observation_failure"], {
+            "stage": "origin_observation", "type": "ContractError", "check": "WORKLOAD_UNKNOWN_ORIGIN",
+        })
+
+    def test_device_timeline_attributes_reads_between_queries_and_bounds_log_offsets(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = w.DeviceReadTrace(Path("/usr/bin/strace"), root / "blocks", root / "trace")
+            log = root / "trace.17"
+            line = b"read(7, \"x\", 4096) = 4096\n"
+            timeline = w.DeviceTimeline(trace)
+            startup, gap, query = {}, {}, {}
+            with w.device_observation(timeline, startup):
+                log.touch()
+            with log.open("ab") as out:
+                out.write(line)
+            record = {"stage": "query"}
+            with w.device_observation(timeline, query, record, "query_device", gap=gap):
+                with log.open("ab") as out:
+                    out.write(line * 2)
+            self.assertEqual(startup["logical_device_read_calls"], 0)
+            self.assertEqual(gap["logical_device_read_calls"], 1)
+            self.assertEqual(query["logical_device_read_calls"], 2)
+            self.assertEqual(gap["device_trace_end_offsets"], query["device_trace_start_offsets"])
+            end = trace.mark()
+            with log.open("ab") as out:
+                out.write(line)
+            self.assertEqual(trace.between({log: len(line)}, end)["logical_device_read_calls"], 2)
+            self.assertEqual(trace.since(end)["logical_device_read_calls"], 1)
+
+    def test_complete_sql_error_is_recorded_as_complete_but_not_valid_latency(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            driver = root / "error.py"
+            driver.write_text(
+                "import os, sys\n"
+                "sys.stdin.readline()\n"
+                "print('OK ' + os.path.join(os.environ['HOME'], '.duckdb', 'stored_secrets'), flush=True)\n"
+                "sys.stdin.readline()\n"
+                "print('OK 0', flush=True)\n"
+                "for sql in sys.stdin:\n"
+                "    print('ERROR fixture rejection', flush=True)\n"
+            )
+            workload = object.__new__(w.Workload)
+            workload.deadline = time.monotonic() + 10
+            workload.store = Mock(origin_events=[])
+            workload.object_roles = {}
+            sample = {}
+            with sql_client(Path(sys.executable), root / "socket", root / "cache", driver) as sql:
+                with self.assertRaisesRegex(CompleteSQLResponseError, "fixture rejection") as caught:
+                    workload.measure(sql, w.Query(0, [0.0] * w.DIMENSION, None), sample)
+            self.assertTrue(sample["response_complete"])
+            self.assertEqual(sample["response_status"], "ERROR")
+            self.assertEqual(sample["response_error_code"], "SQL_ERROR_RESPONSE")
+            self.assertNotIn("latency_ns", sample)
+            self.assertEqual(w.failure_details("query", caught.exception), {
+                "stage": "query", "type": "CompleteSQLResponseError", "check": "SQL_ERROR_RESPONSE", "response_status": "ERROR",
+            })
 
     def test_query_deadline_is_checked_after_return_and_bounds_timeout(self):
         workload = object.__new__(w.Workload)
         workload.deadline = 10
         workload.store = Mock()
-        workload.store.ranges = []
-        workload.store.range_attempts = []
+        workload.store.origin_events = []
         workload.object_roles = {}
         query = w.Query(0, [0.0] * w.DIMENSION, None)
         sql = Mock(return_value='{"hits":[],"diagnostics":"{}"}')

@@ -113,6 +113,15 @@ def sql_environment(socket, cache, home):
     )
 
 
+class CompleteSQLResponseError(AssertionError):
+    """The worker returned a complete line, but it is not an accepted response."""
+
+    def __init__(self, message, code, status=None):
+        super().__init__(message)
+        self.code = code
+        self.status = status if status in ("OK", "ERROR") else None
+
+
 def write_sql_line(stream, payload, deadline):
     # The child can stop reading after returning the previous response. A
     # large SQL statement may not fit in a pipe, so writes are also bounded.
@@ -137,7 +146,10 @@ def read_sql_line(stream, pending, deadline):
         if newline >= 0:
             line = bytes(pending[:newline])
             del pending[:newline + 1]
-            return line.decode("utf-8")
+            try:
+                return line.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise CompleteSQLResponseError("SQL response was not UTF-8", "SQL_RESPONSE_ENCODING") from error
         search_from = len(pending)
         remaining = deadline - time.monotonic()
         assert remaining > 0 and select.select([stream], [], [], remaining)[0], "SQL did not answer"
@@ -197,7 +209,8 @@ def sql_client(
             try:
                 write_sql_line(child.stdin, (sql + "\n").encode("utf-8"), deadline)
                 line = read_sql_line(child.stdout, pending, deadline)
-                assert time.monotonic() <= deadline, "SQL did not answer"
+                if time.monotonic() > deadline:
+                    raise CompleteSQLResponseError("SQL did not answer", "SQL_RESPONSE_DEADLINE")
             except BaseException:
                 # Never send EOF to a worker holding an incomplete command,
                 # or reuse a worker whose response no longer has a known boundary.
@@ -206,10 +219,11 @@ def sql_client(
                     child.kill()
                 raise
             status, _, result = line.partition(" ")
-            if error and (status != "OK" or not allow_success):
-                assert status == "ERROR" and error in result, line
-            else:
-                assert status == "OK", line
+            expected_error = bool(error and (status != "OK" or not allow_success))
+            accepted = status == "ERROR" and error in result if expected_error else status == "OK"
+            if not accepted:
+                code = "SQL_ERROR_RESPONSE" if status == "ERROR" else "SQL_UNEXPECTED_RESPONSE"
+                raise CompleteSQLResponseError(line, code, status)
             return result
 
         try:

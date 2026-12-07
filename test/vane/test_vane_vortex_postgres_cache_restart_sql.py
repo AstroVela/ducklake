@@ -69,11 +69,19 @@ class DeviceReadTrace:
         return {path: path.stat().st_size for path in self.logs()}
 
     def since(self, mark):
+        return self.between(mark, self.mark())
+
+    def between(self, mark, end):
+        """Count a bounded trace interval; consecutive cursors have no gaps."""
         calls = size = 0
-        for path in self.logs():
+        assert set(mark) <= set(end), "Device trace log disappeared"
+        for path, stop in end.items():
+            start = mark.get(path, 0)
+            assert stop >= start, "Device trace log shrank"
             with path.open("rb") as log:
-                log.seek(mark.get(path, 0))
-                payload = log.read()
+                log.seek(start)
+                payload = log.read(stop - start)
+            assert len(payload) == stop - start, "Device trace log shrank"
             assert not payload or payload.endswith(b"\n"), "Incomplete device trace record"
             for line in payload.splitlines():
                 if line.startswith((b"---", b"+++")):

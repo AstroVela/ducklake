@@ -34,7 +34,9 @@ from test_vane_vortex_postgres_cache_restart_sql import (
     evict_cache_file_pages,
     origins,
 )
-from test_vane_vortex_remote_static_b_sql import AuditedObjects, literal, require_no_pins, sql_client
+from test_vane_vortex_remote_static_b_sql import (
+    AuditedObjects, CompleteSQLResponseError, literal, require_no_pins, sql_client,
+)
 from test_vane_vortex_s3_qualification import (
     AuditRun,
     RunPrefixes,
@@ -279,7 +281,10 @@ def failure_details(stage, error):
         code = str(error)
         if len(code) <= 128 and code and all(ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for ch in code):
             details["check"] = code
-    if isinstance(error, AssertionError) and error.args:
+    if isinstance(error, CompleteSQLResponseError):
+        details["check"] = error.code
+        details["response_status"] = error.status
+    elif isinstance(error, AssertionError) and error.args:
         codes = {
             "SQL did not answer": "SQL_RESPONSE_DEADLINE",
             "SQL did not accept the statement": "SQL_REQUEST_DEADLINE",
@@ -309,6 +314,56 @@ def recording(record):
         record["state"] = "complete"
     finally:
         record.pop("stage", None)
+
+
+class DeviceTimeline:
+    """Contiguous immutable trace intervals from before startup to worker exit."""
+
+    def __init__(self, trace):
+        self.trace = trace
+        self.cursor = trace.mark()
+
+    def collect(self, sample):
+        start, end = self.cursor, self.trace.mark()
+        self.cursor = end
+        sample["device_trace_start_offsets"] = {path.name: offset for path, offset in start.items()}
+        sample["device_trace_end_offsets"] = {path.name: offset for path, offset in end.items()}
+        sample.update(self.trace.between(start, end))
+
+
+@contextmanager
+def device_observation(timeline, sample, record=None, stage="device_observation", *, gap=None):
+    if timeline is None:
+        yield
+        return
+
+    def collect(target, label, *, primary_failed):
+        try:
+            timeline.collect(target)
+        except BaseException as error:
+            target["device_observation_failure"] = failure_details(label, error)
+            if not primary_failed:
+                raise
+
+    if gap is not None:
+        # Close the previous stage's cursor immediately before this one.
+        # Even a device read between ATTACH and query or between queries
+        # must end up either in an explicit gap or a measured envelope.
+        previous = record["stage"]
+        record["stage"] = stage + "_pre_gap"
+        collect(gap, stage + "_pre_gap", primary_failed=False)
+        record["stage"] = previous
+    try:
+        yield
+    except BaseException:
+        # Preserve already observed I/O on SQL/batch failure, and do not
+        # replace the primary exception if the trace itself is incomplete.
+        collect(sample, stage, primary_failed=True)
+        raise
+    else:
+        if record is not None:
+            record["stage"] = stage
+        collect(sample, stage, primary_failed=False)
 
 
 def compare_result(actual, expected, sample, code):
@@ -424,14 +479,17 @@ def build_snapshot(args, metadata_dsn, server, rows, routes, order, deadline):
 class WorkloadObjects(AuditedObjects):
     def __init__(self, *args):
         super().__init__(*args)
-        self.range_attempts = []
+        self.origin_events = []
 
     def read_range_once(self, key, version, etag, size, offset, length):
-        # AuditedObjects records a successful validated 206 response. Also
-        # count entry to the exact range adapter so failed attempts cannot
-        # masquerade as a clean warm phase or an off-clock origin miss.
-        self.range_attempts.append((key, version, offset, length))
-        return super().read_range_once(key, version, etag, size, offset, length)
+        # A single append-only event stream gives one cursor for attempts
+        # and validated 206 successes, including a response that finishes
+        # after the native SQL worker has already been cancelled.
+        entry = (key, version, offset, length)
+        self.origin_events.append(("attempt", entry))
+        data = super().read_range_once(key, version, etag, size, offset, length)
+        self.origin_events.append(("success", entry))
+        return data
 
 
 class Workload:
@@ -439,6 +497,7 @@ class Workload:
         self.args, self.metadata_dsn, self.server, self.store = args, metadata_dsn, server, store
         self.data_path, self.identity, self.rows, self.routes = data_path, identity, rows, routes
         self.deadline = deadline
+        self.failed_measurement = self.failed_worker = None
         self.object_roles = origins(server.bound.backend)
 
     def client(self, cache, trace=None):
@@ -452,12 +511,14 @@ class Workload:
         attach(sql, self.metadata_dsn, "lake", self.data_path, "native_meta", self.identity["snapshot_id"])
 
     def range_mark(self):
-        return len(self.store.ranges), len(self.store.range_attempts)
+        return len(self.store.origin_events)
 
-    def observe_ranges(self, mark, sample):
-        succeeded, attempted = mark
-        ranges = self.store.ranges[succeeded:]
-        sample["s3_range_get_attempts"] = len(self.store.range_attempts) - attempted
+    def observe_ranges(self, mark, sample, end=None):
+        if end is None:
+            end = self.range_mark()
+        events = self.store.origin_events[mark:end]
+        ranges = [entry for kind, entry in events if kind == "success"]
+        sample["s3_range_get_attempts"] = sum(kind == "attempt" for kind, _ in events)
         sample["s3_range_gets"] = len(ranges)
         sample["s3_bytes"] = sum(length for _, _, _, length in ranges)
         counts = {role: {"requests": 0, "bytes": 0} for role in ("source", "index")}
@@ -469,47 +530,103 @@ class Workload:
             counts[role]["bytes"] += length
 
     @contextmanager
-    def prepared_client(self, cache, observation, trace=None):
+    def range_observation(self, mark, sample):
+        try:
+            yield
+        except BaseException:
+            try:
+                self.observe_ranges(mark, sample)
+            except BaseException as error:
+                sample["range_observation_failure"] = failure_details("origin_observation", error)
+            raise
+        else:
+            self.observe_ranges(mark, sample)
+
+    @contextmanager
+    def prepared_client(self, cache, observation, timeline=None):
         # ATTACH/startup stay outside SQL latency, but cannot hide origin
         # or device prewarming. Also reconcile the entire worker lifetime
         # against measured query ranges (including off-clock close/gaps).
         mark = self.range_mark()
-        device_mark = trace.mark() if trace else None
+        total = observation["worker_total"] = {}
+        shutdown_device = observation.setdefault("shutdown_device", {}) if timeline else {}
         try:
-            with ExitStack() as stack:
-                try:
-                    sql = stack.enter_context(self.client(cache, trace))
-                    self.attach(sql)
-                finally:
+            with self.range_observation(mark, total), device_observation(timeline, shutdown_device, stage="shutdown_device"):
+                with ExitStack() as stack:
                     startup = observation["startup"] = {}
-                    self.observe_ranges(mark, startup)
-                    if trace:
-                        startup.update(trace.since(device_mark))
-                yield sql
-        finally:
-            self.observe_ranges(mark, observation.setdefault("worker_total", {}))
+                    with self.range_observation(mark, startup), device_observation(timeline, startup, stage="startup_device"):
+                        sql = stack.enter_context(self.client(cache, timeline.trace if timeline else None))
+                        self.attach(sql)
+                    yield sql
+        except BaseException:
+            self.failed_worker = (mark, observation)
+            raise
 
     def measure(self, sql, query, sample):
         statement = query.statement()
         remaining = self.deadline - monotonic()
         require(remaining > 0, "WORKLOAD_TIME_BUDGET")
         mark = self.range_mark()
-        start = perf_counter_ns()
         try:
-            response = sql(statement, timeout=min(90, remaining))
+            with self.range_observation(mark, sample):
+                start = perf_counter_ns()
+                try:
+                    response = sql(statement, timeout=min(90, remaining))
+                except BaseException as error:
+                    complete = isinstance(error, CompleteSQLResponseError)
+                    sample.update(response_complete=complete, attempt_elapsed_ns=perf_counter_ns() - start)
+                    if complete:
+                        sample.update(response_status=error.status, response_error_code=error.code)
+                    raise
+                latency = perf_counter_ns() - start
+                sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
+            require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
+            try:
+                return json.loads(response)
+            except json.JSONDecodeError:
+                sample["response_bytes"] = len(response.encode("utf-8"))
+                raise
         except BaseException:
-            sample.update(response_complete=False, attempt_elapsed_ns=perf_counter_ns() - start)
-            self.observe_ranges(mark, sample)
+            self.failed_measurement = (mark, sample)
             raise
-        latency = perf_counter_ns() - start
-        sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
-        self.observe_ranges(mark, sample)
-        require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
-        try:
-            return json.loads(response)
-        except json.JSONDecodeError:
-            sample["response_bytes"] = len(response.encode("utf-8"))
-            raise
+
+    def finish_origin_accounting(self, report, initial_mark, shutdown_mark, *, complete):
+        # RemoteSearchServer.__exit__ has shut down peers and joined all
+        # handler threads. No later range completion can change this final
+        # event cursor. Retain the original abort-time observations too.
+        end = self.range_mark()
+        accounting = report["origin_accounting"] = {}
+
+        def retain(start, target, stop):
+            try:
+                self.observe_ranges(start, target, stop)
+            except BaseException as error:
+                target["range_observation_failure"] = failure_details("broker_join_origin", error)
+                if complete:
+                    raise
+
+        for name, start, stop in (
+            ("after_broker_join", initial_mark, end),
+            ("before_broker_shutdown", initial_mark, shutdown_mark),
+            ("during_broker_shutdown", shutdown_mark, end),
+        ):
+            retain(start, accounting.setdefault(name, {}), stop)
+        if not complete:
+            for failed in (self.failed_measurement, self.failed_worker):
+                if failed is not None:
+                    mark, observation = failed
+                    retain(mark, observation.setdefault("origin_after_broker_join", {}), end)
+            return
+        workers = [worker for pair in report["pairs"] for worker in pair["workers"].values()]
+        workers.extend(
+            worker for trace in (report["throughput"], report["throughput_tier_proof"])
+            for worker in trace["workers"].values()
+        )
+        fields = ("s3_range_get_attempts", "s3_range_gets", "s3_bytes")
+        totals = accounting["worker_totals"] = {key: sum(w["worker_total"][key] for w in workers) for key in fields}
+        final = accounting["after_broker_join"]
+        accounting["unattributed"] = {key: final[key] - totals[key] for key in fields}
+        accounting["passed"] = all(value == 0 for value in accounting["unattributed"].values())
 
     def evict(self, cache, sample):
         device = cache / "blocks"
@@ -571,22 +688,23 @@ class Workload:
                     self.args.strace, cache / "blocks", self.args.output_dir / f"trace-query-{query.number}",
                 )
                 record["stage"] = "proof_attach"
-                with self.prepared_client(cache, workers.setdefault("proof_nvme_restart", {}), trace) as proved:
-                    mark = trace.mark()
+                timeline = DeviceTimeline(trace)
+                worker = workers["proof_nvme_restart"] = {}
+                gaps = worker["device_gaps"] = {}
+                with self.prepared_client(cache, worker, timeline) as proved:
                     record["stage"] = "proof_nvme_query"
-                    again = self.measure(proved, query, proof_disk)
-                    record["stage"] = "proof_nvme_device"
-                    proof_disk.update(trace.since(mark))
+                    with device_observation(timeline, proof_disk, record, "proof_nvme_device", gap=gaps.setdefault("before_first", {})):
+                        again = self.measure(proved, query, proof_disk)
                     record["stage"] = "proof_nvme_validation"
                     compare_result(again, initial, proof_disk, "WORKLOAD_NVME_PROOF_RESULT_CHANGED")
-                    mark = trace.mark()
                     record["stage"] = "proof_ram_query"
                     proof_ram = proof["same_process_repeat"] = {}
-                    again = self.measure(proved, query, proof_ram)
-                    record["stage"] = "proof_ram_device"
-                    proof_ram.update(trace.since(mark))
+                    with device_observation(timeline, proof_ram, record, "proof_ram_device", gap=gaps.setdefault("between_phases", {})):
+                        again = self.measure(proved, query, proof_ram)
                     record["stage"] = "proof_ram_validation"
                     compare_result(again, initial, proof_ram, "WORKLOAD_RAM_PROOF_RESULT_CHANGED")
+                    record["stage"] = "proof_before_close_device"
+                    timeline.collect(gaps.setdefault("before_close", {}))
                     record["stage"] = "proof_close"
                     require(proved(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             record["stage"] = "pin_check"
@@ -634,18 +752,18 @@ class Workload:
                     self.args.strace, cache / "blocks", self.args.output_dir / "trace-hot-device",
                 ) if traced else None
                 record["stage"] = "nvme_start_attach"
-                with self.prepared_client(cache, workers.setdefault("nvme_start", {}), trace) as restarted:
-                    mark = trace.mark() if trace else None
-                    self.batch(restarted, hot, references, record, "nvme_start_replay", disk)
-                    if trace:
-                        record["stage"] = "nvme_start_device"
-                        disk.update(trace.since(mark))
-                        mark = trace.mark()
+                timeline = DeviceTimeline(trace) if trace else None
+                worker = workers["nvme_start"] = {}
+                gaps = worker.setdefault("device_gaps", {}) if timeline else {}
+                with self.prepared_client(cache, worker, timeline) as restarted:
+                    with device_observation(timeline, disk, record, "nvme_start_device", gap=gaps.setdefault("before_first", {})):
+                        self.batch(restarted, hot, references, record, "nvme_start_replay", disk)
                     ram = record["ram_steady_replay"] = {}
-                    self.batch(restarted, hot * HOT_REPEATS, references, record, "ram_steady_replay", ram)
-                    if trace:
-                        record["stage"] = "ram_steady_device"
-                        ram.update(trace.since(mark))
+                    with device_observation(timeline, ram, record, "ram_steady_device", gap=gaps.setdefault("between_phases", {})):
+                        self.batch(restarted, hot * HOT_REPEATS, references, record, "ram_steady_replay", ram)
+                    if timeline:
+                        record["stage"] = "trace_before_close_device"
+                        timeline.collect(gaps.setdefault("before_close", {}))
                     record["stage"] = "trace_close"
                     require(restarted(CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
             record["stage"] = "pin_check"
@@ -661,8 +779,13 @@ def worker_gate(name, worker, samples, *, traced=False):
         failed.append(name + "_startup_origin")
     if any(total[key] != sum(sample[key] for sample in samples) for key in origin_fields):
         failed.append(name + "_offclock_origin")
-    if traced and (startup["logical_device_read_calls"] != 0 or startup["logical_device_read_bytes"] != 0):
-        failed.append(name + "_startup_device")
+    if traced:
+        if startup["logical_device_read_calls"] != 0 or startup["logical_device_read_bytes"] != 0:
+            failed.append(name + "_startup_device")
+        for gap in ("before_first", "between_phases", "before_close"):
+            observed = worker["device_gaps"][gap]
+            if observed["logical_device_read_calls"] != 0 or observed["logical_device_read_bytes"] != 0:
+                failed.append(name + "_" + gap + "_device")
     return failed
 
 
@@ -747,44 +870,58 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
     backend.initialize(str(uuid4()), str(uuid4()))
     metadata = TypedMetadata(backend)
     metadata.initialize(1)
-    with RemoteSearchServer(args.output_dir / "workload.sock", BoundCatalog(backend, metadata)) as server:
-        thread = Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            report["stage"] = "snapshot"
-            data_path, identity, report["snapshot"] = build_snapshot(
-                args, metadata_dsn, server, rows, routes, order, deadline,
-            )
-            store.query_only = True
-            workload = Workload(args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline)
-            report["stage"] = "paired_queries"
-            report["pairs"] = []
-            references = {}
-            for query in queries:
-                pair = {"query_id": query.number, "group": query.group, "category": query.category}
-                report["pairs"].append(pair)
-                result = workload.pair(query, pair)
-                if query.number < HOT_QUERIES:
-                    references[query.number] = result
-                if len(report["pairs"]) % 10 == 0 or len(report["pairs"]) == len(queries):
-                    print(f"Paired queries: {len(report['pairs'])}/{len(queries)}", flush=True)
-            report["paired_summary"] = summarize_pairs(report["pairs"])
-            hot = queries[:HOT_QUERIES]
-            report["stage"] = "throughput"
-            report["throughput"] = {}
-            workload.trace_workload(hot, references, report["throughput"])
-            report["stage"] = "throughput_tier_proof"
-            report["throughput_tier_proof"] = {}
-            workload.trace_workload(hot, references, report["throughput_tier_proof"], traced=True)
-            report["stage"] = "final_pin_check"
-            require_no_pins(backend)
-            # Include the final SQL cache close and worker shutdown; service
-            # and object cleanup still run even when the budget is exhausted.
-            require(monotonic() <= deadline, "WORKLOAD_TIME_BUDGET")
-            return set(workload.object_roles)
-        finally:
-            server.shutdown()
-            thread.join()
+    workload = None
+    initial_mark = shutdown_mark = None
+    try:
+        with RemoteSearchServer(args.output_dir / "workload.sock", BoundCatalog(backend, metadata)) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                report["stage"] = "snapshot"
+                data_path, identity, report["snapshot"] = build_snapshot(
+                    args, metadata_dsn, server, rows, routes, order, deadline,
+                )
+                store.query_only = True
+                workload = Workload(args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline)
+                initial_mark = workload.range_mark()
+                report["stage"] = "paired_queries"
+                report["pairs"] = []
+                references = {}
+                for query in queries:
+                    pair = {"query_id": query.number, "group": query.group, "category": query.category}
+                    report["pairs"].append(pair)
+                    result = workload.pair(query, pair)
+                    if query.number < HOT_QUERIES:
+                        references[query.number] = result
+                    if len(report["pairs"]) % 10 == 0 or len(report["pairs"]) == len(queries):
+                        print(f"Paired queries: {len(report['pairs'])}/{len(queries)}", flush=True)
+                report["paired_summary"] = summarize_pairs(report["pairs"])
+                hot = queries[:HOT_QUERIES]
+                report["stage"] = "throughput"
+                report["throughput"] = {}
+                workload.trace_workload(hot, references, report["throughput"])
+                report["stage"] = "throughput_tier_proof"
+                report["throughput_tier_proof"] = {}
+                workload.trace_workload(hot, references, report["throughput_tier_proof"], traced=True)
+                report["stage"] = "final_pin_check"
+                require_no_pins(backend)
+                require(monotonic() <= deadline, "WORKLOAD_TIME_BUDGET")
+                sealed = set(workload.object_roles)
+            finally:
+                if initial_mark is not None:
+                    shutdown_mark = workload.range_mark()
+                server.shutdown()
+                thread.join()
+    except BaseException:
+        if shutdown_mark is not None:
+            try:
+                workload.finish_origin_accounting(report, initial_mark, shutdown_mark, complete=False)
+            except BaseException as error:
+                report["origin_accounting_failure"] = failure_details("broker_join_origin", error)
+        raise
+    report["stage"] = "origin_accounting"
+    workload.finish_origin_accounting(report, initial_mark, shutdown_mark, complete=True)
+    return sealed
 
 
 def parse_args():
@@ -894,6 +1031,7 @@ def run(args):
                 summary["physical_tier_proof"]["failed"] == 0
                 and report["throughput"]["tier_gate"]["passed"]
                 and report["throughput_tier_proof"]["tier_gate"]["passed"]
+                and report["origin_accounting"]["passed"]
             ),
         }
         if not report["gates"]["recall"]:
