@@ -253,7 +253,9 @@ class Services(LocalPostgres):
             name: value for name, value in os.environ.items()
             if not name.startswith(("MINIO_", "AWS_"))
         }
-        self.env.update(MINIO_ROOT_USER="r6-admin", MINIO_ROOT_PASSWORD=self.secret)
+        self.env.update(
+            MINIO_ROOT_USER="r6-admin", MINIO_ROOT_PASSWORD=self.secret, MINIO_UPDATE="off",
+        )
         self.s3_ca = None
 
     def tls_certificate(self):

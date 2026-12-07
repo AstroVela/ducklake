@@ -4,6 +4,7 @@
 import argparse
 from contextlib import closing
 import copy
+import hashlib
 import io
 import json
 import os
@@ -28,6 +29,7 @@ import test_vane_vortex_s3_qualification as q
 from test_vane_vortex_remote_static_b_sql import sql_environment
 from vortex_remote_backend import ContractError, S3Objects, s3_client_config
 import vortex_static_b_broker as production_broker
+import vortex_remote_services as local_services
 from vortex_remote_services import client as local_service_client
 
 
@@ -163,6 +165,27 @@ class QualificationGuards(unittest.TestCase):
             with q.qualification_environment():
                 self.assertFalse(set(ambient) & os.environ.keys())
             self.assertTrue(all(os.environ[name] == value for name, value in ambient.items()))
+
+    def test_minio_child_disables_updates_and_uses_only_its_own_root_credentials(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "minio"
+            binary.write_bytes(b"fixture-minio")
+            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+            with patch.object(local_services, "MINIO_SHA", digest), patch.object(
+                local_services, "port", side_effect=(12345, 12346),
+            ), patch.dict(os.environ, {
+                "MINIO_UPDATE": "on", "MINIO_ROOT_USER": "ambient", "MINIO_ROOT_PASSWORD": "ambient",
+                "MINIO_SITE_REGION": "ambient", "AWS_SESSION_TOKEN": "ambient",
+            }):
+                services = local_services.Services(
+                    root / "services", root / "pg-bin", binary, root / "objects", private_socket=True,
+                )
+            self.assertEqual(services.env["MINIO_UPDATE"], "off")
+            self.assertEqual(services.env["MINIO_ROOT_USER"], "r6-admin")
+            self.assertEqual(services.env["MINIO_ROOT_PASSWORD"], services.secret)
+            self.assertNotIn("MINIO_SITE_REGION", services.env)
+            self.assertNotIn("AWS_SESSION_TOKEN", services.env)
 
     def test_private_postgres_dsn_is_a_socket_not_a_tcp_endpoint(self):
         with TemporaryDirectory() as directory:
