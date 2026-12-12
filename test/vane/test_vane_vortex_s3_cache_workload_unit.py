@@ -2,7 +2,7 @@
 """Offline tests for the cache workload's input identity, ranking and measurement math."""
 
 import copy
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -23,6 +23,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
+from vortex_attached_catalog import attached_offsets, source_identity
+from vortex_bound_catalog import pack_binding
 from vortex_remote_backend import ContractError
 from test_vane_vortex_remote_static_b_sql import (
     CompleteSQLResponseError, SQLWorkerCleanupError, private_sql_home, read_sql_line, sql_client,
@@ -225,6 +227,36 @@ class WarmProfileTests(unittest.TestCase):
         self.assertEqual(result["all"]["recheck_share_pct"], round(330 / 47, 3))
         self.assertEqual(result["all"]["stages"]["client_receive"]["p50_ms"], 1)
 
+    def test_connect_observer_ends_at_lease_entry_even_on_error(self):
+        backend = w.warm.ProfiledBackend(None, "r6_test", None)
+        catalog = w.warm.ProfiledAttachedCatalog(backend, Mock(backend=backend))
+        released = []
+
+        @contextmanager
+        def ranges(catalog, session, reader):
+            backend.connect()
+            try:
+                yield reader
+            except ContractError:
+                released.append(reader)
+                raise
+            finally:
+                backend.connect()
+
+        with patch.object(w.Backend, "connect"), patch.object(w.warm.AttachedCatalog, "open_ranges", ranges):
+            with catalog.collect() as trace:
+                backend.connect()
+                with self.assertRaisesRegex(ContractError, "QUERY_FAILED"):
+                    with catalog.open_ranges(None, "reader") as reader:
+                        self.assertEqual(reader, "reader")
+                        backend.connect()
+                        raise ContractError("QUERY_FAILED")
+                backend.connect()
+            self.assertEqual(released, ["reader"])
+            self.assertEqual([name for name, _ in trace.admission], [
+                "ranges_begin", "connect_begin", "connect_end", "ranges_end",
+            ])
+
     def test_observer_is_scoped_and_does_not_change_catalog_outcome(self):
         backend = Mock()
         catalog = w.warm.ProfiledAttachedCatalog(backend, Mock(backend=backend))
@@ -244,6 +276,65 @@ class WarmProfileTests(unittest.TestCase):
             self.assertEqual(failed, w.warm.WarmTrace())
             with catalog.collect() as next_profile:
                 self.assertEqual(next_profile, w.warm.WarmTrace())
+
+
+class AttachedOffsetTests(unittest.TestCase):
+    def setUp(self):
+        table = {
+            "metadata_schema": "native_meta",
+            "metadata_identity": {
+                "database_oid": 1, "namespace_oid": 2, "data_file_oid": 3, "cleanup_queue_oid": 4,
+            },
+            "schema_uuid": "180f3167-c0ce-4611-be32-eca4b868725d",
+            "table_uuid": "a0816954-cb83-45fe-8bae-fc3dbfa3aca9",
+            "table_id": 7, "field_ids": [2, 3, 8, 12],
+        }
+        base = {"id": 9, "uri": "/base.vortex", "rows": 65, "size": 65536, "begin_snapshot": 2}
+        self.export = {"table": table, "snapshot_id": 3, "file": base, "deleted_offsets": [1]}
+        # B is not first in the inventory. F has an unrelated deletion mask.
+        self.view = {
+            "source": source_identity(self.export, 16),
+            "query": {
+                "table": table, "snapshot_id": 5, "tail_rows": 0, "tail_sha": "a" * 64,
+                "files": [
+                    {"file": dict(base, id=7, uri="/fresh.vortex"), "deleted_offsets": [3]},
+                    {"file": dict(base), "deleted_offsets": [0, 1, 21, 64]},
+                ],
+            },
+        }
+
+    def test_publication_identity_does_not_expand_native_offsets(self):
+        for rows in (65, 100_000):
+            identity = source_identity(dict(self.export, file=dict(self.export["file"], rows=rows)), 16)
+            self.assertNotIn("row_ids", identity)
+            self.assertEqual(pack_binding(identity)["source_rows"], rows)
+            self.assertLess(len(json.dumps(identity)), 1024)
+            with self.assertRaisesRegex(ContractError, "UNSUPPORTED_DUCKLAKE_SOURCE_LAYOUT"):
+                pack_binding(dict(identity, row_ids=[0]))
+
+    def test_only_the_pinned_base_mask_controls_visibility(self):
+        for deleted in ([], [0, 1, 21, 64], list(range(65))):
+            self.view["query"]["files"][1]["deleted_offsets"] = deleted
+            original = copy.deepcopy(self.view)
+            self.assertEqual(attached_offsets(self.view), [i for i in range(65) if i not in deleted])
+            self.assertEqual(self.view, original)
+
+    def test_reject_changed_base_and_malformed_delete_masks(self):
+        query = self.view["query"]
+        for deleted in ([2, 2], [4, 1], [-1], [65], [False]):
+            query["files"][1]["deleted_offsets"] = deleted
+            with self.subTest(deleted=deleted), self.assertRaisesRegex(ContractError, "BAD_DUCKLAKE_DELETIONS"):
+                attached_offsets(self.view)
+        query["files"][1]["deleted_offsets"] = []
+        base = query["files"][1]["file"]
+        for changed in ({"id": 10}, {"uri": "/other.vortex"}, {"rows": 66}, {"size": 65432}):
+            query["files"][1]["file"] = dict(base, **changed)
+            with self.subTest(changed=changed), self.assertRaisesRegex(ContractError, "DUCKLAKE_BASE_OUTSIDE_SNAPSHOT"):
+                attached_offsets(self.view)
+        query["files"][1]["file"] = base
+        query["snapshot_id"] = 2
+        with self.assertRaisesRegex(ContractError, "DUCKLAKE_BASE_OUTSIDE_SNAPSHOT"):
+            attached_offsets(self.view)
 
 
 class WorkloadTests(unittest.TestCase):

@@ -17,7 +17,7 @@ from select import POLLERR, POLLHUP, POLLIN, POLLRDHUP, poll
 from threading import BoundedSemaphore, Lock
 from weakref import WeakValueDictionary
 
-from vortex_attached_catalog import AttachedCatalog
+from vortex_attached_catalog import AttachedCatalog, attached_offsets
 from vortex_bound_catalog import BoundCatalog, pack_binding
 from vortex_postgres_metadata import MetadataError
 from vortex_remote_backend import RANGE_BLOCK_BYTES, ContractError, canonical, require
@@ -61,7 +61,6 @@ def send(peer, data=b"", error=False):
 def static_descriptor(view):
     captured = view.identity
     source = captured["source"]
-    visible = set(captured["visible_source_rows"])
     objects = {obj.role: obj for obj in view.objects.values()}
     require(
         len(view.objects) == 3 and set(objects) == {"source", "index", "manifest"},
@@ -72,15 +71,18 @@ def static_descriptor(view):
         "binding": pack_binding(source),
         "query_snapshot": view.snapshot_id,
         "index_revision": captured["revision"],
-        "visible_offsets": [
-            i for i, number in enumerate(source["row_ids"]) if number in visible
-        ],
         "block_bytes": RANGE_BLOCK_BYTES,
         "source": asdict(objects["source"]),
         "index": asdict(objects["index"]),
     }
     if "native_file" in source:
         descriptor["base_file_id"] = source["native_file"]["id"]
+        descriptor["visible_offsets"] = attached_offsets(captured)
+    else:
+        visible = set(captured["visible_source_rows"])
+        descriptor["visible_offsets"] = [
+            i for i, number in enumerate(source["row_ids"]) if number in visible
+        ]
     return canonical(descriptor).encode(), objects
 
 

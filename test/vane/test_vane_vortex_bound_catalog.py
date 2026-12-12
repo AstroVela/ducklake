@@ -308,7 +308,7 @@ def check_request_guards(h, name, source, receipt):
     # Keep the bound requests, active readers and their pins in the fresh schema.
     with h.b.connect() as c:
         state = c.execute("DELETE FROM typed_catalog WHERE singleton RETURNING *").fetchone()
-        require(state["layout"] == 2, "Missing-layout fixture did not start in layout 2")
+        require(state["layout"] == 4, "Missing-layout fixture did not start in layout 4")
         try:
             before = RS.observe(h.b, h.s, O, BASE, T)[:2]
             copies = deepcopy(h.copies())

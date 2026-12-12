@@ -97,6 +97,11 @@ def stage_request(attached, context, unit, bundle, expected, request_id):
     for role, data in (("index", bundle), ("manifest", None)):
         if data is None:
             data = attached.manifest(*request, 1)
+            manifest = json.loads(data)
+            assert manifest["layout"] == "bound-manifest-v2"
+            source = manifest["binding"]
+            assert "row_ids" not in source
+            assert pack_binding(source)["source_rows"] == source["native_file"]["rows"]
         dispatch(attached.payload_ticket(*request, role, data, 1), data)
         attached.seal(*request, role, 1)
     return request
@@ -3519,6 +3524,13 @@ def search_checks(
                 "SELECT count(*) AS n FROM refs WHERE kind='reader'"
             ).fetchone()["n"]
             assert pinned == 2, pinned
+            view = c.execute(
+                "SELECT b.identity FROM bound_readers b JOIN readers r ON b.reader=r.id "
+                "WHERE NOT r.closed AND r.kind='attached_b'"
+            ).fetchone()["identity"]
+            assert "visible_source_rows" not in view and "row_ids" not in view["source"]
+            assert view["source"]["native_file"] == before["file"]
+            assert view["query"]["files"] == [{"file": before["file"], "deleted_offsets": []}]
         writer("DELETE FROM lake.items WHERE id=1170")
         completions.append(True)
 
