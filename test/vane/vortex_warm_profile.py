@@ -108,9 +108,9 @@ RANKED_TAKE_MARKERS = (
 RANKED_TAKE_STAGES = ("prepare", *(label for _, label in RANKED_TAKE_MARKERS))
 
 
-# A marker labels the work that follows it. Opening a private reader uses
-# two PG connections, capturing the snapshot and opening the ranges one each.
-# The fourth connection remains open until close, outside this measurement.
+# A marker labels the work that follows it. Admission opens the operation
+# and lifetime connections. Cleanup opens its own connection after the
+# operation connection has closed, outside this measurement.
 ADMISSION_MARKERS = (
     ("session_begin", "session"),
     ("connect_begin", "postgres_connect"),
@@ -119,14 +119,10 @@ ADMISSION_MARKERS = (
     ("connect_end", "session"),
     ("session_end", "dispatch"),
     ("capture_begin", "capture"),
-    ("connect_begin", "postgres_connect"),
-    ("connect_end", "capture"),
     ("pin_begin", "pin"),
     ("pin_end", "capture"),
     ("capture_end", "dispatch"),
     ("ranges_begin", "ranges"),
-    ("connect_begin", "postgres_connect"),
-    ("connect_end", "ranges"),
     ("initial_begin", "initial_check"),
     ("initial_end", "ranges"),
     ("ranges_end", "descriptor_reply"),
@@ -245,9 +241,12 @@ class ProfiledAttachedCatalog(AttachedCatalog):
         finally:
             _admission.reset(token)
 
-    def open_session(self, session_uuid, owner_uuid):
-        with self._phase("session"):
-            return super().open_session(session_uuid, owner_uuid)
+    @contextmanager
+    def broker_session(self, session_uuid, owner_uuid, reader_id):
+        with ExitStack() as stack:
+            with self._phase("session"):
+                session = stack.enter_context(super().broker_session(session_uuid, owner_uuid, reader_id))
+            yield session
 
     def capture_attachment(self, session, name, capture, reader, opened_files):
         with self._phase("capture"):

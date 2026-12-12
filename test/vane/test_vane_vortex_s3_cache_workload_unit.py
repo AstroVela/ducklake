@@ -79,7 +79,7 @@ class WarmProfileTests(unittest.TestCase):
             for i, (name, _) in enumerate(w.warm.CLOSE_MARKERS[2:])
         ]
         self.checks = [
-            ("reader", True, 7_800_000, 7_850_000),
+            ("reader", True, 7_600_000, 7_650_000),
             self.check(8),
             # Starts during ANN and ends during B rescoring.
             ("reader", False, 10_300_000, 11_100_000),
@@ -401,9 +401,9 @@ class WarmProfileTests(unittest.TestCase):
         _, sample = self.decode(self.checks)
         self.assertEqual(sample["admission_offsets_ns"], [7_000_000, *(t for _, t in self.events), 8_000_000])
         self.assertEqual(sample["admission_ns"], {
-            "dispatch": 150_000, "session": 150_000, "postgres_connect": 200_000,
-            "capture": 150_000, "pin": 50_000, "ranges": 150_000, "initial_check": 50_000,
-            "descriptor_reply": 100_000,
+            "dispatch": 150_000, "session": 150_000, "postgres_connect": 100_000,
+            "capture": 100_000, "pin": 50_000, "ranges": 100_000, "initial_check": 50_000,
+            "descriptor_reply": 300_000,
         })
         self.assertEqual(sum(sample["admission_ns"].values()), sample["stage_ns"]["broker_admission"])
 
@@ -414,7 +414,7 @@ class WarmProfileTests(unittest.TestCase):
             [*good[:1], *good[1:3], *good[1:]], [*good[:1], good[2], good[1], *good[3:]],
             [("session_begin", 6_999_999), *good[1:]], [*good[:-1], ("ranges_end", 8_000_001)],
             [*good[:2], ("connect_end", good[1][1]), *good[3:]],
-            [*good[:15], ("initial_begin", 7_800_001), *good[16:]],
+            [*good[:11], ("initial_begin", 7_600_001), *good[12:]],
         ):
             self.events = bad
             with self.subTest(bad=bad), self.assertRaises(ContractError) as failure:
@@ -508,7 +508,7 @@ class WarmProfileTests(unittest.TestCase):
         self.assertEqual(result["filtered"]["queries"], 1)
         self.assertEqual(result["unfiltered"]["stages"]["client_receive"]["p95_ms"], 2)
         self.assertEqual(result["all"]["admission"]["postgres_connect"], {
-            "mean_ms": 0.2, "p50_ms": 0.2, "p95_ms": 0.2, "share_pct": 20.0,
+            "mean_ms": 0.1, "p50_ms": 0.1, "p95_ms": 0.1, "share_pct": 10.0,
         })
         self.assertEqual(result["all"]["rechecks"], 23)
         self.assertEqual(result["all"]["mean_recheck_ms"], 1.75)

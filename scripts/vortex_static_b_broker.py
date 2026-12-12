@@ -138,9 +138,8 @@ def lookup(server, peer):
                 kind="static_b",
             )
 
-    session = bound.open_session(str(uuid.uuid4()), str(uuid.uuid4()))
     reader = str(uuid.uuid4())
-    try:
+    with bound.broker_session(str(uuid.uuid4()), str(uuid.uuid4()), reader) as session:
         capture(session, reader)
         with bound.open_ranges(session, reader) as view:
             descriptor, objects = static_descriptor(view)
@@ -182,11 +181,6 @@ def lookup(server, peer):
                     request["length"],
                 )
                 send(peer, data)
-    finally:
-        try:
-            bound.close_broker_query(session, reader)
-        finally:
-            session.disconnect()
     send(peer)
 
 
