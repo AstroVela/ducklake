@@ -130,6 +130,19 @@ class WarmProfileTests(unittest.TestCase):
             with self.subTest(response=bad), self.assertRaises(ContractError):
                 self.decode(self.checks, response=bad)
 
+    def test_base_open_records_each_read_phase_at_its_left_boundary(self):
+        reads = [
+            ("reader", False, t, t + 40_000)
+            for t in (8_100_000, 8_250_000, 8_400_000, 8_900_000)
+        ]
+        _, sample = self.decode([self.checks[0], *reads, *self.checks[2:]])
+        self.assertEqual(sample["base_open_recheck_count"], {
+            "prepare": 0, "source_open": 1, "bundle_manifest": 1, "metadata_stage": 1,
+            "store_open": 0, "provider_open": 1,
+        })
+        self.assertEqual(sample["base_open_transaction_ns"]["store_open"], 30_000)
+        self.assertEqual(sample["base_open_transaction_ns"]["provider_open"], 80_000)
+
     def test_stage_partition_and_nested_rechecks(self):
         payload, sample = self.decode(self.checks)
         self.assertEqual(payload, '{"hits":[]}')
