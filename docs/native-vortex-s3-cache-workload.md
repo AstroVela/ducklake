@@ -551,11 +551,13 @@ RAM 重放没有设备文件读。每轮清理 3 个对象版本，残留 0。�
 
 ### ReadView 重检事务与 B 文件开销
 
-前面的两条校验 SQL 保持独立。对于只会回滚的事务，移除
-`SET LOCAL synchronous_commit=on`。一次成功的后续授权由五次同步
-`execute` 减至四次，依次为 READ COMMITTED 的 BEGIN、锁定 control、
-在锁后读取证明、ROLLBACK。这也适用于首次打开和普通物化所用的只回滚事务，
-下表只统计准入后的重检。所有可提交的后端事务仍显式设置同步提交。
+在 `Backend._transaction` 中，只有走回滚分支时才省去
+`SET LOCAL synchronous_commit=on`。该方法的提交分支仍显式设置同步提交。
+首次打开和普通物化中的只回滚事务也各省去一条设置语句。
+
+对准入后的一次成功重检，同步 `execute` 由五次减至四次，依次为
+READ COMMITTED 的 BEGIN、锁定 control、在锁后读取证明、ROLLBACK。
+两条校验 SQL 保持独立。下表的事务计时和重检次数仅覆盖准入后的重检。
 没有延长授权有效期，也没有跨读取复用授权结果。
 
 [真实 PostgreSQL 回归](../test/vane/test_vane_vortex_remote_static_b_sql.py)
