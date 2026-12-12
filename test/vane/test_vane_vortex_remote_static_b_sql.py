@@ -727,15 +727,26 @@ def check_broker_connections(server, context):
             assert {(r["pid"], r["objsubid"]) for r in locks} == {
                 (lifetime.info.backend_pid, 1), (operation.info.backend_pid, 2)
             }
+
+        def during_read(*_):
+            assert operation.info.transaction_status == TransactionStatus.IDLE
+            assert transactions == [(operation, False)] * 2 + [(operation, True)] * 2
+
+        # A real GET is bracketed by checks, with no open transaction during I/O.
+        with patch.object(backend.objects, "on_range", side_effect=during_read) as callback:
+            send_request(stream, {"op": "read", "role": "source", "offset": 0, "length": RANGE_BLOCK_BYTES})
+            assert len(response(stream)) == RANGE_BLOCK_BYTES
+            callback.assert_called_once()
+        assert transactions == [(operation, False)] * 2 + [(operation, True)] * 3
         for name in ("authorize", "deliver", "close"):
             send_request(stream, {"op": name})
             assert not response(stream)
     operation, lifetime, cleanup = connections
     assert cleanup is not operation and cleanup is not lifetime
     assert all(c.closed for c in connections)
-    # Separate commits for registration and capture. Initial, authorize,
-    # deliver and final checks each end in their own rollback.
-    assert transactions == [(operation, False)] * 2 + [(operation, True)] * 4 + [(cleanup, False)]
+    # Separate commits for registration and capture. Initial, pre/post GET,
+    # authorize, deliver and final checks each end in their own rollback.
+    assert transactions == [(operation, False)] * 2 + [(operation, True)] * 6 + [(cleanup, False)]
     require_no_pins(backend)
 
 
