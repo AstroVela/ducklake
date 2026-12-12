@@ -1526,6 +1526,7 @@ def run(args):
                 "markers": warm.MARKERS, "admission_markers": warm.ADMISSION_MARKERS,
                 "helper": file_fingerprint(Path(warm.__file__)),
                 "rechecks": "nested PostgreSQL materialization-view checks, excluding admission and transaction framing",
+                "transaction_markers": ["begin", "entered", "leaving", "rolled_back"],
             }
         report["stage"] = "dataset"
         rows, routes, order = make_rows(read_fvecs(args.data_dir / BASE_FILE, BASE_ROWS))

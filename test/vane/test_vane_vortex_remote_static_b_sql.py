@@ -599,6 +599,34 @@ def check_pinned_view(bound, context):
                 assert counted.execute.call_count == 2
                 assert "FOR UPDATE" in counted.execute.call_args_list[0].args[0]
 
+            # Use non-default session settings. The two lock/proof statements
+            # must still see READ COMMITTED, and writes must still force sync.
+            def settings():
+                return c.execute(
+                    "SELECT current_setting('transaction_isolation') AS isolation, "
+                    "current_setting('synchronous_commit') AS sync"
+                ).fetchone()
+
+            c.execute("SET default_transaction_isolation='serializable'")
+            c.execute("SET synchronous_commit=off")
+            defaults = {"isolation": "serializable", "sync": "off"}
+            assert settings() == defaults
+            for rollback in (True, False, True):
+                counted = Mock(wraps=c)
+                with backend._transaction(counted, rollback=rollback):
+                    assert settings() == {"isolation": "read committed", "sync": "off" if rollback else "on"}
+                    if rollback:
+                        assert bound._materialization_view(counted, session, reader, include_identity=False) == full
+                calls = [call.args[0] for call in counted.execute.call_args_list]
+                assert calls[0] == "BEGIN ISOLATION LEVEL READ COMMITTED"
+                if rollback:
+                    assert len(calls) == 4 and "FOR UPDATE" in calls[1] and calls[-1] == "ROLLBACK"
+                else:
+                    assert calls[1:] == ["SET LOCAL synchronous_commit=on", "COMMIT"]
+                assert settings() == defaults
+            c.execute("RESET default_transaction_isolation")
+            c.execute("RESET synchronous_commit")
+
             # Each change is private to a rolled-back transaction. Preserve
             # both rejection precedence and the distinction between failures.
             for statement, params, code in (

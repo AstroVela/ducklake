@@ -86,10 +86,15 @@ class WarmProfileTests(unittest.TestCase):
         start = stage * self.scale + 200_000
         return "reader", False, start, start + 100_000
 
-    def decode(self, checks, *, inline_hit=False, filtered=False, response=None, end=None):
+    def frames(self, checks):
+        return [(a - 30_000, a - 10_000, b + 10_000, b + 40_000) for _, _, a, b in checks[1:]]
+
+    def decode(self, checks, *, inline_hit=False, filtered=False, response=None, end=None, frames=None):
+        if frames is None:
+            frames = self.frames(checks)
         return w.warm.decode_profile(
             self.response() if response is None else response, 0, self.end if end is None else end,
-            w.warm.WarmTrace(checks, self.events), inline_hit=inline_hit, filtered=filtered,
+            w.warm.WarmTrace(checks, self.events, frames), inline_hit=inline_hit, filtered=filtered,
         )
 
     def response(self):
@@ -108,6 +113,33 @@ class WarmProfileTests(unittest.TestCase):
         self.assertEqual(sum(sample["recheck_count"].values()), 9)
         self.assertEqual(sum(sample["recheck_ns"].values()), 1_600_000)
         self.assertEqual(sample["boundary_offsets_ns"], [0, *self.stamps, self.end])
+
+    def test_recheck_transaction_spans_crossing_stages(self):
+        _, sample = self.decode(self.checks)
+        self.assertEqual(sample["transaction_ns"]["spfresh_search"], 730_000)
+        self.assertEqual(sample["transaction_ns"]["base_rescore"], 140_000 + 170_000)
+        self.assertEqual(sample["begin_ns"]["spfresh_search"], 20_000)
+        self.assertEqual(sample["rollback_ns"]["base_rescore"], 60_000)
+        self.assertEqual(sum(sample["transaction_ns"].values()), 1_600_000 + 9 * 70_000)
+        self.assertEqual(sum(sample["begin_ns"].values()), 9 * 20_000)
+        self.assertEqual(sum(sample["rollback_ns"].values()), 9 * 30_000)
+
+    def test_transactions_must_enclose_exactly_one_recheck(self):
+        frames = self.frames(self.checks)
+        a, b, c, d = frames[0]
+        for bad in (
+            [], frames[1:], [*frames, frames[-1]], frames[::-1],
+            [(a, b, c), *frames[1:]], [(a, b, None, d), *frames[1:]],
+            [(a, a, c, d), *frames[1:]], [(a, b + 20_000, c, d), *frames[1:]],
+            [(a, b, c - 20_000, d), *frames[1:]], [(a, b, c, frames[1][0] + 1), *frames[1:]],
+            [*frames[:-1], (*frames[-1][:3], 21_100_000)],
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ContractError, "PROFILE_TRANSACTION"):
+                self.decode(self.checks, frames=bad)
+        # The inner proof fits in publish, but the rollback would cross into close.
+        frames[-2] = (*frames[-2][:3], 20_050_000)
+        with self.assertRaisesRegex(ContractError, "PROFILE_CHECK_WINDOW_PUBLISH"):
+            self.decode(self.checks, frames=frames)
 
     def test_broker_admission_partitions_nested_work_once(self):
         _, sample = self.decode(self.checks)
@@ -224,8 +256,46 @@ class WarmProfileTests(unittest.TestCase):
         })
         self.assertEqual(result["all"]["rechecks"], 19)
         self.assertEqual(result["all"]["mean_recheck_ms"], 1.65)
+        self.assertEqual(result["all"]["mean_transaction_ms"], 2.315)
+        self.assertEqual(result["all"]["mean_begin_ms"], 0.19)
+        self.assertEqual(result["all"]["mean_rollback_ms"], 0.285)
+        self.assertEqual(result["all"]["mean_outside_transaction_ms"], 21.185)
+        self.assertEqual(result["all"]["stages"]["base_rescore"]["mean_transaction_ms"], 0.31)
+        self.assertEqual(result["filtered"]["stages"]["base_predicate"]["mean_transaction_ms"], 0.17)
         self.assertEqual(result["all"]["recheck_share_pct"], round(330 / 47, 3))
         self.assertEqual(result["all"]["stages"]["client_receive"]["p50_ms"], 1)
+
+    def test_transaction_observer_includes_close_but_excludes_admission_and_failed_checks(self):
+        backend = w.warm.ProfiledBackend(None, "r6_test", None)
+        catalog = w.warm.ProfiledAttachedCatalog(backend, Mock(backend=backend))
+        connection = Mock()
+
+        @contextmanager
+        def ranges(catalog, session, reader):
+            with backend._transaction(connection, rollback=True):
+                pass
+            yield reader
+            with backend._transaction(connection, rollback=True):
+                pass
+
+        with patch.object(w.warm.AttachedCatalog, "open_ranges", ranges):
+            with catalog.collect() as trace:
+                with catalog.open_ranges(None, "reader"):
+                    with backend._transaction(connection, rollback=True):
+                        pass
+                    with backend._transaction(connection):
+                        pass
+                with backend._transaction(connection, rollback=True):
+                    pass
+                self.assertEqual(len(trace.transactions), 2)
+            with self.assertRaisesRegex(ContractError, "READER_FENCED"), catalog.collect() as failed:
+                with catalog.open_ranges(None, "reader"):
+                    with backend._transaction(connection, rollback=True):
+                        raise ContractError("READER_FENCED")
+            with backend._transaction(connection, rollback=True):
+                pass
+            self.assertFalse(failed.transactions)
+            self.assertIsNone(w.warm._range_transactions.get())
 
     def test_connect_observer_ends_at_lease_entry_even_on_error(self):
         backend = w.warm.ProfiledBackend(None, "r6_test", None)
