@@ -293,7 +293,8 @@ RAM steady 的 20 次查询为 0 次／0 bytes；两段 S3 Range GET 均为 0。
   首次打开节点包括目录检查、创建运行时、打开分层缓存和重置暂存目录。
   此项只覆盖取得节点之前的耗时。随后按需读取缓存块的时间仍在各自的查询阶段内。
 - `close_ns` 细分 `broker_close`。`dispatch` 截止到最后一次重检事务开始，
-  `final_recheck` 覆盖该事务及回滚，已包含在重检总时间中。`range_release` 包含释放范围读取连接。
+  `final_recheck` 包括最后一次重检事务的开启、校验和回滚，与 `transaction_ns.broker_close` 相等。
+  `recheck_ns.broker_close` 只记录其中的校验函数耗时。`range_release` 包含释放范围读取连接。
   清理同一读者时，`postgres_connect` 单独统计连接与设置搜索路径，`setup` 统计事务前的其余准备，
   `begin` 包括开启事务和设置同步提交，`retire` 检查所有权并清理引用、读者和会话，
   `commit` 为提交调用，`disconnect` 包括释放清理事务使用的连接。
