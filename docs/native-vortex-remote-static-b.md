@@ -9,9 +9,15 @@ The explicit R6 SQL function queries one published SPFresh generation and one Vo
 3. The Vortex read layer owns the RAM and local disk cache. Put the cache directory on NVMe. The node uses a 16 MiB RAM budget, a 64 MiB disk budget, 4 KiB blocks, and at most two concurrent origin reads per process. The broker serves signed range requests to the pinned S3 version. The source and bundle metadata use SHA-256 hashes sealed in PostgreSQL. SPFresh validates posting pages using the index's sealed page table.
 4. The broker retains the session and source and generation pins through SQL chunk delivery, including pauses between requests on a connected socket. DuckLake reauthorizes immediately before exposing each chunk. SQL interruption shuts down the socket and releases queued work. A dispatched read keeps its pins and its per-process origin slot until it settles. End of scan, early exit and disconnect remove the private session and ReadView with their pins in one metadata transaction. PostgreSQL lifetime connection loss wakes an idle broker and allows the reader reclaimer to take over.
 
-The packed index uses `DLSPB001`, a little-endian manifest length, the native manifest and small native artifacts, and a 4 KiB-aligned posting extent at the end. SPFresh's raw format is v3. The outer R6 publication protocol seals the source, index, and publication manifest together. Initialize a fresh R6 schema with storage layout 2, typed layout 4 and the `bound-manifest-v2` publication format. Layout 3 was used by an earlier reader-session experiment. Re-export and republish data from earlier experimental schemas. Drain existing readers and use the matching old broker to retire old publications in their original schema. Never change an existing layout marker in place.
+The packed index uses `DLSPB001`, a little-endian manifest length, the native manifest and small native artifacts, and a 4 KiB-aligned posting extent at the end. SPFresh's raw format is v3. The outer R6 publication protocol seals the source, index, and publication manifest together.
 
 Existing local SPFresh v1 indexes require a full rebuild before search or incremental publication. Run [`ducklake_build_vortex_index`](native-vortex-build-proof.md#sql-contract) for the same table and index name with a new reference path, the existing vector dimension, and the current ready revision. The replacement builds from the committed Vortex source files and publishes a v3 generation.
+
+### Migrate an existing R6 publication
+
+Initialize a fresh R6 PostgreSQL schema with storage layout 2, typed layout 4 and `bound-manifest-v2`. Give it a new, non-overlapping S3 prefix. Object keys omit the PostgreSQL schema name. Reusing a table UUID, owner token and source ID under the old prefix can make a conditional upload fail with HTTP 412, even after garbage collection leaves only the [STOP barrier](native-vortex-postgres-s3-backend.md).
+
+Re-export and republish the data under the new schema and prefix, then switch readers to the new broker. Drain existing readers and use the matching old broker to retire publications in their original schema and prefix. Do not change an existing layout marker in place. Layout 3 belonged to an earlier reader-session experiment.
 
 ## Publish and serve
 
