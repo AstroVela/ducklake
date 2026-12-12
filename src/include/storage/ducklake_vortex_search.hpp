@@ -5,6 +5,8 @@
 #include "storage/ducklake_vortex_read_view.hpp"
 
 namespace duckdb {
+class DuckLakeVortexRemoteStageObserver;
+
 struct DuckLakeVortexSearchRequest {
 	vector<float> query;
 	idx_t k;
@@ -44,7 +46,7 @@ public:
 	                                 const string &table_name);
 	static DuckLakeVortexAttachedQuery CaptureAttachment(ClientContext &context, Catalog &catalog,
 	                                                     const string &schema_name, const string &table_name,
-	                                                     idx_t dimension);
+	                                                     idx_t dimension, DuckLakeVortexRemoteStageObserver *stages);
 	static vector<Value> CollectScratch(ClientContext &context, const string &catalog, const string &root,
 	                                    idx_t max_objects, idx_t max_bytes,
 	                                    const std::function<void(const string &)> &observe = nullptr);
