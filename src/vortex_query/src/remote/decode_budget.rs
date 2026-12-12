@@ -563,6 +563,22 @@ fn varbin_projection_bytes(array: &ArrayRef) -> VortexResult<u64> {
 }
 
 fn text_codec_filter_bytes(array: &ArrayRef) -> VortexResult<u64> {
+    use vortex::array::arrays::Dict;
+    use vortex::array::arrays::dict::DictArraySlotsExt;
+
+    if let Some(dict) = array.as_opt::<Dict>()
+        && dict.values().as_opt::<FSST>().is_some()
+    {
+        // A ranked FSST gather sorts (code, row) pairs and builds compact
+        // u32 indices. Its unique indices and ranges fit the FSST child's
+        // existing row-mask workspace. Reserve both selection bitmaps here.
+        let rows = array.len();
+        let slots = row_buffer_bytes(rows as u64, size_of::<(usize, usize)>() + size_of::<u32>())?;
+        return add_decode_bytes(
+            add_decode_bytes(slots, bitmap_bytes(rows))?,
+            bitmap_bytes(dict.values().len()),
+        );
+    }
     if let Some(fsst) = array.as_opt::<FSST>() {
         // FSST reconstructs a VarBin over its raw codes buffer (not a child)
         // and filters that before producing the decoded text views.
@@ -1645,6 +1661,11 @@ mod tests {
         let onpair = onpair_compress(&strings, DEFAULT_CONFIG, &mut context)?;
         for values in [fsst, onpair] {
             let work = onpair_work_bytes(&values)? + typed_decode_bytes(&values, &session)?;
+            let gather = if values.as_opt::<FSST>().is_some() {
+                (size_of::<(usize, usize)>() + size_of::<u32>()) as u64 + 2
+            } else {
+                0
+            };
             let codes = PrimitiveArray::from_iter([0_u32]).into_array();
             let dictionary = DictArray::try_new(codes, values)?.into_array();
             let array_context = ArrayContext::empty();
@@ -1663,7 +1684,7 @@ mod tests {
             let array = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
             assert_eq!(
                 declared_decode_bytes(array, &flat, &session, &DecodeBudget::new(), false)?.0,
-                expected + work + size_of::<BinaryView>() as u64
+                expected + work + size_of::<BinaryView>() as u64 + gather
             );
         }
         Ok(())

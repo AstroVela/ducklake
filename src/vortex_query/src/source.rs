@@ -429,7 +429,7 @@ impl BusinessView {
 
 // A normal FSST take gathers compressed bytes by code. Decompressing that
 // result would allocate one copy per occurrence before the text budget is
-// checked. Decode the admitted dictionary values once and gather views.
+// checked. Filter to the distinct referenced values and gather views.
 fn take_fsst_views(
     values: &ArrayRef,
     parent: &ArrayRef,
@@ -448,16 +448,46 @@ fn take_fsst_views(
     // Both the view gather and its lazy validity gather use the indices.
     // Share one admitted decode of the codes and their own validity.
     let codes = dict.codes().clone().execute::<PrimitiveArray>(context)?;
-    let parts = codes.into_data_parts();
-    let validity = match parts.validity {
-        Validity::Array(bits) => Validity::Array(
-            bits.execute::<vortex::array::arrays::BoolArray>(context)?
-                .into_array(),
-        ),
-        other => other,
-    };
-    let indices = PrimitiveArray::from_buffer_handle(parts.buffer, parts.ptype, validity);
-    let views = values.clone().execute::<VarBinViewArray>(context)?;
+    let valid = codes.validity()?.execute_mask(codes.len(), context)?;
+    let mut positions = Vec::with_capacity(codes.len());
+    vortex::array::match_each_integer_ptype!(codes.ptype(), |P| {
+        for (row, (&code, present)) in codes.as_slice::<P>().iter().zip(valid.iter()).enumerate() {
+            if present {
+                let code = usize::try_from(code)
+                    .ok()
+                    .filter(|&i| i < values.len())
+                    .ok_or_else(|| vortex_err!("Ranked dictionary index out of range"))?;
+                positions.push((code, row));
+            }
+        }
+    });
+    if positions.is_empty() {
+        if codes.is_empty() {
+            return Ok(Some(
+                vortex::array::Canonical::empty(parent.dtype()).into_array(),
+            ));
+        }
+        let null = vortex::scalar::Scalar::null(parent.dtype().clone());
+        return Ok(Some(
+            vortex::array::arrays::ConstantArray::new(null, codes.len()).into_array(),
+        ));
+    }
+    // A sorted, unique mask lets the FSST filter select compressed bytes
+    // before decompression. Remap the positions to the compact dictionary.
+    positions.sort_unstable();
+    let mut selected = Vec::with_capacity(positions.len().min(values.len()));
+    let mut remapped = vortex::buffer::BufferMut::<u32>::zeroed(codes.len());
+    for (code, row) in positions {
+        if selected.last() != Some(&code) {
+            selected.push(code);
+        }
+        remapped[row] = u32::try_from(selected.len() - 1)
+            .map_err(|_| vortex_err!("Ranked dictionary exceeds the index range"))?;
+    }
+    let validity = Validity::from_mask(valid, codes.dtype().nullability());
+    let indices = PrimitiveArray::new(remapped.freeze(), validity);
+    let mask = vortex::mask::Mask::from_indices(values.len(), selected);
+    let views = values.filter(mask)?.execute::<VarBinViewArray>(context)?;
     Ok(Some(views.take(indices.into_array())?))
 }
 
@@ -950,6 +980,37 @@ mod tests {
         assert!(
             project_business(&data, 1, &session, Some(&mut short), Some(&vectors))
                 .is_err_and(|e| e.to_string().contains("DUCKLAKE_RANKED_BUSINESS_BUDGET"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ranked_views_only_decode_distinct_referenced_fsst_values() -> VortexResult<()> {
+        use vortex::array::arrays::DictArray;
+        use vortex::encodings::fsst::{fsst_compress, fsst_train_compressor};
+
+        let mut context = ranked_context();
+        let skipped = "unused dictionary payload".repeat(512);
+        let first = "first selected dictionary payload";
+        let last = "last selected dictionary payload";
+        let strings = VarBinViewArray::from_iter_str([first, skipped.as_str(), last]).into_array();
+        let compressor = fsst_train_compressor(&strings, &mut context)?;
+        let values = fsst_compress(&strings, &compressor, &mut context)?.into_array();
+        let indices = PrimitiveArray::from_option_iter([Some(2_i32), None, Some(0), Some(2)]);
+        let dict = DictArray::try_new(indices.into_array(), values.clone())?.into_array();
+        let views = dict.execute::<VarBinViewArray>(&mut context)?;
+        assert_eq!(views.buffer(0).len(), first.len() + last.len());
+        assert_eq!(views.bytes_at(0).as_ref(), last.as_bytes());
+        assert_eq!(views.bytes_at(2).as_ref(), first.as_bytes());
+        assert_eq!(views.bytes_at(3).as_ptr(), views.bytes_at(0).as_ptr());
+        let nulls = PrimitiveArray::from_option_iter([None::<i32>; 4]).into_array();
+        let dict = DictArray::try_new(nulls, values.clone())?.into_array();
+        let only_nulls = take_fsst_views(&values, &dict, 1, &mut context)?.unwrap();
+        assert!(only_nulls.validity()?.definitely_all_null());
+        assert!(
+            only_nulls
+                .as_opt::<vortex::array::arrays::Constant>()
+                .is_some()
         );
         Ok(())
     }
