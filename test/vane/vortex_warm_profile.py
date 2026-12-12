@@ -69,15 +69,36 @@ ADMISSION_STAGES = tuple(dict.fromkeys(["dispatch", *(label for _, label in ADMI
 # Set only inside a broker handler's admission calls. Other threads, setup,
 # rechecks and close must not contribute PG connection durations.
 _admission = ContextVar("admission", default=None)
+# Active on the range handler after admission, through the final close check.
+_range_transactions = ContextVar("range_transactions", default=None)
 
 
 @dataclass
 class WarmTrace:
     checks: list = field(default_factory=list)
     admission: list = field(default_factory=list)
+    transactions: list = field(default_factory=list)
+
+
+@contextmanager
+def _observe_transaction(transaction, frames):
+    require(len(frames) < MAX_CHECKS, "PROFILE_TRANSACTION_COUNT")
+    begin = monotonic_ns()
+    with transaction:
+        entered = monotonic_ns()
+        yield
+        leaving = monotonic_ns()
+    frames.append((begin, entered, leaving, monotonic_ns()))
 
 
 class ProfiledBackend(Backend):
+    def _transaction(self, c, *, rollback=False):
+        transaction = super()._transaction(c, rollback=rollback)
+        frames = _range_transactions.get() if rollback else None
+        if frames is None:
+            return transaction
+        return _observe_transaction(transaction, frames)
+
     def connect(self):
         events = _admission.get()
         if events is None:
@@ -156,10 +177,19 @@ class ProfiledAttachedCatalog(AttachedCatalog):
     def open_ranges(self, session, reader_id):
         # Time entering the context, leaving the lease and exception handling
         # with the original context manager through the end of the query.
-        with ExitStack() as stack:
-            with self._phase("ranges"):
-                view = stack.enter_context(super().open_ranges(session, reader_id))
-            yield view
+        token = None
+        try:
+            with ExitStack() as stack:
+                with self._phase("ranges"):
+                    view = stack.enter_context(super().open_ranges(session, reader_id))
+                with self._profile_lock:
+                    if self._active_profile is not None:
+                        token = _range_transactions.set(self._active_profile.transactions)
+                yield view
+        finally:
+            # Exiting the underlying context performs its own recheck.
+            if token is not None:
+                _range_transactions.reset(token)
 
     def _materialization_view(self, c, session, reader_id, *, include_identity=True):
         with self._profile_lock:
@@ -215,14 +245,30 @@ def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
     detail = admission_profile(trace.admission, start, stamps[admission], stamps[admission + 1], opened, ready)
     previous = stamps[admission + 1]
     intervals = []
-    for owner, full, left, right in checks[1:]:
+    frames = trace.transactions
+    require(len(frames) == len(checks) - 1, "PROFILE_TRANSACTION_COUNT")
+    transaction_ns = dict.fromkeys(STAGES, 0)
+    begin_ns = dict.fromkeys(STAGES, 0)
+    rollback_ns = dict.fromkeys(STAGES, 0)
+    for (owner, full, left, right), frame in zip(checks[1:], frames, strict=True):
         require(owner == reader and not full, "PROFILE_CHECK_OWNER")
-        require(previous <= left < right <= stamps[close + 1], "PROFILE_CHECK_ORDER")
-        previous = right
+        require(
+            isinstance(frame, (tuple, list)) and len(frame) == 4 and all(type(t) is int for t in frame),
+            "PROFILE_TRANSACTION_FRAME",
+        )
+        opened_tx, entered, leaving, closed_tx = frame
+        require(
+            previous <= opened_tx < entered <= left < right <= leaving < closed_tx <= stamps[close + 1],
+            "PROFILE_TRANSACTION_ORDER",
+        )
+        previous = closed_tx
         intervals.append((left - start, right - start))
         # Split a crossing span by overlap. These nested durations are NOT
         # additive with the enclosing stage times. Count a call at its start.
         for label, (begin, end) in zip(labels, pairwise(stamps)):
+            transaction_ns[label] += max(0, min(closed_tx, end) - max(opened_tx, begin))
+            begin_ns[label] += max(0, min(entered, end) - max(opened_tx, begin))
+            rollback_ns[label] += max(0, min(closed_tx, end) - max(leaving, begin))
             nested[label] += max(0, min(right, end) - max(left, begin))
             calls[label] += int(begin <= left < end)
     # Every query in this fixture reads both B and F. Read batching varies,
@@ -242,7 +288,7 @@ def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
         delivery.append("inline_business")
     delivery.extend(("publish", "broker_close"))
     boundary = stamps[labels.index("remote_delivery")]
-    tail = [(left, right) for _, _, left, right in checks if right > boundary]
+    tail = [(left, right) for left, _, _, right in frames if right > boundary]
     require(len(tail) == len(delivery), "PROFILE_DELIVERY_CHECK_COUNT")
     for name, (left, right) in zip(delivery, tail):
         i = labels.index(name)
@@ -250,7 +296,12 @@ def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
     require(
         sum(times.values()) == stop - start and sum(calls.values()) == len(intervals)
         and sum(nested.values()) == sum(b - a for a, b in intervals)
-        and all(nested[key] <= times[key] for key in STAGES),
+        and sum(transaction_ns.values()) == sum(d - a for a, _, _, d in frames)
+        and sum(begin_ns.values()) == sum(b - a for a, b, _, _ in frames)
+        and sum(rollback_ns.values()) == sum(d - c for _, _, c, d in frames)
+        and all(
+            begin_ns[k] + nested[k] + rollback_ns[k] <= transaction_ns[k] <= times[k] for k in STAGES
+        ),
         "PROFILE_ACCOUNTING",
     )
     return payload, {
@@ -259,6 +310,8 @@ def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
         "boundary_offsets_ns": [stamp - start for stamp in stamps],
         "initial_check_offsets_ns": (opened - start, ready - start),
         "recheck_offsets_ns": intervals,
+        "transaction_offsets_ns": [[t - start for t in frame] for frame in frames],
+        "transaction_ns": transaction_ns, "begin_ns": begin_ns, "rollback_ns": rollback_ns,
     }
 
 
@@ -269,6 +322,19 @@ def summarize_profiles(pairs):
         profiles = [sample["warm_profile"] for sample in samples]
         total = sum(sample["latency_ns"] for sample in samples)
         count = len(samples)
+
+        def transaction_metrics(keys, elapsed):
+            def total_ns(field):
+                return sum(p[field][k] for p in profiles for k in keys)
+
+            transactions = total_ns("transaction_ns")
+            return {
+                "mean_transaction_ms": round(transactions / count / 1e6, 3),
+                "mean_begin_ms": round(total_ns("begin_ns") / count / 1e6, 3),
+                "mean_rollback_ms": round(total_ns("rollback_ns") / count / 1e6, 3),
+                "mean_outside_transaction_ms": round((elapsed - transactions) / count / 1e6, 3),
+            }
+
         stages = {}
         for key in STAGES:
             durations = sorted(p["stage_ns"][key] for p in profiles)
@@ -280,6 +346,7 @@ def summarize_profiles(pairs):
                 "p95_ms": round(durations[(count * 95 - 1) // 100] / 1e6, 3),
                 "share_pct": round(100 * elapsed / total, 3),
                 "mean_recheck_ms": round(nested / count / 1e6, 3),
+                **transaction_metrics((key,), elapsed),
                 "rechecks": sum(p["recheck_count"][key] for p in profiles),
             }
         admission = {}
@@ -296,6 +363,7 @@ def summarize_profiles(pairs):
         nested = sum(sum(p["recheck_ns"].values()) for p in profiles)
         return {
             "admission": admission,
+            **transaction_metrics(STAGES, total),
             "queries": count, "mean_ms": round(total / count / 1e6, 3),
             "rechecks": sum(s["rechecks"] for s in stages.values()),
             "mean_recheck_ms": round(nested / count / 1e6, 3),
