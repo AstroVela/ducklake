@@ -89,15 +89,17 @@ class WarmProfileTests(unittest.TestCase):
     def frames(self, checks):
         return [(a - 30_000, a - 10_000, b + 10_000, b + 40_000) for _, _, a, b in checks[1:]]
 
-    def decode(self, checks, *, inline_hit=False, filtered=False, response=None, end=None, frames=None):
+    def decode(self, checks, *, inline_hit=False, filtered=False, response=None, end=None, frames=None,
+               base_hit=True, fresh_hit=False):
         if frames is None:
             frames = self.frames(checks)
         return w.warm.decode_profile(
-            self.response() if response is None else response, 0, self.end if end is None else end,
+            self.response(base_hit, fresh_hit) if response is None else response, 0, self.end if end is None else end,
             w.warm.WarmTrace(checks, self.events, frames), inline_hit=inline_hit, filtered=filtered,
+            base_hit=base_hit, fresh_hit=fresh_hit,
         )
 
-    def response(self):
+    def response(self, base_hit=True, fresh_hit=False):
         events = []
         for (name, _), stamp in zip(w.warm.MARKERS, self.stamps, strict=True):
             events.append(f"{name}={stamp}")
@@ -105,7 +107,56 @@ class WarmProfileTests(unittest.TestCase):
                 offsets = (100_000, 250_000, 400_000, 700_000, 900_000)
                 for (key, _), offset in zip(w.warm.BASE_OPEN_MARKERS, offsets, strict=True):
                     events.append(f"{key}={stamp + offset}")
+            if name == "remote_ranked_take":
+                if base_hit:
+                    events.extend(("remote_take_b_read=15100000", "remote_take_b_decode=15300000"))
+                if fresh_hit:
+                    events.extend(("remote_take_f_read=15400000", "remote_take_f_decode=15700000"))
+                events.append("remote_take_restore=15900000")
         return ",".join(events) + '\t{"hits":[]}'
+
+    def test_ranked_take_matches_routes_and_splits_crossing_transactions(self):
+        checks = [*self.checks[:7], ("reader", False, 15_400_000, 15_500_000), *self.checks[7:]]
+        _, sample = self.decode(checks, fresh_hit=True)
+        self.assertEqual(sample["ranked_take_offsets_ns"], [
+            15_000_000, 15_100_000, 15_300_000, 15_400_000, 15_700_000, 15_900_000, 16_000_000,
+        ])
+        self.assertEqual(sample["ranked_take_recheck_count"], {
+            "prepare": 0, "base_read": 1, "base_decode": 0, "fresh_read": 1, "fresh_decode": 0, "restore": 0,
+        })
+        self.assertEqual(sample["ranked_take_transaction_ns"]["base_decode"], 70_000)
+        self.assertEqual(sample["ranked_take_transaction_ns"]["fresh_read"], 140_000)
+        self.assertEqual(sum(sample["ranked_take_ns"].values()), sample["stage_ns"]["ranked_take"])
+        self.assertEqual(sum(sample["ranked_take_transaction_ns"].values()), sample["transaction_ns"]["ranked_take"])
+        _, base = self.decode(self.checks)
+        self.assertNotIn("fresh_read", base["ranked_take_ns"])
+        for bad in (
+            self.response().replace("remote_take_b_read=", "remote_take_f_read="),
+            self.response().replace("remote_take_b_decode=15300000,", ""),
+            self.response().replace("remote_take_restore=15900000", "remote_take_restore=15300000"),
+            self.response().replace("remote_take_restore=15900000", "remote_take_restore=16000001"),
+            self.response(fresh_hit=True),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ContractError):
+                self.decode(self.checks, response=bad)
+        with self.assertRaisesRegex(ContractError, "PROFILE_MISSING_CHECK_FRESH_READ"):
+            self.decode(self.checks, fresh_hit=True)
+
+    def test_ranked_take_summary_counts_only_queries_with_each_route(self):
+        _, base = self.decode(self.checks)
+        checks = list(self.checks)
+        checks[6] = ("reader", False, 15_500_000, 15_600_000)
+        _, fresh = self.decode(checks, base_hit=False, fresh_hit=True)
+        pairs = [
+            {"group": group, "same_process_repeat": {"latency_ns": self.end, "warm_profile": profile}}
+            for group, profile in (("filtered", base), ("unfiltered", fresh))
+        ]
+        result = w.warm.summarize_profiles(pairs)
+        self.assertNotIn("fresh_read", result["filtered"]["ranked_take"])
+        self.assertNotIn("base_read", result["unfiltered"]["ranked_take"])
+        self.assertEqual(result["all"]["ranked_take"]["prepare"]["queries"], 2)
+        self.assertEqual(result["all"]["ranked_take"]["fresh_read"]["queries"], 1)
+        self.assertEqual(result["all"]["ranked_take"]["fresh_read"]["mean_ms"], 0.3)
 
     def test_base_open_splits_transaction_but_counts_the_proof_once(self):
         _, sample = self.decode(self.checks)

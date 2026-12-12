@@ -996,11 +996,13 @@ class Workload:
             self.observe_ranges(mark, sample, end)
             require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
             if profile is not None:
-                # The independently validated cold result determines whether
-                # this exact repeat must fetch inline business columns.
+                # Use the validated cold result to require the exact B/F/T
+                # business routes on the same-process repeat.
+                routes = record["quality"]["routes"]
                 response, sample["warm_profile"] = warm.decode_profile(
                     response, start, stop, profile, filtered=query.category is not None,
-                    inline_hit=record["quality"]["routes"]["t_ranked_rows"] > 0,
+                    base_hit=routes["b_ranked_rows"] > 0, fresh_hit=routes["f_ranked_rows"] > 0,
+                    inline_hit=routes["t_ranked_rows"] > 0,
                 )
             try:
                 return json.loads(response)
@@ -1525,6 +1527,7 @@ def run(args):
                 "phase": "same_process_repeat", "clock": "CLOCK_MONOTONIC",
                 "markers": warm.MARKERS, "admission_markers": warm.ADMISSION_MARKERS,
                 "base_open_markers": warm.BASE_OPEN_MARKERS,
+                "ranked_take_markers": warm.RANKED_TAKE_MARKERS,
                 "helper": file_fingerprint(Path(warm.__file__)),
                 "rechecks": "nested PostgreSQL materialization-view checks, excluding admission and transaction framing",
                 "transaction_markers": ["begin", "entered", "leaving", "rolled_back"],

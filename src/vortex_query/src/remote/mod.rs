@@ -768,7 +768,6 @@ pub(crate) fn search(
             "Static B produced ineligible hits"
         );
         let mut top = TopK::new(k);
-        let dimension = descriptor.binding.dimension;
         let b_scored = if attached {
             let mut offsets: Vec<_> = ann.iter().map(|hit| hit.row.row_offset).collect();
             offsets.sort_unstable();
@@ -869,12 +868,15 @@ pub(crate) fn search(
         };
         let hits = ranked_take(
             &sources,
-            &fields,
+            RankedProjection {
+                fields: &fields,
+                dimension: descriptor.binding.dimension,
+                attached_base: attached.then_some(base_id),
+            },
             ranked,
             tail,
-            dimension,
             &session,
-            attached.then_some(MAX_RANKED_FILE_TEXT_BYTES),
+            check,
         )
         .await?;
         let mut diagnostics = serde_json::json!({
@@ -1165,15 +1167,27 @@ async fn admit_ranked_text(
     Ok(())
 }
 
+struct RankedProjection<'a> {
+    fields: &'a [String],
+    dimension: u32,
+    attached_base: Option<u64>,
+}
+
 async fn ranked_take(
     files: &BTreeMap<u64, RankedFile>,
-    fields: &[String],
+    projection: RankedProjection<'_>,
     ranked: Vec<Candidate>,
     tail: &[TailCandidate],
-    dimension: u32,
     session: &VortexSession,
-    mut text_budget: Option<usize>,
+    check: &dyn Fn(&str) -> VortexResult<()>,
 ) -> VortexResult<Vec<MixedHit>> {
+    let RankedProjection {
+        fields,
+        dimension,
+        attached_base,
+    } = projection;
+    let base_id = attached_base.unwrap_or(SOURCE_FILE_ID);
+    let mut text_budget = attached_base.map(|_| MAX_RANKED_FILE_TEXT_BYTES);
     let mut groups: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for candidate in &ranked {
         if let RowRef::File {
@@ -1201,6 +1215,12 @@ async fn ranked_take(
     }
     let mut rows = BTreeMap::new();
     for (file_id, file, offsets) in groups {
+        let (read, decode) = if file_id == base_id {
+            ("remote_take_b_read", "remote_take_b_decode")
+        } else {
+            ("remote_take_f_read", "remote_take_f_decode")
+        };
+        check(read)?;
         let scored = file
             .scored
             .as_ref()
@@ -1212,6 +1232,7 @@ async fn ranked_take(
             fields
         };
         let array = take_file(&file.file, projection, &offsets).await?;
+        check(decode)?;
         let business = decode_business(
             &array,
             dimension,
@@ -1229,6 +1250,7 @@ async fn ranked_take(
             );
         }
     }
+    check("remote_take_restore")?;
     let inline: BTreeMap<_, _> = tail.iter().map(|row| (row.row_ref(), row)).collect();
     ranked
         .into_iter()

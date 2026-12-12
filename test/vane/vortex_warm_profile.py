@@ -53,6 +53,19 @@ BASE_OPEN_MARKERS = (
 BASE_OPEN_STAGES = ("prepare", *(label for _, label in BASE_OPEN_MARKERS))
 
 
+# The fixture publishes B first and appends one F. A file contributes a
+# read/decode pair only if it supplies a final hit. The independently
+# checked cold response determines which pairs the repeat must contain.
+RANKED_TAKE_MARKERS = (
+    ("remote_take_b_read", "base_read"),
+    ("remote_take_b_decode", "base_decode"),
+    ("remote_take_f_read", "fresh_read"),
+    ("remote_take_f_decode", "fresh_decode"),
+    ("remote_take_restore", "restore"),
+)
+RANKED_TAKE_STAGES = ("prepare", *(label for _, label in RANKED_TAKE_MARKERS))
+
+
 # A marker labels the work that follows it. Opening a private reader uses
 # two PG connections, capturing the snapshot and opening the ranges one each.
 # The fourth connection remains open until close, outside this measurement.
@@ -218,32 +231,37 @@ class ProfiledAttachedCatalog(AttachedCatalog):
         return result
 
 
-def base_open_profile(start, bounds, markers, frames, intervals, total_tx, total_checks):
+def split_stage(name, stages, start, bounds, markers, frames, intervals, total_tx, total_checks):
     begin, end = bounds
     edges = [begin, *markers, end]
-    require(all(a < b for a, b in pairwise(edges)), "PROFILE_BASE_OPEN_ORDER")
+    require(all(a < b for a, b in pairwise(edges)), f"PROFILE_{name.upper()}_ORDER")
     times, transactions, counts = {}, {}, {}
-    for key, (left, right) in zip(BASE_OPEN_STAGES, pairwise(edges), strict=True):
+    for key, (left, right) in zip(stages, pairwise(edges), strict=True):
         times[key] = right - left
         transactions[key] = sum(max(0, min(right, d) - max(left, a)) for a, _, _, d in frames)
         counts[key] = sum(left <= start + a < right for a, _ in intervals)
     require(
         sum(times.values()) == end - begin and sum(transactions.values()) == total_tx
         and sum(counts.values()) == total_checks,
-        "PROFILE_BASE_OPEN_ACCOUNTING",
+        f"PROFILE_{name.upper()}_ACCOUNTING",
     )
     return {
-        "base_open_offsets_ns": [edge - start for edge in edges],
-        "base_open_ns": times, "base_open_transaction_ns": transactions, "base_open_recheck_count": counts,
+        f"{name}_offsets_ns": [edge - start for edge in edges],
+        f"{name}_ns": times, f"{name}_transaction_ns": transactions, f"{name}_recheck_count": counts,
     }
 
 
-def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
+def decode_profile(response, start, stop, trace, *, filtered, base_hit, fresh_hit, inline_hit):
     # Both processes run on this Linux host. The driver reports absolute
     # CLOCK_MONOTONIC ns. Never accept missing stages or guess a clock offset.
     encoded, sep, payload = response.partition("\t")
     fields = encoded.split(",")
-    require(sep and len(fields) == len(MARKERS) + len(BASE_OPEN_MARKERS), "PROFILE_MISSING_TIMELINE")
+    take_markers = [
+        (marker, label) for marker, label in RANKED_TAKE_MARKERS
+        if (base_hit or not label.startswith("base_")) and (fresh_hit or not label.startswith("fresh_"))
+    ]
+    expected_count = len(MARKERS) + len(BASE_OPEN_MARKERS) + len(take_markers)
+    require(sep and len(fields) == expected_count, "PROFILE_MISSING_TIMELINE")
     events = iter(fields)
 
     def stamp(expected):
@@ -259,6 +277,8 @@ def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
         stamps.append(stamp(expected))
         if label == "base_index_open":
             base_markers = [stamp(key) for key, _ in BASE_OPEN_MARKERS]
+        elif label == "ranked_take":
+            take_stamps = [stamp(key) for key, _ in take_markers]
     stamps.append(stop)
     require(all(left <= right for left, right in pairwise(stamps)), "PROFILE_CLOCK_ORDER")
     require(stamps[1] < stamps[-2], "PROFILE_EMPTY_QUERY")
@@ -312,7 +332,7 @@ def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
     # Every query in this fixture reads both B and F. Read batching varies,
     # so check coverage without prescribing a number of range operations.
     for stage in (
-        "base_index_open", "spfresh_search", "base_rescore", "fresh_open_filter", "fresh_score", "ranked_take",
+        "base_index_open", "spfresh_search", "base_rescore", "fresh_open_filter", "fresh_score",
     ):
         require(calls[stage] > 0, f"PROFILE_MISSING_CHECK_{stage.upper()}")
     require(bool(calls["base_predicate"]) == filtered, "PROFILE_PREDICATE_CHECK")
@@ -343,10 +363,19 @@ def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
         "PROFILE_ACCOUNTING",
     )
     base = labels.index("base_index_open")
-    detail.update(base_open_profile(
-        start, stamps[base:base + 2], base_markers, frames, intervals,
+    detail.update(split_stage(
+        "base_open", BASE_OPEN_STAGES, start, stamps[base:base + 2], base_markers, frames, intervals,
         transaction_ns["base_index_open"], calls["base_index_open"],
     ))
+    take = labels.index("ranked_take")
+    take_stages = ("prepare", *(label for _, label in take_markers))
+    detail.update(split_stage(
+        "ranked_take", take_stages, start, stamps[take:take + 2], take_stamps, frames, intervals,
+        transaction_ns["ranked_take"], calls["ranked_take"],
+    ))
+    for key in ("base_read", "fresh_read"):
+        if key in take_stages:
+            require(detail["ranked_take_recheck_count"][key] > 0, f"PROFILE_MISSING_CHECK_{key.upper()}")
     return payload, {
         **detail,
         "stage_ns": times, "recheck_ns": nested, "recheck_count": calls,
@@ -403,22 +432,32 @@ def summarize_profiles(pairs):
                 "p95_ms": round(durations[(count * 95 - 1) // 100] / 1e6, 3),
                 "share_pct": round(100 * elapsed / admission_total, 3),
             }
-        base_open = {}
-        for key in BASE_OPEN_STAGES:
-            durations = sorted(p["base_open_ns"][key] for p in profiles)
-            elapsed = sum(durations)
-            transactions = sum(p["base_open_transaction_ns"][key] for p in profiles)
-            base_open[key] = {
-                "mean_ms": round(elapsed / count / 1e6, 3),
-                "p95_ms": round(durations[(count * 95 - 1) // 100] / 1e6, 3),
-                "mean_transaction_ms": round(transactions / count / 1e6, 3),
-                "mean_outside_transaction_ms": round((elapsed - transactions) / count / 1e6, 3),
-                "rechecks": sum(p["base_open_recheck_count"][key] for p in profiles),
-            }
+        def substage_summary(name, keys):
+            result = {}
+            for key in keys:
+                active = [p for p in profiles if key in p[f"{name}_ns"]]
+                if not active:
+                    continue
+                durations = sorted(p[f"{name}_ns"][key] for p in active)
+                elapsed = sum(durations)
+                transactions = sum(p[f"{name}_transaction_ns"][key] for p in active)
+                n = len(active)
+                result[key] = {
+                    "mean_ms": round(elapsed / n / 1e6, 3),
+                    "p95_ms": round(durations[(n * 95 - 1) // 100] / 1e6, 3),
+                    "mean_transaction_ms": round(transactions / n / 1e6, 3),
+                    "mean_outside_transaction_ms": round((elapsed - transactions) / n / 1e6, 3),
+                    "rechecks": sum(p[f"{name}_recheck_count"][key] for p in active),
+                }
+                if name == "ranked_take":
+                    result[key]["queries"] = n
+            return result
+
         nested = sum(sum(p["recheck_ns"].values()) for p in profiles)
         return {
             "admission": admission,
-            "base_open": base_open,
+            "base_open": substage_summary("base_open", BASE_OPEN_STAGES),
+            "ranked_take": substage_summary("ranked_take", RANKED_TAKE_STAGES),
             **transaction_metrics(STAGES, total),
             "queries": count, "mean_ms": round(total / count / 1e6, 3),
             "rechecks": sum(s["rechecks"] for s in stages.values()),
