@@ -17,7 +17,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -25,7 +25,7 @@ sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 
 import vortex_static_b_broker as broker
 from vortex_bound_catalog import BoundCatalog, pack_binding
-from vortex_postgres_metadata import TypedMetadata
+from vortex_postgres_metadata import MetadataError, TypedMetadata
 from vortex_reader_sessions import ReaderReclaimer
 from vortex_remote_backend import (
     RANGE_BLOCK_BYTES,
@@ -571,6 +571,92 @@ def broker_peer(path, context):
             yield peer, stream
 
 
+def check_pinned_view(bound, context):
+    """Exercise the two-statement validation, including a blocked reader."""
+    backend = bound.backend
+    session = bound.open_session(str(uuid.uuid4()), str(uuid.uuid4()))
+    reader = str(uuid.uuid4())
+
+    def expect(code, action):
+        try:
+            action()
+        except (ContractError, MetadataError) as error:
+            assert str(error) == code, (error, code)
+        else:
+            raise AssertionError(f"ReadView unexpectedly accepted {code}")
+
+    try:
+        bound.capture(session, *context, reader, kind="static_b")
+        with backend.connect() as c:
+            def recheck():
+                return bound._materialization_view(c, session, reader, include_identity=False)
+
+            with c.transaction(force_rollback=True):
+                full = bound._materialization_view(c, session, reader)
+                assert full.pop("identity")["source"]["table_uuid"] == context[1]
+                counted = Mock(wraps=c)
+                assert bound._materialization_view(counted, session, reader, include_identity=False) == full
+                assert counted.execute.call_count == 2
+                assert "FOR UPDATE" in counted.execute.call_args_list[0].args[0]
+
+            # Each change is private to a rolled-back transaction. Preserve
+            # both rejection precedence and the distinction between failures.
+            for statement, params, code in (
+                ("DELETE FROM typed_catalog", (), "UNSUPPORTED_TYPED_LAYOUT"),
+                ("UPDATE reader_sessions SET owner_uuid=%s WHERE session_uuid=%s",
+                 (uuid.uuid4(), session.id), "READER_FENCED"),
+                ("UPDATE reader_sessions SET backend_pid=backend_pid+1 WHERE session_uuid=%s",
+                 (session.id,), "READER_FENCED"),
+                ("DELETE FROM reader_session_views WHERE reader=%s", (reader,), "READER_VIEW_OWNER_MISMATCH"),
+                ("UPDATE readers SET closed=true WHERE id=%s", (reader,), "VIEW_CLOSED"),
+                ("DELETE FROM refs WHERE kind='reader' AND holder=%s", (reader,), "VIEW_NOT_PINNED"),
+            ):
+                with c.transaction(force_rollback=True):
+                    assert c.execute(statement, params).rowcount
+                    expect(code, recheck)
+
+            # The owner row and connection stay live, but the exact lifetime
+            # lock must also be present on that backend.
+            assert session.connection.execute(
+                "SELECT pg_advisory_unlock(%s) AS released", (session.key,)
+            ).fetchone()["released"]
+            try:
+                with c.transaction(force_rollback=True):
+                    expect("READER_DISCONNECTED", recheck)
+            finally:
+                session.connection.execute("SELECT pg_advisory_lock(%s)", (session.key,))
+
+        def wait_for_revocation():
+            with bound.open_ranges(session, reader) as view, backend.connect() as writer:
+                view.authorize()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with writer.transaction():
+                        backend._control(writer)
+                        writer.execute("UPDATE readers SET closed=true WHERE id=%s", (reader,))
+                        pending = pool.submit(view.authorize)
+                        deadline = time.monotonic() + 5
+                        while not writer.execute(
+                            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() "
+                            "AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting"
+                        ).fetchone()["waiting"]:
+                            assert not pending.done() and time.monotonic() < deadline
+                            time.sleep(0.01)
+                    # Only the statement after the lock wait can see the
+                    # revocation. A single joined FOR UPDATE would be stale.
+                    pending.result(timeout=10)
+                    # Fail before the context's separate final authorization
+                    # could reject and conceal a stale success above.
+                    raise AssertionError("Control-lock waiter accepted a revoked ReadView")
+
+        expect("VIEW_CLOSED", wait_for_revocation)
+    finally:
+        try:
+            bound.close_broker_query(session, reader)
+        finally:
+            session.disconnect()
+    require_no_pins(backend)
+
+
 def check_idle_view(server, context):
     with (
         patch.object(server, "frame_timeout", 0.15),
@@ -994,6 +1080,8 @@ def exercise(args, services):
             with sql_client(
                 args.driver, socket, args.output_dir / "cache-corrupt"
             ) as sql:
+                sql("PROFILE VORTEX SELECT error('profile-query-failure')", "profile-query-failure")
+                assert sql("SELECT 42") == "42"
                 objects, posting_start = publish(
                     server.bound,
                     context,
@@ -1020,6 +1108,7 @@ def exercise(args, services):
             query = f"SELECT id FROM ducklake_vortex_remote_search({search_args(context, rows[1170]['embedding'])})"
             cancel_during_range(args, backend, socket, store, query)
             cancel_during_delivery(args, backend, socket, query)
+            check_pinned_view(server.bound, context)
             check_idle_view(server, context)
             check_cancelled_origin_limit(args, server, store, context, query)
             check_reader_lifetime(server, store, context, active_get=False)

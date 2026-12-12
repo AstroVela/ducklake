@@ -14,15 +14,20 @@ def _operation_key(lifetime_key):
     return struct.unpack("!ii", lifetime_key.to_bytes(8, "big", signed=True))
 
 
-def _lifetime_lock_held(c, key, pid, started):
+LIFETIME_LOCK_SQL = """SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE
+    l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock' AND l.objsubid=1
+    AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+    AND l.pid=%s AND a.backend_start=%s AND l.classid=%s AND l.objid=%s"""
+OWNED_VIEW_SQL = "SELECT 1 FROM reader_session_views WHERE reader=%s AND session_uuid=%s AND session_fence=%s"
+
+
+def _lifetime_parameters(key, pid, started):
     bits = key & (2**64 - 1)
-    return c.execute(
-        """SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE
-        l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock' AND l.objsubid=1
-        AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
-        AND l.pid=%s AND a.backend_start=%s AND l.classid=%s AND l.objid=%s""",
-        (pid, started, bits >> 32, bits & (2**32 - 1)),
-    ).fetchone() is not None
+    return pid, started, bits >> 32, bits & (2**32 - 1)
+
+
+def _lifetime_lock_held(c, key, pid, started):
+    return c.execute(LIFETIME_LOCK_SQL, _lifetime_parameters(key, pid, started)).fetchone() is not None
 
 
 class ReaderSession:
@@ -68,16 +73,17 @@ class ReaderSession:
         # Disconnecting this holder never removes durable pins or changes metadata.
         self.connection.close()
 
-    def require_lock(self, c):
+    def _require_connection(self):
         require(not self.connection.closed and self.connection.info.backend_pid == self.pid, "READER_DISCONNECTED")
+
+    def require_lock(self, c):
+        self._require_connection()
         require(
             _lifetime_lock_held(c, self.key, self.pid, self.started),
             "READER_DISCONNECTED",
         )
 
-    def require_active(self, c):
-        self.metadata.catalog(c)
-        row = c.execute("SELECT * FROM reader_sessions WHERE session_uuid=%s", (canonical_uuid(self.id),)).fetchone()
+    def _require_owner(self, row):
         require(
             row
             and row["state"] == "active"
@@ -88,6 +94,11 @@ class ReaderSession:
             and row["backend_start"] == self.started,
             "READER_FENCED",
         )
+
+    def require_active(self, c):
+        self.metadata.catalog(c)
+        row = c.execute("SELECT * FROM reader_sessions WHERE session_uuid=%s", (canonical_uuid(self.id),)).fetchone()
+        self._require_owner(row)
         self.require_lock(c)
 
     @contextmanager
@@ -108,12 +119,43 @@ class ReaderSession:
 
     def view(self, c, reader):
         require(
-            c.execute(
-                "SELECT 1 FROM reader_session_views WHERE reader=%s AND session_uuid=%s AND session_fence=%s",
-                (reader, canonical_uuid(self.id), self.fence),
-            ).fetchone(),
+            c.execute(OWNED_VIEW_SQL, (reader, canonical_uuid(self.id), self.fence)).fetchone(),
             "READER_VIEW_OWNER_MISMATCH",
         )
+
+    def pinned_view(self, c, reader, *, include_identity):
+        # The caller already holds the control row. Use a fresh READ COMMITTED
+        # statement after that lock, including on every cache hit. An anchor
+        # row preserves the specific rejection even if a joined row is gone.
+        session = canonical_uuid(self.id)
+        identity = ",b.identity" if include_identity else ""
+        row = c.execute(
+            f"""SELECT t.layout,s.state,s.fence,s.owner_uuid,s.lock_key,s.backend_pid,s.backend_start,
+                EXISTS ({LIFETIME_LOCK_SQL}) AS lifetime_held,
+                EXISTS ({OWNED_VIEW_SQL}) AS owns_view,
+                ARRAY(SELECT unit FROM refs WHERE kind='reader' AND holder=%s) AS pins,
+                r.id,r.kind,r.root,r.revision,r.units,r.closed,b.table_uuid,b.snapshot_id{identity}
+            FROM (VALUES (1)) AS anchor(n)
+            LEFT JOIN typed_catalog t ON t.singleton
+            LEFT JOIN reader_sessions s ON s.session_uuid=%s
+            LEFT JOIN readers r ON r.id=%s AND NOT r.closed
+            LEFT JOIN bound_readers b ON b.reader=r.id""",
+            (
+                *_lifetime_parameters(self.key, self.pid, self.started),
+                reader, session, self.fence, reader, session, reader,
+            ),
+        ).fetchone()
+        self.metadata.require_layout(row)
+        self._require_owner(row)
+        self._require_connection()
+        require(row["lifetime_held"], "READER_DISCONNECTED")
+        require(row["owns_view"], "READER_VIEW_OWNER_MISMATCH")
+        require(row["table_uuid"] is not None, "VIEW_CLOSED")
+        require(set(row["pins"]) == set(row["units"]), "VIEW_NOT_PINNED")
+        fields = ("id", "kind", "root", "revision", "units", "closed", "table_uuid", "snapshot_id")
+        if include_identity:
+            fields += ("identity",)
+        return {field: row[field] for field in fields}
 
 
 class ReaderReclaimer:

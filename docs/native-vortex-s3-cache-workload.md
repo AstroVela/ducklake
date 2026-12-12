@@ -1,15 +1,15 @@
 # R6 MinIO 三级缓存负载验收
 
-本轮以 [R6 MinIO/S3 资格](native-vortex-s3-qualification.md) 的
+初版（#125）以 [R6 MinIO/S3 资格](native-vortex-s3-qualification.md) 的
 `b5c16775` 为基线，在真实 HTTPS MinIO 和 PostgreSQL-backed DuckLake
 原生 SQL 路径上测量 S3 冷读、NVMe 重启首查与同进程 RAM 热读。沿用已发布的
-SPFresh 静态 B、Vortex block cache 和 R6 version/pin 契约；不修改 C++ / Rust、
+SPFresh 静态 B、Vortex block cache 和 R6 version/pin 契约。当时未修改 C++ / Rust、
 缓存大小或 posting 路由，不添加兼容层或对象存储 fallback。
 
-这是一项可复现的**单节点、两核、单客户端闭环**基准。不是生产并发容量、远端
-网络 RTT、AWS、HA 或硬件 NVMe sector-level I/O 的资格证明。
+这是一项可复现的**单节点、两核、单客户端闭环**基准。生产并发容量、远端
+网络 RTT、AWS、HA 和硬件 NVMe sector-level I/O 需要单独验证。
 
-[总 roadmap](ducklake-vortex-design-roadmap.md) · [单查询重启验收](native-vortex-remote-static-b.md#sql-worker-restart)
+[总 roadmap](ducklake-vortex-design-roadmap.md) · [RAM 热路径分解](#ram-热路径分解与-postgresql-往返) · [单查询重启验收](native-vortex-remote-static-b.md#sql-worker-restart)
 
 ## 固定输入
 
@@ -263,3 +263,113 @@ RAM steady 的 20 次查询为 0 次／0 bytes；两段 S3 Range GET 均为 0。
 收尾可执行修订 `50633a232b254778bd58c856bc1a48459410d57d` 进一步让 instrumented 起停表与 strace 共用时间边界，预拒绝原生不支持的 output 路径，并保留服务启动失败的清理次因；未改变主 uninstrumented SQL 计时。对原始 100-query 物证的 202 个已计时 trace 窗口，两端以各自 wall span 与原计时差加原 margin 做保守收紧（最大额外 margin 22,801 ns），全部 707 个区间重判的设备计数、字节和零歧义门槛仍完全一致。该修订的 8-query real smoke 通过共享时间边界校验、两服务 exit 0，非法路径在创建目录／服务前拒绝。这样保留确切的 100-query 实测来源，也避免为纯物证边界和清理修复反复重复长负载。
 
 最终可执行修订 `e7f99d3f4d372f284767416985673d55d7f7c710` 再使 SQL 时钟和 origin event cursor 采样、broker 事件登记在同一短锁下线性化（锁不跨网络或 trace I/O），防止停表后完成的请求被提前归属。确定性的双线程负对照分别覆盖成功和失败的 SQL 响应：停表记录未计入延迟 success，broker join 后按原 attempt token 正确归属。该修订的 56 项 workload guard 与 26 项基础验收单测、真实 PostgreSQL／三种 TLS/SDK deadline 负对照、路径预检及完整 8-query real smoke 均通过；后者的 origin token 归属差异为 0，MinIO 与 PostgreSQL 受控退出码均为 0，精确清理 3 个版本（残留 0）。原始 101 worker／707 trace 区间（含收紧的 202 个计时窗）也使用最终 parser 再次核验通过。正式 100-query 性能数字仍取上述 `5cbdaf7` 实测，未用 smoke 替代或声称在最终修订重测全部 100 条。
+
+## RAM 热路径分解与 PostgreSQL 往返
+
+在上方复现命令追加 `--profile-warm` 即可采集诊断数据。原生测试驱动需与本次
+源码一同构建。默认关闭。启用后仅对每条配对查询的同进程重查采样。冷读、
+重启首查、独立 strace 物证和固定闭环 trace 使用原有 SQL 协议。测试驱动用
+`PROFILE VORTEX` 命令把时间线与业务结果分开传回，SQL 结果、线上函数签名、
+缓存容量和 SPFresh 参数保持不变。诊断运行包含观测和传输额外时间，需区分于
+上文 #125 的历史样本。
+
+### 读报告
+
+- `warm_profile.markers` 记录原生阶段顺序。每条
+  `pairs[].same_process_repeat.warm_profile.boundary_offsets_ns` 从客户端提交
+  计时零点开始，依次为每个 marker 的偏移和完整响应结束时间。原生驱动与
+  Python 进程在同一 Linux 主机使用单调时钟。当前固定输入只有一个 B 和一个 F，
+  要求两个本地文件探测和完整的有序阶段。缺少标记、次序错误、超出客户端
+  计时范围或缺少下列必要的 PostgreSQL 校验记录时，运行失败。
+- `stage_ns` 将 SQL 端到端耗时分到互不重叠的区间。连续的本地文件探测合计为
+  `local_prepare`。原生 `native_capture` 含 PostgreSQL DuckLake 快照及 T 捕获。
+  `broker_admission` 含连接、登记 reader、固定版本和返回描述符。
+  `base_index_open` 含 B 源文件和索引打开。`spfresh_search` 含候选检索与校验。
+  `base_rescore` 复算候选距离。F 与 T 分别在打分时参与 Top-K，`ranked_take`
+  含最终排序和 B/F 业务列读取，`inline_business` 覆盖 T 命中补取。
+- `recheck_offsets_ns` 只统计首次完整 admission 之后，同一 reader 的
+  `_materialization_view` 重检，含控制行锁等待和数据库返回。首次完整校验另存
+  `initial_check_offsets_ns`。事务的 BEGIN、SET LOCAL、ROLLBACK、broker 排队与
+  socket 开销不在重检区间内。重检区间必须有序、非空、不重叠。
+  在这组固定输入下，B 打开、候选检索、复算、F 打开与打分、结果物化各需观察到
+  重检，B 过滤的重检取决于查询是否带过滤条件。读取批次可变，跨阶段的读取重检
+  按重叠长度拆分，次数归入起始阶段。交付、发布和关闭各需一次完整的同步重检。
+  仅当冷读校验确认有 T 命中时，补取阶段还需一次完整重检。
+  **重检时间已包含在阶段耗时中，
+  不能再加一次。** 它衡量墙钟区间，不能推断其中全部是数据库 CPU 时间。
+- `warm_profile.summary` 按全部、过滤和不过滤分别汇总。阶段占比按累计纳秒
+  计算，分位数从单条样本独立计算，各阶段 p95 不可相加。独立 strace 重放仍
+  逐条要求重启时读 NVMe 文件、RAM 重查无设备读取，两个热阶段都无回源。
+
+### 每次重检由七条 SQL 减至两条
+
+原来先锁定 control，再分别读取 typed layout、reader session、lifetime advisory
+lock、视图归属、Reader/BoundReader 和 pin 集合。现在仍以独立的
+`SELECT ... FOR UPDATE` 校验并锁定 control。获取锁后再发一条 READ COMMITTED
+查询，在同一语句中读取其余证明。保留第二条语句的快照边界，等待锁的读者
+才能看到上一位持锁者刚提交的视图关闭或 pin 撤销。这里的语句数仅计校验本身，
+不含事务管理。
+
+每次授权仍检查 session owner、fence、backend PID 与启动时间、精确 lifetime
+锁、reader 状态和完整 pin 集合。首次捕获读取完整 identity，静态 B 后续重检
+沿用原投影。普通向量和 SQL 物化仍读取完整 identity。没有缓存授权结果。
+真实 PostgreSQL 回归覆盖布局缺失、owner 或 PID 变化、丢失视图归属、关闭、
+撤销 pin、仅释放 lifetime 锁，以及持锁写者在授权等待期间提交关闭的场景。
+
+### 相同输入的两轮本机实测
+
+两轮均以 `--query-count 100 --profile-warm` 依次执行，两个 CPU 核（6、7）、
+单客户端串行、独立 PostgreSQL 与 MinIO HTTPS/STS 环境。每轮均包含 50 条过滤和
+50 条不过滤查询。每组重启和 RAM 重查都无 S3 请求。两轮各 100 条物理分层
+验证均通过，逐查询 Top-10 ID 顺序、路由计数、召回与距离门槛记录一致，
+最低／平均 Recall@10 为 0.800／0.991。每轮清理 3 个版本，残留 0。
+
+| RAM 重查 | 均值 ms | p50 ms | p95 ms | p99 ms | 串行 service QPS | 重检总次数 | 重检均值 ms/查询 | 重检占比 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 全部 · 优化前 | 610.151 | 596.353 | 771.236 | 815.021 | 1.6389 | 27,171 | 320.855 | 52.6% |
+| 全部 · 优化后 | 459.522 | 451.090 | 574.692 | 607.981 | 2.1762 | 27,171 | 175.541 | 38.2% |
+| 过滤 · 优化前 | 666.375 | 650.723 | 786.049 | 884.496 | 1.5007 | 15,498 | 364.550 | 54.7% |
+| 过滤 · 优化后 | 494.504 | 483.665 | 586.007 | 755.059 | 2.0222 | 15,494 | 197.596 | 40.0% |
+| 不过滤 · 优化前 | 553.927 | 542.474 | 708.285 | 796.205 | 1.8053 | 11,673 | 277.161 | 50.0% |
+| 不过滤 · 优化后 | 424.539 | 405.725 | 574.692 | 598.828 | 2.3555 | 11,677 | 153.486 | 36.2% |
+
+按相同 query ID 配对，97/100 条 RAM 重查耗时缩短，耗时差值（前减后）的中位数
+为 141.360 ms。两轮均值下降 24.7%，p95 下降 25.5%，
+重检合计耗时下降 45.3%。57/100 条查询的重检次数相同。
+其余 43 条的次数差异都出现在 `ranked_take`，23 条增加 4 次，17 条减少 4 次，
+3 条减少 8 次。两轮总次数恰好相同，不代表每条查询的底层读取分组都相同。
+单看次数完全相同的 57 条，RAM 重查均值也从 603.749 ms 降到 463.935 ms。
+两轮前后顺序固定，主机调度和本地存储负载会影响对照，不能据此预测云端或多客户端结果。
+
+| 主要阶段（每条均值） | 优化前 ms | 其中重检 ms | 优化后 ms | 其中重检 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 原生快照与 T 捕获 | 13.512 | 0.000 | 12.815 | 0.000 |
+| broker 准入 | 96.674 | 0.000 | 88.649 | 0.000 |
+| B 源文件与索引打开 | 128.096 | 76.026 | 94.518 | 44.361 |
+| B 过滤 | 39.319 | 28.471 | 26.486 | 15.130 |
+| SPFresh 候选搜索 | 22.148 | 11.381 | 16.814 | 6.042 |
+| B 向量复算 | 80.376 | 55.440 | 56.699 | 30.059 |
+| F 打开与过滤 | 23.807 | 17.163 | 15.722 | 8.928 |
+| F 向量打分 | 30.246 | 21.857 | 20.188 | 11.534 |
+| T 向量打分 | 0.004 | 0.000 | 0.004 | 0.000 |
+| Top-K 排序与 B/F 物化 | 148.234 | 107.016 | 101.611 | 57.614 |
+| 命中 T 的业务列补取 | 0.184 | 0.031 | 0.185 | 0.020 |
+| broker 关闭 | 19.239 | 1.151 | 18.832 | 0.608 |
+
+表中列出主要阶段。SQL 启动、提交与接收、驱动解码、发布等其余阶段见完整报告。
+原生搜索代码、packer、已签名 scanner、MinIO 与 profiler 保持一致。两轮原生
+测试驱动的差异是优化后保留 SQL 失败的原始错误，成功查询沿用同一组阶段标记。
+
+| 版本 | 代码提交 | report.json SHA-256 | 测试驱动 SHA-256 |
+| --- | --- | --- | --- |
+| 优化前 | `ad283ad838dfa77f4dc47d711345fafc0481c0e9` | `f8d2e49058b941ffa3140e40e083ddf3d58b8513b4581d35aeca872ddedc04e4` | `cbc38ac5337d55314eb435c97864251e24470ccc9a867a9a4fbb49c4940e464c` |
+| 优化后 | `9b69a0c4dfcccd316bdab3883b6e5280b25de802` | `b269ae970cbd063d4e4965bb3f84a1e1defca1aa4e1a6191215a11c0428b9f5b` | `6a4769d36d852a7a0306ebb4b7aaa888f50e6d8370d9dfb722988a7feeeb4093` |
+
+两轮 workload runner SHA-256 均为 `7012aa7378bb3ecf65d9d81cb4d74e8d209c73d229eed83f759b0b4c3b33f03b`，
+分阶段统计模块 SHA-256 为 `0b65372fafb7fddd4a53c6dc50a0c46d64c027cf06cf4b0af81693549f41e249`。
+沿用上表中 pack、postgres_extension 和 MinIO 的工件指纹，复现时从相应提交构建驱动。
+
+上表记录两轮采样时的代码。之后加严了诊断校验，未改动查询和授权路径。
+用新校验器重放这 200 条原始时间线，逐条分解与分组汇总均保持一致。
+逐条分别删除交付、发布、关闭记录，另对 6 条命中 T 的样本删除补取记录，
+共构造 606 个缺失记录的反例，全部被拒绝。

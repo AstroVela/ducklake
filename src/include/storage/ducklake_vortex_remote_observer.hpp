@@ -13,4 +13,17 @@ public:
 	virtual bool OnAdmitted(ClientContext &context) noexcept = 0;
 };
 
+// Optional observer for the native integration driver. Rust stage names are
+// borrowed only for this callback. Observing a stage cannot cancel a query.
+class DuckLakeVortexRemoteStageObserver : public ClientContextState {
+public:
+	static constexpr const char *KEY = "ducklake_vortex_remote_stage_observer";
+	virtual void OnStage(const char *stage, uint64_t length) noexcept = 0;
+
+	template <size_t N>
+	void Mark(const char (&stage)[N]) noexcept {
+		OnStage(stage, N - 1);
+	}
+};
+
 } // namespace duckdb
