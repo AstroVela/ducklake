@@ -160,6 +160,23 @@ class WarmProfileTests(unittest.TestCase):
             with self.subTest(predicate=predicate, hit=hit), self.assertRaises(ContractError):
                 self.decode(checks, filtered=predicate, inline_hit=hit)
 
+    def test_profile_failures_keep_the_stage_code_in_partial_reports(self):
+        missing_ann = self.checks[:2] + self.checks[3:]
+        wrong_publish = [*self.checks[:-2], self.check(17), self.checks[-1]]
+        for checks, expected in (
+            (missing_ann, "PROFILE_MISSING_CHECK_SPFRESH_SEARCH"),
+            (wrong_publish, "PROFILE_CHECK_WINDOW_PUBLISH"),
+        ):
+            with self.subTest(expected=expected):
+                pair = {}
+                with self.assertRaises(ContractError) as caught, w.recording(pair):
+                    pair["stage"] = "ram_query"
+                    self.decode(checks)
+                self.assertEqual(pair["state"], "failed")
+                self.assertEqual(pair["failure"]["stage"], "ram_query")
+                self.assertEqual(pair["failure"]["check"], expected)
+                self.assertEqual(w.failure_details("measurement", caught.exception)["check"], expected)
+
     def test_group_summary_weights_raw_time_and_counts_calls_once(self):
         pairs = []
         for i, group in enumerate(("filtered", "unfiltered")):

@@ -124,7 +124,7 @@ def decode_profile(response, start, stop, checks, *, filtered, inline_hit):
     for stage in (
         "base_index_open", "spfresh_search", "base_rescore", "fresh_open_filter", "fresh_score", "ranked_take",
     ):
-        require(calls[stage] > 0, f"PROFILE_MISSING_CHECK_{stage}")
+        require(calls[stage] > 0, f"PROFILE_MISSING_CHECK_{stage.upper()}")
     require(bool(calls["base_predicate"]) == filtered, "PROFILE_PREDICATE_CHECK")
 
     # After ranked_take, the only remaining checks are synchronous. Rust
@@ -140,7 +140,7 @@ def decode_profile(response, start, stop, checks, *, filtered, inline_hit):
     require(len(tail) == len(delivery), "PROFILE_DELIVERY_CHECK_COUNT")
     for name, (left, right) in zip(delivery, tail):
         i = labels.index(name)
-        require(stamps[i] <= left < right <= stamps[i + 1], f"PROFILE_CHECK_WINDOW_{name}")
+        require(stamps[i] <= left < right <= stamps[i + 1], f"PROFILE_CHECK_WINDOW_{name.upper()}")
     require(
         sum(times.values()) == stop - start and sum(calls.values()) == len(intervals)
         and sum(nested.values()) == sum(b - a for a, b in intervals)
