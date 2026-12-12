@@ -1,5 +1,6 @@
 #include "storage/ducklake_vortex_search.hpp"
 #include "storage/ducklake_vortex_control.hpp"
+#include "storage/ducklake_vortex_remote_observer.hpp"
 #include "duckdb/common/opener_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -181,14 +182,20 @@ struct AttachedTable {
 };
 
 AttachedTable ResolveAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
-                                const string &table_name) {
+                                const string &table_name, DuckLakeVortexRemoteStageObserver *stages) {
 	if (!DuckLakeVortexSearch::UsesPostgresMetadata(catalog) || !context.transaction.IsAutoCommit()) {
 		throw InvalidInputException("Vortex attachments require PostgreSQL DuckLake metadata and autocommit");
 	}
 	auto &lake = catalog.Cast<DuckLakeCatalog>();
 	auto capture = LockAttachedCapture(context);
 	auto &transaction = DuckLakeTransaction::Get(context, lake);
+	if (stages) {
+		stages->Mark("capture_preflight");
+	}
 	auto verification = make_uniq<AttachedMetadataScope>(transaction);
+	if (stages) {
+		stages->Mark("capture_snapshot");
+	}
 	auto snapshot = transaction.GetSnapshot();
 	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table_name, QueryErrorContext());
 	auto entry = lake.GetEntry(context, schema_name, lookup, OnEntryNotFound::THROW_EXCEPTION);
@@ -323,7 +330,7 @@ bool IsInlineText(const LogicalType &type) {
 
 string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog &catalog, const string &schema_name,
                                                 const string &table_name) try {
-	auto attached = ResolveAttachment(context, catalog, schema_name, table_name);
+	auto attached = ResolveAttachment(context, catalog, schema_name, table_name, nullptr);
 	auto files = attached.transaction.GetMetadataManager().GetVortexSnapshotFiles(attached.table, attached.snapshot, 1);
 	if (files.front().row_count < 65) {
 		throw InvalidInputException("Publishing a static B source requires at least 65 rows");
@@ -344,10 +351,13 @@ string DuckLakeVortexSearch::DescribeAttachment(ClientContext &context, Catalog 
 	throw;
 }
 
-DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContext &context, Catalog &catalog,
-                                                                    const string &schema_name, const string &table_name,
-                                                                    idx_t dimension) try {
-	auto attached = ResolveAttachment(context, catalog, schema_name, table_name);
+DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(
+    ClientContext &context, Catalog &catalog, const string &schema_name, const string &table_name, idx_t dimension,
+    DuckLakeVortexRemoteStageObserver *stages) try {
+	auto attached = ResolveAttachment(context, catalog, schema_name, table_name, stages);
+	if (stages) {
+		stages->Mark("capture_files");
+	}
 	auto &metadata = attached.transaction.GetMetadataManager();
 	auto files = metadata.GetVortexSnapshotFiles(attached.table, attached.snapshot, 17);
 	ViewJSON json;
@@ -363,6 +373,9 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 		yyjson_mut_arr_append(encoded_files, entry);
 	}
 
+	if (stages) {
+		stages->Mark("capture_inline_admit");
+	}
 	DuckLakeVortexAttachedQuery query {attached.transaction, attached.snapshot, {}, {}, {},
 	                                  Value(LogicalType::BIGINT), Value(LogicalType::VARCHAR), false};
 	auto initial_default = [&](idx_t index) -> const Value & {
@@ -437,6 +450,9 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 		admitted.push_back({source.table_name, std::move(columns), visible});
 	}
 
+	if (stages) {
+		stages->Mark("capture_inline_read");
+	}
 	ViewJSON tail;
 	auto candidates = tail.Array();
 	idx_t count = 0, expected = 0;
@@ -500,6 +516,9 @@ DuckLakeVortexAttachedQuery DuckLakeVortexSearch::CaptureAttachment(ClientContex
 		if (count != expected) {
 			throw TransactionException("DuckLake T rows disagree with snapshot visibility");
 		}
+	}
+	if (stages) {
+		stages->Mark("capture_encode");
 	}
 	query.tail = tail.Finish(candidates);
 	if (query.tail.size() > MAX_T_SERIALIZED_BYTES) {

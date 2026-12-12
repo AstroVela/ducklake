@@ -315,8 +315,8 @@ static void ExecuteSearch(ClientContext &context, TableFunctionInput &input, Dat
 			if (state.stages) {
 				state.stages->Mark("capture");
 			}
-			auto attachment = DuckLakeVortexSearch::CaptureAttachment(context, catalog, options.schema, options.table,
-			                                                          bind.request.query.size());
+			auto attachment = DuckLakeVortexSearch::CaptureAttachment(
+			    context, catalog, options.schema, options.table, bind.request.query.size(), state.stages.get());
 			if (state.stages) {
 				state.stages->Mark("captured");
 			}

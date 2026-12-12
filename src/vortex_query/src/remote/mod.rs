@@ -473,16 +473,16 @@ impl Node {
 // A query/result owns a reference until its ReadView is closed or dropped.
 static NODE: Mutex<Option<Arc<Node>>> = Mutex::new(None);
 
-fn acquire_node() -> VortexResult<Arc<Node>> {
+fn acquire_node() -> VortexResult<(Arc<Node>, bool)> {
     let mut slot = NODE
         .lock()
         .map_err(|_| vortex_err!("Static B node lock poisoned"))?;
     if let Some(node) = slot.as_ref() {
-        return Ok(node.clone());
+        return Ok((node.clone(), false));
     }
     let node = Arc::new(Node::open()?);
     *slot = Some(node.clone());
-    Ok(node)
+    Ok((node, true))
 }
 
 pub(crate) fn close_node() -> VortexResult<()> {
@@ -604,7 +604,14 @@ pub(crate) fn search(
         "Invalid Static B search arguments"
     );
     check("remote_open")?;
-    let node = acquire_node()?;
+    let (node, opened) = acquire_node()?;
+    // Report the observed path after releasing the registry lock. This
+    // distinguishes recovery on the first query from a same-process hit.
+    check(if opened {
+        "remote_node_opened"
+    } else {
+        "remote_node_reused"
+    })?;
     // Any candidate can be the remote B, whose native file may already be gone. Hold every
     // available local inode before asking the broker to admit the view. Prepare the files in
     // interruptible, bounded local work before taking a broker connection.

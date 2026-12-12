@@ -74,6 +74,10 @@ class WarmProfileTests(unittest.TestCase):
             (name, 7_000_000 + (i + 1) * 50_000)
             for i, (name, _) in enumerate(w.warm.ADMISSION_MARKERS)
         ]
+        self.retirement = [
+            (name, 20_400_000 + i * 50_000)
+            for i, (name, _) in enumerate(w.warm.CLOSE_MARKERS[2:])
+        ]
         self.checks = [
             ("reader", True, 7_800_000, 7_850_000),
             self.check(8),
@@ -94,19 +98,26 @@ class WarmProfileTests(unittest.TestCase):
         return [(a - 30_000, a - 10_000, b + 10_000, b + 40_000) for _, _, a, b in checks[1:]]
 
     def decode(self, checks, *, inline_hit=False, filtered=False, response=None, end=None, frames=None,
-               base_hit=True, fresh_hit=False):
+               base_hit=True, fresh_hit=False, phase="same_process_repeat", closed_reader="reader"):
         if frames is None:
             frames = self.frames(checks)
         return w.warm.decode_profile(
-            self.response(base_hit, fresh_hit) if response is None else response, 0, self.end if end is None else end,
-            w.warm.WarmTrace(checks, self.events, frames), inline_hit=inline_hit, filtered=filtered,
+            self.response(base_hit, fresh_hit, phase) if response is None else response,
+            0, self.end if end is None else end,
+            w.warm.WarmTrace(checks, self.events, frames, self.retirement, closed_reader),
+            phase=phase, inline_hit=inline_hit, filtered=filtered,
             b_candidates=10, base_hit=base_hit, fresh_hit=fresh_hit,
         )
 
-    def response(self, base_hit=True, fresh_hit=False):
+    def response(self, base_hit=True, fresh_hit=False, phase="same_process_repeat"):
         events = []
         for (name, _), stamp in zip(w.warm.MARKERS, self.stamps, strict=True):
             events.append(f"{name}={stamp}")
+            if name == "capture":
+                for i, (key, _) in enumerate(w.warm.CAPTURE_MARKERS, 1):
+                    events.append(f"{key}={stamp + i * 100_000}")
+            if name == "remote_open" and stamp == 4_000_000:
+                events.append(f"{w.warm.NODE_MARKERS[phase]}=4100000")
             if name == "remote_admitted":
                 offsets = (100_000, 250_000, 400_000, 700_000, 900_000)
                 for (key, _), offset in zip(w.warm.BASE_OPEN_MARKERS, offsets, strict=True):
@@ -120,6 +131,106 @@ class WarmProfileTests(unittest.TestCase):
                     events.extend(("remote_take_f_read=15400000", "remote_take_f_decode=15700000"))
                 events.append("remote_take_restore=15900000")
         return ",".join(events) + '\t{"hits":[]}'
+
+    def test_restart_requires_new_node_and_warm_requires_reuse(self):
+        for phase, other in (("nvme_restart", "same_process_repeat"), ("same_process_repeat", "nvme_restart")):
+            _, sample = self.decode(self.checks, phase=phase)
+            self.assertEqual(sample["capture_offsets_ns"], [
+                2_000_000, 2_100_000, 2_200_000, 2_300_000, 2_400_000, 2_500_000, 2_600_000, 3_000_000,
+            ])
+            self.assertEqual(sum(sample["capture_ns"].values()), sample["stage_ns"]["native_capture"])
+            self.assertEqual(sample["local_ns"], {"acquire_node": 100_000, "prepare_files": 2_900_000})
+            self.assertEqual(sum(sample["local_ns"].values()), sample["stage_ns"]["local_prepare"])
+            with self.assertRaisesRegex(ContractError, "PROFILE_STAGE_SEQUENCE"):
+                self.decode(self.checks, phase=phase, response=self.response(phase=other))
+        for bad in (
+            self.response().replace("remote_node_reused=4100000", "remote_node_reused=5000000"),
+            self.response().replace("capture_files=2300000", "capture_files=2000000"),
+            self.response().replace("capture_preflight=2100000,", ""),
+            self.response().replace("capture_encode=2600000", "capture_encode=3000000"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ContractError):
+                self.decode(self.checks, response=bad)
+
+    def test_close_partitions_final_recheck_and_reader_retirement(self):
+        _, sample = self.decode(self.checks)
+        self.assertEqual(sample["close_ns"], {
+            "dispatch": 170_000, "final_recheck": 170_000, "range_release": 60_000, "setup": 100_000,
+            "postgres_connect": 50_000, "begin": 50_000, "retire": 50_000, "commit": 50_000,
+            "disconnect": 50_000, "reply": 250_000,
+        })
+        self.assertEqual(sum(sample["close_ns"].values()), sample["stage_ns"]["broker_close"])
+        self.assertEqual(sample["close_ns"]["final_recheck"], sample["transaction_ns"]["broker_close"])
+        with self.assertRaisesRegex(ContractError, "PROFILE_CLOSE_OWNER"):
+            self.decode(self.checks, closed_reader="other")
+        events = self.retirement
+        for bad in (
+            events[:-1], events[::-1], events + events, [("cleanup_begin", 20_330_000), *events[1:]],
+            [*events[:-1], ("cleanup_end", 21_000_000)],
+        ):
+            self.retirement = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(ContractError, "PROFILE_CLOSE_"):
+                self.decode(self.checks)
+
+    def test_retirement_observer_does_not_swallow_failure_or_leak_into_the_next_query(self):
+        backend = w.warm.ProfiledBackend(None, "r6_test", None)
+        catalog = w.warm.ProfiledAttachedCatalog(backend, Mock(backend=backend))
+
+        def retire(catalog, session, reader):
+            with backend._transaction(backend.connect()):
+                if reader == "bad":
+                    raise ContractError("READER_FENCED")
+
+        with patch.object(w.Backend, "connect"), patch.object(w.warm.AttachedCatalog, "close_broker_query", retire):
+            with self.assertRaisesRegex(ContractError, "READER_FENCED"), catalog.collect() as failed:
+                catalog.close_broker_query(None, "bad")
+            self.assertNotIn("transaction_committed", [name for name, _ in failed.retirement])
+            self.assertIsNone(w.warm._retirement.get())
+            with catalog.collect() as trace:
+                catalog.close_broker_query(None, "ok")
+                backend.connect()
+                self.assertEqual(trace.closed_reader, "ok")
+                self.assertEqual([name for name, _ in trace.retirement], [
+                    name for name, _ in w.warm.CLOSE_MARKERS[2:]
+                ])
+                self.assertFalse(trace.admission)
+                self.assertFalse(trace.transactions)
+            self.assertIsNone(w.warm._retirement.get())
+
+    def test_profile_flags_only_select_requested_paired_queries(self):
+        workload = object.__new__(w.Workload)
+        for restart, repeat in ((False, False), (True, False), (False, True), (True, True)):
+            workload.args = Mock(profile_restart=restart, profile_warm=repeat)
+            workload.server = Mock()
+            workload.server.attached.collect.side_effect = lambda: nullcontext("trace")
+            workload.measure = Mock()
+            for phase, enabled in (("nvme_restart", restart), ("same_process_repeat", repeat)):
+                record = {phase: {}}
+                workload.measure_cached("sql", "query", record, phase)
+                kwargs = {"profile": (phase, "trace"), "record": record} if enabled else {}
+                workload.measure.assert_called_once_with("sql", "query", record[phase], **kwargs)
+                workload.measure.reset_mock()
+            self.assertEqual(workload.server.attached.collect.call_count, restart + repeat)
+
+    def test_tail_reports_the_observed_query_for_each_phase_and_breaks_ties_by_id(self):
+        pairs = []
+        for i in range(20):
+            pair = {"query_id": i, "group": "filtered" if i % 2 else "unfiltered"}
+            for phase, extra in (("nvme_restart", i), ("same_process_repeat", 19 - i)):
+                end = self.end + min(extra, 18) * self.scale
+                _, profile = self.decode(self.checks, phase=phase, end=end)
+                pair[phase] = {"latency_ns": end, w.warm.PROFILE_KEYS[phase]: profile}
+            pairs.append(pair)
+        for phase, p95_id in (("nvme_restart", 18), ("same_process_repeat", 0)):
+            summary = w.warm.summarize_profiles(pairs[::-1], phase)["all"]
+            self.assertEqual(summary["tail"]["p95"], {
+                "query_id": p95_id, "latency_ns": self.end + 18 * self.scale,
+                "largest_stage": "client_receive", "largest_stage_ns": 19 * self.scale,
+            })
+            self.assertEqual(summary["tail"]["max"]["query_id"], p95_id + 1)
+            self.assertEqual(summary["tail"]["p99"], summary["tail"]["max"])
+            self.assertEqual(summary["close"]["final_recheck"]["mean_ms"], 0.17)
+            self.assertEqual(summary["local"]["acquire_node"]["mean_ms"], 0.1)
 
     def test_rescore_sums_multiple_batches_and_crossing_transactions(self):
         response = self.response().replace(
@@ -145,9 +256,9 @@ class WarmProfileTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ContractError, "PROFILE_MISSING_CHECK_RESCORE_READ"):
                 self.decode(bad, response=response)
         _, single = self.decode(self.checks)
-        pairs = [{"group": group, "same_process_repeat": {"latency_ns": self.end, "warm_profile": trace}}
+        pairs = [{"query_id": int(group == "filtered"), "group": group, "same_process_repeat": {"latency_ns": self.end, "warm_profile": trace}}
                  for group, trace in (("filtered", sample), ("unfiltered", single))]
-        summary = w.warm.summarize_profiles(pairs)["all"]
+        summary = w.warm.summarize_profiles(pairs, "same_process_repeat")["all"]
         self.assertEqual(summary["base_rescore_batches"], 3)
         self.assertEqual(summary["base_rescore"]["read"]["mean_ms"], 0.65)
 
@@ -201,10 +312,10 @@ class WarmProfileTests(unittest.TestCase):
         checks[-4] = ("reader", False, 15_500_000, 15_600_000)
         _, fresh = self.decode(checks, base_hit=False, fresh_hit=True)
         pairs = [
-            {"group": group, "same_process_repeat": {"latency_ns": self.end, "warm_profile": profile}}
+            {"query_id": int(group == "filtered"), "group": group, "same_process_repeat": {"latency_ns": self.end, "warm_profile": profile}}
             for group, profile in (("filtered", base), ("unfiltered", fresh))
         ]
-        result = w.warm.summarize_profiles(pairs)
+        result = w.warm.summarize_profiles(pairs, "same_process_repeat")
         self.assertNotIn("fresh_read", result["filtered"]["ranked_take"])
         self.assertNotIn("base_read", result["unfiltered"]["ranked_take"])
         self.assertEqual(result["all"]["ranked_take"]["prepare"]["queries"], 2)
@@ -391,8 +502,8 @@ class WarmProfileTests(unittest.TestCase):
             elapsed = self.end + i * self.scale
             checks = [*self.checks[:2], self.check(9), *self.checks[2:]] if group == "filtered" else self.checks
             _, profile = self.decode(checks, filtered=group == "filtered", end=elapsed)
-            pairs.append({"group": group, "same_process_repeat": {"latency_ns": elapsed, "warm_profile": profile}})
-        result = w.warm.summarize_profiles(pairs)
+            pairs.append({"query_id": int(group == "filtered"), "group": group, "same_process_repeat": {"latency_ns": elapsed, "warm_profile": profile}})
+        result = w.warm.summarize_profiles(pairs, "same_process_repeat")
         self.assertEqual(result["all"]["queries"], 2)
         self.assertEqual(result["filtered"]["queries"], 1)
         self.assertEqual(result["unfiltered"]["stages"]["client_receive"]["p95_ms"], 2)

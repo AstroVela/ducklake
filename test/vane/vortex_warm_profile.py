@@ -41,6 +41,38 @@ MARKERS = (
 STAGES = tuple(dict.fromkeys(["client_submit", *(label for _, label in MARKERS)]))
 MAX_CHECKS = 8192
 
+# Every paired query uses a new worker after eviction, then reuses it.
+# Check the path taken by the driver independently of the requested phase.
+PROFILE_KEYS = {"nvme_restart": "restart_profile", "same_process_repeat": "warm_profile"}
+NODE_MARKERS = {"nvme_restart": "remote_node_opened", "same_process_repeat": "remote_node_reused"}
+CAPTURE_MARKERS = (
+    ("capture_preflight", "preflight"),
+    ("capture_snapshot", "snapshot"),
+    ("capture_files", "files"),
+    ("capture_inline_admit", "inline_admit"),
+    ("capture_inline_read", "inline_read"),
+    ("capture_encode", "encode"),
+)
+CAPTURE_STAGES = ("transaction", *(label for _, label in CAPTURE_MARKERS))
+LOCAL_STAGES = ("acquire_node", "prepare_files")
+
+# The range view rolls back its last recheck before the private reader
+# and its pins are removed in a separate, committing transaction.
+CLOSE_MARKERS = (
+    ("final_begin", "final_recheck"),
+    ("final_end", "range_release"),
+    ("cleanup_begin", "setup"),
+    ("connect_begin", "postgres_connect"),
+    ("connect_end", "setup"),
+    ("transaction_begin", "begin"),
+    ("transaction_entered", "retire"),
+    ("transaction_leaving", "commit"),
+    ("transaction_committed", "disconnect"),
+    ("cleanup_end", "reply"),
+)
+CLOSE_STAGES = tuple(dict.fromkeys(["dispatch", *(label for _, label in CLOSE_MARKERS)]))
+
+
 # These markers subdivide base_index_open without moving the outer boundaries.
 # Each interval includes any nested authorization work and transport waits.
 BASE_OPEN_MARKERS = (
@@ -103,6 +135,7 @@ ADMISSION_STAGES = tuple(dict.fromkeys(["dispatch", *(label for _, label in ADMI
 # Set only inside a broker handler's admission calls. Other threads, setup,
 # rechecks and close must not contribute PG connection durations.
 _admission = ContextVar("admission", default=None)
+_retirement = ContextVar("retirement", default=None)
 # Active on the range handler after admission, through the final close check.
 _range_transactions = ContextVar("range_transactions", default=None)
 
@@ -112,6 +145,8 @@ class WarmTrace:
     checks: list = field(default_factory=list)
     admission: list = field(default_factory=list)
     transactions: list = field(default_factory=list)
+    retirement: list = field(default_factory=list)
+    closed_reader: str | None = None
 
 
 @contextmanager
@@ -125,9 +160,22 @@ def _observe_transaction(transaction, frames):
     frames.append((begin, entered, leaving, monotonic_ns()))
 
 
+@contextmanager
+def _observe_retirement(transaction, events):
+    events.append(("transaction_begin", monotonic_ns()))
+    with transaction:
+        events.append(("transaction_entered", monotonic_ns()))
+        yield
+        events.append(("transaction_leaving", monotonic_ns()))
+    events.append(("transaction_committed", monotonic_ns()))
+
+
 class ProfiledBackend(Backend):
     def _transaction(self, c, *, rollback=False):
         transaction = super()._transaction(c, rollback=rollback)
+        retirement = _retirement.get()
+        if retirement is not None and not rollback:
+            return _observe_retirement(transaction, retirement)
         frames = _range_transactions.get() if rollback else None
         if frames is None:
             return transaction
@@ -135,6 +183,8 @@ class ProfiledBackend(Backend):
 
     def connect(self):
         events = _admission.get()
+        if events is None:
+            events = _retirement.get()
         if events is None:
             return super().connect()
         events.append(("connect_begin", monotonic_ns()))
@@ -225,6 +275,21 @@ class ProfiledAttachedCatalog(AttachedCatalog):
             if token is not None:
                 _range_transactions.reset(token)
 
+    def close_broker_query(self, session, reader_id):
+        with self._profile_lock:
+            trace = self._active_profile
+        if trace is None:
+            return super().close_broker_query(session, reader_id)
+        trace.closed_reader = reader_id
+        token = _retirement.set(trace.retirement)
+        try:
+            trace.retirement.append(("cleanup_begin", monotonic_ns()))
+            result = super().close_broker_query(session, reader_id)
+            trace.retirement.append(("cleanup_end", monotonic_ns()))
+            return result
+        finally:
+            _retirement.reset(token)
+
     def _materialization_view(self, c, session, reader_id, *, include_identity=True):
         with self._profile_lock:
             trace = self._active_profile
@@ -263,7 +328,15 @@ def split_stage(name, stages, start, bounds, markers, frames, intervals, total_t
     }
 
 
-def decode_profile(response, start, stop, trace, *, filtered, b_candidates, base_hit, fresh_hit, inline_hit):
+def partition(name, start, stages, edges):
+    require(all(a < b for a, b in pairwise(edges)), f"PROFILE_{name.upper()}_ORDER")
+    times = dict.fromkeys(stages, 0)
+    for label, (a, b) in zip(stages, pairwise(edges), strict=True):
+        times[label] += b - a
+    return {f"{name}_ns": times, f"{name}_offsets_ns": [t - start for t in edges]}
+
+
+def decode_profile(response, start, stop, trace, *, phase, filtered, b_candidates, base_hit, fresh_hit, inline_hit):
     # Both processes run on this Linux host. The driver reports absolute
     # CLOCK_MONOTONIC ns. Never accept missing stages or guess a clock offset.
     encoded, sep, payload = response.partition("\t")
@@ -272,7 +345,8 @@ def decode_profile(response, start, stop, trace, *, filtered, b_candidates, base
         (marker, label) for marker, label in RANKED_TAKE_MARKERS
         if (base_hit or not label.startswith("base_")) and (fresh_hit or not label.startswith("fresh_"))
     ]
-    extra = len(fields) - len(MARKERS) - len(BASE_OPEN_MARKERS) - len(take_markers)
+    fixed = len(MARKERS) + len(CAPTURE_MARKERS) + 1 + len(BASE_OPEN_MARKERS) + len(take_markers)
+    extra = len(fields) - fixed
     batches, remainder = divmod(extra, len(RESCORE_MARKERS))
     require(sep and not remainder and 1 <= batches <= b_candidates, "PROFILE_MISSING_TIMELINE")
     events = iter(fields)
@@ -295,7 +369,11 @@ def decode_profile(response, start, stop, trace, *, filtered, b_candidates, base
     stamps = [start]
     for expected, label in MARKERS:
         stamps.append(stamp(expected))
-        if label == "base_index_open":
+        if label == "native_capture":
+            capture_markers = [stamp(key) for key, _ in CAPTURE_MARKERS]
+        elif expected == "remote_open" and label == "local_prepare":
+            node_ready = stamp(NODE_MARKERS[phase])
+        elif label == "base_index_open":
             base_markers = [stamp(key) for key, _ in BASE_OPEN_MARKERS]
         elif label == "base_rescore":
             score_stamps = [stamp(key) for _ in range(batches) for key, _ in RESCORE_MARKERS]
@@ -324,6 +402,13 @@ def decode_profile(response, start, stop, trace, *, filtered, b_candidates, base
         "PROFILE_ADMISSION_WINDOW",
     )
     detail = admission_profile(trace.admission, start, stamps[admission], stamps[admission + 1], opened, ready)
+    capture = labels.index("native_capture")
+    detail.update(partition("capture", start, CAPTURE_STAGES, [
+        stamps[capture], *capture_markers, stamps[capture + 1],
+    ]))
+    local = labels.index("local_prepare")
+    require(stamps[local] < node_ready < stamps[local + 1], "PROFILE_NODE_ORDER")
+    detail.update(partition("local", start, LOCAL_STAGES, [stamps[local], node_ready, stamps[admission]]))
     previous = stamps[admission + 1]
     intervals = []
     frames = trace.transactions
@@ -385,6 +470,12 @@ def decode_profile(response, start, stop, trace, *, filtered, b_candidates, base
         ),
         "PROFILE_ACCOUNTING",
     )
+    require(trace.closed_reader == reader, "PROFILE_CLOSE_OWNER")
+    require(tuple(key for key, _ in trace.retirement) == tuple(key for key, _ in CLOSE_MARKERS[2:]),
+            "PROFILE_CLOSE_SEQUENCE")
+    detail.update(partition("close", start, ("dispatch", *(label for _, label in CLOSE_MARKERS)), [
+        stamps[close], frames[-1][0], frames[-1][-1], *(t for _, t in trace.retirement), stamps[close + 1],
+    ]))
     base = labels.index("base_index_open")
     detail.update(split_stage(
         "base_open", BASE_OPEN_STAGES, start, stamps[base:base + 2], base_markers, frames, intervals,
@@ -425,11 +516,11 @@ def decode_profile(response, start, stop, trace, *, filtered, b_candidates, base
     }
 
 
-def summarize_profiles(pairs):
+def summarize_profiles(pairs, phase):
     """Use aggregate elapsed time for shares. Stage percentiles do not add up."""
     def summary(group):
-        samples = [pair["same_process_repeat"] for pair in group]
-        profiles = [sample["warm_profile"] for sample in samples]
+        samples = [pair[phase] for pair in group]
+        profiles = [sample[PROFILE_KEYS[phase]] for sample in samples]
         total = sum(sample["latency_ns"] for sample in samples)
         count = len(samples)
 
@@ -459,17 +550,20 @@ def summarize_profiles(pairs):
                 **transaction_metrics((key,), elapsed),
                 "rechecks": sum(p["recheck_count"][key] for p in profiles),
             }
-        admission = {}
-        admission_total = sum(p["stage_ns"]["broker_admission"] for p in profiles)
-        for key in ADMISSION_STAGES:
-            durations = sorted(p["admission_ns"][key] for p in profiles)
-            elapsed = sum(durations)
-            admission[key] = {
-                "mean_ms": round(elapsed / count / 1e6, 3),
-                "p50_ms": round(durations[(count - 1) // 2] / 1e6, 3),
-                "p95_ms": round(durations[(count * 95 - 1) // 100] / 1e6, 3),
-                "share_pct": round(100 * elapsed / admission_total, 3),
-            }
+        def breakdown(name, keys, outer):
+            result = {}
+            outer_total = sum(p["stage_ns"][outer] for p in profiles)
+            for key in keys:
+                durations = sorted(p[f"{name}_ns"][key] for p in profiles)
+                elapsed = sum(durations)
+                result[key] = {
+                    "mean_ms": round(elapsed / count / 1e6, 3),
+                    "p50_ms": round(durations[(count - 1) // 2] / 1e6, 3),
+                    "p95_ms": round(durations[(count * 95 - 1) // 100] / 1e6, 3),
+                    "share_pct": round(100 * elapsed / outer_total, 3),
+                }
+            return result
+
         def substage_summary(name, keys):
             result = {}
             for key in keys:
@@ -491,9 +585,25 @@ def summarize_profiles(pairs):
                     result[key]["queries"] = n
             return result
 
+        # Link actual tail observations to their own timeline. Independent
+        # stage percentiles generally come from different queries.
+        ordered = sorted(group, key=lambda pair: (pair[phase]["latency_ns"], pair["query_id"]))
+        tail = {}
+        for name, percent in (("p95", 95), ("p99", 99), ("max", 100)):
+            pair = ordered[(count * percent - 1) // 100]
+            sample = pair[phase]
+            key, elapsed = max(sample[PROFILE_KEYS[phase]]["stage_ns"].items(), key=lambda entry: entry[1])
+            tail[name] = {
+                "query_id": pair["query_id"], "latency_ns": sample["latency_ns"],
+                "largest_stage": key, "largest_stage_ns": elapsed,
+            }
         nested = sum(sum(p["recheck_ns"].values()) for p in profiles)
         return {
-            "admission": admission,
+            "tail": tail,
+            "capture": breakdown("capture", CAPTURE_STAGES, "native_capture"),
+            "local": breakdown("local", LOCAL_STAGES, "local_prepare"),
+            "admission": breakdown("admission", ADMISSION_STAGES, "broker_admission"),
+            "close": breakdown("close", CLOSE_STAGES, "broker_close"),
             "base_open": substage_summary("base_open", BASE_OPEN_STAGES),
             "base_rescore": substage_summary("base_rescore", RESCORE_STAGES),
             "base_rescore_batches": sum(len(p["base_rescore_batch_rows"]) for p in profiles),
