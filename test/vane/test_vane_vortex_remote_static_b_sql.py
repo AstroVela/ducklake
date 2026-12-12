@@ -1021,17 +1021,32 @@ def check_cache_recovery(args, server, store, query, index_key, posting_start):
     finally:
         store.on_range = None
     require_no_pins(backend)
-    assert list(workspace.iterdir()), "The hard stop must leave a stale workspace"
+    stale = set(workspace.glob("query-*"))
+    assert len(stale) == 2, "Expected abandoned staging and routing workspaces"
     keep = cache / "other-file"
     keep.write_text("keep")
     archive = workspace / "query-archive"
     archive.mkdir()
     (archive / "keep").write_text("keep archive")
     with sql_client(args.driver, server.path, cache) as sql:
-        sql(query)
-        assert list(workspace.glob("query-*")) == [archive]
+        first = sql(query)
+        require_no_pins(backend)
+        assert all(not path.exists() for path in stale)
+        # Only the node's verified lease survives delivery. A second broker
+        # session for the same immutable version must reuse that exact lease.
+        (routing,) = set(workspace.glob("query-*")) - {archive}
+        (lease,) = routing.glob(".vortex-index-*")
+        rows = lease / "spfresh" / "rows.bin"
+        identity = rows.stat()
+        assert not (lease / "spfresh" / "native" / "postings.bin").exists()
+        assert sql(query) == first
+        require_no_pins(backend)
+        assert set(workspace.glob("query-*")) == {archive, routing}
+        assert list(routing.iterdir()) == [lease]
+        assert os.path.samestat(identity, rows.stat())
         assert keep.read_text() == "keep"
         assert (archive / "keep").read_text() == "keep archive"
+    assert list(workspace.glob("query-*")) == [archive]
     require_no_pins(backend)
 
 

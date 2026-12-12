@@ -5,15 +5,13 @@ use std::sync::Arc;
 
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
-use vortex::io::{
-    VortexReadAt,
-    tiered_read_at::{TieredReadCache, TieredReadScope},
-};
+use vortex::io::{VortexReadAt, tiered_read_at::TieredReadScope};
 use vortex_index::file::file_version;
 use vortex_index::store::{LocalGeneration, LocalIndexStore};
 use vortex_index::{Index, IndexArtifact, IndexMetadata, IndexProvider, IndexStore, Snapshot};
 use vortex_index_spfresh::{SPFRESH_FORMAT_VERSION, SPFRESH_ID};
 
+use super::Node;
 use super::broker::{BLOCK, Broker, Descriptor, MAX_OBJECT, MAX_RANGE};
 use crate::{LIMITS, provider};
 
@@ -181,7 +179,7 @@ pub(super) async fn open(
     descriptor: &Descriptor,
     scope: TieredReadScope,
     broker: &Arc<Broker>,
-    cache: &Arc<TieredReadCache>,
+    node: &Node,
     scratch: &Path,
     (snapshot, field): (&Snapshot, &str),
     check: &dyn Fn(&str) -> VortexResult<()>,
@@ -189,7 +187,7 @@ pub(super) async fn open(
     let domain = descriptor.sharing_domain();
     let reader = descriptor
         .index
-        .cached_reader(broker, cache, scope.clone(), &domain)?;
+        .cached_reader(broker, &node.cache, scope.clone(), &domain)?;
     vortex_ensure!(
         descriptor.index.size >= HEADER_BYTES as u64,
         "Static B index object is too small"
@@ -238,8 +236,9 @@ pub(super) async fn open(
     let (store, metadata) = LocalIndexStore::prepare_open(scratch, &generation, snapshot, LIMITS)?
         .with_external_artifact(layout.posting, posting)?;
     check("remote_provider_open")?;
-    provider(scratch)?
-        .with_posting_cache(cache.clone(), scope)
+    provider(node.routing.workspace.path())?
+        .with_posting_cache(node.cache.clone(), scope)
+        .with_routing_cache(node.routing.cache.clone())
         .open(&metadata, store)
         .await
 }

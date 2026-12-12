@@ -46,6 +46,7 @@ use vortex_index::{
     IndexSource, RowAddress, RowFilter, SearchMode, Snapshot, SourceBatch, SourceFile,
     VectorSearchOptions,
 };
+use vortex_index_spfresh::SpFreshRoutingCache;
 
 use broker::{BLOCK, MAX_OBJECT, MAX_RANGE};
 pub(crate) use broker::{Broker, MAX_OPEN_REQUEST};
@@ -60,7 +61,8 @@ use decode_budget::{DecodeBudget, guard_file};
 use local::{FreshRead, FreshReservation, OpenFresh};
 
 const SOURCE_FILE_ID: u64 = 1;
-const MAX_SOURCE_ROWS: u64 = 100_000;
+const MAX_SOURCE_ROWS: u32 = 100_000;
+const MAX_RETAINED_ROUTING_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RANKED_FILE_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_F_VECTOR_READ_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_MARKER: &str = ".ducklake-vortex-cache-v1";
@@ -239,7 +241,7 @@ impl StaticBinding {
             None => (4, 0),
         };
         vortex_ensure!(
-            (65..=MAX_SOURCE_ROWS).contains(&self.source_rows)
+            (65..=u64::from(MAX_SOURCE_ROWS)).contains(&self.source_rows)
                 && (1..=4096).contains(&self.dimension)
                 && self.source_rows * u64::from(self.dimension) * 4 <= MAX_OBJECT
                 && self.field_ids.len() == field_count
@@ -289,7 +291,23 @@ impl StaticBinding {
     }
 }
 
+// Drop native routing and its verified lease before removing the workspace.
+// The entry owns no broker, ReadView, posting reader or block cache reference.
+struct Routing {
+    cache: Arc<SpFreshRoutingCache>,
+    workspace: tempfile::TempDir,
+}
+
+fn create_workspace(scratch: &Path) -> VortexResult<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(WORKSPACE_PREFIX)
+        .rand_bytes(WORKSPACE_RANDOM_BYTES)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(scratch)?)
+}
+
 struct Node {
+    routing: Routing,
     runtime: tokio::runtime::Runtime,
     cache: Arc<TieredReadCache>,
     scratch: PathBuf,
@@ -402,11 +420,22 @@ impl Node {
         ))?;
         // The cache lock also protects this private staging directory across restarts.
         let scratch = directory.join("query-work");
-        if let Err(error) = Self::reset_workspace(&scratch) {
-            runtime.block_on(cache.close())?;
-            return Err(error);
-        }
+        let workspace =
+            match Self::reset_workspace(&scratch).and_then(|()| create_workspace(&scratch)) {
+                Ok(workspace) => workspace,
+                Err(error) => {
+                    runtime.block_on(cache.close())?;
+                    return Err(error);
+                }
+            };
         Ok(Self {
+            routing: Routing {
+                cache: Arc::new(SpFreshRoutingCache::new(
+                    MAX_RETAINED_ROUTING_BYTES,
+                    MAX_SOURCE_ROWS,
+                )),
+                workspace,
+            },
             runtime,
             cache: Arc::new(cache),
             scratch,
@@ -488,6 +517,7 @@ pub(crate) fn close_node() -> VortexResult<()> {
         }
     };
     let Node {
+        routing,
         runtime,
         cache,
         scratch,
@@ -497,6 +527,7 @@ pub(crate) fn close_node() -> VortexResult<()> {
         Ok(cache) => cache,
         Err(cache) => {
             *slot = Some(Arc::new(Node {
+                routing,
                 runtime,
                 cache,
                 scratch,
@@ -505,6 +536,8 @@ pub(crate) fn close_node() -> VortexResult<()> {
             return Err(vortex_err!("DUCKLAKE_CACHE_IN_USE"));
         }
     };
+    // Finish scratch cleanup while the node still owns the directory lock.
+    drop(routing);
     // Foyer inserts enqueue writes. Its explicit close waits for their
     // completion and holds the directory lock through the final flush.
     // Keep the registry lock until this runtime has completed close.
@@ -657,10 +690,7 @@ pub(crate) fn search(
                 fresh.push((entry, reader));
             }
         }
-        let workspace = tempfile::Builder::new()
-            .prefix(WORKSPACE_PREFIX)
-            .rand_bytes(WORKSPACE_RANDOM_BYTES)
-            .tempdir_in(&node.scratch)?;
+        let workspace = create_workspace(&node.scratch)?;
         let domain = descriptor.sharing_domain();
         let scope = TieredReadScope::new(domain.clone().into(), broker.authorization())?;
         let snapshot = descriptor.binding.snapshot(&descriptor.source.sha);
@@ -690,7 +720,7 @@ pub(crate) fn search(
             &descriptor,
             scope,
             &broker,
-            &node.cache,
+            &node,
             workspace.path(),
             (&snapshot, &fields[0]),
             check,
