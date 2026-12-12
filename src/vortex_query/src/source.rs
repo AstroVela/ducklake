@@ -445,8 +445,20 @@ fn take_fsst_views(
     if slot != 1 {
         return Ok(None);
     }
+    // Both the view gather and its lazy validity gather use the indices.
+    // Share one admitted decode of the codes and their own validity.
+    let codes = dict.codes().clone().execute::<PrimitiveArray>(context)?;
+    let parts = codes.into_data_parts();
+    let validity = match parts.validity {
+        Validity::Array(bits) => Validity::Array(
+            bits.execute::<vortex::array::arrays::BoolArray>(context)?
+                .into_array(),
+        ),
+        other => other,
+    };
+    let indices = PrimitiveArray::from_buffer_handle(parts.buffer, parts.ptype, validity);
     let views = values.clone().execute::<VarBinViewArray>(context)?;
-    Ok(Some(views.take(dict.codes().clone())?))
+    Ok(Some(views.take(indices.into_array())?))
 }
 
 fn ranked_context() -> ExecutionCtx {
@@ -939,6 +951,47 @@ mod tests {
             project_business(&data, 1, &session, Some(&mut short), Some(&vectors))
                 .is_err_and(|e| e.to_string().contains("DUCKLAKE_RANKED_BUSINESS_BUDGET"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ranked_views_share_decoded_indices_with_nullable_dictionary_validity() -> VortexResult<()> {
+        use vortex::array::arrays::DictArray;
+        use vortex::encodings::fsst::{fsst_compress, fsst_train_compressor};
+        use vortex::encodings::zstd::Zstd;
+
+        let mut context = ranked_context();
+        let strings = VarBinViewArray::from_iter_nullable_str([
+            Some("one long dictionary value"),
+            None,
+            Some("tail"),
+        ])
+        .into_array();
+        let compressor = fsst_train_compressor(&strings, &mut context)?;
+        let values = fsst_compress(&strings, &compressor, &mut context)?.into_array();
+        let indices =
+            PrimitiveArray::from_option_iter([Some(0_u32), Some(1), None, Some(2), Some(0)]);
+        let codes = Zstd::from_primitive(&indices, 1, 5, &mut context)?.into_array();
+        let dict = DictArray::try_new(codes, values.clone())?.into_array();
+        let pending = take_fsst_views(&values, &dict, 1, &mut context)?.unwrap();
+        // The pending gather (including its validity) may only reference
+        // the decoded indices. No second execution of the Zstd input.
+        let mut stack = vec![pending];
+        while let Some(array) = stack.pop() {
+            assert!(array.as_opt::<Zstd>().is_none());
+            stack.extend(array.children_iter().cloned());
+        }
+        let mut remaining = 2 * "one long dictionary value".len() + "tail".len();
+        let views = text_views(dict, &mut context, Some(&mut remaining))?;
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            views[0].as_deref(),
+            Some("one long dictionary value".as_bytes())
+        );
+        assert_eq!(views[1], None);
+        assert_eq!(views[2], None);
+        assert_eq!(views[3].as_deref(), Some("tail".as_bytes()));
+        assert_eq!(views[4], views[0]);
         Ok(())
     }
 

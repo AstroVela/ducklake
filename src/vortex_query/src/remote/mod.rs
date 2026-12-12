@@ -1162,8 +1162,8 @@ async fn ranked_take(
         };
         let array = take_file(&file.file, projection, &offsets).await?;
         check(decode)?;
-        // Each participating file supplies one ordered projection. The segment
-        // guard still admits decode work before Vortex executes the selection.
+        // One ordered scan per participating file. Distant offsets can span
+        // multiple splits. The segment guard still admits each decode.
         let business = project_business(
             &array,
             dimension,
@@ -1395,7 +1395,57 @@ mod ranked_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn one_business_projection_per_hit_file_restores_rank() -> VortexResult<()> {
+    async fn distant_hits_share_the_text_budget_across_scan_splits() -> VortexResult<()> {
+        let session = VortexSession::default().with_handle(TokioRuntime::current());
+        let data = StructArray::from_fields(&[
+            ("id", PrimitiveArray::from_iter(0_i64..60000).into_array()),
+            (
+                "category",
+                VarBinViewArray::from_iter_str(
+                    (0..60000).map(|i| if i == 0 { "first" } else { "other" }),
+                )
+                .into_array(),
+            ),
+            (
+                "payload",
+                VarBinViewArray::from_iter_str(
+                    (0..60000).map(|i| if i == 50000 { "selected" } else { "shared" }),
+                )
+                .into_array(),
+            ),
+        ])?;
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut bytes, data.into_array().to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(bytes)?;
+        let fields = ["id", "category", "payload"].map(String::from);
+        let array = take_file(&file, &fields, &[0, 50000]).await?;
+        assert!(array.as_opt::<vortex::array::arrays::Chunked>().is_some());
+        let vectors = [1.0, 2.0];
+        let size = "firstshared".len() + "otherselected".len();
+        let mut budget = size;
+        let rows = project_business(&array, 1, &session, Some(&mut budget), Some(&vectors))?;
+        assert_eq!(budget, 0);
+        let rows = rows
+            .into_iter()
+            .map(|row| row.into_row())
+            .collect::<VortexResult<Vec<_>>>()?;
+        assert_eq!(rows[0].id, Some(0));
+        assert_eq!(rows[0].payload.as_deref(), Some("shared"));
+        assert_eq!(rows[1].id, Some(50000));
+        assert_eq!(rows[1].payload.as_deref(), Some("selected"));
+        let mut short = size - 1;
+        assert!(
+            project_business(&array, 1, &session, Some(&mut short), Some(&vectors))
+                .is_err_and(|e| e.to_string().contains("DUCKLAKE_RANKED_BUSINESS_BUDGET"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_split_reads_each_hit_segment_once_and_restores_rank() -> VortexResult<()> {
         let session = VortexSession::default().with_handle(TokioRuntime::current());
         let mut files = BTreeMap::new();
         let mut probes = BTreeMap::new();
