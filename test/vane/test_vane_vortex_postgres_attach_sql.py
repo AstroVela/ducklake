@@ -3926,10 +3926,17 @@ def check_renamed_inline_tail(args, writer, services, store, source_dir, root, s
 
 def check_f_projection_budgets(reader, writer):
     vector = row(1170)["embedding"]
-    writer(
-        f"INSERT INTO lake.items SELECT i,{vector}::FLOAT[],'ranked-budget',repeat('payload',90000) "
-        "FROM range(30000,30032)t(i)"
-    )
+    # Separate writes above the inline threshold produce two F files. Each
+    # fits by itself. Eighteen hits require both files and still fit together.
+    for start in (30000, 30017):
+        writer(
+            f"INSERT INTO lake.items SELECT i,{vector}::FLOAT[],'ranked-budget',repeat('payload',90000) "
+            f"FROM range({start},{start + 17})t(i)"
+        )
+    assert reader(
+        "SELECT sum(length(payload)) FROM ducklake_vortex_search("
+        f"'lake','main','items','knn',{vector}::FLOAT[],18,category:='ranked-budget')"
+    ) == str(18 * 630000)
     reader(
         native_search(category="ranked-budget", k=64), "DUCKLAKE_RANKED_BUSINESS_BUDGET"
     )

@@ -1,6 +1,6 @@
 //! Bound compressed-array decompression before a layout executes a projection.
 //!
-//! A byte_length projection alone does not bound working memory: compressed
+//! A selected text budget alone does not bound working memory: compressed
 //! frames, numeric pages and shared text dictionaries can be decoded in full
 //! even when only a few values are selected. Admit the complete touched segment
 //! before handing it to Vortex's projection executor.
@@ -532,7 +532,7 @@ fn list_projection_bytes(array: &ArrayRef) -> VortexResult<u64> {
     Ok(bytes)
 }
 
-// Offset-backed filters may run before the ranked byte_length projection.
+// Offset-backed filters can copy text before the ranked views are available.
 // They copy the selected values, offsets and validity rather than sharing
 // views of their backing. Admit those buffers for raw text and codec slots.
 fn offset_copy_bytes(array: &ArrayRef, payload: u64, offset_width: usize) -> VortexResult<u64> {
@@ -563,6 +563,22 @@ fn varbin_projection_bytes(array: &ArrayRef) -> VortexResult<u64> {
 }
 
 fn text_codec_filter_bytes(array: &ArrayRef) -> VortexResult<u64> {
+    use vortex::array::arrays::Dict;
+    use vortex::array::arrays::dict::DictArraySlotsExt;
+
+    if let Some(dict) = array.as_opt::<Dict>()
+        && dict.values().as_opt::<FSST>().is_some()
+    {
+        // A ranked FSST gather sorts (code, row) pairs and builds compact
+        // u32 indices. Its unique indices and ranges fit the FSST child's
+        // existing row-mask workspace. Reserve both selection bitmaps here.
+        let rows = array.len();
+        let slots = row_buffer_bytes(rows as u64, size_of::<(usize, usize)>() + size_of::<u32>())?;
+        return add_decode_bytes(
+            add_decode_bytes(slots, bitmap_bytes(rows))?,
+            bitmap_bytes(dict.values().len()),
+        );
+    }
     if let Some(fsst) = array.as_opt::<FSST>() {
         // FSST reconstructs a VarBin over its raw codes buffer (not a child)
         // and filters that before producing the decoded text views.
@@ -1184,8 +1200,8 @@ fn declared_decode_bytes(
 }
 
 // The layout reader can copy even uncompressed slots and produce expression
-// results outside an array encoding. In particular, byte_length on raw text
-// creates a u64 per row, and a decomposed Dict reconstructs its result from
+// results outside an array encoding. Keep the conservative u64 length
+// allowance for text. A decomposed Dict reconstructs its result from
 // independent values and codes leaves. Bill this work in the same admission
 // as the corresponding flat array, before the reader receives the segment.
 fn layout_projection_slots(dtype: &DType, rows: usize) -> VortexResult<u64> {
@@ -1645,6 +1661,11 @@ mod tests {
         let onpair = onpair_compress(&strings, DEFAULT_CONFIG, &mut context)?;
         for values in [fsst, onpair] {
             let work = onpair_work_bytes(&values)? + typed_decode_bytes(&values, &session)?;
+            let gather = if values.as_opt::<FSST>().is_some() {
+                (size_of::<(usize, usize)>() + size_of::<u32>()) as u64 + 2
+            } else {
+                0
+            };
             let codes = PrimitiveArray::from_iter([0_u32]).into_array();
             let dictionary = DictArray::try_new(codes, values)?.into_array();
             let array_context = ArrayContext::empty();
@@ -1663,7 +1684,7 @@ mod tests {
             let array = SerializedArray::try_from(BufferHandle::new_host(bytes.freeze()))?;
             assert_eq!(
                 declared_decode_bytes(array, &flat, &session, &DecodeBudget::new(), false)?.0,
-                expected + work + size_of::<BinaryView>() as u64
+                expected + work + size_of::<BinaryView>() as u64 + gather
             );
         }
         Ok(())
@@ -2410,7 +2431,7 @@ mod tests {
         let budget = DecodeBudget::new();
         let (bytes, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
         // Reserve the text backing and result structures before the same
-        // noncontiguous filter used by the ranked length projection.
+        // noncontiguous filter used by the ranked business projection.
         assert_eq!(
             bytes,
             growing_buffer_bytes(16)?
