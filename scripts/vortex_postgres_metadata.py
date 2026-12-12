@@ -11,7 +11,9 @@ import uuid
 
 
 MAX_EPOCH = 2**64 - 1
-TYPED_LAYOUT = 2
+# Layout 2 expanded native row offsets. Layout 3 was used by an older
+# reader-session experiment. Compact native bindings require a fresh schema.
+TYPED_LAYOUT = 4
 LIMITS = {
     "requests": 100000,
     "operations": 1000,

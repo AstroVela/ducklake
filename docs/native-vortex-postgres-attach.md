@@ -59,13 +59,26 @@ definition; older layouts and historical inline flush files remain visible.
 
 ## Publication
 
-1. From a trusted DuckLake client, call `SELECT attachment FROM ducklake_vortex_remote_source('lake','main','items')`. This reads snapshot metadata and returns the committed source file descriptor, schema and table UUIDs, metadata schema, its PostgreSQL database/namespace and native retention-relation OIDs, physical field IDs, and delete offsets.
+1. Choose a snapshot with exactly one eligible physical Vortex file containing at least 65 rows. For an existing B with newer files, see [migration](#migrate-a-published-attachment). From a trusted DuckLake client, call `SELECT attachment FROM ducklake_vortex_remote_source('lake','main','items')`. This reads snapshot metadata and returns the committed source file descriptor, schema and table UUIDs, metadata schema, its PostgreSQL database/namespace and native retention-relation OIDs, physical field IDs, and delete offsets.
 2. Read the immutable Vortex bytes at the descriptor's absolute local URI. Use `source_identity(capture, dimension)` from `scripts/vortex_attached_catalog.py` with `pack_binding` from `scripts/vortex_bound_catalog.py` to produce the packer input. Build the SPFresh bundle from those exact bytes.
-3. Use `AttachedCatalog.register_attachment` with the capture, index name, dimension and source bytes. Upload and seal the source and publish the bundle with the [R6 publication sequence](native-vortex-remote-static-b.md#publish-and-serve). Use a fresh R6 schema. The registered inventory binds one named index per native table and reserves its table UUID.
+3. Use `AttachedCatalog.register_attachment` with the capture, index name, dimension and source bytes. Upload and seal the source and publish the bundle with the [R6 publication sequence](native-vortex-remote-static-b.md#publish-and-serve). Use a fresh R6 schema with storage layout 2, typed layout 4 and `bound-manifest-v2`. The registered inventory binds one named index per native table and reserves its table UUID.
 
 R6 owns a versioned copy of the original native Vortex file under its S3 prefix. The object pin therefore controls the bytes the query reads even when the DuckLake catalog expires snapshots or cleans its own files. The attached path stores the native file descriptor and publication binding in R6; DuckLake remains responsible for row visibility, and R6 stores the pins and object seals.
 
+Native file offsets run from zero to the file row count minus one. The new binding stores the immutable file descriptor and the pinned query inventory, including per-file deletion masks. It omits the expanded `row_ids` and `visible_source_rows` arrays. The broker locates the full B file descriptor in that captured inventory and expands its visible offsets when preparing the response. Deletions on another file cannot affect B. The packer input and native descriptor format are unchanged. Explicit typed exports keep their ordered physical IDs.
+
 Retry source registration with the same source ID, capture, and bytes to recover its existing allocation. Use `AttachedCatalog.unpublish(name, table_uuid, schema_hash, expected_revision, owner_token)` to withdraw the named head. Existing queries retain their pins. Once the source's native reference is expired, use the normal budgeted R6 collection operations.
+
+### Migrate a published attachment
+
+Keep the existing DuckLake catalog and table UUID. Create a new R6 schema in the same PostgreSQL database and use a new, non-overlapping S3 prefix. Do not change the layout marker in place. Pause the old R6 publisher and settle pending jobs. DuckLake remains responsible for business writes. [Explicit typed tables](native-vortex-remote-static-b.md#migrate-an-existing-r6-publication) require a separate write cutover.
+
+1. Identify the published B file and its original capture snapshot. The export function accepts exactly **one physical Vortex file**. If the current table has B plus fresh files, use the trusted original capture and its immutable bytes, or attach at the retained original single-file snapshot with `SNAPSHOT_VERSION` and repeat the export there. Verify the table identity, complete B descriptor and bytes against the original publication. Confirm B is still live and prevent its replacement during publication. Rebuild the binding and bundle with the new tools.
+2. If no suitable capture is available, a later eligible single-file snapshot sets a new lower bound for queries. To consolidate B and F, schedule a maintenance window. Stop new search traffic, drain readers and pause writes and maintenance that can change the file set. Compact eligible files and verify that the result satisfies the [publication requirements](#publication) before exporting. Once B is replaced, the old head cannot serve the current snapshot. Keep traffic paused until a valid replacement is published and verified.
+3. Publish into the new R6 schema using its own revision and owner token. Check current results and any required historical snapshots through the new broker before switching R6 publishers and query clients together. A query needs the captured B file in its inventory and a snapshot at least as new as the capture. If earlier history must remain queryable, do not replace B or advance the capture past that history. Resume any paused traffic after the switch.
+4. Drain any remaining old readers. Retain the matching previous broker, schema and prefix until the old publications can retire under the [native retention rules](#base-replacement-and-cleanup).
+
+See the [local admission measurements](native-vortex-s3-cache-workload.md#broker-准入与原生行号).
 
 ## Base replacement and cleanup
 
