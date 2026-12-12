@@ -602,8 +602,20 @@ mod tests {
             assert_eq!(bytes.as_slice(), &[7, 7]);
             server.join().unwrap();
         }
-        // Reuse the same block under different views. A warm hit must
-        // fail both on initial denial and on revocation before return.
+        // A different view must be able to read the warm bytes with just
+        // its own two checks. Any origin request fails this script.
+        {
+            let (broker, server) = scripted_broker(vec![allow(), allow()])?;
+            let reader = source.cached_reader(&broker, &cache, "table")?;
+            let bytes = reader
+                .read_at(1, 2, Alignment::none())
+                .await?
+                .try_into_host()?
+                .await?;
+            assert_eq!(bytes.as_slice(), &[7, 7]);
+            server.join().unwrap();
+        }
+        // Deny at lookup and then just before returning the same hit.
         for script in [vec![revoke()], vec![allow(), revoke()]] {
             let (broker, server) = scripted_broker(script)?;
             let reader = source.cached_reader(&broker, &cache, "table")?;
