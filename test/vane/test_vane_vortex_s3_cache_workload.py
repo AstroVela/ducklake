@@ -872,6 +872,12 @@ class WorkloadObjects(AuditedObjects):
         return data
 
 
+def profile_phases(args):
+    return tuple(phase for phase, enabled in (
+        ("nvme_restart", args.profile_restart), ("same_process_repeat", args.profile_warm),
+    ) if enabled)
+
+
 class Workload:
     def __init__(self, args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline):
         self.args, self.metadata_dsn, self.server, self.store = args, metadata_dsn, server, store
@@ -1002,8 +1008,9 @@ class Workload:
                 require(type(routes["b_candidates"]) is int
                         and routes["b_ranked_rows"] <= routes["b_candidates"] <= TOP_K,
                         "PROFILE_RESCORE_CANDIDATES")
-                response, sample["warm_profile"] = warm.decode_profile(
-                    response, start, stop, profile, filtered=query.category is not None,
+                phase, trace = profile
+                response, sample[warm.PROFILE_KEYS[phase]] = warm.decode_profile(
+                    response, start, stop, trace, phase=phase, filtered=query.category is not None,
                     b_candidates=routes["b_candidates"],
                     base_hit=routes["b_ranked_rows"] > 0, fresh_hit=routes["f_ranked_rows"] > 0,
                     inline_hit=routes["t_ranked_rows"] > 0,
@@ -1116,6 +1123,13 @@ class Workload:
         require(0 < info.st_size <= CACHE_BYTES["disk"], "WORKLOAD_CACHE_DISK_BUDGET")
         sample["resident_cache_file_pages_before_restart"] = evict_cache_file_pages(device)
 
+    def measure_cached(self, sql, query, record, phase):
+        sample = record[phase]
+        if phase not in profile_phases(self.args):
+            return self.measure(sql, query, sample)
+        with self.server.attached.collect() as trace:
+            return self.measure(sql, query, sample, record=record, profile=(phase, trace))
+
     def pair(self, query, record):
         with recording(record):
             record["stage"] = "oracle"
@@ -1146,16 +1160,12 @@ class Workload:
                 record["stage"] = "nvme_attach"
                 with self.prepared_client(cache, workers.setdefault("nvme_restart", {})) as restarted:
                     record["stage"] = "nvme_query"
-                    again = self.measure(restarted, query, disk)
+                    again = self.measure_cached(restarted, query, record, "nvme_restart")
                     record["stage"] = "nvme_validation"
                     compare_result(again, initial, disk, "WORKLOAD_NVME_RESULT_CHANGED")
                     record["stage"] = "ram_query"
                     ram = record["same_process_repeat"] = {}
-                    if self.args.profile_warm:
-                        with self.server.attached.collect() as trace:
-                            again = self.measure(restarted, query, ram, record=record, profile=trace)
-                    else:
-                        again = self.measure(restarted, query, ram)
+                    again = self.measure_cached(restarted, query, record, "same_process_repeat")
                     record["stage"] = "ram_validation"
                     compare_result(again, initial, ram, "WORKLOAD_RAM_RESULT_CHANGED")
                     record["stage"] = "ram_close"
@@ -1387,7 +1397,8 @@ def summarize_pairs(pairs):
 
 def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline):
     report["stage"] = "metadata_initialize"
-    backend_type = warm.ProfiledBackend if args.profile_warm else Backend
+    phases = profile_phases(args)
+    backend_type = warm.ProfiledBackend if phases else Backend
     backend = backend_type(metadata_dsn, "r6_cache_workload", store)
     backend.initialize(str(uuid4()), str(uuid4()))
     metadata = TypedMetadata(backend)
@@ -1397,7 +1408,7 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
     try:
         broker_context = RemoteSearchServer(args.output_dir / "workload.sock", BoundCatalog(backend, metadata))
         with preserved_exit(broker_context, report, "broker_cleanup", "broker_cleanup_failure") as server:
-            if args.profile_warm:
+            if phases:
                 server.attached = warm.ProfiledAttachedCatalog(backend, metadata)
             thread = Thread(target=server.serve_forever)
             thread.start()
@@ -1422,8 +1433,8 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
                     if len(report["pairs"]) % 10 == 0 or len(report["pairs"]) == len(queries):
                         print(f"Paired queries: {len(report['pairs'])}/{len(queries)}", flush=True)
                 report["paired_summary"] = summarize_pairs(report["pairs"])
-                if args.profile_warm:
-                    report["warm_profile"]["summary"] = warm.summarize_profiles(report["pairs"])
+                for phase in phases:
+                    report[warm.PROFILE_KEYS[phase]]["summary"] = warm.summarize_profiles(report["pairs"], phase)
                 hot = queries[:HOT_QUERIES]
                 report["stage"] = "throughput"
                 report["throughput"] = {}
@@ -1473,7 +1484,8 @@ def parse_args():
     for name in ("driver", "pack", "pg-bin", "minio", "postgres-extension", "data-dir", "output-dir", "object-data-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--strace", type=Path, default=shutil.which("strace"))
-    parser.add_argument("--profile-warm", action="store_true", help="Profile only each paired same-process RAM repeat")
+    parser.add_argument("--profile-restart", action="store_true", help="Profile the first paired query after restart")
+    parser.add_argument("--profile-warm", action="store_true", help="Profile each paired same-process RAM repeat")
     parser.add_argument("--query-count", type=int, choices=(8, 16, 32, 64, 100), default=100)
     return parser.parse_args()
 
@@ -1526,9 +1538,12 @@ def run(args):
             "strace": subprocess.check_output([args.strace, "--version"], text=True, timeout=5).splitlines()[0],
         }
         report["runner_sha256"] = file_fingerprint(Path(__file__).resolve())["sha256"]
-        if args.profile_warm:
-            report["warm_profile"] = {
-                "phase": "same_process_repeat", "clock": "CLOCK_MONOTONIC",
+        phases = profile_phases(args)
+        for phase in phases:
+            report[warm.PROFILE_KEYS[phase]] = {
+                "phase": phase, "clock": "CLOCK_MONOTONIC",
+                "capture_markers": warm.CAPTURE_MARKERS, "node_marker": warm.NODE_MARKERS[phase],
+                "close_markers": warm.CLOSE_MARKERS,
                 "markers": warm.MARKERS, "admission_markers": warm.ADMISSION_MARKERS,
                 "base_open_markers": warm.BASE_OPEN_MARKERS,
                 "base_rescore_markers": warm.RESCORE_MARKERS,
@@ -1584,8 +1599,9 @@ def run(args):
         report["stage"] = "artifact_identity"
         require(native_fingerprints(args) == report["native_artifacts"], "WORKLOAD_NATIVE_ARTIFACT_CHANGED")
         require(file_fingerprint(Path(__file__).resolve())["sha256"] == report["runner_sha256"], "WORKLOAD_RUNNER_CHANGED")
-        if args.profile_warm:
-            require(file_fingerprint(Path(warm.__file__)) == report["warm_profile"]["helper"], "PROFILE_HELPER_CHANGED")
+        for phase in phases:
+            require(file_fingerprint(Path(warm.__file__)) == report[warm.PROFILE_KEYS[phase]]["helper"],
+                    "PROFILE_HELPER_CHANGED")
         summary = report["paired_summary"]["all"]
         report["gates"] = {
             "recall": summary["quality"]["below_0_8"] == 0,
@@ -1616,8 +1632,9 @@ def run(args):
         report["elapsed_seconds"] = round(monotonic() - started, 3)
         (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     output = {"status": report["status"], "paired_summary": report["paired_summary"]}
-    if args.profile_warm:
-        output["warm_profile"] = report["warm_profile"]
+    for phase in phases:
+        key = warm.PROFILE_KEYS[phase]
+        output[key] = report[key]
     print(json.dumps(output))
     require(report["status"] == "passed", "WORKLOAD_QUALIFICATION_GATE")
 
