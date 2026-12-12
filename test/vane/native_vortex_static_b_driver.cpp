@@ -239,23 +239,6 @@ int main(int argc, char **argv) {
 			});
 			sql = "COMMIT";
 		}
-		if (sql.compare(0, profile.size(), profile) == 0) {
-			auto trace = duckdb::make_shared_ptr<RemoteStageTrace>();
-			auto &states = *connection.context->registered_state;
-			states.Insert(RemoteStageTrace::KEY, trace);
-			sql.erase(0, profile.size());
-			trace->Mark("sql");
-			auto result = connection.Query(sql);
-			trace->Mark("end");
-			states.Remove(RemoteStageTrace::KEY);
-			auto timeline = trace->Encode();
-			if (result->HasError() || result->RowCount() != 1 || result->ColumnCount() != 1 || timeline.empty()) {
-				std::cout << "ERROR Invalid Vortex profile response" << std::endl;
-			} else {
-				std::cout << "OK " << timeline << '\t' << result->GetValue(0, 0).ToString() << std::endl;
-			}
-			continue;
-		}
 		const auto use_holder = holder && sql.compare(0, 7, "HOLDER ") == 0;
 		duckdb::unique_ptr<duckdb::MaterializedQueryResult> result;
 		if (holder && sql.compare(0, start_holder.size(), start_holder) == 0) {
@@ -268,7 +251,17 @@ int main(int argc, char **argv) {
 			std::cout << "OK" << std::endl;
 			continue;
 		}
-		if (holder && sql == "JOIN HOLDER") {
+		duckdb::shared_ptr<RemoteStageTrace> trace;
+		if (sql.compare(0, profile.size(), profile) == 0) {
+			trace = duckdb::make_shared_ptr<RemoteStageTrace>();
+			auto &states = *connection.context->registered_state;
+			states.Insert(RemoteStageTrace::KEY, trace);
+			sql.erase(0, profile.size());
+			trace->Mark("sql");
+			result = connection.Query(sql);
+			trace->Mark("end");
+			states.Remove(RemoteStageTrace::KEY);
+		} else if (holder && sql == "JOIN HOLDER") {
 			if (!holder_worker.joinable()) {
 				std::cout << "ERROR No PostgreSQL holder is active" << std::endl;
 				continue;
@@ -284,6 +277,13 @@ int main(int argc, char **argv) {
 			auto error = result->GetError();
 			std::replace(error.begin(), error.end(), '\n', ' ');
 			std::cout << "ERROR " << error << std::endl;
+		} else if (trace) {
+			auto timeline = trace->Encode();
+			if (result->RowCount() != 1 || result->ColumnCount() != 1 || timeline.empty()) {
+				std::cout << "ERROR Invalid Vortex profile response" << std::endl;
+			} else {
+				std::cout << "OK " << timeline << '\t' << result->GetValue(0, 0).ToString() << std::endl;
+			}
 		} else if (result->RowCount() == 1 && result->ColumnCount() == 1) {
 			std::cout << "OK " << result->GetValue(0, 0).ToString() << std::endl;
 		} else {
