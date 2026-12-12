@@ -427,6 +427,25 @@ impl BusinessView {
     }
 }
 
+fn ranked_dictionary_positions<T: Copy + TryInto<usize>>(
+    codes: &[T],
+    valid: &vortex::mask::Mask,
+    value_count: usize,
+) -> VortexResult<Vec<(usize, usize)>> {
+    let mut positions = Vec::with_capacity(codes.len());
+    for (row, (&code, present)) in codes.iter().zip(valid.iter()).enumerate() {
+        if present {
+            let index = code
+                .try_into()
+                .ok()
+                .filter(|&i| i < value_count)
+                .ok_or_else(|| vortex_err!("Ranked dictionary index out of range"))?;
+            positions.push((index, row));
+        }
+    }
+    Ok(positions)
+}
+
 // A normal FSST take gathers compressed bytes by code. Decompressing that
 // result would allocate one copy per occurrence before the text budget is
 // checked. Filter to the distinct referenced values and gather views.
@@ -449,17 +468,8 @@ fn take_fsst_views(
     // Share one admitted decode of the codes and their own validity.
     let codes = dict.codes().clone().execute::<PrimitiveArray>(context)?;
     let valid = codes.validity()?.execute_mask(codes.len(), context)?;
-    let mut positions = Vec::with_capacity(codes.len());
-    vortex::array::match_each_integer_ptype!(codes.ptype(), |P| {
-        for (row, (&code, present)) in codes.as_slice::<P>().iter().zip(valid.iter()).enumerate() {
-            if present {
-                let code = usize::try_from(code)
-                    .ok()
-                    .filter(|&i| i < values.len())
-                    .ok_or_else(|| vortex_err!("Ranked dictionary index out of range"))?;
-                positions.push((code, row));
-            }
-        }
+    let mut positions = vortex::array::match_each_integer_ptype!(codes.ptype(), |P| {
+        ranked_dictionary_positions(codes.as_slice::<P>(), &valid, values.len())?
     });
     if positions.is_empty() {
         if codes.is_empty() {
