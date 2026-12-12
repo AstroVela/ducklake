@@ -34,9 +34,9 @@ from test_vane_vortex_remote_static_b_sql import (
     row,
     sql_client,
 )
-from vortex_attached_catalog import source_identity
+from vortex_attached_catalog import AttachedCatalog, source_identity
 from vortex_bound_catalog import BoundCatalog, pack_binding
-from vortex_postgres_metadata import TypedMetadata
+from vortex_postgres_metadata import MetadataError, TypedMetadata
 from vortex_remote_backend import Backend, Budget, ContractError, dispatch
 from vortex_remote_services import Services
 from vortex_static_b_broker import RemoteSearchServer
@@ -4291,6 +4291,36 @@ def check_f_descriptor_delivery(args, writer, services, server, store, data, roo
     require_no_pins(server.bound.backend)
 
 
+def check_previous_layout(services, store, capture):
+    # In an isolated catalog, simulate the last layout's version marker
+    # before admitting any operation that could mix the two formats.
+    backend = Backend(services.dsn, "r6_expanded_offsets", store)
+    backend.initialize(str(uuid4()), str(uuid4()))
+    metadata = TypedMetadata(backend)
+    metadata.initialize(1)
+    catalog = AttachedCatalog(backend, metadata)
+    data = Path(capture["file"]["uri"]).read_bytes()
+    with backend.connect() as c:
+        c.execute("ALTER TABLE typed_catalog DROP CONSTRAINT typed_catalog_layout_check")
+        c.execute("UPDATE typed_catalog SET layout=2 WHERE singleton")
+        for method, arguments in (
+            (catalog.register_attachment, (capture, "knn", 16, "old-base", data, 1)),
+            (catalog.open_session, (str(uuid4()), str(uuid4()))),
+            (catalog.expire_native, (capture["table"]["table_uuid"], "old-base", 1)),
+        ):
+            try:
+                method(*arguments)
+            except MetadataError as error:
+                assert str(error) == "UNSUPPORTED_TYPED_LAYOUT"
+            else:
+                raise AssertionError(f"Layout 2 accepted {method.__name__}")
+        assert not c.execute(
+            "SELECT EXISTS(SELECT 1 FROM bound_tables) OR EXISTS(SELECT 1 FROM units) "
+            "OR EXISTS(SELECT 1 FROM refs) AS changed"
+        ).fetchone()["changed"]
+    require_no_pins(backend)
+
+
 def exercise(args, services):
     store = AuditedObjects(services.root_client, services.bucket, "attached-b/")
     backend = Backend(services.dsn, "r6_attached_b", store)
@@ -4355,6 +4385,7 @@ def exercise(args, services):
                 capture = describe(reader)
                 assert capture["file"]["rows"] == 3072
                 assert Path(capture["file"]["uri"]).is_absolute()
+                check_previous_layout(services, store, capture)
                 with backend.connect() as c, c.transaction():
                     c.execute(
                         "DELETE FROM native_meta.ducklake_inlined_data_tables WHERE table_name='r6_empty_inline'"
