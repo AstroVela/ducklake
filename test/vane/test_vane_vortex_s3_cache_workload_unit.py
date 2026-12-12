@@ -79,7 +79,11 @@ class WarmProfileTests(unittest.TestCase):
             self.check(8),
             # Starts during ANN and ends during B rescoring.
             ("reader", False, 10_300_000, 11_100_000),
-            *(self.check(i) for i in (11, 12, 13, 15, 16, 19, 20)),
+            # B scan entry, first batch delivery and exhaustion.
+            ("reader", False, 11_180_000, 11_220_000),
+            ("reader", False, 11_300_000, 11_360_000),
+            ("reader", False, 11_850_000, 11_950_000),
+            *(self.check(i) for i in (12, 13, 15, 16, 19, 20)),
         ]
 
     def check(self, stage):
@@ -119,23 +123,33 @@ class WarmProfileTests(unittest.TestCase):
 
     def test_rescore_sums_multiple_batches_and_crossing_transactions(self):
         response = self.response().replace(
-            "remote_b_decode_10=11400000",
-            "remote_b_decode_3=11250000,remote_b_distance=11300000,remote_b_next=11350000,"
-            "remote_b_decode_7=11400000",
+            "remote_b_decode_10=11400000,remote_b_distance=11600000",
+            "remote_b_decode_3=11400000,remote_b_distance=11450000,remote_b_next=11500000,"
+            "remote_b_decode_7=11600000,remote_b_distance=11700000",
         )
-        _, sample = self.decode(self.checks, response=response)
+        prefetch = ("reader", False, 11_440_000, 11_450_000)
+        delivery = ("reader", False, 11_530_000, 11_560_000)
+        checks = [*self.checks[:5], prefetch, delivery, *self.checks[5:]]
+        _, sample = self.decode(checks, response=response)
         self.assertEqual(sample["base_rescore_batch_rows"], [3, 7])
-        self.assertEqual(sample["base_rescore_ns"], {"read": 500_000, "decode": 250_000, "distance": 250_000})
-        self.assertEqual(sample["base_rescore_recheck_count"], {"read": 1, "decode": 0, "distance": 0})
+        self.assertEqual(sample["base_rescore_ns"], {"read": 700_000, "decode": 150_000, "distance": 150_000})
+        self.assertEqual(sample["base_rescore_recheck_count"], {"read": 4, "decode": 1, "distance": 0})
         self.assertEqual(sample["base_rescore_transaction_ns"], {
-            "read": 220_000, "decode": 50_000, "distance": 40_000,
+            "read": 650_000, "decode": 40_000, "distance": 40_000,
         })
+        for bad in (
+            [row for row in checks if row != delivery],
+            [row for row in checks if row != self.checks[5]],
+            [("reader", False, 11_540_000, 11_570_000) if row == delivery else row for row in checks],
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ContractError, "PROFILE_MISSING_CHECK_RESCORE_READ"):
+                self.decode(bad, response=response)
         _, single = self.decode(self.checks)
         pairs = [{"group": group, "same_process_repeat": {"latency_ns": self.end, "warm_profile": trace}}
                  for group, trace in (("filtered", sample), ("unfiltered", single))]
         summary = w.warm.summarize_profiles(pairs)["all"]
         self.assertEqual(summary["base_rescore_batches"], 3)
-        self.assertEqual(summary["base_rescore"]["read"]["mean_ms"], 0.55)
+        self.assertEqual(summary["base_rescore"]["read"]["mean_ms"], 0.65)
 
     def test_rescore_rejects_missing_misordered_and_inconsistent_batches(self):
         trace = self.response()
@@ -155,7 +169,7 @@ class WarmProfileTests(unittest.TestCase):
             self.decode(self.checks, response=outside)
 
     def test_ranked_take_matches_routes_and_splits_crossing_transactions(self):
-        checks = [*self.checks[:7], ("reader", False, 15_400_000, 15_500_000), *self.checks[7:]]
+        checks = [*self.checks[:-3], ("reader", False, 15_400_000, 15_500_000), *self.checks[-3:]]
         _, sample = self.decode(checks, fresh_hit=True)
         self.assertEqual(sample["ranked_take_offsets_ns"], [
             15_000_000, 15_100_000, 15_300_000, 15_400_000, 15_700_000, 15_900_000, 16_000_000,
@@ -184,7 +198,7 @@ class WarmProfileTests(unittest.TestCase):
     def test_ranked_take_summary_counts_only_queries_with_each_route(self):
         _, base = self.decode(self.checks)
         checks = list(self.checks)
-        checks[6] = ("reader", False, 15_500_000, 15_600_000)
+        checks[-4] = ("reader", False, 15_500_000, 15_600_000)
         _, fresh = self.decode(checks, base_hit=False, fresh_hit=True)
         pairs = [
             {"group": group, "same_process_repeat": {"latency_ns": self.end, "warm_profile": profile}}
@@ -239,21 +253,21 @@ class WarmProfileTests(unittest.TestCase):
         self.assertEqual(sum(sample["stage_ns"].values()), self.end)
         self.assertEqual(sample["stage_ns"]["local_prepare"], 3 * self.scale)
         self.assertEqual(sample["recheck_ns"]["spfresh_search"], 700_000)
-        self.assertEqual(sample["recheck_ns"]["base_rescore"], 200_000)
-        self.assertEqual(sample["recheck_count"]["base_rescore"], 1)
-        self.assertEqual(sum(sample["recheck_count"].values()), 9)
-        self.assertEqual(sum(sample["recheck_ns"].values()), 1_600_000)
+        self.assertEqual(sample["recheck_ns"]["base_rescore"], 300_000)
+        self.assertEqual(sample["recheck_count"]["base_rescore"], 3)
+        self.assertEqual(sum(sample["recheck_count"].values()), 11)
+        self.assertEqual(sum(sample["recheck_ns"].values()), 1_700_000)
         self.assertEqual(sample["boundary_offsets_ns"], [0, *self.stamps, self.end])
 
     def test_recheck_transaction_spans_crossing_stages(self):
         _, sample = self.decode(self.checks)
         self.assertEqual(sample["transaction_ns"]["spfresh_search"], 730_000)
-        self.assertEqual(sample["transaction_ns"]["base_rescore"], 140_000 + 170_000)
+        self.assertEqual(sample["transaction_ns"]["base_rescore"], 140_000 + 110_000 + 130_000 + 170_000)
         self.assertEqual(sample["begin_ns"]["spfresh_search"], 20_000)
-        self.assertEqual(sample["rollback_ns"]["base_rescore"], 60_000)
-        self.assertEqual(sum(sample["transaction_ns"].values()), 1_600_000 + 9 * 70_000)
-        self.assertEqual(sum(sample["begin_ns"].values()), 9 * 20_000)
-        self.assertEqual(sum(sample["rollback_ns"].values()), 9 * 30_000)
+        self.assertEqual(sample["rollback_ns"]["base_rescore"], 120_000)
+        self.assertEqual(sum(sample["transaction_ns"].values()), 1_700_000 + 11 * 70_000)
+        self.assertEqual(sum(sample["begin_ns"].values()), 11 * 20_000)
+        self.assertEqual(sum(sample["rollback_ns"].values()), 11 * 30_000)
 
     def test_transactions_must_enclose_exactly_one_recheck(self):
         frames = self.frames(self.checks)
@@ -385,19 +399,19 @@ class WarmProfileTests(unittest.TestCase):
         self.assertEqual(result["all"]["admission"]["postgres_connect"], {
             "mean_ms": 0.2, "p50_ms": 0.2, "p95_ms": 0.2, "share_pct": 20.0,
         })
-        self.assertEqual(result["all"]["rechecks"], 19)
-        self.assertEqual(result["all"]["mean_recheck_ms"], 1.65)
-        self.assertEqual(result["all"]["mean_transaction_ms"], 2.315)
-        self.assertEqual(result["all"]["mean_begin_ms"], 0.19)
-        self.assertEqual(result["all"]["mean_rollback_ms"], 0.285)
-        self.assertEqual(result["all"]["mean_outside_transaction_ms"], 21.185)
-        self.assertEqual(result["all"]["stages"]["base_rescore"]["mean_transaction_ms"], 0.31)
+        self.assertEqual(result["all"]["rechecks"], 23)
+        self.assertEqual(result["all"]["mean_recheck_ms"], 1.75)
+        self.assertEqual(result["all"]["mean_transaction_ms"], 2.555)
+        self.assertEqual(result["all"]["mean_begin_ms"], 0.23)
+        self.assertEqual(result["all"]["mean_rollback_ms"], 0.345)
+        self.assertEqual(result["all"]["mean_outside_transaction_ms"], 20.945)
+        self.assertEqual(result["all"]["stages"]["base_rescore"]["mean_transaction_ms"], 0.55)
         self.assertEqual(result["all"]["base_open"]["source_open"], {
             "mean_ms": 0.15, "p95_ms": 0.15, "mean_transaction_ms": 0.08,
             "mean_outside_transaction_ms": 0.07, "rechecks": 2,
         })
         self.assertEqual(result["filtered"]["stages"]["base_predicate"]["mean_transaction_ms"], 0.17)
-        self.assertEqual(result["all"]["recheck_share_pct"], round(330 / 47, 3))
+        self.assertEqual(result["all"]["recheck_share_pct"], round(350 / 47, 3))
         self.assertEqual(result["all"]["stages"]["client_receive"]["p50_ms"], 1)
 
     def test_transaction_observer_includes_close_but_excludes_admission_and_failed_checks(self):

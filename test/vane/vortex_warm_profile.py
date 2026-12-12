@@ -397,7 +397,14 @@ def decode_profile(response, start, stop, trace, *, filtered, b_candidates, base
         transaction_ns["base_rescore"], calls["base_rescore"],
     ))
     detail["base_rescore_batch_rows"] = sizes
-    require(detail["base_rescore_recheck_count"]["read"] > 0, "PROFILE_MISSING_CHECK_RESCORE_READ")
+    # Vortex guards entry, delivery of each batch, and exhaustion while
+    # polling the stream. A concurrent prefetch crossing a boundary does
+    # not count as one of these synchronous checks.
+    score_edges = [stamps[score], *score_stamps, stamps[score + 1]]
+    for i, (label, (left, right)) in enumerate(zip(score_stages, pairwise(score_edges), strict=True)):
+        if label == "read":
+            complete = sum(left <= a and d <= right for a, _, _, d in frames)
+            require(complete >= (2 if i == 0 else 1), "PROFILE_MISSING_CHECK_RESCORE_READ")
     take = labels.index("ranked_take")
     take_stages = ("prepare", *(label for _, label in take_markers))
     detail.update(split_stage(
