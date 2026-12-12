@@ -999,8 +999,12 @@ class Workload:
                 # Use the validated cold result to require the exact B/F/T
                 # business routes on the same-process repeat.
                 routes = record["quality"]["routes"]
+                require(type(routes["b_candidates"]) is int
+                        and routes["b_ranked_rows"] <= routes["b_candidates"] <= TOP_K,
+                        "PROFILE_RESCORE_CANDIDATES")
                 response, sample["warm_profile"] = warm.decode_profile(
                     response, start, stop, profile, filtered=query.category is not None,
+                    b_candidates=routes["b_candidates"],
                     base_hit=routes["b_ranked_rows"] > 0, fresh_hit=routes["f_ranked_rows"] > 0,
                     inline_hit=routes["t_ranked_rows"] > 0,
                 )
@@ -1527,6 +1531,7 @@ def run(args):
                 "phase": "same_process_repeat", "clock": "CLOCK_MONOTONIC",
                 "markers": warm.MARKERS, "admission_markers": warm.ADMISSION_MARKERS,
                 "base_open_markers": warm.BASE_OPEN_MARKERS,
+                "base_rescore_markers": warm.RESCORE_MARKERS,
                 "ranked_take_markers": warm.RANKED_TAKE_MARKERS,
                 "helper": file_fingerprint(Path(warm.__file__)),
                 "rechecks": "nested PostgreSQL materialization-view checks, excluding admission and transaction framing",

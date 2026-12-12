@@ -315,9 +315,17 @@ impl Broker {
     }
 }
 
+enum RangeAccess {
+    // Private input to TieredReadCache. Its scope owns the reader's live
+    // authorization. Each origin GET also checks the view before and after I/O.
+    CacheOrigin,
+    // Exposed to the index store independently of the posting cache.
+    ExternalPosting,
+}
+
 struct ObjectRange {
     broker: Arc<Broker>,
-    authenticate: Arc<ReadAuthorization>,
+    access: RangeAccess,
     uri: Arc<str>,
     role: Role,
     start: u64,
@@ -330,7 +338,10 @@ impl VortexReadAt for ObjectRange {
     }
 
     fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
-        Some(self.authenticate.clone())
+        match self.access {
+            RangeAccess::CacheOrigin => None,
+            RangeAccess::ExternalPosting => Some(self.broker.authorization()),
+        }
     }
 
     fn max_read_size(&self) -> Option<NonZeroUsize> {
@@ -347,9 +358,9 @@ impl VortexReadAt for ObjectRange {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         let size = self.size;
-        let authenticate = (self.authenticate)();
+        let broker = self.broker.clone();
         async move {
-            authenticate.await?;
+            broker.control(Request::Authorize).await?;
             Ok(size)
         }
         .boxed()
@@ -362,7 +373,6 @@ impl VortexReadAt for ObjectRange {
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
         let (broker, role, start, size) = (self.broker.clone(), self.role, self.start, self.size);
-        let authenticate = self.authenticate.clone();
         async move {
             vortex_ensure!(
                 length <= MAX_RANGE
@@ -372,7 +382,7 @@ impl VortexReadAt for ObjectRange {
                 "Invalid Static B origin range"
             );
             if length == 0 {
-                authenticate().await?;
+                broker.control(Request::Authorize).await?;
                 return Ok(BufferHandle::new_host(ByteBuffer::empty()));
             }
             let offset = start
@@ -400,13 +410,14 @@ impl VortexReadAt for ObjectRange {
 }
 
 impl Object {
-    pub(super) fn reader(
+    fn range(
         &self,
         broker: &Arc<Broker>,
         sharing_domain: &str,
         start: u64,
         size: u64,
-    ) -> VortexResult<Arc<dyn VortexReadAt>> {
+        access: RangeAccess,
+    ) -> VortexResult<ObjectRange> {
         vortex_ensure!(
             start.checked_add(size).is_some_and(|end| end <= self.size),
             "Static B object slice exceeds its sealed size"
@@ -414,39 +425,61 @@ impl Object {
         let identity = serde_json::to_vec(&(sharing_domain, &self.key, &self.version, start, size))
             .map_err(|error| vortex_err!("{error}"))?;
         let uri = vortex_index::file::file_version(&identity);
-        Ok(Arc::new(ObjectRange {
+        Ok(ObjectRange {
             broker: broker.clone(),
-            authenticate: broker.authorization(),
+            access,
             uri: uri.into(),
             role: self.role,
             start,
             size,
-        }))
+        })
+    }
+
+    pub(super) fn posting_reader(
+        &self,
+        broker: &Arc<Broker>,
+        sharing_domain: &str,
+        start: u64,
+        size: u64,
+    ) -> VortexResult<Arc<dyn VortexReadAt>> {
+        Ok(Arc::new(self.range(
+            broker,
+            sharing_domain,
+            start,
+            size,
+            RangeAccess::ExternalPosting,
+        )?))
     }
 
     pub(super) fn cached_reader(
         &self,
         broker: &Arc<Broker>,
         cache: &Arc<TieredReadCache>,
-        scope: TieredReadScope,
         sharing_domain: &str,
     ) -> VortexResult<Arc<dyn VortexReadAt>> {
-        let source = self.reader(broker, sharing_domain, 0, self.size)?;
+        // Bind the scope and its private transport to the same broker here.
+        // Advertising the same check on both would make Vortex run it twice
+        // at every boundary, including in downstream segment and scan readers.
+        let scope = TieredReadScope::new(sharing_domain.into(), broker.authorization())?;
+        let source = self.range(
+            broker,
+            sharing_domain,
+            0,
+            self.size,
+            RangeAccess::CacheOrigin,
+        )?;
         let block_hashes = base16ct::lower::decode_vec(&self.range_hashes)
             .map_err(|_| vortex_err!("Invalid Static B SHA-256 block table"))?;
         let size = self.size;
         let identity = TieredObject {
             access: scope,
-            versioned_uri: source
-                .uri()
-                .cloned()
-                .ok_or_else(|| vortex_err!("Missing Static B URI"))?,
+            versioned_uri: source.uri.clone(),
             integrity: vortex_index::file::file_version(&block_hashes).into(),
             size,
         };
         Ok(Arc::new(cache.reader(
             identity,
-            source,
+            Arc::new(source),
             Arc::new(move |offset, bytes| {
                 vortex_ensure!(
                     offset < size
@@ -462,5 +495,156 @@ impl Object {
                 Ok(())
             }),
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+    use std::thread::{self, JoinHandle};
+    use vortex::io::tiered_read_at::TieredReadOptions;
+
+    enum Reply {
+        Allow,
+        Bytes(usize),
+        Revoke,
+    }
+
+    fn scripted_broker(
+        script: Vec<(Value, Reply)>,
+    ) -> std::io::Result<(Arc<Broker>, JoinHandle<()>)> {
+        let (stream, mut peer) = UnixStream::pair()?;
+        let timeout = Some(Duration::from_secs(5));
+        stream.set_read_timeout(timeout)?;
+        peer.set_read_timeout(timeout)?;
+        let server = thread::spawn(move || {
+            for (request, reply) in script {
+                let mut header = [0; 4];
+                peer.read_exact(&mut header).unwrap();
+                let mut body = vec![0; u32::from_be_bytes(header) as usize];
+                peer.read_exact(&mut body).unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), request);
+                let (status, bytes) = match reply {
+                    Reply::Allow => (0, vec![]),
+                    Reply::Bytes(len) => (0, vec![7; len]),
+                    Reply::Revoke => (1, b"revoked".to_vec()),
+                };
+                peer.write_all(&(1 + bytes.len() as u32).to_be_bytes())
+                    .unwrap();
+                peer.write_all(&[status]).unwrap();
+                peer.write_all(&bytes).unwrap();
+            }
+        });
+        Ok((
+            Arc::new(Broker {
+                stream,
+                requests: Mutex::new(()),
+            }),
+            server,
+        ))
+    }
+
+    fn object(role: Role) -> Object {
+        let sha = base16ct::lower::encode_string(digest(&SHA256, &[7; BLOCK]).as_ref());
+        Object {
+            key: "sealed".into(),
+            role,
+            version: "v1".into(),
+            etag: "etag".into(),
+            size: BLOCK as u64,
+            sha: sha.clone(),
+            range_hashes: sha,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cache_checks_each_boundary_once_with_the_current_view() -> VortexResult<()> {
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        let cache = Arc::new(
+            TieredReadCache::open(
+                directory.path(),
+                TieredReadOptions {
+                    memory_bytes: 4 * BLOCK,
+                    disk_bytes: 16 * 1024 * 1024,
+                    block_bytes: BLOCK,
+                    in_flight_bytes: BLOCK,
+                    max_range_bytes: BLOCK,
+                    concurrency: NonZeroUsize::MIN,
+                },
+            )
+            .await?,
+        );
+        let source = object(Role::Source);
+        let allow = || (json!({"op":"authorize"}), Reply::Allow);
+        let revoke = || (json!({"op":"authorize"}), Reply::Revoke);
+        {
+            let (broker, server) = scripted_broker(vec![
+                allow(), // upper reader
+                allow(), // before cache lookup
+                allow(), // before dispatching the origin read
+                (
+                    json!({"op":"read","role":"source","offset":0,"length":BLOCK}),
+                    Reply::Bytes(BLOCK),
+                ),
+                allow(), // before returning the bytes
+            ])?;
+            let reader = source.cached_reader(&broker, &cache, "table")?;
+            reader.read_authorization().unwrap()().await?;
+            let bytes = reader
+                .read_at(1, 2, Alignment::none())
+                .await?
+                .try_into_host()?
+                .await?;
+            assert_eq!(bytes.as_slice(), &[7, 7]);
+            server.join().unwrap();
+        }
+        // A different view must be able to read the warm bytes with just
+        // its own two checks. Any origin request fails this script.
+        {
+            let (broker, server) = scripted_broker(vec![allow(), allow()])?;
+            let reader = source.cached_reader(&broker, &cache, "table")?;
+            let bytes = reader
+                .read_at(1, 2, Alignment::none())
+                .await?
+                .try_into_host()?
+                .await?;
+            assert_eq!(bytes.as_slice(), &[7, 7]);
+            server.join().unwrap();
+        }
+        // Deny at lookup and then just before returning the same hit.
+        for script in [vec![revoke()], vec![allow(), revoke()]] {
+            let (broker, server) = scripted_broker(script)?;
+            let reader = source.cached_reader(&broker, &cache, "table")?;
+            let result = reader.read_at(1, 2, Alignment::none()).await;
+            assert!(result.is_err_and(|e| e.to_string().contains("revoked")));
+            server.join().unwrap();
+        }
+        Arc::into_inner(cache).unwrap().close().await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn external_posting_keeps_its_live_authorization_and_bounds() -> VortexResult<()> {
+        let (broker, server) = scripted_broker(vec![
+            (json!({"op":"authorize"}), Reply::Allow),
+            (json!({"op":"authorize"}), Reply::Allow),
+            (
+                json!({"op":"read","role":"index","offset":35,"length":2}),
+                Reply::Bytes(2),
+            ),
+            (json!({"op":"authorize"}), Reply::Revoke),
+        ])?;
+        let reader = object(Role::Index).posting_reader(&broker, "table", 32, 8)?;
+        assert_eq!(reader.size().await?, 8);
+        reader.read_at(8, 0, Alignment::none()).await?;
+        assert!(reader.read_at(7, 2, Alignment::none()).await.is_err());
+        reader.read_at(3, 2, Alignment::none()).await?;
+        let result = reader.read_authorization().unwrap()().await;
+        assert!(result.is_err_and(|e| e.to_string().contains("revoked")));
+        server.join().unwrap();
+        Ok(())
     }
 }

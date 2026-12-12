@@ -33,7 +33,7 @@ use vortex::expr::{eq, get_item, lit, root, select};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::runtime::{single::block_on, tokio::TokioRuntime};
 use vortex::io::session::RuntimeSessionExt;
-use vortex::io::tiered_read_at::{TieredReadCache, TieredReadOptions, TieredReadScope};
+use vortex::io::tiered_read_at::{TieredReadCache, TieredReadOptions};
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
@@ -688,15 +688,13 @@ pub(crate) fn search(
         }
         let workspace = create_workspace(&node.scratch)?;
         let domain = descriptor.sharing_domain();
-        let scope = TieredReadScope::new(domain.clone().into(), broker.authorization())?;
         let snapshot = descriptor.binding.snapshot(&descriptor.source.sha);
         let fields = descriptor.binding.fields();
         let session = VortexSession::default().with_handle(TokioRuntime::current());
         check("remote_source_open")?;
-        let file_reader =
-            descriptor
-                .source
-                .cached_reader(&broker, &node.cache, scope.clone(), &domain)?;
+        let file_reader = descriptor
+            .source
+            .cached_reader(&broker, &node.cache, &domain)?;
         let base = session
             .open_options()
             .with_file_size(descriptor.source.size)
@@ -714,7 +712,6 @@ pub(crate) fn search(
         check("remote_bundle_open")?;
         let index = bundle::open(
             &descriptor,
-            scope,
             &broker,
             &node,
             workspace.path(),
@@ -764,12 +761,22 @@ pub(crate) fn search(
             "Static B produced ineligible hits"
         );
         let mut top = TopK::new(k);
+        let mut scoring = VectorScoring {
+            field: &fields[0],
+            query,
+            session: &session,
+            top: &mut top,
+        };
         let b_scored = if attached {
             let mut offsets: Vec<_> = ann.iter().map(|hit| hit.row.row_offset).collect();
             offsets.sort_unstable();
             check("remote_b_vectors")?;
             let vectors = score_file(
-                &base, base_id, &offsets, &fields[0], query, &session, &mut top, None,
+                &base,
+                base_id,
+                &offsets,
+                &mut scoring,
+                ScorePass::Base(check),
             )
             .await?;
             Some(ScoredVectors { offsets, vectors })
@@ -821,10 +828,7 @@ pub(crate) fn search(
                     &source,
                     entry.file.id,
                     &eligible,
-                    &fields[0],
-                    query,
-                    &session,
-                    &mut top,
+                    &mut scoring,
                     &mut f_backing_bytes,
                 )
                 .await?
@@ -984,22 +988,34 @@ async fn take_file(
     Ok(array)
 }
 
+struct VectorScoring<'a> {
+    field: &'a String,
+    query: &'a [f32],
+    session: &'a VortexSession,
+    top: &'a mut TopK,
+}
+
+enum ScorePass<'a> {
+    Base(&'a dyn Fn(&str) -> VortexResult<()>),
+    Fresh(&'a mut usize),
+}
+
 async fn score_file(
     file: &VortexFile,
     file_id: u64,
     offsets: &[u64],
-    field: &String,
-    query: &[f32],
-    session: &VortexSession,
-    top: &mut TopK,
-    mut backing_bytes: Option<&mut usize>,
+    scoring: &mut VectorScoring<'_>,
+    pass: ScorePass<'_>,
 ) -> VortexResult<Vec<f32>> {
     if offsets.is_empty() {
         return Ok(Vec::new());
     }
-    // Keep the scan ordered and independent of gaps in the eligible offsets. No
-    // candidate causes another execution of the same compressed backing slice.
-    let projection = select(FieldNames::from_iter([field.as_str()]), root());
+    let query = scoring.query;
+    let (trace, mut backing_bytes) = match pass {
+        ScorePass::Base(check) => (Some(check), None),
+        ScorePass::Fresh(remaining) => (None, Some(remaining)),
+    };
+    let projection = select(FieldNames::from_iter([scoring.field.as_str()]), root());
     let mut stream = file
         .scan()?
         .with_projection(projection.bind(file.dtype())?)
@@ -1015,17 +1031,26 @@ async fn score_file(
     let mut row = 0;
     while let Some(batch) = stream.next().await {
         let batch = batch?;
+        // Each nonempty B batch reports its row count so the trace can
+        // account for every ANN candidate across Vortex scan splits.
+        let trace = trace.filter(|_| !batch.is_empty());
+        if let Some(check) = trace {
+            check(&format!("remote_b_decode_{}", batch.len()))?;
+        }
         let decoded = decode_vectors(
             &batch,
             query.len() as u32,
-            session,
+            scoring.session,
             backing_bytes.as_deref_mut(),
         )?;
+        if let Some(check) = trace {
+            check("remote_b_distance")?;
+        }
         for vector in decoded.chunks_exact(query.len()) {
             let offset = *offsets
                 .get(row)
                 .ok_or_else(|| vortex_err!("DuckLake file returned too many vectors"))?;
-            top.offer_vector(
+            scoring.top.offer_vector(
                 RowRef::File {
                     file_id,
                     row_offset: offset,
@@ -1037,6 +1062,9 @@ async fn score_file(
             row += 1;
         }
         vectors.extend(decoded);
+        if let Some(check) = trace {
+            check("remote_b_next")?;
+        }
     }
     vortex_ensure!(
         row == offsets.len(),
@@ -1051,10 +1079,7 @@ async fn score_fresh_file(
     file: &VortexFile,
     file_id: u64,
     offsets: &[u64],
-    field: &String,
-    query: &[f32],
-    session: &VortexSession,
-    top: &mut TopK,
+    scoring: &mut VectorScoring<'_>,
     backing_bytes: &mut usize,
 ) -> VortexResult<Vec<f32>> {
     if offsets.is_empty() {
@@ -1066,18 +1091,15 @@ async fn score_fresh_file(
     );
     // Keep the encoded list shape rather than asking the pinned list_length
     // executor to canonicalize a lazy Chunked<List> on the validation path.
-    let shapes = take_file(file, std::slice::from_ref(field), offsets).await?;
-    validate_vector_shapes(&shapes, query.len() as u32, session)?;
+    let shapes = take_file(file, std::slice::from_ref(scoring.field), offsets).await?;
+    validate_vector_shapes(&shapes, scoring.query.len() as u32, scoring.session)?;
     drop(shapes);
     score_file(
         file,
         file_id,
         offsets,
-        field,
-        query,
-        session,
-        top,
-        Some(backing_bytes),
+        scoring,
+        ScorePass::Fresh(backing_bytes),
     )
     .await
 }
@@ -1392,6 +1414,67 @@ mod ranked_tests {
             self.requests.lock().unwrap().push(id);
             self.inner.request(id)
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn base_rescore_tracks_split_rows_in_file_order_and_ranks_by_distance() -> VortexResult<()>
+    {
+        use vortex::array::arrays::ListArray;
+        use vortex::array::validity::Validity;
+
+        let session = VortexSession::default().with_handle(TokioRuntime::current());
+        let elements = PrimitiveArray::from_iter((0..60000).map(|i| i as f32)).into_array();
+        let offsets = PrimitiveArray::from_iter(0_u32..=60000).into_array();
+        let list = ListArray::new(elements, offsets, Validity::NonNullable).into_array();
+        let data = StructArray::from_fields(&[("embedding", list)])?;
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut bytes, data.into_array().to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(bytes)?;
+        let mut top = TopK::new(2);
+        let stages = Mutex::new(Vec::new());
+        let mut scoring = VectorScoring {
+            field: &String::from("embedding"),
+            query: &[50000.0],
+            session: &session,
+            top: &mut top,
+        };
+        let vectors = score_file(
+            &file,
+            1,
+            &[0, 50000],
+            &mut scoring,
+            ScorePass::Base(&|name| {
+                stages.lock().unwrap().push(name.to_owned());
+                Ok(())
+            }),
+        )
+        .await?;
+        assert_eq!(vectors, [0.0, 50000.0]);
+        assert_eq!(
+            stages.into_inner().unwrap(),
+            [
+                "remote_b_decode_1",
+                "remote_b_distance",
+                "remote_b_next",
+                "remote_b_decode_1",
+                "remote_b_distance",
+                "remote_b_next",
+            ]
+        );
+        let ranked = top.into_sorted();
+        assert_eq!(
+            ranked[0].row_ref,
+            RowRef::File {
+                file_id: 1,
+                row_offset: 50000
+            }
+        );
+        assert_eq!(ranked[0].distance, 0.0);
+        assert_eq!(ranked[1].distance, 2_500_000_000.0);
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
