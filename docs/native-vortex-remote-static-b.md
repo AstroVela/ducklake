@@ -11,6 +11,8 @@ The explicit R6 SQL function queries one published SPFresh generation and one Vo
 
 The packed index uses `DLSPB001`, a little-endian manifest length, the native manifest and small native artifacts, and a 4 KiB-aligned posting extent at the end. SPFresh's raw format is v3. The outer R6 publication protocol seals the source, index, and publication manifest together.
 
+During open, the reader streams the contiguous non-posting artifacts in windows of at most 1 MiB. Each window uses the existing authorized cache path and can cross artifact boundaries. Intermediate windows end on a 4 KiB block boundary. The last logical read stops before padding and the cache can round it up only as far as the start of the posting extent. The query checks for cancellation before each output file and fails on a short read. SPFresh still opens the posting extent through its separate range reader. See the [B open measurements](native-vortex-s3-cache-workload.md#b-文件与索引打开分段及元数据批读).
+
 Existing local SPFresh v1 indexes require a full rebuild before search or incremental publication. Run [`ducklake_build_vortex_index`](native-vortex-build-proof.md#sql-contract) for the same table and index name with a new reference path, the existing vector dimension, and the current ready revision. The replacement builds from the committed Vortex source files and publishes a v3 generation.
 
 ### Migrate an existing R6 publication

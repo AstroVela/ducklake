@@ -98,9 +98,50 @@ class WarmProfileTests(unittest.TestCase):
         )
 
     def response(self):
-        return ",".join(
-            f"{name}={stamp}" for (name, _), stamp in zip(w.warm.MARKERS, self.stamps)
-        ) + '\t{"hits":[]}'
+        events = []
+        for (name, _), stamp in zip(w.warm.MARKERS, self.stamps, strict=True):
+            events.append(f"{name}={stamp}")
+            if name == "remote_admitted":
+                offsets = (100_000, 250_000, 400_000, 700_000, 900_000)
+                for (key, _), offset in zip(w.warm.BASE_OPEN_MARKERS, offsets, strict=True):
+                    events.append(f"{key}={stamp + offset}")
+        return ",".join(events) + '\t{"hits":[]}'
+
+    def test_base_open_splits_transaction_but_counts_the_proof_once(self):
+        _, sample = self.decode(self.checks)
+        self.assertEqual(sample["base_open_offsets_ns"], [
+            8_000_000, 8_100_000, 8_250_000, 8_400_000, 8_700_000, 8_900_000, 9_000_000,
+        ])
+        self.assertEqual(sum(sample["base_open_ns"].values()), sample["stage_ns"]["base_index_open"])
+        self.assertEqual(sample["base_open_transaction_ns"]["source_open"], 80_000)
+        self.assertEqual(sample["base_open_transaction_ns"]["bundle_manifest"], 90_000)
+        self.assertEqual(sample["base_open_recheck_count"]["source_open"], 1)
+        self.assertEqual(sample["base_open_recheck_count"]["bundle_manifest"], 0)
+
+    def test_base_open_requires_exact_nested_timeline(self):
+        good = self.response()
+        for bad in (
+            good.replace("remote_store_open=8700000,", ""),
+            good.replace("remote_store_open=", "remote_source_open="),
+            good.replace("remote_source_open=8100000", "remote_source_open=7999999"),
+            good.replace("remote_store_open=8700000", "remote_store_open=8400000"),
+            good.replace("remote_provider_open=8900000", "remote_provider_open=9000001"),
+        ):
+            with self.subTest(response=bad), self.assertRaises(ContractError):
+                self.decode(self.checks, response=bad)
+
+    def test_base_open_records_each_read_phase_at_its_left_boundary(self):
+        reads = [
+            ("reader", False, t, t + 40_000)
+            for t in (8_100_000, 8_250_000, 8_400_000, 8_900_000)
+        ]
+        _, sample = self.decode([self.checks[0], *reads, *self.checks[2:]])
+        self.assertEqual(sample["base_open_recheck_count"], {
+            "prepare": 0, "source_open": 1, "bundle_manifest": 1, "metadata_stage": 1,
+            "store_open": 0, "provider_open": 1,
+        })
+        self.assertEqual(sample["base_open_transaction_ns"]["store_open"], 30_000)
+        self.assertEqual(sample["base_open_transaction_ns"]["provider_open"], 80_000)
 
     def test_stage_partition_and_nested_rechecks(self):
         payload, sample = self.decode(self.checks)
@@ -261,6 +302,10 @@ class WarmProfileTests(unittest.TestCase):
         self.assertEqual(result["all"]["mean_rollback_ms"], 0.285)
         self.assertEqual(result["all"]["mean_outside_transaction_ms"], 21.185)
         self.assertEqual(result["all"]["stages"]["base_rescore"]["mean_transaction_ms"], 0.31)
+        self.assertEqual(result["all"]["base_open"]["source_open"], {
+            "mean_ms": 0.15, "p95_ms": 0.15, "mean_transaction_ms": 0.08,
+            "mean_outside_transaction_ms": 0.07, "rechecks": 2,
+        })
         self.assertEqual(result["filtered"]["stages"]["base_predicate"]["mean_transaction_ms"], 0.17)
         self.assertEqual(result["all"]["recheck_share_pct"], round(330 / 47, 3))
         self.assertEqual(result["all"]["stages"]["client_receive"]["p50_ms"], 1)
