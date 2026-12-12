@@ -1,0 +1,168 @@
+"""Opt-in SQL timeline for the fixed, single-client SIFT-Small workload."""
+
+from contextlib import contextmanager
+from itertools import pairwise
+from threading import Lock
+from time import monotonic_ns
+
+from vortex_attached_catalog import AttachedCatalog
+from vortex_remote_backend import require
+
+
+# The fixed fixture has one B and one F file. These are the actual stage
+# transitions in the attached native search, including both local open probes.
+# Each label names the interval starting at the corresponding marker.
+MARKERS = (
+    ("sql", "sql_setup"),
+    ("capture", "native_capture"),
+    ("captured", "capture_decode"),
+    ("remote_open", "local_prepare"),
+    ("remote_open_f", "local_prepare"),
+    ("remote_open_f", "local_prepare"),
+    ("remote_open", "broker_admission"),
+    ("remote_admitted", "base_index_open"),
+    ("remote_predicate", "base_predicate"),
+    ("remote_ann", "spfresh_search"),
+    ("remote_b_vectors", "base_rescore"),
+    ("remote_f_filter", "fresh_open_filter"),
+    ("remote_f_vectors", "fresh_score"),
+    ("remote_t_vectors", "inline_score"),
+    ("remote_ranked_take", "ranked_take"),
+    ("remote_delivery", "remote_delivery"),
+    ("decode", "decode_hits"),
+    ("tail_business", "inline_business"),
+    ("publish", "publish"),
+    ("close", "broker_close"),
+    ("closed", "sql_finish"),
+    ("end", "client_receive"),
+)
+STAGES = tuple(dict.fromkeys(["client_submit", *(label for _, label in MARKERS)]))
+MAX_CHECKS = 8192
+
+
+class ProfiledAttachedCatalog(AttachedCatalog):
+    """Time the existing PostgreSQL validation body, without changing its decisions."""
+
+    def __init__(self, backend, metadata):
+        super().__init__(backend, metadata)
+        self._profile_lock = Lock()
+        self._active_profile = None
+
+    @contextmanager
+    def collect(self):
+        with self._profile_lock:
+            require(self._active_profile is None, "PROFILE_ALREADY_ACTIVE")
+            checks = self._active_profile = []
+        try:
+            yield checks
+        finally:
+            with self._profile_lock:
+                self._active_profile = None
+
+    def _materialization_view(self, c, session, reader_id, *, include_identity=True):
+        with self._profile_lock:
+            checks = self._active_profile
+        if checks is None:
+            return super()._materialization_view(c, session, reader_id, include_identity=include_identity)
+        start = monotonic_ns()
+        result = super()._materialization_view(c, session, reader_id, include_identity=include_identity)
+        stop = monotonic_ns()
+        with self._profile_lock:
+            require(checks is self._active_profile and len(checks) < MAX_CHECKS, "PROFILE_CHECK_WINDOW")
+            checks.append((reader_id, include_identity, start, stop))
+        return result
+
+
+def decode_profile(response, start, stop, checks):
+    # Both processes run on this Linux host. The driver reports absolute
+    # CLOCK_MONOTONIC ns. Never accept missing stages or guess a clock offset.
+    encoded, sep, payload = response.partition("\t")
+    fields = encoded.split(",")
+    require(sep and len(fields) == len(MARKERS), "PROFILE_MISSING_TIMELINE")
+    stamps = [start]
+    for (expected, _), field in zip(MARKERS, fields):
+        name, sep, value = field.partition("=")
+        require(
+            name == expected and sep and value.isascii() and value.isdecimal() and len(value) <= 20,
+            "PROFILE_STAGE_SEQUENCE",
+        )
+        stamps.append(int(value))
+    stamps.append(stop)
+    require(all(left <= right for left, right in pairwise(stamps)), "PROFILE_CLOCK_ORDER")
+    require(stamps[1] < stamps[-2], "PROFILE_EMPTY_QUERY")
+    labels = ["client_submit", *(label for _, label in MARKERS)]
+    times = dict.fromkeys(STAGES, 0)
+    nested = dict.fromkeys(STAGES, 0)
+    calls = dict.fromkeys(STAGES, 0)
+    for label, (left, right) in zip(labels, pairwise(stamps)):
+        times[label] += right - left
+
+    # One full admission, followed by same-reader pin/fence checks, including
+    # the final check during close. Each request runs on one broker handler.
+    require(2 <= len(checks) <= MAX_CHECKS, "PROFILE_CHECK_COUNT")
+    reader, initial, opened, ready = checks[0]
+    admission = labels.index("broker_admission")
+    close = labels.index("broker_close")
+    require(
+        initial and stamps[admission] <= opened <= ready <= stamps[admission + 1],
+        "PROFILE_ADMISSION_WINDOW",
+    )
+    previous = stamps[admission + 1]
+    intervals = []
+    for owner, full, left, right in checks[1:]:
+        require(owner == reader and not full, "PROFILE_CHECK_OWNER")
+        require(previous <= left <= right <= stamps[close + 1], "PROFILE_CHECK_ORDER")
+        previous = right
+        intervals.append((left - start, right - start))
+        # Split a crossing span by overlap. These nested durations are NOT
+        # additive with the enclosing stage times. Count a call at its start.
+        for label, (begin, end) in zip(labels, pairwise(stamps)):
+            nested[label] += max(0, min(right, end) - max(left, begin))
+            calls[label] += int(begin <= left < end)
+    require(calls["broker_close"] >= 1, "PROFILE_MISSING_CLOSE_CHECK")
+    require(
+        sum(times.values()) == stop - start and sum(calls.values()) == len(intervals)
+        and sum(nested.values()) == sum(b - a for a, b in intervals)
+        and all(nested[key] <= times[key] for key in STAGES),
+        "PROFILE_ACCOUNTING",
+    )
+    return payload, {
+        "stage_ns": times, "recheck_ns": nested, "recheck_count": calls,
+        "boundary_offsets_ns": [stamp - start for stamp in stamps],
+        "initial_check_offsets_ns": (opened - start, ready - start),
+        "recheck_offsets_ns": intervals,
+    }
+
+
+def summarize_profiles(pairs):
+    """Use aggregate elapsed time for shares. Stage percentiles do not add up."""
+    def summary(group):
+        samples = [pair["same_process_repeat"] for pair in group]
+        profiles = [sample["warm_profile"] for sample in samples]
+        total = sum(sample["latency_ns"] for sample in samples)
+        count = len(samples)
+        stages = {}
+        for key in STAGES:
+            durations = sorted(p["stage_ns"][key] for p in profiles)
+            elapsed = sum(durations)
+            nested = sum(p["recheck_ns"][key] for p in profiles)
+            stages[key] = {
+                "mean_ms": round(elapsed / count / 1e6, 3),
+                "p50_ms": round(durations[(count - 1) // 2] / 1e6, 3),
+                "p95_ms": round(durations[(count * 95 - 1) // 100] / 1e6, 3),
+                "share_pct": round(100 * elapsed / total, 3),
+                "mean_recheck_ms": round(nested / count / 1e6, 3),
+                "rechecks": sum(p["recheck_count"][key] for p in profiles),
+            }
+        nested = sum(sum(p["recheck_ns"].values()) for p in profiles)
+        return {
+            "queries": count, "mean_ms": round(total / count / 1e6, 3),
+            "rechecks": sum(s["rechecks"] for s in stages.values()),
+            "mean_recheck_ms": round(nested / count / 1e6, 3),
+            "recheck_share_pct": round(100 * nested / total, 3), "stages": stages,
+        }
+
+    return {
+        "all": summary(pairs),
+        **{name: summary([pair for pair in pairs if pair["group"] == name]) for name in ("filtered", "unfiltered")},
+    }

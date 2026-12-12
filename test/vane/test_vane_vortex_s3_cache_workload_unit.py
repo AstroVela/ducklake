@@ -63,6 +63,94 @@ def origin_events(*entries):
     return events
 
 
+class WarmProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.scale = 1_000_000
+        self.stamps = [i * self.scale for i in range(1, len(w.warm.MARKERS) + 1)]
+        self.end = self.stamps[-1] + self.scale
+        self.checks = [
+            ("reader", True, 7_100_000, 7_900_000),
+            # Starts during ANN and ends during B rescoring.
+            ("reader", False, 10_300_000, 11_100_000),
+            ("reader", False, 20_100_000, 20_600_000),
+        ]
+
+    def response(self):
+        return ",".join(
+            f"{name}={stamp}" for (name, _), stamp in zip(w.warm.MARKERS, self.stamps)
+        ) + '\t{"hits":[]}'
+
+    def test_stage_partition_and_nested_rechecks(self):
+        payload, sample = w.warm.decode_profile(self.response(), 0, self.end, self.checks)
+        self.assertEqual(payload, '{"hits":[]}')
+        self.assertEqual(sum(sample["stage_ns"].values()), self.end)
+        self.assertEqual(sample["stage_ns"]["local_prepare"], 3 * self.scale)
+        self.assertEqual(sample["recheck_ns"]["spfresh_search"], 700_000)
+        self.assertEqual(sample["recheck_ns"]["base_rescore"], 100_000)
+        self.assertEqual(sample["recheck_count"]["base_rescore"], 0)
+        self.assertEqual(sum(sample["recheck_count"].values()), 2)
+        self.assertEqual(sum(sample["recheck_ns"].values()), 1_300_000)
+        self.assertEqual(sample["boundary_offsets_ns"], [0, *self.stamps, self.end])
+
+    def test_missing_reordered_unknown_and_invalid_native_stages_fail(self):
+        response = self.response()
+        for bad in (
+            '{}', response.replace("sql=", "capture="), response.replace("remote_ann=", "remote_an="),
+            response.replace("sql=1000000", "sql=10000000"), response.replace("end=", "end=-"),
+            response.replace("remote_open_f=5000000,", ""), response.replace("end=22000000", "end=24000000"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ContractError):
+                w.warm.decode_profile(bad, 0, self.end, self.checks)
+
+    def test_unowned_or_incomplete_postgres_accounting_fails(self):
+        opened, ann, close = self.checks
+        for bad in (
+            [], [opened], [opened, ann], [opened, ann, ("another", *close[1:])],
+            [opened, ann, ("reader", True, *close[2:])],
+            [opened, ann, ann, close], [opened, close, ann],
+            [("reader", True, 1, 2), ann, close], [opened, ("reader", False, 3, 4), close],
+            [opened, ("reader", False, 11_000_000, 10_000_000), close],
+            [opened, ann, ("reader", False, 20_500_000, 21_500_000)],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ContractError):
+                w.warm.decode_profile(self.response(), 0, self.end, bad)
+
+    def test_group_summary_weights_raw_time_and_counts_calls_once(self):
+        pairs = []
+        for i, group in enumerate(("filtered", "unfiltered")):
+            elapsed = self.end + i * self.scale
+            _, profile = w.warm.decode_profile(self.response(), 0, elapsed, self.checks)
+            pairs.append({"group": group, "same_process_repeat": {"latency_ns": elapsed, "warm_profile": profile}})
+        result = w.warm.summarize_profiles(pairs)
+        self.assertEqual(result["all"]["queries"], 2)
+        self.assertEqual(result["filtered"]["queries"], 1)
+        self.assertEqual(result["unfiltered"]["stages"]["client_receive"]["p95_ms"], 2)
+        self.assertEqual(result["all"]["rechecks"], 4)
+        self.assertEqual(result["all"]["mean_recheck_ms"], 1.3)
+        self.assertEqual(result["all"]["recheck_share_pct"], round(260 / 47, 3))
+        self.assertEqual(result["all"]["stages"]["client_receive"]["p50_ms"], 1)
+
+    def test_observer_is_scoped_and_does_not_change_catalog_outcome(self):
+        backend = Mock()
+        catalog = w.warm.ProfiledAttachedCatalog(backend, Mock(backend=backend))
+        expected = object()
+        with patch.object(w.warm.AttachedCatalog, "_materialization_view", return_value=expected) as original:
+            with catalog.collect() as checks:
+                with self.assertRaisesRegex(ContractError, "PROFILE_ALREADY_ACTIVE"), catalog.collect():
+                    self.fail("nested capture")
+                self.assertIs(catalog._materialization_view(None, None, "reader", include_identity=False), expected)
+            self.assertIs(catalog._materialization_view(None, None, "outside"), expected)
+            self.assertEqual(len(checks), 1)
+            self.assertEqual(checks[0][:2], ("reader", False))
+            self.assertEqual(original.call_count, 2)
+            original.side_effect = ContractError("READER_FENCED")
+            with self.assertRaisesRegex(ContractError, "READER_FENCED"), catalog.collect() as failed:
+                catalog._materialization_view(None, None, "reader")
+            self.assertEqual(failed, [])
+            with catalog.collect() as next_profile:
+                self.assertEqual(next_profile, [])
+
+
 class WorkloadTests(unittest.TestCase):
     def test_fvecs_requires_exact_size_sha_and_dimensions(self):
         with TemporaryDirectory() as directory:

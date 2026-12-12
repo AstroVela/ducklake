@@ -20,6 +20,7 @@ struct VortexSearchBind : public TableFunctionData {
 struct VortexSearchState : public GlobalTableFunctionState {
 	bool initialized = false;
 	idx_t offset = 0;
+	shared_ptr<DuckLakeVortexRemoteStageObserver> stages;
 	vector<vector<Value>> rows;
 	std::unique_ptr<DuckLakeVortexQueryOutput, decltype(&ducklake_vortex_query_free)> remote {
 	    nullptr, ducklake_vortex_query_free};
@@ -196,6 +197,19 @@ static uint8_t CheckRemoteSearchInterrupt(void *owner, const uint8_t *stage, uin
 	return context.IsInterrupted();
 }
 
+// The synchronous Rust query borrows this control only for the call. The
+// normal interrupt and admission callbacks also run when profiling is on.
+struct ObservedRemoteControl {
+	ClientContext &context;
+	DuckLakeVortexRemoteStageObserver *stages;
+
+	static uint8_t Check(void *owner, const uint8_t *stage, uint64_t length) {
+		auto &control = *static_cast<ObservedRemoteControl *>(owner);
+		control.stages->OnStage(reinterpret_cast<const char *>(stage), length);
+		return CheckRemoteSearchInterrupt(&control.context, stage, length);
+	}
+};
+
 static void OpenRemoteSearch(ClientContext &context, VortexSearchState &state, DataChunk &output,
                              const VortexRemoteTarget &target, const DuckLakeVortexSearchRequest &request,
                              bool diagnostics, const DuckLakeVortexAttachedQuery *attachment = nullptr) {
@@ -222,14 +236,28 @@ static void OpenRemoteSearch(ClientContext &context, VortexSearchState &state, D
 	                                       uint8_t(request.filter_category),
 	                                       CheckRemoteSearchInterrupt,
 	                                       &context};
+	ObservedRemoteControl control {context, state.stages.get()};
+	if (state.stages) {
+		remote.control = ObservedRemoteControl::Check;
+		remote.context = &control;
+	}
 	state.remote.reset(ducklake_vortex_remote_query(&remote));
 	CheckRemoteSearchResult(context, state.remote.get());
+	if (state.stages) {
+		state.stages->Mark("decode");
+	}
 	auto rows = DuckLakeVortexSearch::DecodeRows(*state.remote, request);
+	if (state.stages) {
+		state.stages->Mark("tail_business");
+	}
 	if (attachment) {
 		attachment->FetchTailBusiness(context, *state.remote, rows, [&] {
 			ducklake_vortex_remote_authorize(state.remote.get(), CheckRemoteSearchInterrupt, &context);
 			CheckRemoteSearchResult(context, state.remote.get());
 		});
+	}
+	if (state.stages) {
+		state.stages->Mark("publish");
 	}
 	if (diagnostics) {
 		state.rows.push_back(FormatDiagnostics(output, ducklake_vortex_query_diagnostics(state.remote.get()),
@@ -245,9 +273,15 @@ static void PublishSearchRows(ClientContext &context, VortexSearchState &state, 
 	}
 	if (state.offset == state.rows.size()) {
 		if (state.remote) {
+			if (state.stages) {
+				state.stages->Mark("close");
+			}
 			ducklake_vortex_remote_close(state.remote.get(), CheckRemoteSearchInterrupt, &context);
 			CheckRemoteSearchResult(context, state.remote.get());
 			state.remote.reset();
+			if (state.stages) {
+				state.stages->Mark("closed");
+			}
 		}
 		return;
 	}
@@ -276,8 +310,16 @@ static void ExecuteSearch(ClientContext &context, TableFunctionInput &input, Dat
 				throw InvalidInputException("PostgreSQL DuckLake search uses a published static B generation");
 			}
 			CheckRemoteSearchAccess(context);
+			state.stages = context.registered_state->Get<DuckLakeVortexRemoteStageObserver>(
+			    DuckLakeVortexRemoteStageObserver::KEY);
+			if (state.stages) {
+				state.stages->Mark("capture");
+			}
 			auto attachment = DuckLakeVortexSearch::CaptureAttachment(context, catalog, options.schema, options.table,
 			                                                          bind.request.query.size());
+			if (state.stages) {
+				state.stages->Mark("captured");
+			}
 			OpenRemoteSearch(context, state, output,
 			                 {options.index_name, {}, {}, std::move(attachment.inventory), std::move(attachment.tail)},
 			                 bind.request, bind.diagnostics, &attachment);

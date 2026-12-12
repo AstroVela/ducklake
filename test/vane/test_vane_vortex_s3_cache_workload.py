@@ -51,6 +51,7 @@ from vortex_postgres_metadata import TypedMetadata
 from vortex_remote_backend import Backend, ContractError, http_request_guard, require
 from vortex_remote_services import Services
 from vortex_static_b_broker import RemoteSearchServer
+import vortex_warm_profile as warm
 
 
 DIMENSION = 128
@@ -952,8 +953,10 @@ class Workload:
                     self.attach(sql)
                 yield sql
 
-    def measure(self, sql, query, sample, *, timeline=None, record=None, device_stage=None, gap=None):
+    def measure(self, sql, query, sample, *, timeline=None, record=None, device_stage=None, gap=None, profile=None):
         statement = query.statement()
+        if profile is not None:
+            statement = "PROFILE VORTEX " + statement
         remaining = self.deadline - monotonic()
         require(remaining > 0, "WORKLOAD_TIME_BUDGET")
         mark = end = None
@@ -992,6 +995,8 @@ class Workload:
             sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
             self.observe_ranges(mark, sample, end)
             require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
+            if profile is not None:
+                response, sample["warm_profile"] = warm.decode_profile(response, start, stop, profile)
             try:
                 return json.loads(response)
             except json.JSONDecodeError:
@@ -1135,7 +1140,11 @@ class Workload:
                     compare_result(again, initial, disk, "WORKLOAD_NVME_RESULT_CHANGED")
                     record["stage"] = "ram_query"
                     ram = record["same_process_repeat"] = {}
-                    again = self.measure(restarted, query, ram)
+                    if self.args.profile_warm:
+                        with self.server.attached.collect() as checks:
+                            again = self.measure(restarted, query, ram, profile=checks)
+                    else:
+                        again = self.measure(restarted, query, ram)
                     record["stage"] = "ram_validation"
                     compare_result(again, initial, ram, "WORKLOAD_RAM_RESULT_CHANGED")
                     record["stage"] = "ram_close"
@@ -1376,6 +1385,8 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
     try:
         broker_context = RemoteSearchServer(args.output_dir / "workload.sock", BoundCatalog(backend, metadata))
         with preserved_exit(broker_context, report, "broker_cleanup", "broker_cleanup_failure") as server:
+            if args.profile_warm:
+                server.attached = warm.ProfiledAttachedCatalog(backend, metadata)
             thread = Thread(target=server.serve_forever)
             thread.start()
             primary_failed = False
@@ -1399,6 +1410,8 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
                     if len(report["pairs"]) % 10 == 0 or len(report["pairs"]) == len(queries):
                         print(f"Paired queries: {len(report['pairs'])}/{len(queries)}", flush=True)
                 report["paired_summary"] = summarize_pairs(report["pairs"])
+                if args.profile_warm:
+                    report["warm_profile"]["summary"] = warm.summarize_profiles(report["pairs"])
                 hot = queries[:HOT_QUERIES]
                 report["stage"] = "throughput"
                 report["throughput"] = {}
@@ -1448,6 +1461,7 @@ def parse_args():
     for name in ("driver", "pack", "pg-bin", "minio", "postgres-extension", "data-dir", "output-dir", "object-data-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--strace", type=Path, default=shutil.which("strace"))
+    parser.add_argument("--profile-warm", action="store_true", help="Profile only each paired same-process RAM repeat")
     parser.add_argument("--query-count", type=int, choices=(8, 16, 32, 64, 100), default=100)
     return parser.parse_args()
 
@@ -1500,6 +1514,12 @@ def run(args):
             "strace": subprocess.check_output([args.strace, "--version"], text=True, timeout=5).splitlines()[0],
         }
         report["runner_sha256"] = file_fingerprint(Path(__file__).resolve())["sha256"]
+        if args.profile_warm:
+            report["warm_profile"] = {
+                "phase": "same_process_repeat", "clock": "CLOCK_MONOTONIC",
+                "markers": warm.MARKERS, "helper": file_fingerprint(Path(warm.__file__)),
+                "rechecks": "nested PostgreSQL materialization-view checks, excluding admission and transaction framing",
+            }
         report["stage"] = "dataset"
         rows, routes, order = make_rows(read_fvecs(args.data_dir / BASE_FILE, BASE_ROWS))
         queries = make_queries(read_fvecs(args.data_dir / QUERY_FILE, QUERY_ROWS), args.query_count)
@@ -1547,6 +1567,8 @@ def run(args):
         report["stage"] = "artifact_identity"
         require(native_fingerprints(args) == report["native_artifacts"], "WORKLOAD_NATIVE_ARTIFACT_CHANGED")
         require(file_fingerprint(Path(__file__).resolve())["sha256"] == report["runner_sha256"], "WORKLOAD_RUNNER_CHANGED")
+        if args.profile_warm:
+            require(file_fingerprint(Path(warm.__file__)) == report["warm_profile"]["helper"], "PROFILE_HELPER_CHANGED")
         summary = report["paired_summary"]["all"]
         report["gates"] = {
             "recall": summary["quality"]["below_0_8"] == 0,
@@ -1576,7 +1598,10 @@ def run(args):
             report["completed_pairs"] = sum(pair.get("state") == "complete" for pair in report["pairs"])
         report["elapsed_seconds"] = round(monotonic() - started, 3)
         (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps({"status": report["status"], "paired_summary": report["paired_summary"]}))
+    output = {"status": report["status"], "paired_summary": report["paired_summary"]}
+    if args.profile_warm:
+        output["warm_profile"] = report["warm_profile"]
+    print(json.dumps(output))
     require(report["status"] == "passed", "WORKLOAD_QUALIFICATION_GATE")
 
 

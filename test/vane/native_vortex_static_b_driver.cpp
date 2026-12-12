@@ -9,14 +9,18 @@
 #include "vortex_extension.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <pthread.h>
 #include <signal.h>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -48,6 +52,51 @@ public:
 
 private:
 	duckdb::Connection &caller;
+};
+
+// A single PROFILE VORTEX command collects one bounded timeline. The test
+// coordinator uses the same Linux MONOTONIC clock for nested broker spans.
+class RemoteStageTrace final : public duckdb::DuckLakeVortexRemoteStageObserver {
+public:
+	void OnStage(const char *stage, uint64_t length) noexcept override {
+		if (length == 11 && std::memcmp(stage, "remote_wait", 11) == 0) {
+			return;
+		}
+		const auto index = count.fetch_add(1);
+		if (index >= events.size()) {
+			return;
+		}
+		auto &event = events[index];
+		timespec now {};
+		if (length == 0 || length >= sizeof(event.name) || clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+			return;
+		}
+		std::memcpy(event.name, stage, length);
+		event.ns = int64_t(now.tv_sec) * 1000000000 + now.tv_nsec;
+	}
+
+	std::string Encode() const {
+		const auto size = count.load();
+		if (size > events.size()) {
+			return {};
+		}
+		std::ostringstream result;
+		for (size_t i = 0; i < size; ++i) {
+			if (!events[i].ns) {
+				return {};
+			}
+			result << (i ? "," : "") << events[i].name << "=" << events[i].ns;
+		}
+		return result.str();
+	}
+
+private:
+	struct Event {
+		char name[32] {};
+		int64_t ns = 0;
+	};
+	std::array<Event, 96> events {};
+	std::atomic<size_t> count {0};
 };
 
 class RemoteAdmissionGate final : public duckdb::DuckLakeVortexRemoteAdmissionObserver {
@@ -158,6 +207,7 @@ int main(int argc, char **argv) {
 	const std::string interrupt_commit = "INTERRUPT POSTGRES COMMIT ";
 	const std::string fail_flush_finalize = "FAIL FLUSH FINALIZE ";
 	const std::string start_holder = "START HOLDER ";
+	const std::string profile = "PROFILE VORTEX ";
 	std::thread holder_worker;
 	duckdb::unique_ptr<duckdb::MaterializedQueryResult> holder_result;
 	std::string sql;
@@ -188,6 +238,23 @@ int main(int argc, char **argv) {
 				    "interrupt_metadata_commit", duckdb::make_shared_ptr<InterruptMetadataCommit>(connection));
 			});
 			sql = "COMMIT";
+		}
+		if (sql.compare(0, profile.size(), profile) == 0) {
+			auto trace = duckdb::make_shared_ptr<RemoteStageTrace>();
+			auto &states = *connection.context->registered_state;
+			states.Insert(RemoteStageTrace::KEY, trace);
+			sql.erase(0, profile.size());
+			trace->Mark("sql");
+			auto result = connection.Query(sql);
+			trace->Mark("end");
+			states.Remove(RemoteStageTrace::KEY);
+			auto timeline = trace->Encode();
+			if (result->HasError() || result->RowCount() != 1 || result->ColumnCount() != 1 || timeline.empty()) {
+				std::cout << "ERROR Invalid Vortex profile response" << std::endl;
+			} else {
+				std::cout << "OK " << timeline << '\t' << result->GetValue(0, 0).ToString() << std::endl;
+			}
+			continue;
 		}
 		const auto use_holder = holder && sql.compare(0, 7, "HOLDER ") == 0;
 		duckdb::unique_ptr<duckdb::MaterializedQueryResult> result;
