@@ -96,7 +96,7 @@ class WarmProfileTests(unittest.TestCase):
         return w.warm.decode_profile(
             self.response(base_hit, fresh_hit) if response is None else response, 0, self.end if end is None else end,
             w.warm.WarmTrace(checks, self.events, frames), inline_hit=inline_hit, filtered=filtered,
-            base_hit=base_hit, fresh_hit=fresh_hit,
+            b_candidates=10, base_hit=base_hit, fresh_hit=fresh_hit,
         )
 
     def response(self, base_hit=True, fresh_hit=False):
@@ -107,6 +107,8 @@ class WarmProfileTests(unittest.TestCase):
                 offsets = (100_000, 250_000, 400_000, 700_000, 900_000)
                 for (key, _), offset in zip(w.warm.BASE_OPEN_MARKERS, offsets, strict=True):
                     events.append(f"{key}={stamp + offset}")
+            if name == "remote_b_vectors":
+                events.extend(("remote_b_decode_10=11400000", "remote_b_distance=11600000", "remote_b_next=11800000"))
             if name == "remote_ranked_take":
                 if base_hit:
                     events.extend(("remote_take_b_read=15100000", "remote_take_b_decode=15300000"))
@@ -114,6 +116,43 @@ class WarmProfileTests(unittest.TestCase):
                     events.extend(("remote_take_f_read=15400000", "remote_take_f_decode=15700000"))
                 events.append("remote_take_restore=15900000")
         return ",".join(events) + '\t{"hits":[]}'
+
+    def test_rescore_sums_multiple_batches_and_crossing_transactions(self):
+        response = self.response().replace(
+            "remote_b_decode_10=11400000",
+            "remote_b_decode_3=11250000,remote_b_distance=11300000,remote_b_next=11350000,"
+            "remote_b_decode_7=11400000",
+        )
+        _, sample = self.decode(self.checks, response=response)
+        self.assertEqual(sample["base_rescore_batch_rows"], [3, 7])
+        self.assertEqual(sample["base_rescore_ns"], {"read": 500_000, "decode": 250_000, "distance": 250_000})
+        self.assertEqual(sample["base_rescore_recheck_count"], {"read": 1, "decode": 0, "distance": 0})
+        self.assertEqual(sample["base_rescore_transaction_ns"], {
+            "read": 220_000, "decode": 50_000, "distance": 40_000,
+        })
+        _, single = self.decode(self.checks)
+        pairs = [{"group": group, "same_process_repeat": {"latency_ns": self.end, "warm_profile": trace}}
+                 for group, trace in (("filtered", sample), ("unfiltered", single))]
+        summary = w.warm.summarize_profiles(pairs)["all"]
+        self.assertEqual(summary["base_rescore_batches"], 3)
+        self.assertEqual(summary["base_rescore"]["read"]["mean_ms"], 0.55)
+
+    def test_rescore_rejects_missing_misordered_and_inconsistent_batches(self):
+        trace = self.response()
+        for bad in (
+            trace.replace("remote_b_decode_10=", "remote_b_decode_0="),
+            trace.replace("remote_b_decode_10=", "remote_b_decode_9="),
+            trace.replace("remote_b_decode_10=", "remote_b_decode_010="),
+            trace.replace("remote_b_next=11800000,", ""),
+            trace.replace("remote_b_distance=", "remote_b_next="),
+            trace.replace("remote_b_decode_10=11400000", "remote_b_decode_10=11600000"),
+            trace.replace("remote_b_next=11800000", "remote_b_next=12000000"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ContractError):
+                self.decode(self.checks, response=bad)
+        outside = trace.replace("remote_b_decode_10=11400000", "remote_b_decode_10=11150000")
+        with self.assertRaisesRegex(ContractError, "PROFILE_MISSING_CHECK_RESCORE_READ"):
+            self.decode(self.checks, response=outside)
 
     def test_ranked_take_matches_routes_and_splits_crossing_transactions(self):
         checks = [*self.checks[:7], ("reader", False, 15_400_000, 15_500_000), *self.checks[7:]]

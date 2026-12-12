@@ -53,6 +53,16 @@ BASE_OPEN_MARKERS = (
 BASE_OPEN_STAGES = ("prepare", *(label for _, label in BASE_OPEN_MARKERS))
 
 
+# Starting at remote_b_vectors, each nonempty scan batch appends this
+# sequence. The final read interval covers exhaustion and handoff to F.
+RESCORE_MARKERS = (
+    ("remote_b_decode_{rows}", "decode"),
+    ("remote_b_distance", "distance"),
+    ("remote_b_next", "read"),
+)
+RESCORE_STAGES = ("read", "decode", "distance")
+
+
 # The fixture publishes B first and appends one F. A file contributes a
 # read/decode pair only if it supplies a final hit. The independently
 # checked cold response determines which pairs the repeat must contain.
@@ -235,11 +245,13 @@ def split_stage(name, stages, start, bounds, markers, frames, intervals, total_t
     begin, end = bounds
     edges = [begin, *markers, end]
     require(all(a < b for a, b in pairwise(edges)), f"PROFILE_{name.upper()}_ORDER")
-    times, transactions, counts = {}, {}, {}
+    times = dict.fromkeys(stages, 0)
+    transactions = dict.fromkeys(stages, 0)
+    counts = dict.fromkeys(stages, 0)
     for key, (left, right) in zip(stages, pairwise(edges), strict=True):
-        times[key] = right - left
-        transactions[key] = sum(max(0, min(right, d) - max(left, a)) for a, _, _, d in frames)
-        counts[key] = sum(left <= start + a < right for a, _ in intervals)
+        times[key] += right - left
+        transactions[key] += sum(max(0, min(right, d) - max(left, a)) for a, _, _, d in frames)
+        counts[key] += sum(left <= start + a < right for a, _ in intervals)
     require(
         sum(times.values()) == end - begin and sum(transactions.values()) == total_tx
         and sum(counts.values()) == total_checks,
@@ -251,7 +263,7 @@ def split_stage(name, stages, start, bounds, markers, frames, intervals, total_t
     }
 
 
-def decode_profile(response, start, stop, trace, *, filtered, base_hit, fresh_hit, inline_hit):
+def decode_profile(response, start, stop, trace, *, filtered, b_candidates, base_hit, fresh_hit, inline_hit):
     # Both processes run on this Linux host. The driver reports absolute
     # CLOCK_MONOTONIC ns. Never accept missing stages or guess a clock offset.
     encoded, sep, payload = response.partition("\t")
@@ -260,12 +272,20 @@ def decode_profile(response, start, stop, trace, *, filtered, base_hit, fresh_hi
         (marker, label) for marker, label in RANKED_TAKE_MARKERS
         if (base_hit or not label.startswith("base_")) and (fresh_hit or not label.startswith("fresh_"))
     ]
-    expected_count = len(MARKERS) + len(BASE_OPEN_MARKERS) + len(take_markers)
-    require(sep and len(fields) == expected_count, "PROFILE_MISSING_TIMELINE")
+    extra = len(fields) - len(MARKERS) - len(BASE_OPEN_MARKERS) - len(take_markers)
+    batches, remainder = divmod(extra, len(RESCORE_MARKERS))
+    require(sep and not remainder and 1 <= batches <= b_candidates, "PROFILE_MISSING_TIMELINE")
     events = iter(fields)
+    sizes = []
 
     def stamp(expected):
         name, sep, value = next(events).partition("=")
+        if "{rows}" in expected:
+            rows = name.rpartition("_")[2]
+            require(rows.isascii() and rows.isdecimal() and len(rows) <= 2 and int(rows) > 0,
+                    "PROFILE_RESCORE_BATCH")
+            sizes.append(int(rows))
+            expected = expected.format(rows=int(rows))
         require(
             name == expected and sep and value.isascii() and value.isdecimal() and len(value) <= 20,
             "PROFILE_STAGE_SEQUENCE",
@@ -277,6 +297,9 @@ def decode_profile(response, start, stop, trace, *, filtered, base_hit, fresh_hi
         stamps.append(stamp(expected))
         if label == "base_index_open":
             base_markers = [stamp(key) for key, _ in BASE_OPEN_MARKERS]
+        elif label == "base_rescore":
+            score_stamps = [stamp(key) for _ in range(batches) for key, _ in RESCORE_MARKERS]
+            require(sum(sizes) == b_candidates, "PROFILE_RESCORE_BATCH")
         elif label == "ranked_take":
             take_stamps = [stamp(key) for key, _ in take_markers]
     stamps.append(stop)
@@ -367,6 +390,14 @@ def decode_profile(response, start, stop, trace, *, filtered, base_hit, fresh_hi
         "base_open", BASE_OPEN_STAGES, start, stamps[base:base + 2], base_markers, frames, intervals,
         transaction_ns["base_index_open"], calls["base_index_open"],
     ))
+    score = labels.index("base_rescore")
+    score_stages = ("read", *(label for _ in sizes for _, label in RESCORE_MARKERS))
+    detail.update(split_stage(
+        "base_rescore", score_stages, start, stamps[score:score + 2], score_stamps, frames, intervals,
+        transaction_ns["base_rescore"], calls["base_rescore"],
+    ))
+    detail["base_rescore_batch_rows"] = sizes
+    require(detail["base_rescore_recheck_count"]["read"] > 0, "PROFILE_MISSING_CHECK_RESCORE_READ")
     take = labels.index("ranked_take")
     take_stages = ("prepare", *(label for _, label in take_markers))
     detail.update(split_stage(
@@ -457,6 +488,8 @@ def summarize_profiles(pairs):
         return {
             "admission": admission,
             "base_open": substage_summary("base_open", BASE_OPEN_STAGES),
+            "base_rescore": substage_summary("base_rescore", RESCORE_STAGES),
+            "base_rescore_batches": sum(len(p["base_rescore_batch_rows"]) for p in profiles),
             "ranked_take": substage_summary("ranked_take", RANKED_TAKE_STAGES),
             **transaction_metrics(STAGES, total),
             "queries": count, "mean_ms": round(total / count / 1e6, 3),

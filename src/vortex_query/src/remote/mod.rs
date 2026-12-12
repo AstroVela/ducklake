@@ -764,12 +764,22 @@ pub(crate) fn search(
             "Static B produced ineligible hits"
         );
         let mut top = TopK::new(k);
+        let mut scoring = VectorScoring {
+            field: &fields[0],
+            query,
+            session: &session,
+            top: &mut top,
+        };
         let b_scored = if attached {
             let mut offsets: Vec<_> = ann.iter().map(|hit| hit.row.row_offset).collect();
             offsets.sort_unstable();
             check("remote_b_vectors")?;
             let vectors = score_file(
-                &base, base_id, &offsets, &fields[0], query, &session, &mut top, None,
+                &base,
+                base_id,
+                &offsets,
+                &mut scoring,
+                ScorePass::Base(check),
             )
             .await?;
             Some(ScoredVectors { offsets, vectors })
@@ -821,10 +831,7 @@ pub(crate) fn search(
                     &source,
                     entry.file.id,
                     &eligible,
-                    &fields[0],
-                    query,
-                    &session,
-                    &mut top,
+                    &mut scoring,
                     &mut f_backing_bytes,
                 )
                 .await?
@@ -984,22 +991,34 @@ async fn take_file(
     Ok(array)
 }
 
+struct VectorScoring<'a> {
+    field: &'a String,
+    query: &'a [f32],
+    session: &'a VortexSession,
+    top: &'a mut TopK,
+}
+
+enum ScorePass<'a> {
+    Base(&'a dyn Fn(&str) -> VortexResult<()>),
+    Fresh(&'a mut usize),
+}
+
 async fn score_file(
     file: &VortexFile,
     file_id: u64,
     offsets: &[u64],
-    field: &String,
-    query: &[f32],
-    session: &VortexSession,
-    top: &mut TopK,
-    mut backing_bytes: Option<&mut usize>,
+    scoring: &mut VectorScoring<'_>,
+    pass: ScorePass<'_>,
 ) -> VortexResult<Vec<f32>> {
     if offsets.is_empty() {
         return Ok(Vec::new());
     }
-    // Keep the scan ordered and independent of gaps in the eligible offsets. No
-    // candidate causes another execution of the same compressed backing slice.
-    let projection = select(FieldNames::from_iter([field.as_str()]), root());
+    let query = scoring.query;
+    let (trace, mut backing_bytes) = match pass {
+        ScorePass::Base(check) => (Some(check), None),
+        ScorePass::Fresh(remaining) => (None, Some(remaining)),
+    };
+    let projection = select(FieldNames::from_iter([scoring.field.as_str()]), root());
     let mut stream = file
         .scan()?
         .with_projection(projection.bind(file.dtype())?)
@@ -1015,17 +1034,26 @@ async fn score_file(
     let mut row = 0;
     while let Some(batch) = stream.next().await {
         let batch = batch?;
+        // Each nonempty B batch reports its row count so the trace can
+        // account for every ANN candidate across Vortex scan splits.
+        let trace = trace.filter(|_| !batch.is_empty());
+        if let Some(check) = trace {
+            check(&format!("remote_b_decode_{}", batch.len()))?;
+        }
         let decoded = decode_vectors(
             &batch,
             query.len() as u32,
-            session,
+            scoring.session,
             backing_bytes.as_deref_mut(),
         )?;
+        if let Some(check) = trace {
+            check("remote_b_distance")?;
+        }
         for vector in decoded.chunks_exact(query.len()) {
             let offset = *offsets
                 .get(row)
                 .ok_or_else(|| vortex_err!("DuckLake file returned too many vectors"))?;
-            top.offer_vector(
+            scoring.top.offer_vector(
                 RowRef::File {
                     file_id,
                     row_offset: offset,
@@ -1037,6 +1065,9 @@ async fn score_file(
             row += 1;
         }
         vectors.extend(decoded);
+        if let Some(check) = trace {
+            check("remote_b_next")?;
+        }
     }
     vortex_ensure!(
         row == offsets.len(),
@@ -1051,10 +1082,7 @@ async fn score_fresh_file(
     file: &VortexFile,
     file_id: u64,
     offsets: &[u64],
-    field: &String,
-    query: &[f32],
-    session: &VortexSession,
-    top: &mut TopK,
+    scoring: &mut VectorScoring<'_>,
     backing_bytes: &mut usize,
 ) -> VortexResult<Vec<f32>> {
     if offsets.is_empty() {
@@ -1066,18 +1094,15 @@ async fn score_fresh_file(
     );
     // Keep the encoded list shape rather than asking the pinned list_length
     // executor to canonicalize a lazy Chunked<List> on the validation path.
-    let shapes = take_file(file, std::slice::from_ref(field), offsets).await?;
-    validate_vector_shapes(&shapes, query.len() as u32, session)?;
+    let shapes = take_file(file, std::slice::from_ref(scoring.field), offsets).await?;
+    validate_vector_shapes(&shapes, scoring.query.len() as u32, scoring.session)?;
     drop(shapes);
     score_file(
         file,
         file_id,
         offsets,
-        field,
-        query,
-        session,
-        top,
-        Some(backing_bytes),
+        scoring,
+        ScorePass::Fresh(backing_bytes),
     )
     .await
 }
