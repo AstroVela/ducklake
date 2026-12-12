@@ -597,19 +597,10 @@ class BoundCatalog:
         )
 
     def _materialization_view(self, c, session, reader_id, *, include_identity=True):
+        # Keep this lock in a separate statement. A control-lock waiter
+        # must see the preceding owner's committed changes to refs and views.
         self.backend._control(c)
-        session.require_active(c)
-        session.view(c, reader_id)
-        identity = ",b.identity" if include_identity else ""
-        view = c.execute(
-            "SELECT r.*,b.table_uuid,b.snapshot_id" + identity
-            + " FROM readers r JOIN bound_readers b ON b.reader=r.id WHERE r.id=%s AND NOT r.closed",
-            (reader_id,),
-        ).fetchone()
-        require(view is not None, "VIEW_CLOSED")
-        refs = c.execute("SELECT unit FROM refs WHERE kind='reader' AND holder=%s", (reader_id,)).fetchall()
-        require({r["unit"] for r in refs} == set(view["units"]), "VIEW_NOT_PINNED")
-        return view
+        return session.pinned_view(c, reader_id, include_identity=include_identity)
 
     def _accept_materialization(self, c, session, reader_id, view):
         with self.backend._transaction(c):

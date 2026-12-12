@@ -212,9 +212,13 @@ class TypedMetadata:
             c.execute(DDL)
 
     @staticmethod
+    def require_layout(state):
+        require(state and state["layout"] == TYPED_LAYOUT, "UNSUPPORTED_TYPED_LAYOUT")
+
+    @staticmethod
     def catalog(c):
         state = c.execute("SELECT * FROM typed_catalog WHERE singleton").fetchone()
-        require(state and state["layout"] == TYPED_LAYOUT, "UNSUPPORTED_TYPED_LAYOUT")
+        TypedMetadata.require_layout(state)
         return state
 
     @staticmethod
