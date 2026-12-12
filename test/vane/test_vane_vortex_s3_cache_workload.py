@@ -996,7 +996,12 @@ class Workload:
             self.observe_ranges(mark, sample, end)
             require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
             if profile is not None:
-                response, sample["warm_profile"] = warm.decode_profile(response, start, stop, profile)
+                # The independently validated cold result determines whether
+                # this exact repeat must fetch inline business columns.
+                response, sample["warm_profile"] = warm.decode_profile(
+                    response, start, stop, profile, filtered=query.category is not None,
+                    inline_hit=record["quality"]["routes"]["t_ranked_rows"] > 0,
+                )
             try:
                 return json.loads(response)
             except json.JSONDecodeError:
@@ -1142,7 +1147,7 @@ class Workload:
                     ram = record["same_process_repeat"] = {}
                     if self.args.profile_warm:
                         with self.server.attached.collect() as checks:
-                            again = self.measure(restarted, query, ram, profile=checks)
+                            again = self.measure(restarted, query, ram, record=record, profile=checks)
                     else:
                         again = self.measure(restarted, query, ram)
                     record["stage"] = "ram_validation"

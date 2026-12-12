@@ -73,7 +73,7 @@ class ProfiledAttachedCatalog(AttachedCatalog):
         return result
 
 
-def decode_profile(response, start, stop, checks):
+def decode_profile(response, start, stop, checks, *, filtered, inline_hit):
     # Both processes run on this Linux host. The driver reports absolute
     # CLOCK_MONOTONIC ns. Never accept missing stages or guess a clock offset.
     encoded, sep, payload = response.partition("\t")
@@ -97,21 +97,21 @@ def decode_profile(response, start, stop, checks):
     for label, (left, right) in zip(labels, pairwise(stamps)):
         times[label] += right - left
 
-    # One full admission, followed by same-reader pin/fence checks, including
-    # the final check during close. Each request runs on one broker handler.
+    # One full admission, followed by same-reader pin/fence checks. Each
+    # request runs on one broker handler.
     require(2 <= len(checks) <= MAX_CHECKS, "PROFILE_CHECK_COUNT")
     reader, initial, opened, ready = checks[0]
     admission = labels.index("broker_admission")
     close = labels.index("broker_close")
     require(
-        initial and stamps[admission] <= opened <= ready <= stamps[admission + 1],
+        initial and stamps[admission] <= opened < ready <= stamps[admission + 1],
         "PROFILE_ADMISSION_WINDOW",
     )
     previous = stamps[admission + 1]
     intervals = []
     for owner, full, left, right in checks[1:]:
         require(owner == reader and not full, "PROFILE_CHECK_OWNER")
-        require(previous <= left <= right <= stamps[close + 1], "PROFILE_CHECK_ORDER")
+        require(previous <= left < right <= stamps[close + 1], "PROFILE_CHECK_ORDER")
         previous = right
         intervals.append((left - start, right - start))
         # Split a crossing span by overlap. These nested durations are NOT
@@ -119,7 +119,28 @@ def decode_profile(response, start, stop, checks):
         for label, (begin, end) in zip(labels, pairwise(stamps)):
             nested[label] += max(0, min(right, end) - max(left, begin))
             calls[label] += int(begin <= left < end)
-    require(calls["broker_close"] >= 1, "PROFILE_MISSING_CLOSE_CHECK")
+    # Every query in this fixture reads both B and F. Read batching varies,
+    # so check coverage without prescribing a number of range operations.
+    for stage in (
+        "base_index_open", "spfresh_search", "base_rescore", "fresh_open_filter", "fresh_score", "ranked_take",
+    ):
+        require(calls[stage] > 0, f"PROFILE_MISSING_CHECK_{stage}")
+    require(bool(calls["base_predicate"]) == filtered, "PROFILE_PREDICATE_CHECK")
+
+    # After ranked_take, the only remaining checks are synchronous. Rust
+    # authorizes delivery, C++ optionally fetches T business columns and
+    # publishes one diagnostics row, then the broker validates close. Match
+    # each whole span to its stage, independently of the accounting sums.
+    delivery = ["remote_delivery"]
+    if inline_hit:
+        delivery.append("inline_business")
+    delivery.extend(("publish", "broker_close"))
+    boundary = stamps[labels.index("remote_delivery")]
+    tail = [(left, right) for _, _, left, right in checks if right > boundary]
+    require(len(tail) == len(delivery), "PROFILE_DELIVERY_CHECK_COUNT")
+    for name, (left, right) in zip(delivery, tail):
+        i = labels.index(name)
+        require(stamps[i] <= left < right <= stamps[i + 1], f"PROFILE_CHECK_WINDOW_{name}")
     require(
         sum(times.values()) == stop - start and sum(calls.values()) == len(intervals)
         and sum(nested.values()) == sum(b - a for a, b in intervals)

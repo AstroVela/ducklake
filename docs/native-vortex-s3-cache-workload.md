@@ -280,7 +280,7 @@ RAM steady 的 20 次查询为 0 次／0 bytes；两段 S3 Range GET 均为 0。
   计时零点开始，依次为每个 marker 的偏移和完整响应结束时间。原生驱动与
   Python 进程在同一 Linux 主机使用单调时钟。当前固定输入只有一个 B 和一个 F，
   要求两个本地文件探测和完整的有序阶段。缺少标记、次序错误、超出客户端
-  计时范围或 PostgreSQL 观察不完整时，运行失败。
+  计时范围或缺少下列必要的 PostgreSQL 校验记录时，运行失败。
 - `stage_ns` 将 SQL 端到端耗时分到互不重叠的区间。连续的本地文件探测合计为
   `local_prepare`。原生 `native_capture` 含 PostgreSQL DuckLake 快照及 T 捕获。
   `broker_admission` 含连接、登记 reader、固定版本和返回描述符。
@@ -290,8 +290,12 @@ RAM steady 的 20 次查询为 0 次／0 bytes；两段 S3 Range GET 均为 0。
 - `recheck_offsets_ns` 只统计首次完整 admission 之后，同一 reader 的
   `_materialization_view` 重检，含控制行锁等待和数据库返回。首次完整校验另存
   `initial_check_offsets_ns`。事务的 BEGIN、SET LOCAL、ROLLBACK、broker 排队与
-  socket 开销不在重检区间内。重检区间必须有序、不重叠，且覆盖关闭时的终检。
-  跨阶段的重检按重叠长度拆分，次数归入起始阶段。**重检时间已包含在阶段耗时中，
+  socket 开销不在重检区间内。重检区间必须有序、非空、不重叠。
+  在这组固定输入下，B 打开、候选检索、复算、F 打开与打分、结果物化各需观察到
+  重检，B 过滤的重检取决于查询是否带过滤条件。读取批次可变，跨阶段的读取重检
+  按重叠长度拆分，次数归入起始阶段。交付、发布和关闭各需一次完整的同步重检。
+  仅当冷读校验确认有 T 命中时，补取阶段还需一次完整重检。
+  **重检时间已包含在阶段耗时中，
   不能再加一次。** 它衡量墙钟区间，不能推断其中全部是数据库 CPU 时间。
 - `warm_profile.summary` 按全部、过滤和不过滤分别汇总。阶段占比按累计纳秒
   计算，分位数从单条样本独立计算，各阶段 p95 不可相加。独立 strace 重放仍
@@ -364,3 +368,8 @@ lock、视图归属、Reader/BoundReader 和 pin 集合。现在仍以独立的
 两轮 workload runner SHA-256 均为 `7012aa7378bb3ecf65d9d81cb4d74e8d209c73d229eed83f759b0b4c3b33f03b`，
 分阶段统计模块 SHA-256 为 `0b65372fafb7fddd4a53c6dc50a0c46d64c027cf06cf4b0af81693549f41e249`。
 沿用上表中 pack、postgres_extension 和 MinIO 的工件指纹，复现时从相应提交构建驱动。
+
+上表记录两轮采样时的代码。之后加严了诊断校验，未改动查询和授权路径。
+用新校验器重放这 200 条原始时间线，逐条分解与分组汇总均保持一致。
+逐条分别删除交付、发布、关闭记录，另对 6 条命中 T 的样本删除补取记录，
+共构造 606 个缺失记录的反例，全部被拒绝。
