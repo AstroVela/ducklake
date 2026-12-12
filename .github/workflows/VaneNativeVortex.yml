@@ -161,7 +161,7 @@ jobs:
             2>&1 | tee build/logs/capacity-probe-build.log
           cargo +1.91.0 test --manifest-path extension/Cargo.toml --locked --profile ci \
             --target x86_64-unknown-linux-gnu --package ducklake-vortex-query --lib \
-            --target-dir "$PWD/build/runtime/cargo/build" -- --test-threads=1 scratch::tests remote::bundle::tests source::tests::ranked_views remote::ranked_tests \
+            --target-dir "$PWD/build/runtime/cargo/build" -- --test-threads=1 scratch::tests remote::bundle::tests remote::broker::tests source::tests::ranked_views remote::ranked_tests \
             2>&1 | tee build/logs/query-unit-tests.log
           uv pip install --system build/wheels/vane_ai-*.whl
       - name: Verify native remote SQL and PostgreSQL attachment

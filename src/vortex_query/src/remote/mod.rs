@@ -33,7 +33,7 @@ use vortex::expr::{eq, get_item, lit, root, select};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::runtime::{single::block_on, tokio::TokioRuntime};
 use vortex::io::session::RuntimeSessionExt;
-use vortex::io::tiered_read_at::{TieredReadCache, TieredReadOptions, TieredReadScope};
+use vortex::io::tiered_read_at::{TieredReadCache, TieredReadOptions};
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
@@ -688,15 +688,13 @@ pub(crate) fn search(
         }
         let workspace = create_workspace(&node.scratch)?;
         let domain = descriptor.sharing_domain();
-        let scope = TieredReadScope::new(domain.clone().into(), broker.authorization())?;
         let snapshot = descriptor.binding.snapshot(&descriptor.source.sha);
         let fields = descriptor.binding.fields();
         let session = VortexSession::default().with_handle(TokioRuntime::current());
         check("remote_source_open")?;
-        let file_reader =
-            descriptor
-                .source
-                .cached_reader(&broker, &node.cache, scope.clone(), &domain)?;
+        let file_reader = descriptor
+            .source
+            .cached_reader(&broker, &node.cache, &domain)?;
         let base = session
             .open_options()
             .with_file_size(descriptor.source.size)
@@ -714,7 +712,6 @@ pub(crate) fn search(
         check("remote_bundle_open")?;
         let index = bundle::open(
             &descriptor,
-            scope,
             &broker,
             &node,
             workspace.path(),
@@ -1417,6 +1414,67 @@ mod ranked_tests {
             self.requests.lock().unwrap().push(id);
             self.inner.request(id)
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn base_rescore_tracks_split_rows_in_file_order_and_ranks_by_distance() -> VortexResult<()>
+    {
+        use vortex::array::arrays::ListArray;
+        use vortex::array::validity::Validity;
+
+        let session = VortexSession::default().with_handle(TokioRuntime::current());
+        let elements = PrimitiveArray::from_iter((0..60000).map(|i| i as f32)).into_array();
+        let offsets = PrimitiveArray::from_iter(0_u32..=60000).into_array();
+        let list = ListArray::new(elements, offsets, Validity::NonNullable).into_array();
+        let data = StructArray::from_fields(&[("embedding", list)])?;
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut bytes, data.into_array().to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(bytes)?;
+        let mut top = TopK::new(2);
+        let stages = Mutex::new(Vec::new());
+        let mut scoring = VectorScoring {
+            field: &String::from("embedding"),
+            query: &[50000.0],
+            session: &session,
+            top: &mut top,
+        };
+        let vectors = score_file(
+            &file,
+            1,
+            &[0, 50000],
+            &mut scoring,
+            ScorePass::Base(&|name| {
+                stages.lock().unwrap().push(name.to_owned());
+                Ok(())
+            }),
+        )
+        .await?;
+        assert_eq!(vectors, [0.0, 50000.0]);
+        assert_eq!(
+            stages.into_inner().unwrap(),
+            [
+                "remote_b_decode_1",
+                "remote_b_distance",
+                "remote_b_next",
+                "remote_b_decode_1",
+                "remote_b_distance",
+                "remote_b_next",
+            ]
+        );
+        let ranked = top.into_sorted();
+        assert_eq!(
+            ranked[0].row_ref,
+            RowRef::File {
+                file_id: 1,
+                row_offset: 50000
+            }
+        );
+        assert_eq!(ranked[0].distance, 0.0);
+        assert_eq!(ranked[1].distance, 2_500_000_000.0);
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]

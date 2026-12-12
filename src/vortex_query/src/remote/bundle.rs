@@ -177,7 +177,6 @@ async fn stage_metadata(
 
 pub(super) async fn open(
     descriptor: &Descriptor,
-    scope: TieredReadScope,
     broker: &Arc<Broker>,
     node: &Node,
     scratch: &Path,
@@ -187,7 +186,7 @@ pub(super) async fn open(
     let domain = descriptor.sharing_domain();
     let reader = descriptor
         .index
-        .cached_reader(broker, &node.cache, scope.clone(), &domain)?;
+        .cached_reader(broker, &node.cache, &domain)?;
     vortex_ensure!(
         descriptor.index.size >= HEADER_BYTES as u64,
         "Static B index object is too small"
@@ -229,13 +228,16 @@ pub(super) async fn open(
     fs::write(generation_path.join("manifest.json"), manifest.as_slice())?;
     stage_metadata(reader.as_ref(), &artifacts, &layout.metadata, check).await?;
     check("remote_store_open")?;
-    let posting =
-        descriptor
-            .index
-            .reader(broker, &domain, layout.posting_start, layout.posting.size)?;
+    let posting = descriptor.index.posting_reader(
+        broker,
+        &domain,
+        layout.posting_start,
+        layout.posting.size,
+    )?;
     let (store, metadata) = LocalIndexStore::prepare_open(scratch, &generation, snapshot, LIMITS)?
         .with_external_artifact(layout.posting, posting)?;
     check("remote_provider_open")?;
+    let scope = TieredReadScope::new(domain.into(), broker.authorization())?;
     provider(node.routing.workspace.path())?
         .with_posting_cache(node.cache.clone(), scope)
         .with_routing_cache(node.routing.cache.clone())
