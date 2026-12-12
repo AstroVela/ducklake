@@ -1524,6 +1524,7 @@ def run(args):
             report["warm_profile"] = {
                 "phase": "same_process_repeat", "clock": "CLOCK_MONOTONIC",
                 "markers": warm.MARKERS, "admission_markers": warm.ADMISSION_MARKERS,
+                "base_open_markers": warm.BASE_OPEN_MARKERS,
                 "helper": file_fingerprint(Path(warm.__file__)),
                 "rechecks": "nested PostgreSQL materialization-view checks, excluding admission and transaction framing",
                 "transaction_markers": ["begin", "entered", "leaving", "rolled_back"],

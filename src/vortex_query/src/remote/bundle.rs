@@ -135,8 +135,8 @@ pub(super) async fn open(
     broker: &Arc<Broker>,
     cache: &Arc<TieredReadCache>,
     scratch: &Path,
-    snapshot: &Snapshot,
-    field: &str,
+    (snapshot, field): (&Snapshot, &str),
+    check: &dyn Fn(&str) -> VortexResult<()>,
 ) -> VortexResult<Arc<dyn Index>> {
     let domain = descriptor.sharing_domain();
     let reader = descriptor
@@ -168,6 +168,7 @@ pub(super) async fn open(
         "Static B bundle length mismatch"
     );
 
+    check("remote_metadata_stage")?;
     let generation = LocalGeneration {
         generation: metadata.generation.clone(),
         manifest: IndexArtifact {
@@ -195,12 +196,14 @@ pub(super) async fn open(
             written += len as u64;
         }
     }
+    check("remote_store_open")?;
     let posting =
         descriptor
             .index
             .reader(broker, &domain, layout.posting_start, layout.posting.size)?;
     let (store, metadata) = LocalIndexStore::prepare_open(scratch, &generation, snapshot, LIMITS)?
         .with_external_artifact(layout.posting, posting)?;
+    check("remote_provider_open")?;
     provider(scratch)?
         .with_posting_cache(cache.clone(), scope)
         .open(&metadata, store)

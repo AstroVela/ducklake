@@ -666,6 +666,7 @@ pub(crate) fn search(
         let snapshot = descriptor.binding.snapshot(&descriptor.source.sha);
         let fields = descriptor.binding.fields();
         let session = VortexSession::default().with_handle(TokioRuntime::current());
+        check("remote_source_open")?;
         let file_reader =
             descriptor
                 .source
@@ -684,14 +685,15 @@ pub(crate) fn search(
             base.row_count() == descriptor.binding.source_rows,
             "Static B source row count mismatches the seal"
         );
+        check("remote_bundle_open")?;
         let index = bundle::open(
             &descriptor,
             scope,
             &broker,
             &node.cache,
             workspace.path(),
-            &snapshot,
-            &fields[0],
+            (&snapshot, &fields[0]),
+            check,
         )
         .await?;
         check("remote_predicate")?;

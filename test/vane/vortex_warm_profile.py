@@ -41,6 +41,17 @@ MARKERS = (
 STAGES = tuple(dict.fromkeys(["client_submit", *(label for _, label in MARKERS)]))
 MAX_CHECKS = 8192
 
+# These markers subdivide base_index_open without moving the outer boundaries.
+# Each interval includes any nested authorization work and transport waits.
+BASE_OPEN_MARKERS = (
+    ("remote_source_open", "source_open"),
+    ("remote_bundle_open", "bundle_manifest"),
+    ("remote_metadata_stage", "metadata_stage"),
+    ("remote_store_open", "store_open"),
+    ("remote_provider_open", "provider_open"),
+)
+BASE_OPEN_STAGES = ("prepare", *(label for _, label in BASE_OPEN_MARKERS))
+
 
 # A marker labels the work that follows it. Opening a private reader uses
 # two PG connections, capturing the snapshot and opening the ranges one each.
@@ -207,20 +218,47 @@ class ProfiledAttachedCatalog(AttachedCatalog):
         return result
 
 
+def base_open_profile(start, bounds, markers, frames, intervals, total_tx, total_checks):
+    begin, end = bounds
+    edges = [begin, *markers, end]
+    require(all(a < b for a, b in pairwise(edges)), "PROFILE_BASE_OPEN_ORDER")
+    times, transactions, counts = {}, {}, {}
+    for key, (left, right) in zip(BASE_OPEN_STAGES, pairwise(edges), strict=True):
+        times[key] = right - left
+        transactions[key] = sum(max(0, min(right, d) - max(left, a)) for a, _, _, d in frames)
+        counts[key] = sum(left <= start + a < right for a, _ in intervals)
+    require(
+        sum(times.values()) == end - begin and sum(transactions.values()) == total_tx
+        and sum(counts.values()) == total_checks,
+        "PROFILE_BASE_OPEN_ACCOUNTING",
+    )
+    return {
+        "base_open_offsets_ns": [edge - start for edge in edges],
+        "base_open_ns": times, "base_open_transaction_ns": transactions, "base_open_recheck_count": counts,
+    }
+
+
 def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
     # Both processes run on this Linux host. The driver reports absolute
     # CLOCK_MONOTONIC ns. Never accept missing stages or guess a clock offset.
     encoded, sep, payload = response.partition("\t")
     fields = encoded.split(",")
-    require(sep and len(fields) == len(MARKERS), "PROFILE_MISSING_TIMELINE")
-    stamps = [start]
-    for (expected, _), field in zip(MARKERS, fields):
-        name, sep, value = field.partition("=")
+    require(sep and len(fields) == len(MARKERS) + len(BASE_OPEN_MARKERS), "PROFILE_MISSING_TIMELINE")
+    events = iter(fields)
+
+    def stamp(expected):
+        name, sep, value = next(events).partition("=")
         require(
             name == expected and sep and value.isascii() and value.isdecimal() and len(value) <= 20,
             "PROFILE_STAGE_SEQUENCE",
         )
-        stamps.append(int(value))
+        return int(value)
+
+    stamps = [start]
+    for expected, label in MARKERS:
+        stamps.append(stamp(expected))
+        if label == "base_index_open":
+            base_markers = [stamp(key) for key, _ in BASE_OPEN_MARKERS]
     stamps.append(stop)
     require(all(left <= right for left, right in pairwise(stamps)), "PROFILE_CLOCK_ORDER")
     require(stamps[1] < stamps[-2], "PROFILE_EMPTY_QUERY")
@@ -304,6 +342,11 @@ def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
         ),
         "PROFILE_ACCOUNTING",
     )
+    base = labels.index("base_index_open")
+    detail.update(base_open_profile(
+        start, stamps[base:base + 2], base_markers, frames, intervals,
+        transaction_ns["base_index_open"], calls["base_index_open"],
+    ))
     return payload, {
         **detail,
         "stage_ns": times, "recheck_ns": nested, "recheck_count": calls,
@@ -360,9 +403,22 @@ def summarize_profiles(pairs):
                 "p95_ms": round(durations[(count * 95 - 1) // 100] / 1e6, 3),
                 "share_pct": round(100 * elapsed / admission_total, 3),
             }
+        base_open = {}
+        for key in BASE_OPEN_STAGES:
+            durations = sorted(p["base_open_ns"][key] for p in profiles)
+            elapsed = sum(durations)
+            transactions = sum(p["base_open_transaction_ns"][key] for p in profiles)
+            base_open[key] = {
+                "mean_ms": round(elapsed / count / 1e6, 3),
+                "p95_ms": round(durations[(count * 95 - 1) // 100] / 1e6, 3),
+                "mean_transaction_ms": round(transactions / count / 1e6, 3),
+                "mean_outside_transaction_ms": round((elapsed - transactions) / count / 1e6, 3),
+                "rechecks": sum(p["base_open_recheck_count"][key] for p in profiles),
+            }
         nested = sum(sum(p["recheck_ns"].values()) for p in profiles)
         return {
             "admission": admission,
+            "base_open": base_open,
             **transaction_metrics(STAGES, total),
             "queries": count, "mean_ms": round(total / count / 1e6, 3),
             "rechecks": sum(s["rechecks"] for s in stages.values()),
