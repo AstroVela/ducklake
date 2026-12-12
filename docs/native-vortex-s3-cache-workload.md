@@ -294,6 +294,15 @@ RAM steady 的 20 次查询为 0 次／0 bytes；两段 S3 Range GET 均为 0。
   `base_open_transaction_ns` 按重叠时间分摊重检事务，
   `base_open_recheck_count` 按校验函数开始时点计次。子阶段时间和次数均需
   与外层相符。分组结果见 `warm_profile.summary.<group>.base_open`。
+- `warm_profile.ranked_take_markers` 列出业务列取回的边界。固定样本先写入 B，
+  再追加一个 F 文件。按冷查询返回的实际命中来源校验 RAM 重查的标记序列。
+  `prepare` 包括最终排序和按文件分组。只有参与结果的 B 或 F 才有对应的
+  `base_read` 或 `fresh_read`（排序文件内偏移、复用已打分向量和执行有序投影），
+  以及 `base_decode` 或 `fresh_decode`（解码返回数组、核算文本和记录行引用）。
+  `restore` 包括按排名生成结果行和交付前的诊断信息。T 的业务列仍在之后单独读取。
+  `ranked_take_offsets_ns` 包含外层起止，`ranked_take_ns`、`ranked_take_transaction_ns`
+  和 `ranked_take_recheck_count` 分别给出耗时、重叠的事务时间和按开始时点计的重检次数。
+  `warm_profile.summary.<group>.ranked_take` 的每项只统计实际参与的 `queries` 次查询。
 - `recheck_offsets_ns` 记录准入后同一 reader 执行 `_materialization_view` 的
   时间，包括控制行锁等待和数据库返回。首次完整校验单独记入
   `initial_check_offsets_ns`。每段重检都必须有序、非空且互不重叠。

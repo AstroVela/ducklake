@@ -1,6 +1,6 @@
 //! Bound compressed-array decompression before a layout executes a projection.
 //!
-//! A byte_length projection alone does not bound working memory: compressed
+//! A selected text budget alone does not bound working memory: compressed
 //! frames, numeric pages and shared text dictionaries can be decoded in full
 //! even when only a few values are selected. Admit the complete touched segment
 //! before handing it to Vortex's projection executor.
@@ -532,7 +532,7 @@ fn list_projection_bytes(array: &ArrayRef) -> VortexResult<u64> {
     Ok(bytes)
 }
 
-// Offset-backed filters may run before the ranked byte_length projection.
+// Offset-backed filters can copy text before the ranked views are available.
 // They copy the selected values, offsets and validity rather than sharing
 // views of their backing. Admit those buffers for raw text and codec slots.
 fn offset_copy_bytes(array: &ArrayRef, payload: u64, offset_width: usize) -> VortexResult<u64> {
@@ -1184,8 +1184,8 @@ fn declared_decode_bytes(
 }
 
 // The layout reader can copy even uncompressed slots and produce expression
-// results outside an array encoding. In particular, byte_length on raw text
-// creates a u64 per row, and a decomposed Dict reconstructs its result from
+// results outside an array encoding. Keep the conservative u64 length
+// allowance for text. A decomposed Dict reconstructs its result from
 // independent values and codes leaves. Bill this work in the same admission
 // as the corresponding flat array, before the reader receives the segment.
 fn layout_projection_slots(dtype: &DType, rows: usize) -> VortexResult<u64> {
@@ -2410,7 +2410,7 @@ mod tests {
         let budget = DecodeBudget::new();
         let (bytes, _) = declared_decode_bytes(serialized, &flat, &session, &budget, false)?;
         // Reserve the text backing and result structures before the same
-        // noncontiguous filter used by the ranked length projection.
+        // noncontiguous filter used by the ranked business projection.
         assert_eq!(
             bytes,
             growing_buffer_bytes(16)?

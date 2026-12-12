@@ -24,16 +24,12 @@ use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vortex::VortexSessionDefault;
-use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::stream::ArrayStreamExt;
-use vortex::array::{
-    ArrayRef, VortexSessionExecute,
-    arrays::{PrimitiveArray, StructArray},
-};
+use vortex::array::{ArrayRef, VortexSessionExecute, arrays::PrimitiveArray};
 use vortex::buffer::{Buffer, ByteBuffer};
-use vortex::dtype::{FieldNames, Nullability};
+use vortex::dtype::FieldNames;
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
-use vortex::expr::{Expression, byte_length, eq, get_item, lit, pack, root, select};
+use vortex::expr::{eq, get_item, lit, root, select};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::runtime::{single::block_on, tokio::TokioRuntime};
 use vortex::io::session::RuntimeSessionExt;
@@ -54,8 +50,8 @@ pub(crate) use broker::{Broker, MAX_OPEN_REQUEST};
 use crate::build_generation;
 use crate::mixed::{Candidate, MixedHit, RowRef, TopK};
 use crate::source::{
-    BusinessFields, BusinessRow, Capture, PhysicalSource, decode_business, decode_vectors,
-    physical_name, validate_vector_shapes,
+    BusinessFields, BusinessRow, Capture, PhysicalSource, decode_vectors, physical_name,
+    project_business, validate_vector_shapes,
 };
 use decode_budget::{DecodeBudget, guard_file};
 use local::{FreshRead, FreshReservation, OpenFresh};
@@ -971,14 +967,6 @@ async fn take_file(
         FieldNames::from_iter(fields.iter().map(String::as_str)),
         root(),
     );
-    take_file_projection(file, projection, offsets).await
-}
-
-async fn take_file_projection(
-    file: &VortexFile,
-    projection: Expression,
-    offsets: &[u64],
-) -> VortexResult<ArrayRef> {
     let indices = StrictSortedBuffer::try_new(Buffer::copy_from(offsets))?;
     let array = file
         .scan()?
@@ -1119,54 +1107,6 @@ struct RankedFile {
     scored: Option<ScoredVectors>,
 }
 
-async fn admit_ranked_text(
-    file: &VortexFile,
-    fields: &[String],
-    offsets: &[u64],
-    session: &VortexSession,
-    remaining: &mut usize,
-) -> VortexResult<()> {
-    let projection = pack(
-        [
-            (
-                "category_bytes",
-                byte_length(get_item(fields[2].as_str(), root())),
-            ),
-            (
-                "payload_bytes",
-                byte_length(get_item(fields[3].as_str(), root())),
-            ),
-        ],
-        Nullability::NonNullable,
-    );
-    let mut context = session.create_execution_ctx();
-    let lengths = take_file_projection(file, projection, offsets)
-        .await?
-        .execute::<StructArray>(&mut context)?;
-    for index in 0..2 {
-        let column = lengths
-            .unmasked_field(index)
-            .clone()
-            .execute::<PrimitiveArray>(&mut context)?;
-        let valid = column
-            .validity()?
-            .execute_mask(column.len(), &mut context)?;
-        for (&length, valid) in column.as_slice::<u64>().iter().zip(valid.iter()) {
-            if valid {
-                *remaining = usize::try_from(length)
-                    .ok()
-                    .and_then(|bytes| remaining.checked_sub(bytes))
-                    .ok_or_else(|| {
-                        vortex_err!(
-                            "DUCKLAKE_RANKED_BUSINESS_BUDGET: selected text exceeds its byte budget"
-                        )
-                    })?;
-            }
-        }
-    }
-    Ok(())
-}
-
 struct RankedProjection<'a> {
     fields: &'a [String],
     dimension: u32,
@@ -1198,29 +1138,18 @@ async fn ranked_take(
             groups.entry(file_id).or_default().push(row_offset);
         }
     }
-    let groups = groups
-        .into_iter()
-        .map(|(file_id, mut offsets)| {
-            offsets.sort_unstable();
-            let file = files
-                .get(&file_id)
-                .ok_or_else(|| vortex_err!("Ranked Vortex file is outside the ReadView"))?;
-            Ok((file_id, file, offsets))
-        })
-        .collect::<VortexResult<Vec<_>>>()?;
-    if let Some(mut remaining) = text_budget {
-        for (_, file, offsets) in &groups {
-            admit_ranked_text(&file.file, fields, offsets, session, &mut remaining).await?;
-        }
-    }
     let mut rows = BTreeMap::new();
-    for (file_id, file, offsets) in groups {
+    for (file_id, mut offsets) in groups {
         let (read, decode) = if file_id == base_id {
             ("remote_take_b_read", "remote_take_b_decode")
         } else {
             ("remote_take_f_read", "remote_take_f_decode")
         };
         check(read)?;
+        offsets.sort_unstable();
+        let file = files
+            .get(&file_id)
+            .ok_or_else(|| vortex_err!("Ranked Vortex file is outside the ReadView"))?;
         let scored = file
             .scored
             .as_ref()
@@ -1233,7 +1162,9 @@ async fn ranked_take(
         };
         let array = take_file(&file.file, projection, &offsets).await?;
         check(decode)?;
-        let business = decode_business(
+        // Each participating file supplies one ordered projection. The segment
+        // guard still admits decode work before Vortex executes the selection.
+        let business = project_business(
             &array,
             dimension,
             session,
@@ -1250,6 +1181,7 @@ async fn ranked_take(
             );
         }
     }
+    // Only now is the combined text size known to fit the query budget.
     check("remote_take_restore")?;
     let inline: BTreeMap<_, _> = tail.iter().map(|row| (row.row_ref(), row)).collect();
     ranked
@@ -1258,7 +1190,8 @@ async fn ranked_take(
             let row = match &candidate.row_ref {
                 RowRef::File { .. } => rows
                     .remove(&candidate.row_ref)
-                    .ok_or_else(|| vortex_err!("Missing ranked Vortex row"))?,
+                    .ok_or_else(|| vortex_err!("Missing ranked Vortex row"))?
+                    .into_row()?,
                 RowRef::Inline { .. } => {
                     let row = inline
                         .get(&candidate.row_ref)
@@ -1438,4 +1371,120 @@ fn read_pack_input(path: &Path, limit: u64) -> VortexResult<Vec<u8>> {
         "Static B pack input grew while reading"
     );
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod ranked_tests {
+    use super::*;
+    use vortex::array::IntoArray;
+    use vortex::array::arrays::{StructArray, VarBinViewArray};
+    use vortex::buffer::ByteBufferMut;
+    use vortex::file::WriteOptionsSessionExt;
+    use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+
+    struct Reads {
+        inner: Arc<dyn SegmentSource>,
+        requests: Mutex<Vec<SegmentId>>,
+    }
+
+    impl SegmentSource for Reads {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            self.requests.lock().unwrap().push(id);
+            self.inner.request(id)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_business_projection_per_hit_file_restores_rank() -> VortexResult<()> {
+        let session = VortexSession::default().with_handle(TokioRuntime::current());
+        let mut files = BTreeMap::new();
+        let mut probes = BTreeMap::new();
+        for file_id in 1..=3_u64 {
+            let first = file_id as i64 * 10;
+            let data = StructArray::from_fields(&[
+                (
+                    "id",
+                    PrimitiveArray::from_iter(first..first + 3).into_array(),
+                ),
+                (
+                    "category",
+                    VarBinViewArray::from_iter_str(["red", "blue", "green"]).into_array(),
+                ),
+                (
+                    "payload",
+                    VarBinViewArray::from_iter_str(
+                        (first..first + 3).map(|id| format!("file row {id}")),
+                    )
+                    .into_array(),
+                ),
+            ])?;
+            let mut bytes = ByteBufferMut::empty();
+            session
+                .write_options()
+                .write(&mut bytes, data.into_array().to_array_stream())
+                .await?;
+            let file = session.open_options().open_buffer(bytes)?;
+            let probe = Arc::new(Reads {
+                inner: file.segment_source(),
+                requests: Mutex::default(),
+            });
+            files.insert(
+                file_id,
+                RankedFile {
+                    file: file.with_segment_source(probe.clone()),
+                    scored: Some(ScoredVectors {
+                        offsets: vec![0, 1, 2],
+                        vectors: (first..first + 3).map(|id| id as f32).collect(),
+                    }),
+                },
+            );
+            probes.insert(file_id, probe);
+        }
+        let ranked = [(2, 2), (1, 1), (2, 0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (file_id, row_offset))| Candidate {
+                row_ref: RowRef::File {
+                    file_id,
+                    row_offset,
+                },
+                distance: i as f32,
+            })
+            .collect();
+        let fields = ["embedding", "id", "category", "payload"].map(String::from);
+        let hits = ranked_take(
+            &files,
+            RankedProjection {
+                fields: &fields,
+                dimension: 1,
+                attached_base: Some(1),
+            },
+            ranked,
+            &[],
+            &session,
+            &|_| Ok(()),
+        )
+        .await?;
+        assert_eq!(hits.len(), 3);
+        for (hit, (id, category)) in hits.iter().zip([(22, "green"), (11, "blue"), (20, "red")]) {
+            assert_eq!(hit.row.id, Some(id));
+            assert_eq!(hit.row.embedding, [id as f32]);
+            assert_eq!(hit.row.category.as_deref(), Some(category));
+            assert_eq!(hit.row.payload.as_ref().unwrap(), &format!("file row {id}"));
+        }
+        // Uncached layout readers make a second scan observable even when
+        // the bytes come from a memory buffer. The third file has no hits.
+        for (id, probe) in probes {
+            let requests = probe.requests.lock().unwrap();
+            assert_eq!(requests.is_empty(), id == 3);
+            assert_eq!(
+                requests.len(),
+                requests
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            );
+        }
+        Ok(())
+    }
 }

@@ -314,9 +314,9 @@ impl PhysicalSource {
                 vortex_bail!("Category take changed row order");
             }
             let data = taken.data.execute::<StructArray>(&mut context)?;
-            let categories = strings(data.unmasked_field(0).clone(), &mut context, None)?;
+            let categories = text_views(data.unmasked_field(0).clone(), &mut context, None)?;
             for ((rank, _), category) in group.into_iter().zip(categories) {
-                result[rank] = category;
+                result[rank] = owned_text(category)?;
             }
         }
         self.category_rows
@@ -367,7 +367,7 @@ impl PhysicalSource {
             if taken.rows != selected {
                 vortex_bail!("Business take changed row order");
             }
-            let decoded = decode_business(
+            let decoded = project_business(
                 &taken.data,
                 self.capture.dimension,
                 &self.session,
@@ -375,7 +375,7 @@ impl PhysicalSource {
                 None,
             )?;
             for ((rank, _), row) in group.into_iter().zip(decoded) {
-                result[rank] = Some(row);
+                result[rank] = Some(row.into_row()?);
             }
         }
         self.business_rows
@@ -396,19 +396,103 @@ impl PhysicalSource {
     }
 }
 
-pub(crate) fn decode_business(
+// These views keep the selected Vortex buffers alive without copying the
+// strings. In a ranked take, admit the entire B/F selection before converting
+// any of the views into owned SQL result strings.
+pub(crate) struct BusinessView {
+    id: Option<i64>,
+    embedding: Vec<f32>,
+    category: Option<ByteBuffer>,
+    payload: Option<ByteBuffer>,
+}
+
+fn owned_text(bytes: Option<ByteBuffer>) -> VortexResult<Option<String>> {
+    bytes
+        .map(|bytes| {
+            std::str::from_utf8(&bytes)
+                .map(str::to_owned)
+                .map_err(|error| vortex_err!("Invalid business UTF-8: {error}"))
+        })
+        .transpose()
+}
+
+impl BusinessView {
+    pub(crate) fn into_row(self) -> VortexResult<BusinessRow> {
+        Ok(BusinessRow {
+            id: self.id,
+            embedding: self.embedding,
+            category: owned_text(self.category)?,
+            payload: owned_text(self.payload)?,
+        })
+    }
+}
+
+// A normal FSST take gathers compressed bytes by code. Decompressing that
+// result would allocate one copy per occurrence before the text budget is
+// checked. Decode the admitted dictionary values once and gather views.
+fn take_fsst_views(
+    values: &ArrayRef,
+    parent: &ArrayRef,
+    slot: usize,
+    context: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    use vortex::array::arrays::Dict;
+    use vortex::array::arrays::dict::DictArraySlotsExt;
+
+    let Some(dict) = parent.as_opt::<Dict>() else {
+        return Ok(None);
+    };
+    if slot != 1 {
+        return Ok(None);
+    }
+    let views = values.clone().execute::<VarBinViewArray>(context)?;
+    Ok(Some(views.take(dict.codes().clone())?))
+}
+
+fn ranked_context() -> ExecutionCtx {
+    use std::sync::LazyLock;
+    use vortex::array::ArrayVTable;
+    use vortex::array::arrays::Dict;
+    use vortex::array::optimizer::kernels::ArrayKernelsExt;
+    use vortex::encodings::fsst::FSST;
+
+    // Kernels run in registration order. Give this single pair precedence
+    // while keeping all file encodings, compressed filters and numeric takes.
+    // The registry is shared. Every projection gets a fresh execution context.
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = vortex::array::array_session();
+        session
+            .kernels()
+            .register_execute_parent(Dict.id(), FSST.id(), &[take_fsst_views]);
+        vortex::file::register_default_encodings(&session);
+        session
+    });
+    SESSION.create_execution_ctx()
+}
+
+pub(crate) fn project_business(
     data: &ArrayRef,
     dimension: u32,
     session: &VortexSession,
     mut text_budget: Option<&mut usize>,
     scored_vectors: Option<&[f32]>,
-) -> VortexResult<Vec<BusinessRow>> {
+) -> VortexResult<Vec<BusinessView>> {
+    if dimension == 0 {
+        vortex_bail!("Business projection requires a positive vector dimension");
+    }
     let vectors = match scored_vectors {
         Some(vectors) => Cow::Borrowed(vectors),
         None => Cow::Owned(decode_vectors(data, dimension, session, None)?),
     };
+    if data.len().checked_mul(dimension as usize) != Some(vectors.len()) {
+        vortex_bail!("Business projection does not match the selected vectors");
+    }
     let id_field = usize::from(scored_vectors.is_none());
-    let mut context = session.create_execution_ctx();
+    let mut context = if text_budget.is_some() {
+        ranked_context()
+    } else {
+        session.create_execution_ctx()
+    };
     let data = data.clone().execute::<StructArray>(&mut context)?;
     let ids = data
         .unmasked_field(id_field)
@@ -418,12 +502,12 @@ pub(crate) fn decode_business(
         vortex_bail!("Business id requires BIGINT");
     }
     let validity = ids.validity()?.execute_mask(ids.len(), &mut context)?;
-    let categories = strings(
+    let categories = text_views(
         data.unmasked_field(id_field + 1).clone(),
         &mut context,
         text_budget.as_deref_mut(),
     )?;
-    let payloads = strings(
+    let payloads = text_views(
         data.unmasked_field(id_field + 2).clone(),
         &mut context,
         text_budget,
@@ -433,7 +517,7 @@ pub(crate) fn decode_business(
         .zip(categories)
         .zip(payloads)
         .enumerate()
-        .map(|(offset, ((embedding, category), payload))| BusinessRow {
+        .map(|(offset, ((embedding, category), payload))| BusinessView {
             id: validity
                 .value(offset)
                 .then(|| ids.as_slice::<i64>()[offset]),
@@ -444,11 +528,11 @@ pub(crate) fn decode_business(
         .collect())
 }
 
-fn strings(
+fn text_views(
     array: ArrayRef,
     context: &mut ExecutionCtx,
     mut text_budget: Option<&mut usize>,
-) -> VortexResult<Vec<Option<String>>> {
+) -> VortexResult<Vec<Option<ByteBuffer>>> {
     let values = array.execute::<VarBinViewArray>(context)?;
     let validity = values.validity()?.execute_mask(values.len(), context)?;
     validity
@@ -456,6 +540,8 @@ fn strings(
         .enumerate()
         .map(|(index, valid)| {
             if valid {
+                // bytes_at returns a slice, even for an inline BinaryView.
+                // Count every selected occurrence of shared dictionary data.
                 let bytes = values.bytes_at(index);
                 if let Some(remaining) = text_budget.as_deref_mut() {
                     *remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
@@ -464,11 +550,7 @@ fn strings(
                         )
                     })?;
                 }
-                Ok(Some(
-                    std::str::from_utf8(&bytes)
-                        .map_err(|error| vortex_err!("Invalid business UTF-8: {error}"))?
-                        .to_owned(),
-                ))
+                Ok(Some(bytes))
             } else {
                 Ok(None)
             }
@@ -737,6 +819,158 @@ mod tests {
     use vortex::VortexSessionDefault;
     use vortex::array::arrays::ConstantArray;
     use vortex::scalar::Scalar;
+
+    #[test]
+    fn ranked_views_charge_selected_bytes_and_own_results_after_admission() -> VortexResult<()> {
+        use vortex::mask::Mask;
+        let session = VortexSession::default();
+        let payload = "selected payload beyond inline length";
+        let data = StructArray::from_fields(&[
+            ("id", PrimitiveArray::from_iter([7_i64, 8, 9]).into_array()),
+            (
+                "category",
+                VarBinViewArray::from_iter_nullable_str([Some("红"), Some("omitted"), None])
+                    .into_array(),
+            ),
+            (
+                "payload",
+                VarBinViewArray::from_iter_nullable_str([Some(payload), Some("omitted"), Some("")])
+                    .into_array(),
+            ),
+        ])?
+        .into_array()
+        .filter(Mask::from_iter([true, false, true]))?;
+        let mut remaining = "红".len() + payload.len();
+        let views = project_business(&data, 1, &session, Some(&mut remaining), Some(&[1.0, 3.0]))?;
+        assert_eq!(remaining, 0);
+        drop(data);
+        let rows = views
+            .into_iter()
+            .map(BusinessView::into_row)
+            .collect::<VortexResult<Vec<_>>>()?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, Some(7));
+        assert_eq!(rows[0].category.as_deref(), Some("红"));
+        assert_eq!(rows[0].payload.as_deref(), Some(payload));
+        assert_eq!(rows[1].id, Some(9));
+        assert_eq!(rows[1].embedding, [3.0]);
+        assert_eq!(rows[1].category, None);
+        assert_eq!(rows[1].payload.as_deref(), Some(""));
+        Ok(())
+    }
+
+    #[test]
+    fn ranked_views_keep_numeric_take_kernels_for_encoded_validity() {
+        use vortex::array::ArrayVTable;
+        use vortex::array::arrays::Dict;
+        use vortex::array::optimizer::kernels::ArrayKernelsExt;
+        use vortex::encodings::runend::RunEnd;
+        use vortex::encodings::sequence::Sequence;
+
+        let context = ranked_context();
+        let kernels = context.session().kernels();
+        assert!(kernels.has_execute_parent(Dict.id(), RunEnd.id()));
+        assert!(kernels.has_execute_parent(Dict.id(), Sequence.id()));
+    }
+
+    #[test]
+    fn ranked_views_filter_sparse_compressed_columns_before_decoding() -> VortexResult<()> {
+        use vortex::encodings::fsst::{fsst_compress, fsst_train_compressor};
+        use vortex::mask::Mask;
+        use vortex_onpair::{DEFAULT_CONFIG, onpair_compress};
+
+        let session = VortexSession::default();
+        let mut context = session.create_execution_ctx();
+        let strings = VarBinViewArray::from_iter_str(
+            (0..128).map(|i| format!("sparse compressed row {i:03}")),
+        )
+        .into_array();
+        let compressor = fsst_train_compressor(&strings, &mut context)?;
+        let fsst = fsst_compress(&strings, &compressor, &mut context)?.into_array();
+        let onpair = onpair_compress(&strings, DEFAULT_CONFIG, &mut context)?;
+        for column in [fsst, onpair] {
+            let mask = Mask::from_iter((0..128).map(|i| i == 0 || i == 127));
+            let selected = column
+                .filter(mask)?
+                .execute::<VarBinViewArray>(&mut ranked_context())?;
+            assert_eq!(selected.bytes_at(0).as_ref(), b"sparse compressed row 000");
+            assert_eq!(selected.bytes_at(1).as_ref(), b"sparse compressed row 127");
+            assert_eq!(
+                selected.buffer(0).len(),
+                2 * "sparse compressed row 000".len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ranked_views_decode_fsst_dictionary_values_before_gathering_codes() -> VortexResult<()> {
+        use vortex::array::arrays::DictArray;
+        use vortex::encodings::fsst::{fsst_compress, fsst_train_compressor};
+        let session = VortexSession::default();
+        let mut context = session.create_execution_ctx();
+        let long = "compressed dictionary payload".repeat(256);
+        let strings = VarBinViewArray::from_iter_str([long.as_str(), "short"]).into_array();
+        let compressor = fsst_train_compressor(&strings, &mut context)?;
+        let values = fsst_compress(&strings, &compressor, &mut context)?.into_array();
+        let codes = PrimitiveArray::from_iter([0_u32, 1, 0, 0]).into_array();
+        let data = StructArray::from_fields(&[
+            ("id", PrimitiveArray::from_iter(0_i64..4).into_array()),
+            (
+                "category",
+                ConstantArray::new(Scalar::from("x"), 4).into_array(),
+            ),
+            ("payload", DictArray::try_new(codes, values)?.into_array()),
+        ])?
+        .into_array();
+        let size = 4 + 3 * long.len() + "short".len();
+        let mut remaining = size;
+        let vectors = [1.0; 4];
+        let rows = project_business(&data, 1, &session, Some(&mut remaining), Some(&vectors))?;
+        assert_eq!(remaining, 0);
+        let bytes = |i: usize| rows[i].payload.as_deref().unwrap();
+        assert_eq!(bytes(0), long.as_bytes());
+        assert_eq!(bytes(1), b"short");
+        // Repeated codes must share the decoded bytes, not just compare equal.
+        assert_eq!(bytes(0).as_ptr(), bytes(2).as_ptr());
+        assert_eq!(bytes(0).as_ptr(), bytes(3).as_ptr());
+        let mut short = size - 1;
+        assert!(
+            project_business(&data, 1, &session, Some(&mut short), Some(&vectors))
+                .is_err_and(|e| e.to_string().contains("DUCKLAKE_RANKED_BUSINESS_BUDGET"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ranked_views_share_one_budget_across_files_and_repeated_values() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let value = "shared long dictionary value";
+        let data = StructArray::from_fields(&[
+            ("id", PrimitiveArray::from_iter([1_i64, 2]).into_array()),
+            (
+                "category",
+                ConstantArray::new(Scalar::from("x"), 2).into_array(),
+            ),
+            (
+                "payload",
+                ConstantArray::new(Scalar::from(value), 2).into_array(),
+            ),
+        ])?
+        .into_array();
+        let vectors = [1.0, 2.0];
+        let file_bytes = 2 * (value.len() + 1);
+        let mut remaining = 2 * file_bytes - 1;
+        let first = project_business(&data, 1, &session, Some(&mut remaining), Some(&vectors))?;
+        assert_eq!(first.len(), 2);
+        assert_eq!(remaining, file_bytes - 1);
+        assert!(
+            project_business(&data, 1, &session, Some(&mut remaining), Some(&vectors))
+                .is_err_and(|e| e.to_string().contains("DUCKLAKE_RANKED_BUSINESS_BUDGET"))
+        );
+        assert!(project_business(&data, 1, &session, None, Some(&vectors[..1])).is_err());
+        Ok(())
+    }
 
     #[test]
     fn chunked_selected_lists_preserve_backing_and_source_order() -> VortexResult<()> {
