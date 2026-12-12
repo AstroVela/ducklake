@@ -7,7 +7,7 @@ from re import fullmatch
 from psycopg import sql
 from psycopg.errors import InsufficientPrivilege, InvalidSchemaName, LockNotAvailable, UndefinedTable
 from psycopg.types.json import Jsonb
-from vortex_bound_catalog import BoundCatalog
+from vortex_bound_catalog import BoundCatalog, native_row_count
 from vortex_postgres_metadata import canonical_uuid, integer, text
 from vortex_remote_backend import ContractError, LIMITS, canonical, require, sha
 
@@ -115,9 +115,27 @@ def source_identity(capture, dimension):
         "schema_hash": sha(canonical([table, dimension]).encode()),
         "snapshot_id": snapshot,
         "native_file": file,
-        "row_ids": list(range(file["rows"])),
         "row_digest": sha(canonical([table, file]).encode()),
     }
+
+
+def _take_base(files, source, snapshot):
+    base = source["native_file"]
+    covered = files.pop(base["id"], None)
+    require(
+        covered and covered["file"] == base and source["snapshot_id"] <= snapshot,
+        "DUCKLAKE_BASE_OUTSIDE_SNAPSHOT",
+    )
+    return covered
+
+
+def attached_offsets(captured):
+    # Reconstruct the wire projection only after opening the pinned view.
+    # Never read the live catalog or use the publication snapshot's deletes.
+    query = captured["query"]
+    covered = _take_base(query_inventory(query), captured["source"], query["snapshot_id"])
+    deleted = set(covered["deleted_offsets"])
+    return [offset for offset in range(covered["file"]["rows"]) if offset not in deleted]
 
 
 class AttachedCatalog(BoundCatalog):
@@ -144,6 +162,12 @@ class AttachedCatalog(BoundCatalog):
         require(bytes(table["schema_hash"]).hex() == schema_hash, "STALE_SCHEMA")
         require(epoch is None or epoch == 1, "BAD_DUCKLAKE_EPOCH")
         return table
+
+    @staticmethod
+    def stored_unit(c, unit, table_uuid):
+        binding = BoundCatalog.stored_unit(c, unit, table_uuid)
+        native_row_count(binding["identity"])
+        return binding
 
     def unit(self, c, unit, table_uuid):
         # The native inventory is sealed at export. DuckLake can expire its own
@@ -413,21 +437,17 @@ class AttachedCatalog(BoundCatalog):
                 "UNBOUND_DUCKLAKE_INDEX",
             )
             require(registered["identity"] == table, "DUCKLAKE_TABLE_BINDING_CHANGED")
+            # The control row is already locked. Read just the head and
+            # source key so the manifest and receipt stay in PostgreSQL.
             head = c.execute(
-                "SELECT * FROM bound_heads WHERE table_uuid=%s",
+                "SELECT h.revision,h.request,r.source FROM bound_heads h "
+                "LEFT JOIN requests r ON r.id=h.request WHERE h.table_uuid=%s",
                 (registered["table_uuid"],),
             ).fetchone()
             require(head["request"] is not None, "EMPTY_INDEX")
-            request = self.backend.request(c, head["request"])
-            source = self.stored_unit(c, request["source"], table_uuid)["identity"]
-            base = source["native_file"]
-            covered = files.pop(base["id"], None)
-            require(
-                covered
-                and covered["file"] == base
-                and source["snapshot_id"] <= capture["snapshot_id"],
-                "DUCKLAKE_BASE_OUTSIDE_SNAPSHOT",
-            )
+            require(head["source"] is not None, "UNKNOWN_REQUEST")
+            source = self.stored_unit(c, head["source"], table_uuid)["identity"]
+            _take_base(files, source, capture["snapshot_id"])
             f_rows = sum(entry["file"]["rows"] for entry in files.values())
             f_size = sum(entry["file"]["size"] for entry in files.values())
             require(
@@ -437,17 +457,13 @@ class AttachedCatalog(BoundCatalog):
                 "DUCKLAKE_F_BUDGET",
             )
             require(set(files).issubset(opened_files), "DUCKLAKE_F_UNAVAILABLE")
-            deleted = set(covered["deleted_offsets"])
             identity = {
                 "query": capture,
                 "source": source,
                 "root": head["request"],
                 "revision": head["revision"],
-                "visible_source_rows": [
-                    offset for offset in source["row_ids"] if offset not in deleted
-                ],
             }
-            units = sorted([request["source"], "generation:" + request["id"]])
+            units = sorted([head["source"], "generation:" + head["request"]])
             self._pin_view(
                 c, session, reader, "attached_b", table_uuid, units, identity
             )

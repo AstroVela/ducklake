@@ -202,7 +202,7 @@ def inspect(raw, typed, expected, copies, before=None):
         manifest = next(o for o in objects.values() if o["unit"] == "generation:" + key and o["role"] == "manifest")
         body = encode(
             {
-                "layout": "bound-manifest-v1",
+                "layout": "bound-manifest-v2",
                 "catalog_uuid": control["catalog"],
                 "binding": bindings[req["source"]]["identity"],
                 "request_epoch": int(scope["request_epoch"]),

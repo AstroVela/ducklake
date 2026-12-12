@@ -1146,8 +1146,8 @@ class Workload:
                     record["stage"] = "ram_query"
                     ram = record["same_process_repeat"] = {}
                     if self.args.profile_warm:
-                        with self.server.attached.collect() as checks:
-                            again = self.measure(restarted, query, ram, record=record, profile=checks)
+                        with self.server.attached.collect() as trace:
+                            again = self.measure(restarted, query, ram, record=record, profile=trace)
                     else:
                         again = self.measure(restarted, query, ram)
                     record["stage"] = "ram_validation"
@@ -1381,7 +1381,8 @@ def summarize_pairs(pairs):
 
 def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline):
     report["stage"] = "metadata_initialize"
-    backend = Backend(metadata_dsn, "r6_cache_workload", store)
+    backend_type = warm.ProfiledBackend if args.profile_warm else Backend
+    backend = backend_type(metadata_dsn, "r6_cache_workload", store)
     backend.initialize(str(uuid4()), str(uuid4()))
     metadata = TypedMetadata(backend)
     metadata.initialize(1)
@@ -1522,7 +1523,8 @@ def run(args):
         if args.profile_warm:
             report["warm_profile"] = {
                 "phase": "same_process_repeat", "clock": "CLOCK_MONOTONIC",
-                "markers": warm.MARKERS, "helper": file_fingerprint(Path(warm.__file__)),
+                "markers": warm.MARKERS, "admission_markers": warm.ADMISSION_MARKERS,
+                "helper": file_fingerprint(Path(warm.__file__)),
                 "rechecks": "nested PostgreSQL materialization-view checks, excluding admission and transaction framing",
             }
         report["stage"] = "dataset"

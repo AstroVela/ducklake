@@ -21,12 +21,25 @@ from vortex_postgres_metadata import MAX_EPOCH, canonical_uuid, encoded_row, int
 from vortex_reader_sessions import ReaderSession
 
 
+def native_row_count(source):
+    require("native_file" in source and "row_ids" not in source, "UNSUPPORTED_DUCKLAKE_SOURCE_LAYOUT")
+    return integer(source["native_file"]["rows"], 65, LIMITS["rows"], "ROW_VECTOR_BUDGET")
+
+
+def source_row_count(source):
+    # Native row addresses are file offsets. Explicit typed sources can
+    # instead have an arbitrary physical ID at each offset.
+    if "native_file" in source:
+        return native_row_count(source)
+    return len(source["row_ids"])
+
+
 def pack_binding(source):
     return {
         "table_uuid": source["table_uuid"],
         "schema_hash": source["schema_hash"],
         "source_snapshot": source["snapshot_id"],
-        "source_rows": len(source["row_ids"]),
+        "source_rows": source_row_count(source),
         "row_digest": source["row_digest"],
         "projection_digest": source.get("projection_digest"),
         "field_ids": source["field_ids"],
@@ -216,7 +229,7 @@ class BoundCatalog:
     def _allocate_source(self, c, identity, source_id, data, token):
         self.label(source_id)
         require(0 < len(data) <= LIMITS["source"], "SOURCE_BUDGET")
-        require(len(identity["row_ids"]) * identity["dimension"] * 4 <= LIMITS["vector"], "ROW_VECTOR_BUDGET")
+        require(source_row_count(identity) * identity["dimension"] * 4 <= LIMITS["vector"], "ROW_VECTOR_BUDGET")
         table_uuid = identity["table_uuid"]
         unit = f"source:{table_uuid}:{source_id}"
         key = self.backend.objects.prefix + f"{table_uuid}/owner-{token}/source-{source_id}"
@@ -279,7 +292,7 @@ class BoundCatalog:
                 and c.execute("SELECT 1 FROM refs WHERE kind='native' AND unit=%s", (source,)).fetchone(),
                 "INPUT_SNAPSHOT_CHANGED",
             )
-            require(65 <= len(binding["identity"]["row_ids"]) <= LIMITS["rows"], "ROW_VECTOR_BUDGET")
+            require(65 <= source_row_count(binding["identity"]) <= LIMITS["rows"], "ROW_VECTOR_BUDGET")
             head = c.execute("SELECT * FROM bound_heads WHERE table_uuid=%s", (table["table_uuid"],)).fetchone()
             require(head["revision"] == expected, "REVISION_CONFLICT")
             unit = "generation:" + key
@@ -371,7 +384,7 @@ class BoundCatalog:
             require(source["sealed"] and index["sealed"], "INDEX_NOT_SEALED")
             body = canonical(
                 {
-                    "layout": "bound-manifest-v1",
+                    "layout": "bound-manifest-v2",
                     "catalog_uuid": str(state["catalog"]),
                     "binding": binding,
                     "request_epoch": epoch,

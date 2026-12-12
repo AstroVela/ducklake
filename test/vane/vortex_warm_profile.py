@@ -1,12 +1,14 @@
 """Opt-in SQL timeline for the fixed, single-client SIFT-Small workload."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from itertools import pairwise
 from threading import Lock
 from time import monotonic_ns
 
 from vortex_attached_catalog import AttachedCatalog
-from vortex_remote_backend import require
+from vortex_remote_backend import Backend, require
 
 
 # The fixed fixture has one B and one F file. These are the actual stage
@@ -40,6 +42,70 @@ STAGES = tuple(dict.fromkeys(["client_submit", *(label for _, label in MARKERS)]
 MAX_CHECKS = 8192
 
 
+# A marker labels the work that follows it. Opening a private reader uses
+# two PG connections, capturing the snapshot and opening the ranges one each.
+# The fourth connection remains open until close, outside this measurement.
+ADMISSION_MARKERS = (
+    ("session_begin", "session"),
+    ("connect_begin", "postgres_connect"),
+    ("connect_end", "session"),
+    ("connect_begin", "postgres_connect"),
+    ("connect_end", "session"),
+    ("session_end", "dispatch"),
+    ("capture_begin", "capture"),
+    ("connect_begin", "postgres_connect"),
+    ("connect_end", "capture"),
+    ("pin_begin", "pin"),
+    ("pin_end", "capture"),
+    ("capture_end", "dispatch"),
+    ("ranges_begin", "ranges"),
+    ("connect_begin", "postgres_connect"),
+    ("connect_end", "ranges"),
+    ("initial_begin", "initial_check"),
+    ("initial_end", "ranges"),
+    ("ranges_end", "descriptor_reply"),
+)
+ADMISSION_STAGES = tuple(dict.fromkeys(["dispatch", *(label for _, label in ADMISSION_MARKERS)]))
+# Set only inside a broker handler's admission calls. Other threads, setup,
+# rechecks and close must not contribute PG connection durations.
+_admission = ContextVar("admission", default=None)
+
+
+@dataclass
+class WarmTrace:
+    checks: list = field(default_factory=list)
+    admission: list = field(default_factory=list)
+
+
+class ProfiledBackend(Backend):
+    def connect(self):
+        events = _admission.get()
+        if events is None:
+            return super().connect()
+        events.append(("connect_begin", monotonic_ns()))
+        connection = super().connect()
+        events.append(("connect_end", monotonic_ns()))
+        return connection
+
+
+def admission_profile(events, start, begin, end, opened, ready):
+    require(tuple(key for key, _ in events) == tuple(key for key, _ in ADMISSION_MARKERS),
+            "PROFILE_ADMISSION_SEQUENCE")
+    stamps = [begin, *(stamp for _, stamp in events), end]
+    require(all(a < b for a, b in pairwise(stamps)), "PROFILE_ADMISSION_ORDER")
+    labels = ["dispatch", *(label for _, label in ADMISSION_MARKERS)]
+    initial = labels.index("initial_check")
+    require((stamps[initial], stamps[initial + 1]) == (opened, ready), "PROFILE_INITIAL_CHECK_WINDOW")
+    times = dict.fromkeys(ADMISSION_STAGES, 0)
+    for label, (a, b) in zip(labels, pairwise(stamps)):
+        times[label] += b - a
+    require(sum(times.values()) == end - begin, "PROFILE_ADMISSION_ACCOUNTING")
+    return {
+        "admission_ns": times,
+        "admission_offsets_ns": [stamp - start for stamp in stamps],
+    }
+
+
 class ProfiledAttachedCatalog(AttachedCatalog):
     """Time the existing PostgreSQL validation body, without changing its decisions."""
 
@@ -52,28 +118,66 @@ class ProfiledAttachedCatalog(AttachedCatalog):
     def collect(self):
         with self._profile_lock:
             require(self._active_profile is None, "PROFILE_ALREADY_ACTIVE")
-            checks = self._active_profile = []
+            trace = self._active_profile = WarmTrace()
         try:
-            yield checks
+            yield trace
         finally:
             with self._profile_lock:
                 self._active_profile = None
 
+    @contextmanager
+    def _phase(self, name):
+        with self._profile_lock:
+            trace = self._active_profile
+        if trace is None:
+            yield
+            return
+        token = _admission.set(trace.admission)
+        try:
+            trace.admission.append((name + "_begin", monotonic_ns()))
+            yield
+            trace.admission.append((name + "_end", monotonic_ns()))
+        finally:
+            _admission.reset(token)
+
+    def open_session(self, session_uuid, owner_uuid):
+        with self._phase("session"):
+            return super().open_session(session_uuid, owner_uuid)
+
+    def capture_attachment(self, session, name, capture, reader, opened_files):
+        with self._phase("capture"):
+            return super().capture_attachment(session, name, capture, reader, opened_files)
+
+    def _pin_view(self, *args, **kwargs):
+        with self._phase("pin"):
+            return super()._pin_view(*args, **kwargs)
+
+    @contextmanager
+    def open_ranges(self, session, reader_id):
+        # Time entering the context, leaving the lease and exception handling
+        # with the original context manager through the end of the query.
+        with ExitStack() as stack:
+            with self._phase("ranges"):
+                view = stack.enter_context(super().open_ranges(session, reader_id))
+            yield view
+
     def _materialization_view(self, c, session, reader_id, *, include_identity=True):
         with self._profile_lock:
-            checks = self._active_profile
-        if checks is None:
+            trace = self._active_profile
+        if trace is None:
             return super()._materialization_view(c, session, reader_id, include_identity=include_identity)
         start = monotonic_ns()
         result = super()._materialization_view(c, session, reader_id, include_identity=include_identity)
         stop = monotonic_ns()
         with self._profile_lock:
-            require(checks is self._active_profile and len(checks) < MAX_CHECKS, "PROFILE_CHECK_WINDOW")
-            checks.append((reader_id, include_identity, start, stop))
+            require(trace is self._active_profile and len(trace.checks) < MAX_CHECKS, "PROFILE_CHECK_WINDOW")
+            if include_identity:
+                trace.admission.extend((("initial_begin", start), ("initial_end", stop)))
+            trace.checks.append((reader_id, include_identity, start, stop))
         return result
 
 
-def decode_profile(response, start, stop, checks, *, filtered, inline_hit):
+def decode_profile(response, start, stop, trace, *, filtered, inline_hit):
     # Both processes run on this Linux host. The driver reports absolute
     # CLOCK_MONOTONIC ns. Never accept missing stages or guess a clock offset.
     encoded, sep, payload = response.partition("\t")
@@ -99,6 +203,7 @@ def decode_profile(response, start, stop, checks, *, filtered, inline_hit):
 
     # One full admission, followed by same-reader pin/fence checks. Each
     # request runs on one broker handler.
+    checks = trace.checks
     require(2 <= len(checks) <= MAX_CHECKS, "PROFILE_CHECK_COUNT")
     reader, initial, opened, ready = checks[0]
     admission = labels.index("broker_admission")
@@ -107,6 +212,7 @@ def decode_profile(response, start, stop, checks, *, filtered, inline_hit):
         initial and stamps[admission] <= opened < ready <= stamps[admission + 1],
         "PROFILE_ADMISSION_WINDOW",
     )
+    detail = admission_profile(trace.admission, start, stamps[admission], stamps[admission + 1], opened, ready)
     previous = stamps[admission + 1]
     intervals = []
     for owner, full, left, right in checks[1:]:
@@ -148,6 +254,7 @@ def decode_profile(response, start, stop, checks, *, filtered, inline_hit):
         "PROFILE_ACCOUNTING",
     )
     return payload, {
+        **detail,
         "stage_ns": times, "recheck_ns": nested, "recheck_count": calls,
         "boundary_offsets_ns": [stamp - start for stamp in stamps],
         "initial_check_offsets_ns": (opened - start, ready - start),
@@ -175,8 +282,20 @@ def summarize_profiles(pairs):
                 "mean_recheck_ms": round(nested / count / 1e6, 3),
                 "rechecks": sum(p["recheck_count"][key] for p in profiles),
             }
+        admission = {}
+        admission_total = sum(p["stage_ns"]["broker_admission"] for p in profiles)
+        for key in ADMISSION_STAGES:
+            durations = sorted(p["admission_ns"][key] for p in profiles)
+            elapsed = sum(durations)
+            admission[key] = {
+                "mean_ms": round(elapsed / count / 1e6, 3),
+                "p50_ms": round(durations[(count - 1) // 2] / 1e6, 3),
+                "p95_ms": round(durations[(count * 95 - 1) // 100] / 1e6, 3),
+                "share_pct": round(100 * elapsed / admission_total, 3),
+            }
         nested = sum(sum(p["recheck_ns"].values()) for p in profiles)
         return {
+            "admission": admission,
             "queries": count, "mean_ms": round(total / count / 1e6, 3),
             "rechecks": sum(s["rechecks"] for s in stages.values()),
             "mean_recheck_ms": round(nested / count / 1e6, 3),

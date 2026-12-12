@@ -260,7 +260,9 @@ def read_layout_cases(h):
         c.execute("ALTER TABLE typed_catalog DROP CONSTRAINT typed_catalog_layout_check")
     for label, change, layout in (
         ("obsolete", "UPDATE typed_catalog SET layout=1 WHERE singleton", 1),
-        ("unsupported", "UPDATE typed_catalog SET layout=3 WHERE singleton", 3),
+        ("expanded-offsets", "UPDATE typed_catalog SET layout=2 WHERE singleton", 2),
+        ("historical", "UPDATE typed_catalog SET layout=3 WHERE singleton", 3),
+        ("unsupported", "UPDATE typed_catalog SET layout=5 WHERE singleton", 5),
         ("missing", "DELETE FROM typed_catalog WHERE singleton", None),
     ):
         with backend.transaction(1) as (c, _):
