@@ -422,16 +422,15 @@ class Backend:
                     ),
                 )
 
-    @staticmethod
-    def _begin_transaction(c):
-        c.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-        c.execute("SET LOCAL synchronous_commit=on")
-
     @contextmanager
     def _transaction(self, c, *, rollback=False):
         committing = False
         try:
-            self._begin_transaction(c)
+            c.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+            # A rollback-only view check never commits. Keep the durability
+            # override on every path that can acknowledge a metadata change.
+            if not rollback:
+                c.execute("SET LOCAL synchronous_commit=on")
             yield
             if rollback:
                 c.execute("ROLLBACK")
