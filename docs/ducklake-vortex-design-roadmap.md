@@ -384,9 +384,9 @@ B 换代验收使用真实 DuckLake compaction、快照过期和物理文件清�
 
 #126 在相同数据上单独测量 RAM 热路径。首轮 100 条查询中，ReadView 重检占端到端耗时的 52.6%。每次重检的 SQL 从七条减至两条，先锁定 control，再读取完整校验证明。每条查询花在重检上的时间平均由 320.855 ms 降到 175.541 ms，RAM 诊断查询 p95 从 771.236 ms 降到 574.692 ms。两轮均使用 `--profile-warm`，详见[阶段数据与对照边界](native-vortex-s3-cache-workload.md#ram-热路径分解与-postgresql-往返)。
 
-后续在 #126 上增加准入计时。使用新 R6 typed layout 4 和 `bound-manifest-v2`，按已固定快照的 B 文件行数及删除掩码恢复偏移。两轮各 100 条 MinIO 查询中，固定版本与登记视图的平均耗时从 44.780 ms 降到 3.003 ms，准入从 95.191 ms 降到 42.065 ms，RAM 均值从 478.809 ms 降到 433.271 ms。第二轮三个缓存阶段的 p99 均升高。参见[分段实测](native-vortex-s3-cache-workload.md#broker-准入与原生行号)和[发布边界](native-vortex-postgres-attach.md#publication)。
+#127 使用 R6 typed layout 4 和 `bound-manifest-v2`，从固定快照的 B 文件行数及删除掩码恢复偏移。两组 MinIO 对照交换了基线和候选版的执行顺序，每轮 100 条查询。准入均值分别下降 55.8% 和 62.5%，RAM 均值分别下降 9.5% 和 18.8%。三个阶段的 p99 在第一组都上升，在第二组都下降。四轮的 Top-10 和召回一致。参见[换序复测](native-vortex-s3-cache-workload.md#交换运行顺序后复测尾延迟)和[发布边界](native-vortex-postgres-attach.md#publication)。
 
-1. 交替复测冷读、NVMe 和 RAM 的尾延迟。优先分解 B 文件与索引打开、B 向量复算和结果物化成本，保留每次读取及交付时的版本和读者校验。在资源受限条件下独立验证 2／4 客户端、较大工作集和远程网络负载。
+1. 继续跟踪冷读、NVMe 和 RAM 的尾延迟。优先分解 B 文件与索引打开、B 向量复算和结果物化成本，区分授权重检与其他耗时，保留每次读取及交付时的版本和读者校验。在资源受限条件下独立验证 2／4 客户端、较大工作集和远程网络负载。
 2. 在专用 AWS bucket 与角色可用后执行真实 AWS 资格（现仅提供入口和权限模板）。
 3. 按固定 ReadView 验收多节点查询、全局 top-k 和 HA。
 
