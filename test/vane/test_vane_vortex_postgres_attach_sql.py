@@ -828,6 +828,22 @@ def check_capture_with_local_flush(writer, services, data, root):
         "INSERT INTO capture_flush.items SELECT 9001,embedding,category,payload "
         "FROM capture_flush.items WHERE id=0"
     )
+    # An ordinary inline scan can load its physical layout while a parallel
+    # branch captures the same catalog. Neither branch owns the other's scope.
+    captured = writer(
+        "SELECT attachment FROM ducklake_vortex_remote_source('capture_flush','main','items')"
+    )
+    threads = int(writer("SELECT current_setting('threads')"))
+    try:
+        writer("SET threads=2")
+        mixed = writer(
+            "SELECT sum(n) FROM ("
+            "SELECT length(attachment) AS n FROM ducklake_vortex_remote_source('capture_flush','main','items') "
+            "UNION ALL SELECT id FROM capture_flush.items WHERE id=9001)"
+        )
+        assert int(mixed) == len(captured) + 9001
+    finally:
+        writer(f"SET threads={threads}")
     original = set(directory.rglob("*.vortex"))
     assert len(original) == 1
     writer(

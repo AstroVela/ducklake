@@ -638,10 +638,7 @@ bool DuckLakeMetadataManager::HasPostgresInlineRowsForFlush(const string &table_
 }
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
-static unique_ptr<QueryResult> QueryVerifiedVortexMetadata(DuckLakeTransaction &transaction, string query) {
-	if (transaction.GetPostgresCaptureAccessSignature().empty()) {
-		throw InternalException("DuckLake Vortex inventory requires verified PostgreSQL metadata");
-	}
+static unique_ptr<QueryResult> QueryPostgresVortexMetadata(DuckLakeTransaction &transaction, const string &query) {
 	auto alias = DuckLakeUtil::SQLLiteralToString(transaction.GetCatalog().MetadataDatabaseName());
 	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias,
 	                                                 DuckLakeUtil::SQLLiteralToString(query)));
@@ -652,6 +649,9 @@ static unique_ptr<QueryResult> QueryVerifiedVortexMetadata(DuckLakeTransaction &
 // Names come from fixed relations, never from physical inline table names.
 static unique_ptr<QueryResult> QueryVortexInventory(DuckLakeTransaction &transaction, const vector<string> &relations,
                                                     string query, const string &order_by) {
+	if (transaction.GetPostgresCaptureAccessSignature().empty()) {
+		throw InternalException("DuckLake Vortex inventory requires verified PostgreSQL metadata");
+	}
 	auto schema = DuckLakeUtil::SQLIdentifierToString(transaction.GetCatalog().MetadataSchemaName());
 	string policies;
 	for (auto &relation : relations) {
@@ -670,7 +670,7 @@ LEFT JOIN LATERAL (
 ) AS inventory ON true
 ORDER BY %s
 )", policies, query, order_by);
-	return QueryVerifiedVortexMetadata(transaction, std::move(guarded));
+	return QueryPostgresVortexMetadata(transaction, guarded);
 }
 
 template <class ROW>
@@ -912,9 +912,7 @@ static bool EmptyVortexCatalogRelations(DuckLakeTransaction &transaction) {
 		query += " AND pg_catalog.has_table_privilege(" + DuckLakeUtil::PostgresStringLiteral(name) +
 		         "::regclass, 'SELECT') AND NOT EXISTS (SELECT 1 FROM " + name + ")";
 	}
-	auto result = transaction.ExecuteRaw(StringUtil::Format(
-	    "SELECT * FROM postgres_query(%s, %s)", DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
-	    DuckLakeUtil::SQLLiteralToString(query)));
+	auto result = QueryPostgresVortexMetadata(transaction, query);
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to inspect DuckLake Vortex catalog relations: ");
 	}
@@ -930,12 +928,13 @@ DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnaps
 	auto &ducklake_catalog = transaction.GetCatalog();
 #ifdef DUCKLAKE_ENABLE_VORTEX
 	if (EmptyVortexCatalogRelations(transaction)) {
-		// With no nested tag lists, PostgreSQL can join and sort the whole
-		// catalog in a single projection on this verified transaction.
+		// The probe establishes eligibility for this transaction and snapshot.
+		// A parallel physical-layout load can outlast the capture scope, so do
+		// not re-read its transient marker after the probe has succeeded.
 		auto read_catalog = [&](DuckLakeSnapshot s, string query) {
 			SubstituteSnapshotPlaceholders(s, query);
 			auto schema = DuckLakeUtil::SQLIdentifierToString(ducklake_catalog.MetadataSchemaName());
-			return QueryVerifiedVortexMetadata(transaction, StringUtil::Replace(query, "{METADATA_CATALOG}", schema));
+			return QueryPostgresVortexMetadata(transaction, StringUtil::Replace(query, "{METADATA_CATALOG}", schema));
 		};
 		return BuildCatalogForSnapshot(snapshot, read_catalog, ducklake_catalog.DataPath(), ducklake_catalog.Separator(),
 		                               false, true);
