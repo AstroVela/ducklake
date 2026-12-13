@@ -335,6 +335,21 @@ class WarmProfileTests(unittest.TestCase):
         self.assertEqual(sample["base_open_recheck_count"]["source_open"], 1)
         self.assertEqual(sample["base_open_recheck_count"]["bundle_manifest"], 0)
 
+    def test_metadata_prefix_precedes_the_first_window(self):
+        phase = "nvme_restart"
+        prefix = "remote_meta_prefix=8410000,remote_meta_hash=8420000,remote_meta_write=8430000,"
+        restart = self.response(phase=phase).replace("remote_meta_read=", prefix + "remote_meta_read=")
+        _, sample = self.decode(self.checks, phase=phase, response=restart)
+        self.assertEqual(sample["metadata_stages"], ["files", "prefix", "hash", "files", "read", "hash", "files"])
+        self.assertEqual(sample["metadata_ns"], {"files": 130_000, "prefix": 10_000, "hash": 110_000, "read": 50_000})
+        for invalid in (
+            restart.replace("remote_meta_read=", "remote_meta_prefix="),
+            restart.replace("remote_meta_hash=8420000,", ""),
+            restart.replace("remote_meta_write=8430000,", ""),
+        ):
+            with self.subTest(response=invalid), self.assertRaisesRegex(ContractError, "PROFILE_METADATA_SEQUENCE"):
+                self.decode(self.checks, phase=phase, response=invalid)
+
     def test_metadata_windows_and_files_partition_stage(self):
         phase = "nvme_restart"
         restart = self.response(phase=phase)

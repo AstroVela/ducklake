@@ -88,7 +88,10 @@ def base_open_markers(phase):
 
 
 BASE_OPEN_STAGES = ("prepare", *(label for _, label in base_open_markers("nvme_restart")))
-METADATA_MARKERS = {"remote_meta_read": "read", "remote_meta_hash": "hash", "remote_meta_write": "files"}
+METADATA_MARKERS = {
+    "remote_meta_prefix": "prefix", "remote_meta_read": "read",
+    "remote_meta_hash": "hash", "remote_meta_write": "files",
+}
 
 
 def metadata_stages(phase, keys):
@@ -98,12 +101,13 @@ def metadata_stages(phase, keys):
         require(not keys, "PROFILE_METADATA_REUSE")
         return ["reuse"]
     stages = ["files"]
-    allowed = {"read"}
+    # A prefix comes from the manifest block and is never a read window.
+    allowed = {"prefix", "read"}
     for key in keys:
         stage = METADATA_MARKERS.get(key)
         require(stage in allowed, "PROFILE_METADATA_SEQUENCE")
         stages.append(stage)
-        allowed = {"read": {"hash"}, "hash": {"files"}, "files": {"read", "hash"}}[stage]
+        allowed = {"prefix": {"hash"}, "read": {"hash"}, "hash": {"files"}, "files": {"read", "hash"}}[stage]
     require(keys and stages[-1] == "files", "PROFILE_METADATA_SEQUENCE")
     return stages
 
@@ -639,7 +643,7 @@ def summarize_profiles(pairs, phase):
             "admission": breakdown("admission", ADMISSION_STAGES, "broker_admission"),
             "close": breakdown("close", CLOSE_STAGES, "broker_close"),
             "base_open": substage_summary("base_open", BASE_OPEN_STAGES),
-            "metadata": substage_summary("metadata", ("read", "hash", "files", "reuse")),
+            "metadata": substage_summary("metadata", ("prefix", "read", "hash", "files", "reuse")),
             "metadata_windows": sum(p["metadata_stages"].count("read") for p in profiles),
             "base_rescore": substage_summary("base_rescore", RESCORE_STAGES),
             "base_rescore_batches": sum(len(p["base_rescore_batch_rows"]) for p in profiles),

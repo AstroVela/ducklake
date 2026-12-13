@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -457,6 +458,25 @@ impl Object {
         cache: &Arc<TieredReadCache>,
         sharing_domain: &str,
     ) -> VortexResult<Arc<dyn VortexReadAt>> {
+        self.cached_range(broker, cache, sharing_domain, 0..self.size, BLOCK)
+    }
+
+    pub(super) fn cached_range(
+        &self,
+        broker: &Arc<Broker>,
+        cache: &Arc<TieredReadCache>,
+        sharing_domain: &str,
+        range: Range<u64>,
+        entry_bytes: usize,
+    ) -> VortexResult<Arc<dyn VortexReadAt>> {
+        vortex_ensure!(
+            range.start <= range.end
+                && range.end <= self.size
+                && range.start.is_multiple_of(BLOCK as u64)
+                && (range.end == self.size || range.end.is_multiple_of(BLOCK as u64)),
+            "Invalid Static B cache extent"
+        );
+        let size = range.end - range.start;
         // Bind the scope and its private transport to the same broker here.
         // Advertising the same check on both would make Vortex run it twice
         // at every boundary, including in downstream segment and scan readers.
@@ -464,20 +484,28 @@ impl Object {
         let source = self.range(
             broker,
             sharing_domain,
-            0,
-            self.size,
+            range.start,
+            size,
             RangeAccess::CacheOrigin,
         )?;
-        let block_hashes = base16ct::lower::decode_vec(&self.range_hashes)
+        // The cache verifier uses offsets relative to the bounded origin.
+        // Slice the authenticated table at the same absolute block boundary.
+        let first = (range.start / BLOCK as u64) as usize;
+        let end = range.end.div_ceil(BLOCK as u64) as usize;
+        let hashes = self
+            .range_hashes
+            .as_bytes()
+            .get(first * 64..end * 64)
+            .ok_or_else(|| vortex_err!("Truncated Static B SHA-256 block table"))?;
+        let block_hashes = base16ct::lower::decode_vec(hashes)
             .map_err(|_| vortex_err!("Invalid Static B SHA-256 block table"))?;
-        let size = self.size;
         let identity = TieredObject {
             access: scope,
             versioned_uri: source.uri.clone(),
             integrity: vortex_index::file::file_version(&block_hashes).into(),
             size,
         };
-        Ok(Arc::new(cache.reader(
+        Ok(Arc::new(cache.reader_with_entry_size(
             identity,
             Arc::new(source),
             Arc::new(move |offset, bytes| {
@@ -494,6 +522,7 @@ impl Object {
                 );
                 Ok(())
             }),
+            entry_bytes,
         )?))
     }
 }
@@ -557,6 +586,68 @@ mod tests {
             sha: sha.clone(),
             range_hashes: sha,
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cached_extent_aligns_origin_and_hashes_and_stops_before_postings() -> VortexResult<()>
+    {
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        let cache = Arc::new(
+            TieredReadCache::open(
+                directory.path(),
+                TieredReadOptions {
+                    memory_bytes: 8 * BLOCK,
+                    disk_bytes: 16 * 1024 * 1024,
+                    block_bytes: BLOCK,
+                    in_flight_bytes: 4 * BLOCK,
+                    max_range_bytes: 4 * BLOCK,
+                    concurrency: NonZeroUsize::MIN,
+                },
+            )
+            .await?,
+        );
+        let mut index = object(Role::Index);
+        index.size = (5 * BLOCK) as u64;
+        // The manifest and posting blocks do not have the fixed files' checksum.
+        let other = "0".repeat(64);
+        index.range_hashes = format!("{other}{}{other}", index.sha.repeat(3));
+        let first = BLOCK as u64;
+        let posting = 4 * first;
+        let allow = || (json!({"op":"authorize"}), Reply::Allow);
+        let (broker, server) = scripted_broker(vec![
+            allow(),
+            allow(),
+            (
+                json!({"op":"read","role":"index","offset":first,"length":3 * BLOCK}),
+                Reply::Bytes(3 * BLOCK),
+            ),
+            allow(),
+        ])?;
+        for extent in [1..posting, first..posting - 1, first..index.size + 1] {
+            assert!(
+                index
+                    .cached_range(&broker, &cache, "table", extent, 4 * BLOCK)
+                    .is_err()
+            );
+        }
+        let reader = index.cached_range(&broker, &cache, "table", first..posting, 4 * BLOCK)?;
+        let tail = reader
+            .read_at(3 * first - 1, 1, Alignment::none())
+            .await?
+            .try_into_host()?
+            .await?;
+        assert_eq!(tail.as_slice(), &[7]);
+        assert!(
+            reader
+                .read_at(3 * first, 1, Alignment::none())
+                .await
+                .is_err()
+        );
+        server.join().unwrap();
+        drop(reader);
+        Arc::into_inner(cache).unwrap().close().await
     }
 
     #[tokio::test(flavor = "current_thread")]

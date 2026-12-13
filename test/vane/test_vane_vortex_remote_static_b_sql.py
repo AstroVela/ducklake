@@ -1418,6 +1418,18 @@ def search_checks(
         source_bytes = sum(
             length for key, _, _, length in cold if key == objects["source"]["key"]
         )
+        # Header and manifest share one cache block in this fixture. The
+        # dense reader can fill through padding, never through a posting.
+        fixed = [
+            (off, length) for key, _, off, length in cold
+            if key == objects["index"]["key"] and off < posting_start
+        ]
+        assert fixed[0] == (0, RANGE_BLOCK_BYTES), fixed
+        cursor = 0
+        for off, length in fixed:
+            assert off == cursor and 0 < length <= 1024 * 1024, fixed
+            cursor += length
+        assert cursor == posting_start, (fixed, posting_start)
         posting_bytes = sum(
             length
             for key, _, off, length in cold

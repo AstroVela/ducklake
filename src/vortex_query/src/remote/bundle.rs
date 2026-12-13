@@ -25,6 +25,7 @@ use crate::{LIMITS, provider};
 
 const MAGIC: &[u8; 8] = b"DLSPB001";
 const HEADER_BYTES: usize = 12;
+const METADATA_ENTRY_BYTES: usize = 64 * 1024;
 const POSTING: &str = "spfresh/native/postings.bin";
 
 struct BundleLayout<'a> {
@@ -140,6 +141,7 @@ pub(super) async fn pack(
 // straddles windows. Each read still goes through the authorized cache.
 async fn stage_metadata(
     reader: &dyn VortexReadAt,
+    mut pending: ByteBuffer,
     artifacts: &Path,
     metadata: &[(&IndexArtifact, u64)],
     check: &dyn Fn(&str) -> VortexResult<()>,
@@ -150,7 +152,10 @@ async fn stage_metadata(
     // layout() checked every offset and size. Stop before the padding that
     // separates fixed metadata from the independently addressed posting.
     let end = offset + last.size;
-    let mut pending = ByteBuffer::empty();
+    let mut next = 0u64;
+    if !pending.is_empty() {
+        check("remote_meta_prefix")?;
+    }
     for &(artifact, start) in metadata {
         // Several small files can share a window without another await.
         check("remote_wait")?;
@@ -165,11 +170,10 @@ async fn stage_metadata(
         while written < artifact.size {
             if pending.is_empty() {
                 let cursor = start + written;
-                // End non-final windows on cache block boundaries.
-                let limit = MAX_RANGE as u64 - cursor % BLOCK as u64;
-                let len = (end - cursor).min(limit) as usize;
+                let len = (end - cursor).min(MAX_RANGE as u64) as usize;
                 check("remote_meta_read")?;
-                pending = read(reader, cursor, len).await?;
+                pending = read(reader, next, len).await?;
+                next += len as u64;
                 vortex_ensure!(pending.len() == len, "Short Static B metadata read");
             }
             let take = pending.len().min((artifact.size - written) as usize);
@@ -344,6 +348,7 @@ impl LocalIndexFiles for PinnedStore {
 
 async fn prepare_lease(
     reader: &dyn VortexReadAt,
+    prefix: ByteBuffer,
     root: &Path,
     metadata: &[(&IndexArtifact, u64)],
     check: &dyn Fn(&str) -> VortexResult<()>,
@@ -352,37 +357,46 @@ async fn prepare_lease(
         .prefix(".vortex-index-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(root)?;
-    stage_metadata(reader, directory.path(), metadata, check).await?;
+    stage_metadata(reader, prefix, directory.path(), metadata, check).await?;
     Ok(Lease(directory))
 }
 
 async fn read_manifest(
     reader: &dyn VortexReadAt,
     size: u64,
-) -> VortexResult<(IndexMetadata, usize)> {
+) -> VortexResult<(IndexMetadata, usize, ByteBuffer)> {
+    vortex_ensure!(size >= BLOCK as u64, "Static B index object is too small");
+    // The cache verifies whole blocks. Keep the fixed-file prefix in the
+    // last manifest block so the next reader can start on a block boundary.
+    let first = read(reader, 0, BLOCK).await?;
     vortex_ensure!(
-        size >= HEADER_BYTES as u64,
-        "Static B index object is too small"
-    );
-    let header = read(reader, 0, HEADER_BYTES).await?;
-    vortex_ensure!(
-        header.len() == HEADER_BYTES && &header[..8] == MAGIC,
+        first.len() == BLOCK && &first[..8] == MAGIC,
         "Unsupported Static B bundle format"
     );
     let length = u32::from_le_bytes(
-        header[8..]
+        first[8..HEADER_BYTES]
             .try_into()
             .map_err(|_| vortex_err!("Invalid Static B bundle header"))?,
     ) as usize;
     vortex_ensure!(
-        (1..=LIMITS.max_manifest_bytes).contains(&length) && (HEADER_BYTES + length) as u64 <= size,
+        (1..=LIMITS.max_manifest_bytes).contains(&length),
         "Invalid Static B manifest length"
     );
-    let manifest = read(reader, HEADER_BYTES as u64, length).await?;
-    vortex_ensure!(manifest.len() == length, "Short Static B manifest");
-    let metadata = serde_json::from_slice(manifest.as_slice())
+    let end = (HEADER_BYTES + length).next_multiple_of(BLOCK);
+    vortex_ensure!(end as u64 <= size, "Truncated Static B manifest");
+    let bytes = if end == BLOCK {
+        first.slice_unaligned(HEADER_BYTES..)
+    } else {
+        let remaining = read(reader, BLOCK as u64, end - BLOCK).await?;
+        vortex_ensure!(remaining.len() == end - BLOCK, "Short Static B manifest");
+        let mut bytes = Vec::with_capacity(end - HEADER_BYTES);
+        bytes.extend_from_slice(&first[HEADER_BYTES..]);
+        bytes.extend_from_slice(remaining.as_slice());
+        ByteBuffer::from(bytes)
+    };
+    let metadata = serde_json::from_slice(&bytes[..length])
         .map_err(|error| vortex_err!("Invalid Static B manifest: {error}"))?;
-    Ok((metadata, length))
+    Ok((metadata, length, bytes.slice_unaligned(length..)))
 }
 
 pub(super) async fn open(
@@ -406,11 +420,11 @@ pub(super) async fn open(
             authorize.as_ref(),
         )
         .await?;
-    let (generation, reader) = if let Some(generation) = cached {
+    let (generation, prefix) = if let Some(generation) = cached {
         (generation, None)
     } else {
         let reader = object.cached_reader(broker, &node.cache, &domain)?;
-        let (metadata, manifest_len) = read_manifest(reader.as_ref(), object.size).await?;
+        let (metadata, manifest_len, prefix) = read_manifest(reader.as_ref(), object.size).await?;
         let generation = Arc::new(Generation {
             domain: domain.clone(),
             revision: descriptor.index_revision,
@@ -422,7 +436,7 @@ pub(super) async fn open(
                 MAX_SOURCE_ROWS,
             )),
         });
-        (generation, Some(reader))
+        (generation, Some(prefix))
     };
     let metadata = &generation.metadata;
     verify_metadata(metadata, snapshot, field)?;
@@ -433,9 +447,19 @@ pub(super) async fn open(
     );
 
     let root = routing.workspace.path();
-    let lease = if let Some(reader) = reader {
+    let lease = if let Some(prefix) = prefix {
         check("remote_metadata_stage")?;
-        Some(prepare_lease(reader.as_ref(), root, &layout.metadata, check).await?)
+        let start = (HEADER_BYTES + generation.manifest_len + prefix.len()) as u64;
+        // Even the last full cache entry may only read through the padding.
+        // Posting pages stay on their own reader with the node's default granularity.
+        let fixed = object.cached_range(
+            broker,
+            &node.cache,
+            &domain,
+            start..layout.posting_start,
+            METADATA_ENTRY_BYTES,
+        )?;
+        Some(prepare_lease(fixed.as_ref(), prefix, root, &layout.metadata, check).await?)
     } else {
         check("remote_metadata_reuse")?;
         None
@@ -534,29 +558,33 @@ mod tests {
             .iter()
             .map(|(a, pos)| (a, *pos))
             .collect::<Vec<_>>();
+        let data = ByteBuffer::from(
+            (0..end + 2 * BLOCK)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
         let source = RecordingReader {
-            data: ByteBuffer::from(
-                (0..end + 2 * BLOCK)
-                    .map(|i| (i % 251) as u8)
-                    .collect::<Vec<_>>(),
-            ),
+            data: data.slice_unaligned(BLOCK..),
             calls: Mutex::default(),
             short_at: None,
         };
-        stage_metadata(&source, scratch.path(), &entries, &|_| Ok(())).await?;
+        stage_metadata(
+            &source,
+            data.slice_unaligned(start..BLOCK),
+            scratch.path(),
+            &entries,
+            &|_| Ok(()),
+        )
+        .await?;
         assert_eq!(
             *source.calls.lock().unwrap(),
-            [
-                (start as u64, MAX_RANGE - start),
-                (MAX_RANGE as u64, MAX_RANGE),
-                (2 * MAX_RANGE as u64, end - 2 * MAX_RANGE),
-            ]
+            [(0, MAX_RANGE), (MAX_RANGE as u64, end - BLOCK - MAX_RANGE)]
         );
         for (artifact, offset) in entries {
             let bytes = fs::read(scratch.path().join(&artifact.path))?;
             assert_eq!(
                 bytes,
-                &source.data.as_slice()[offset as usize..(offset + artifact.size) as usize]
+                &data.as_slice()[offset as usize..(offset + artifact.size) as usize]
             );
         }
         Ok(())
@@ -579,9 +607,15 @@ mod tests {
             Ok(())
         };
         let entries = [(&head, 0), (&rows, 3)];
-        let error = stage_metadata(&source, scratch.path(), &entries, &interrupt)
-            .await
-            .unwrap_err();
+        let error = stage_metadata(
+            &source,
+            ByteBuffer::empty(),
+            scratch.path(),
+            &entries,
+            &interrupt,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("cancelled"));
         assert_eq!(*source.calls.lock().unwrap(), [(0, 5)]);
         assert_eq!(fs::read(scratch.path().join("head"))?, vec![0u8; 3]);
@@ -601,7 +635,14 @@ mod tests {
                 calls: Mutex::default(),
                 short_at: short.then_some(MAX_RANGE as u64),
             };
-            let result = stage_metadata(&source, scratch.path(), &entries, &|_| Ok(())).await;
+            let result = stage_metadata(
+                &source,
+                ByteBuffer::empty(),
+                scratch.path(),
+                &entries,
+                &|_| Ok(()),
+            )
+            .await;
             assert!(result.is_err());
             assert_eq!(
                 *source.calls.lock().unwrap(),
@@ -652,6 +693,80 @@ mod tests {
                 MAX_SOURCE_ROWS,
             )),
         })
+    }
+
+    #[tokio::test]
+    async fn manifest_keeps_only_the_last_block_suffix_without_rereading_the_header()
+    -> VortexResult<()> {
+        let generation = generation(1);
+        let encoded = serde_json::to_vec(&generation.metadata).unwrap();
+        for length in [
+            encoded.len(),
+            BLOCK - HEADER_BYTES,
+            BLOCK + 17,
+            LIMITS.max_manifest_bytes,
+        ] {
+            let end = HEADER_BYTES + length;
+            let aligned = end.next_multiple_of(BLOCK);
+            let mut data = Vec::from(MAGIC.as_slice());
+            data.extend_from_slice(&(length as u32).to_le_bytes());
+            data.extend_from_slice(&encoded);
+            data.resize(end, b' ');
+            data.resize(aligned, 7);
+            data.resize(aligned + BLOCK, 9);
+            let source = RecordingReader {
+                data: ByteBuffer::from(data),
+                calls: Mutex::default(),
+                short_at: None,
+            };
+            let (manifest, read_len, prefix) =
+                read_manifest(&source, source.data.len() as u64).await?;
+            assert_eq!(serde_json::to_vec(&manifest).unwrap(), encoded);
+            assert_eq!(read_len, length);
+            assert_eq!(prefix.as_slice(), vec![7; aligned - end]);
+            let mut calls = vec![(0, BLOCK)];
+            if aligned > BLOCK {
+                calls.push((BLOCK as u64, aligned - BLOCK));
+            }
+            assert_eq!(*source.calls.lock().unwrap(), calls);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_or_short_manifest_stops_before_staging() -> VortexResult<()> {
+        let mut data = vec![0; 2 * BLOCK];
+        data[..8].copy_from_slice(MAGIC);
+        data[8..HEADER_BYTES].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+        let mut source = RecordingReader {
+            data: ByteBuffer::from(data.clone()),
+            calls: Mutex::default(),
+            short_at: None,
+        };
+        let err = |result: VortexResult<(IndexMetadata, usize, ByteBuffer)>, msg: &str| {
+            assert!(result.is_err_and(|e| e.to_string().contains(msg)), "{msg}");
+        };
+        err(read_manifest(&source, 11).await, "too small");
+        assert!(source.calls.lock().unwrap().is_empty());
+        err(read_manifest(&source, BLOCK as u64).await, "Truncated");
+        assert_eq!(*source.calls.lock().unwrap(), [(0, BLOCK)]);
+        source.short_at = Some(0);
+        err(
+            read_manifest(&source, (2 * BLOCK) as u64).await,
+            "bundle format",
+        );
+        source.short_at = Some(BLOCK as u64);
+        err(read_manifest(&source, (2 * BLOCK) as u64).await, "Short");
+        source.short_at = None;
+        for length in [0, LIMITS.max_manifest_bytes + 1] {
+            data[8..HEADER_BYTES].copy_from_slice(&(length as u32).to_le_bytes());
+            source.data = ByteBuffer::from(data.clone());
+            err(
+                read_manifest(&source, (2 * BLOCK) as u64).await,
+                "manifest length",
+            );
+        }
+        Ok(())
     }
 
     fn allow() -> BoxFuture<'static, VortexResult<()>> {
@@ -727,14 +842,23 @@ mod tests {
         let fixed = &files[..1];
         let entries = [(&fixed[0], 0)];
         let corrupt = ByteBuffer::from(vec![1u8; 5]);
-        let error = prepare_lease(&corrupt, root.path(), &entries, &|_| Ok(()))
-            .await
-            .unwrap_err();
+        let error = prepare_lease(
+            &corrupt,
+            ByteBuffer::empty(),
+            root.path(),
+            &entries,
+            &|_| Ok(()),
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("checksum mismatch"));
         assert!(root.path().read_dir()?.next().is_none());
 
         let source = ByteBuffer::from(vec![0u8; 5]);
-        let lease = prepare_lease(&source, root.path(), &entries, &|_| Ok(())).await?;
+        let lease = prepare_lease(&source, ByteBuffer::empty(), root.path(), &entries, &|_| {
+            Ok(())
+        })
+        .await?;
         let path = lease.path().to_owned();
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o700);
         assert_eq!(
