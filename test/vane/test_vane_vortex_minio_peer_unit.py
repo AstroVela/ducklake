@@ -137,6 +137,31 @@ class PrivateInputs(unittest.TestCase):
         alarm.assert_called_with(0)
         self.assertEqual(list(out.iterdir()), [])
 
+    def test_alarm_during_process_creation_reaps_the_registered_child(self):
+        out = self.path.parent / "server"
+        out.mkdir(mode=0o700)
+        args = Mock(output_dir=out, minio=self.path, address="192.0.2.2", port=9000)
+        server = peer.PeerServer(args, {})
+        child = Mock(pid=123)
+        child.poll.return_value = None
+        child.wait.return_value = 0
+
+        def delayed_process(*args, **kwargs):
+            peer.signal.raise_signal(peer.signal.SIGALRM)
+            return child
+
+        previous = peer.signal.signal(peer.signal.SIGALRM, peer.cancel)
+        self.addCleanup(peer.signal.signal, peer.signal.SIGALRM, previous)
+        with patch.object(peer.Services, "prepare_minio"), patch("subprocess.Popen", side_effect=delayed_process), \
+                patch.object(server, "start_s3", side_effect=lambda: server.spawn(["minio"], "log")), \
+                self.assertRaisesRegex(ContractError, "PEER_DEADLINE"), server:
+            self.fail("unexpected server")
+        self.assertIs(peer.signal.getsignal(peer.signal.SIGALRM), peer.cancel)
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once()
+        self.assertEqual(server.report["minio_exit_code"], 0)
+        self.assertEqual(list(out.iterdir()), [])
+
     def test_failure_report_omits_exception_message_and_session(self):
         out = self.path.parent / "output"
         args = Mock(output_dir=out, session_file=self.path, mode="run", candidate_mss=1460, trace=None, groups=4,

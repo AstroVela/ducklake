@@ -87,6 +87,24 @@ class PeerServer(Services):
         super().start_s3()
         self.stage("create_bucket")
 
+    def spawn(self, *args, **kwargs):
+        # Popen can be interrupted after fork but before the fixture owns
+        # the process handle. Defer just this alarm until registration.
+        expired = False
+
+        def expire(*_):
+            nonlocal expired
+            expired = True
+
+        previous = signal.signal(signal.SIGALRM, expire)
+        try:
+            child = super().spawn(*args, **kwargs)
+        finally:
+            signal.signal(signal.SIGALRM, previous)
+        require(not expired, "PEER_DEADLINE")
+        require(not self.stopped, "PEER_CANCELLED")
+        return child
+
     def __exit__(self, *args):
         # A startup timeout must not interrupt the bounded process shutdown.
         signal.alarm(0)
