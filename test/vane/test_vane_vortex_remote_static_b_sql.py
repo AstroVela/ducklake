@@ -665,6 +665,22 @@ def check_pinned_view(bound, context):
             c.execute("RESET default_transaction_isolation")
             c.execute("RESET synchronous_commit")
 
+            # Lose the pin plan after preparation. The second EXECUTE fails
+            # after the control lock has already been taken. Do not resubmit
+            # the batch or leave a failed transaction on the operation socket.
+            with backend.connect() as broken:
+                counted = Mock(wraps=broken)
+                counted.info = broken.info
+                try:
+                    with backend.range_plans(broken, *session.pin_query(reader, include_identity=False)):
+                        broken.execute("DEALLOCATE vortex_pins")
+                        recheck(counted)
+                except psycopg.errors.InvalidSqlStatementName:
+                    assert counted.execute.call_count == 1
+                    assert broken.closed
+                else:
+                    raise AssertionError("Missing pin plan did not fail the ReadView")
+
             # Each change is private to a rolled-back transaction. Preserve
             # both rejection precedence and the distinction between failures.
             for statement, params, code in (
