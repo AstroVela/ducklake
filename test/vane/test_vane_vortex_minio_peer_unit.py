@@ -76,6 +76,27 @@ class PrivateInputs(unittest.TestCase):
             peer.run(args, {})
         sdk.assert_not_called()
 
+    def test_bad_binary_is_identified_and_cleaned_up_before_start(self):
+        out = self.path.parent / "server"
+        out.mkdir(mode=0o700)
+        args = Mock(output_dir=out, minio=self.path, address="192.0.2.2", port=9000)
+        report = {}
+        with self.assertRaises(AssertionError) as error, peer.PeerServer(args, report):
+            self.fail("unexpected server")
+        self.assertEqual(report["stage"], "verify_minio")
+        self.assertEqual(peer.peer_failure(report["stage"], error.exception)["check"], "PEER_MINIO_PIN_MISMATCH")
+        self.assertEqual(list(out.iterdir()), [])
+
+    def test_startup_failures_have_distinct_safe_codes(self):
+        for message, code in (
+            ("Owned test service exited before readiness", "PEER_MINIO_EARLY_EXIT"),
+            ("Owned test service readiness deadline exceeded", "PEER_MINIO_READY_TIMEOUT"),
+            ("a private detail", None),
+        ):
+            details = peer.peer_failure("start_minio", AssertionError(message))
+            self.assertEqual(details.get("check"), code)
+            self.assertNotIn(message, str(details))
+
     def test_failure_report_omits_exception_message_and_session(self):
         out = self.path.parent / "output"
         args = Mock(output_dir=out, session_file=self.path, mode="run", candidate_mss=1460, trace=None, groups=4,
@@ -166,9 +187,11 @@ class RangeMeasurement(unittest.TestCase):
         self.sock.getsockopt.side_effect = lambda _, field, *args: info if field == socket.TCP_INFO else 1412
         self.store.read_range_once.return_value = b"ok"
         self.group = [("ranked_take", "source", 1, 2)] * 2
+        self.position = {}
 
     def measure(self):
-        return peer.measure(self.store, {"source": dict(version="v", etag="e")}, {"source": b".ok"}, self.group, False)
+        return peer.measure(self.store, {"source": dict(version="v", etag="e")}, {"source": b".ok"}, self.group,
+                            False, self.position)
 
     def test_plain_run_preserves_version_and_socket_without_instrumentation(self):
         with patch.object(peer.cold, "observe") as observe:
@@ -186,6 +209,7 @@ class RangeMeasurement(unittest.TestCase):
         self.store.read_range_once.return_value = b"no"
         with self.assertRaisesRegex(ContractError, "BODY_CHANGED"):
             self.measure()
+        self.assertEqual(self.position, {"read": 0})
         self.store.read_range_once.assert_called_once()
         self.transport.close.assert_called_once()
 
@@ -202,6 +226,7 @@ class RangeMeasurement(unittest.TestCase):
         self.store.read_range_once.side_effect = read
         with self.assertRaisesRegex(ContractError, "RECONNECT"):
             self.measure()
+        self.assertEqual(self.position, {"read": 1})
 
     def test_mss_not_applied(self):
         self.store.range_mss_bytes = 1200

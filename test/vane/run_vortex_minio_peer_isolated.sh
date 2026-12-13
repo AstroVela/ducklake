@@ -21,7 +21,13 @@ ip link set lo up
 unshare --net sleep 2100 &
 peer=$!
 server=
+client=
 cleanup() {
+    trap '' INT TERM HUP
+    if [[ -n $client ]]; then
+        kill -TERM "$client" 2>/dev/null || true
+        wait "$client" || true
+    fi
     if [[ -n $server ]]; then
         kill -TERM "$server" 2>/dev/null || true
         wait "$server" || true
@@ -55,10 +61,17 @@ for i in {1..300}; do
     sleep .2
 done
 [[ -f $session && $(readlink "/proc/$server/ns/net") == "$(readlink "/proc/$peer/ns/net")" ]]
-run=(taskset -c "$client_cpu" "$python" -I -B "$tool" run --session-file "$session" "${workload[@]}")
-"${run[@]}" --output-dir "$out/plain"
-"${run[@]}" --output-dir "$out/diagnostic" --profile-body
-kill -TERM "$server"
+run_client() {
+    # wait is interruptible even if the caller signals only the wrapper PID.
+    taskset -c "$client_cpu" "$python" -I -B "$tool" run --session-file "$session" "${workload[@]}" "$@" &
+    client=$!
+    wait "$client"
+    client=
+}
+run_client --output-dir "$out/plain"
+run_client --output-dir "$out/diagnostic" --profile-body
+# Simulate closing the foreground SSH terminal while the peer is serving.
+kill -HUP "$server"
 wait "$server"
 server=
 [[ ! -e $session && ! -e $out/server/objects && ! -e $out/server/service ]]
@@ -70,6 +83,8 @@ out = Path(sys.argv[1])
 server, plain, diagnostic = [json.loads((out / k / "report.json").read_text())
                              for k in ("server", "plain", "diagnostic")]
 assert all(r["status"] == "passed" for r in (server, plain, diagnostic))
+assert server["minio_exit_code"] == 0 and server["read_only_controls"] == "passed"
+assert not plain["profile_body"] and diagnostic["profile_body"]
 assert server["certificate_sha256"] == plain["certificate_sha256"] == diagnostic["certificate_sha256"]
 assert plain["plan_sha256"] == diagnostic["plan_sha256"]
 for report in (plain, diagnostic):

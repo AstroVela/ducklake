@@ -28,7 +28,7 @@ from test_vane_vortex_s3_qualification import (
 from test_vane_vortex_s3_cache_workload import failure_details, nearest_rank
 import vortex_cold_profile as cold
 from vortex_remote_backend import (
-    MAX_RANGE_BYTES, MAX_TCP_MSS, MIB, MIN_TCP_MSS, S3Objects, dispatch, require, s3_client_config,
+    MAX_RANGE_BYTES, MAX_TCP_MSS, MIB, MIN_TCP_MSS, ContractError, S3Objects, dispatch, require, s3_client_config,
 )
 from vortex_remote_services import MINIO_SHA, Services, client, explicit_endpoint_config, fixed_sdk_session
 
@@ -40,6 +40,7 @@ SESSION_SECONDS = 1800
 SLOW_NS = 200_000_000
 EXTENTS = (("ranked_take", "source", 1282048, 286720), ("base_rescore", "source", 16384, 520192))
 NETWORKS = tuple(ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "192.0.2.0/24"))
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 def endpoint(address, port):
@@ -60,7 +61,8 @@ class PeerServer(Services):
 
     isolate_process_group = True
 
-    def __init__(self, args):
+    def __init__(self, args, report):
+        self.report = report
         endpoint(args.address, args.port)
         super().__init__(args.output_dir / "service", None, args.minio, args.output_dir / "objects",
                          s3_tls=True, private_socket=True)
@@ -71,8 +73,21 @@ class PeerServer(Services):
         self.root.mkdir(mode=0o700)
         return self.enter_minio()
 
+    def prepare_minio(self):
+        self.report["stage"] = "verify_minio"
+        super().prepare_minio()
+
+    def start_s3(self):
+        self.report["stage"] = "start_minio"
+        super().start_s3()
+        self.report["stage"] = "create_bucket"
+
     def __exit__(self, *args):
-        super().__exit__(*args)
+        try:
+            super().__exit__(*args)
+        finally:
+            if self.process_exit_observations:
+                self.report["minio_exit_code"] = self.process_exit_observations[0].get("exit_code")
         # Only after the owned process has stopped. Includes its private TLS key.
         shutil.rmtree(self.root)
 
@@ -129,10 +144,11 @@ def serve(args, report):
         nonlocal stopped
         stopped = True
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    # MinIO is in its own session. A remote terminal hangup must still stop it.
+    for sig in STOP_SIGNALS:
         signal.signal(sig, stop)
     path = args.output_dir / "session.json"
-    server = PeerServer(args)
+    server = PeerServer(args, report)
     with server, closing(server.root_client), patch.dict(os.environ, {"SSL_CERT_FILE": str(server.s3_ca)}):
         report["stage"] = "prepare"
         session = prepare_session(server)
@@ -237,13 +253,14 @@ def tcp_sample(sock):
                 send_mss=sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG))
 
 
-def measure(store, objects, data, group, profile):
+def measure(store, objects, data, group, profile, position):
     reads = []
     with closing(store.range_connection()) as transport:
         first = None
         start = monotonic_ns()
         cpu = process_time_ns()
-        for stage, role, offset, length in group:
+        for i, (stage, role, offset, length) in enumerate(group):
+            position["read"] = i
             obj = objects[role]
             timing = {}
             with cold.observe(transport, timing) if profile else nullcontext():
@@ -294,7 +311,9 @@ def summarize(samples, profile):
 
 
 def run(args, report):
+    report["stage"] = "session"
     session = read_session(args.session_file)
+    report["stage"] = "plan"
     require(MIN_TCP_MSS <= args.candidate_mss <= MAX_TCP_MSS, "BAD_RANGE_TCP_MSS")
     groups = (trace_groups(args.trace) if args.trace else
               [[EXTENTS[(i + j) % 2] for j in range(64)] for i in range(args.groups)])
@@ -323,9 +342,11 @@ def run(args, report):
                 current = {"reverse": reverse, "samples": samples}
                 report["rounds"].append(current)
                 for number, arm, group in plan(groups, reverse):
+                    report["pending"] = dict(id=number, arm=arm, reverse=reverse)
                     require(time() < session["expires"], "PEER_EXPIRED")
-                    sample = measure(stores[arm], session["objects"], data, group, args.profile_body)
+                    sample = measure(stores[arm], session["objects"], data, group, args.profile_body, report["pending"])
                     samples.append(dict(id=number, arm=arm, **sample))
+                    del report["pending"]
                 current["summary"] = {
                     arm: summarize([s for s in samples if s["arm"] == arm], args.profile_body) for arm in "AB"
                 }
@@ -351,8 +372,23 @@ def parse_args():
     return parser.parse_args()
 
 
-def deadline(*_):
-    raise TimeoutError("Peer replay deadline")
+def cancel(signum, _):
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    signal.alarm(0)
+    raise ContractError("PEER_DEADLINE" if signum == signal.SIGALRM else "PEER_CANCELLED")
+
+
+def peer_failure(stage, error):
+    details = failure_details(stage, error)
+    codes = {
+        "Test service executable differs from repository pin": "PEER_MINIO_PIN_MISMATCH",
+        "Owned test service exited before readiness": "PEER_MINIO_EARLY_EXIT",
+        "Owned test service readiness deadline exceeded": "PEER_MINIO_READY_TIMEOUT",
+    }
+    if isinstance(error, AssertionError) and str(error) in codes:
+        details["check"] = codes[str(error)]
+    return details
 
 
 def main():
@@ -369,7 +405,8 @@ def main():
             if args.mode == "serve":
                 serve(args, report)
             else:
-                signal.signal(signal.SIGALRM, deadline)
+                for sig in (*STOP_SIGNALS, signal.SIGALRM):
+                    signal.signal(sig, cancel)
                 signal.alarm(SESSION_SECONDS)
                 try:
                     run(args, report)
@@ -377,7 +414,7 @@ def main():
                     signal.alarm(0)
         report.update(status="passed", stage="complete")
     except Exception as error:
-        report["failure"] = failure_details(report["stage"], error)
+        report["failure"] = peer_failure(report["stage"], error)
     finally:
         (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     if report["status"] != "passed":
