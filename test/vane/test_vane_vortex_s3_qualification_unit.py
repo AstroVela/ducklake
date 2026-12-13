@@ -245,6 +245,34 @@ class RangeTransportTests(unittest.TestCase):
                 make.assert_called_once()
                 sock.setsockopt.assert_any_call(*opt)
 
+    def test_mss_on_every_resolved_address_with_one_http_attempt(self):
+        self.origin = "https://fixture.invalid"
+        opt = (socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1460)
+        answers = [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 80))
+            for ip in ("127.0.0.2", "127.0.0.1")
+        ]
+        failed, connected = Mock(), Mock()
+        failed.setsockopt.side_effect = OSError("first address rejected MSS")
+        connected.makefile.return_value = io.BytesIO(self.reply())
+        context = Mock(minimum_version=ssl.TLSVersion.TLSv1_2)
+        context.wrap_socket.side_effect = lambda sock, **kw: sock
+        view = self.new_view(1460)
+        with (
+            patch("vortex_remote_backend.ssl.create_default_context", return_value=context),
+            patch("socket.getaddrinfo", return_value=answers),
+            patch("socket.socket", side_effect=[failed, connected]),
+        ):
+            self.assertEqual(view.read(self.obj.key, 0, 2), b"ok")
+        failed.setsockopt.assert_called_once_with(*opt)
+        failed.connect.assert_not_called()
+        failed.sendall.assert_not_called()
+        failed.close.assert_called_once()
+        connected.setsockopt.assert_any_call(*opt)
+        connected.connect.assert_called_once_with(answers[1][-1])
+        connected.sendall.assert_called_once()
+        self.store.client.generate_presigned_url.assert_called_once()
+
     def test_bad_mss_releases_registered_socket_before_connect(self):
         from time import monotonic
         from test_vane_vortex_s3_cache_workload import OriginDeadline
