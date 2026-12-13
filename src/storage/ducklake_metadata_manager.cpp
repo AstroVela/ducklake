@@ -837,16 +837,57 @@ WHERE table_id = %d)",
 	                          table_id.index);
 }
 
+#ifdef DUCKLAKE_ENABLE_VORTEX
+// A cold verified capture otherwise builds two correlated tag lists and four
+// more queries for views, macros, partitions and sorts even in a bare catalog.
+// The preflight has locked these relations, rejected active row policies and
+// checked the isolation level. Prove emptiness on that same connection, only
+// on a schema cache miss. Never reuse this proof in another transaction.
+static bool EmptyVortexCatalogRelations(DuckLakeTransaction &transaction) {
+	if (transaction.GetPostgresCaptureAccessSignature().empty()) {
+		return false;
+	}
+	auto &catalog = transaction.GetCatalog();
+	auto schema = DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName());
+	const char *relations[] = {"ducklake_tag", "ducklake_column_tag", "ducklake_view", "ducklake_macro",
+	                           "ducklake_macro_impl", "ducklake_macro_parameters", "ducklake_partition_info",
+	                           "ducklake_partition_column", "ducklake_sort_info", "ducklake_sort_expression"};
+	// Require table SELECT for the shortcut. With column grants the normal
+	// projections must still check exactly which columns the role may read.
+	string query = "SELECT true";
+	for (auto relation : relations) {
+		auto name = schema + "." + relation;
+		query += " AND pg_catalog.has_table_privilege(" + DuckLakeUtil::PostgresStringLiteral(name) +
+		         "::regclass, 'SELECT') AND NOT EXISTS (SELECT 1 FROM " + name + ")";
+	}
+	auto result = transaction.ExecuteRaw(StringUtil::Format(
+	    "SELECT * FROM postgres_query(%s, %s)", DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
+	    DuckLakeUtil::SQLLiteralToString(query)));
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to inspect DuckLake Vortex catalog relations: ");
+	}
+	auto chunk = result->Fetch();
+	if (!chunk || chunk->size() != 1 || chunk->GetValue(0, 0).IsNull()) {
+		throw InternalException("Invalid DuckLake Vortex catalog probe result");
+	}
+	return chunk->GetValue(0, 0).GetValue<bool>();
+}
+#endif
+
 DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnapshot snapshot) {
+	bool empty_auxiliary_relations = false;
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	empty_auxiliary_relations = EmptyVortexCatalogRelations(transaction);
+#endif
 	auto &ducklake_catalog = transaction.GetCatalog();
 	return BuildCatalogForSnapshot(
 	    snapshot, [this](DuckLakeSnapshot s, string q) { return Query(s, q); }, ducklake_catalog.DataPath(),
-	    ducklake_catalog.Separator(), !ducklake_catalog.HasPostgresMetadata());
+	    ducklake_catalog.Separator(), !ducklake_catalog.HasPostgresMetadata(), empty_auxiliary_relations);
 }
 
 DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(
     DuckLakeSnapshot snapshot, const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
-    const string &base_data_path, const string &separator, bool include_inline_tables) {
+    const string &base_data_path, const string &separator, bool include_inline_tables, bool empty_auxiliary_relations) {
 	DuckLakeCatalogInfo catalog;
 	// load the schema information
 	auto result = query_executor(snapshot, R"(
@@ -898,33 +939,38 @@ WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_s
 		                                         ListAggregation(INLINED_DATA_TABLES_FIELDS));
 	}
 
-	// load the table information
-	result = query_executor(snapshot,
-	                        StringUtil::Format(R"(
-SELECT schema_id, tbl.table_id, table_uuid::VARCHAR, table_name,
-	(
+	string table_tags = "NULL", column_tags = "NULL";
+	if (!empty_auxiliary_relations) {
+		table_tags = StringUtil::Format(R"((
 		SELECT %s
 		FROM {METADATA_CATALOG}.ducklake_tag tag
 		WHERE object_id=table_id AND
 		      {SNAPSHOT_ID} >= tag.begin_snapshot AND ({SNAPSHOT_ID} < tag.end_snapshot OR tag.end_snapshot IS NULL)
-	) AS tag,
-	%s AS inlined_data_tables,
-	path, path_is_relative,
-	col.column_id, column_name, column_type, initial_default, default_value, nulls_allowed, parent_column,
-	(
+	))", ListAggregation(TAG_FIELDS));
+		column_tags = StringUtil::Format(R"((
 		SELECT %s
 		FROM {METADATA_CATALOG}.ducklake_column_tag col_tag
 		WHERE col_tag.table_id=tbl.table_id AND col_tag.column_id=col.column_id AND
 		      {SNAPSHOT_ID} >= col_tag.begin_snapshot AND ({SNAPSHOT_ID} < col_tag.end_snapshot OR col_tag.end_snapshot IS NULL)
-	) AS column_tags, default_value_type
+	))", ListAggregation(TAG_FIELDS));
+	}
+
+	// load the table information
+	result = query_executor(snapshot,
+	                        StringUtil::Format(R"(
+SELECT schema_id, tbl.table_id, table_uuid::VARCHAR, table_name,
+	%s AS tag,
+	%s AS inlined_data_tables,
+	path, path_is_relative,
+	col.column_id, column_name, column_type, initial_default, default_value, nulls_allowed, parent_column,
+	%s AS column_tags, default_value_type
 FROM {METADATA_CATALOG}.ducklake_table tbl
 LEFT JOIN {METADATA_CATALOG}.ducklake_column col USING (table_id)
 WHERE {SNAPSHOT_ID} >= tbl.begin_snapshot AND ({SNAPSHOT_ID} < tbl.end_snapshot OR tbl.end_snapshot IS NULL)
   AND (({SNAPSHOT_ID} >= col.begin_snapshot AND ({SNAPSHOT_ID} < col.end_snapshot OR col.end_snapshot IS NULL)) OR column_id IS NULL)
 ORDER BY table_id, parent_column NULLS FIRST, column_order
 )",
-	                                           ListAggregation(TAG_FIELDS), inlined_data_tables,
-	                                           ListAggregation(TAG_FIELDS)));
+	                                           table_tags, inlined_data_tables, column_tags));
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to get table information from DuckLake: ");
 	}
@@ -1009,6 +1055,9 @@ ORDER BY table_id, parent_column NULLS FIRST, column_order
 				                            column_info.name);
 			}
 		}
+	}
+	if (empty_auxiliary_relations) {
+		return catalog;
 	}
 	// load view information
 	result = query_executor(snapshot, StringUtil::Format(R"(
