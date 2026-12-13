@@ -8,6 +8,7 @@ No operation retries, schema migration, local storage or alternate backend.
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from email.errors import MissingHeaderBodySeparatorDefect
 import base64
 import hashlib
 import http.client
@@ -355,8 +356,11 @@ class S3Objects:
             range_connection=connection,
         ) as response:
             require(response.status == 206, f"HTTP_{response.status}")
+            # http.client can silently stop parsing at a malformed header,
+            # hiding subsequent framing fields and Connection: close.
             require(
-                response.getheader("x-amz-version-id") == version
+                not any(isinstance(d, MissingHeaderBodySeparatorDefect) for d in response.headers.defects)
+                and response.getheader("x-amz-version-id") == version
                 and response.getheader("ETag") == etag
                 and response.getheader("Content-Range") == f"bytes {offset}-{end}/{size}"
                 and response.getheader("Transfer-Encoding") is None
