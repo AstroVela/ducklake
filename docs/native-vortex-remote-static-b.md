@@ -29,6 +29,8 @@ On a generation miss, the reader gets the header and manifest in 4 KiB cache ent
 
 This reader uses one cache entry per 1 MiB staging window, with up to 256 independent 4 KiB verification blocks. Each entry fits a single broker request. Cache fills and hits both verify every block against its sealed SHA-256. The final entry may contain padding up to the posting boundary. Only file bytes reach the per-file hash and staging directory. Source reads, manifest blocks and on-demand posting pages keep their original granularity. See the [cold query comparison](native-vortex-s3-cache-workload.md#固定元数据读取和快照准入的冷读对照).
 
+Only this fixed-file reader opts into Vortex parallel verification. For entries of at least 512 KiB, the reader can check one half on a scoped helper while checking the other half locally. Both halves must pass before a fill is published or a hit is accepted. One helper at most can run per cache. If it is busy or cannot start, the reader verifies all blocks inline. The cache identity and live authorization boundaries are unchanged. See the [first-window measurements and CPU cost](native-vortex-s3-cache-workload.md#固定元数据首个窗口的校验和尾延迟).
+
 ### Reusing a verified SPFresh router
 
 The node keeps one raw v3 generation. On a miss, DuckLake reads the header and manifest through the authorized block cache. It checks the source snapshot, field, coverage, artifact paths, offsets and bundle size before creating files. The reader hashes the fixed artifacts as it streams them into a single private directory under the node workspace. Each SHA-256 must match the sealed manifest. Each completed file becomes read-only. A short read, cancellation or bad digest discards the unfinished directory.
