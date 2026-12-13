@@ -356,10 +356,12 @@ class S3Objects:
             range_connection=connection,
         ) as response:
             require(response.status == 206, f"HTTP_{response.status}")
-            # http.client can silently stop parsing at a malformed header,
-            # hiding subsequent framing fields and Connection: close.
+            # http.client passes only the header block to the email parser.
+            # A bad header or extra CR can turn later framing fields into
+            # payload, even without a reported parser defect.
             require(
                 not any(isinstance(d, MissingHeaderBodySeparatorDefect) for d in response.headers.defects)
+                and not response.headers.get_payload()
                 and response.getheader("x-amz-version-id") == version
                 and response.getheader("ETag") == etag
                 and response.getheader("Content-Range") == f"bytes {offset}-{end}/{size}"

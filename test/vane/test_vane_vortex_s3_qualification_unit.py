@@ -252,6 +252,7 @@ class RangeTransportTests(unittest.TestCase):
             (self.reply(), ContractError),
             (self.reply(2, "Content-Length: 2\r\n"), ContractError),
             (self.reply(2, "Bad Header: x\r\nContent-Length: 9\r\nConnection: close\r\n"), ContractError),
+            (self.reply(2, "X-Test: 1\r\r\nContent-Length: 9\r\nConnection: close\r\n"), ContractError),
             (self.reply(2, "Transfer-Encoding: identity\r\n"), ContractError),
             (self.reply(2).replace(b"Length: 2", b"Length: +2"), ContractError),
             (self.reply(2).replace(b"206", b"200"), ContractError),
