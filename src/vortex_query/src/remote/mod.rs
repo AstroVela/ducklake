@@ -559,10 +559,10 @@ async fn interruptible<T>(
         result = interrupted => result,
         result = query => result,
     };
-    if result.is_err() {
-        if let Some(broker) = broker {
-            broker.abort();
-        }
+    if result.is_err()
+        && let Some(broker) = broker
+    {
+        broker.abort();
     }
     result
 }

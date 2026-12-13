@@ -138,6 +138,15 @@ fn add_decode_bytes(current: u64, additional: u64) -> VortexResult<u64> {
     Ok(bytes)
 }
 
+fn sum_integer_lengths<T: Copy + TryInto<u64>>(lengths: &[T]) -> VortexResult<u64> {
+    lengths.iter().try_fold(0_u64, |sum, &length| {
+        let length = length
+            .try_into()
+            .map_err(|_| vortex_err!("Invalid compressed Vortex text length"))?;
+        add_decode_bytes(sum, length)
+    })
+}
+
 fn sum_text_lengths(lengths: &ArrayRef, session: &VortexSession) -> VortexResult<u64> {
     // A full dictionary has at most the attachment's physical row limit.
     // Do not materialize larger intermediate length arrays in this route.
@@ -149,14 +158,7 @@ fn sum_text_lengths(lengths: &ArrayRef, session: &VortexSession) -> VortexResult
         .clone()
         .execute::<PrimitiveArray>(&mut session.create_execution_ctx())?;
     vortex::array::match_each_integer_ptype!(values.ptype(), |P| {
-        values
-            .as_slice::<P>()
-            .iter()
-            .try_fold(0_u64, |sum, &length| {
-                let length = u64::try_from(length)
-                    .map_err(|_| vortex_err!("Invalid compressed Vortex text length"))?;
-                add_decode_bytes(sum, length)
-            })
+        sum_integer_lengths(values.as_slice::<P>())
     })
 }
 
@@ -1446,6 +1448,19 @@ mod tests {
     use vortex::encodings::zstd::ZstdFrameMetadata;
     use vortex::io::ReadAuthorization;
 
+    #[test]
+    fn checked_integer_lengths_keep_signed_and_budget_checks() -> VortexResult<()> {
+        assert_eq!(sum_integer_lengths(&[2_u8, 3])?, 5);
+        assert_eq!(
+            sum_integer_lengths(&[MAX_SEGMENT_DECODE_BYTES])?,
+            MAX_SEGMENT_DECODE_BYTES
+        );
+        assert!(sum_integer_lengths(&[-1_i64]).is_err());
+        assert!(sum_integer_lengths(&[MAX_SEGMENT_DECODE_BYTES, 1]).is_err());
+        assert!(sum_integer_lengths(&[1, u64::MAX]).is_err());
+        Ok(())
+    }
+
     struct CountingSource {
         buffer: BufferHandle,
         calls: Arc<AtomicUsize>,
@@ -1624,15 +1639,14 @@ mod tests {
                 } else {
                     // Only row-aligned children of a code layout carry its output.
                     for slot in 0..layout.nslots() {
-                        if let Some(child) = layout.slot(slot)? {
-                            if !codes
+                        if let Some(child) = layout.slot(slot)?
+                            && (!codes
                                 || layout
                                     .slot_type(slot)
                                     .and_then(|ty| ty.row_offset())
-                                    .is_some()
-                            {
-                                stack.push(child);
-                            }
+                                    .is_some())
+                        {
+                            stack.push(child);
                         }
                     }
                 }
