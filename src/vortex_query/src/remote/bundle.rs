@@ -10,7 +10,7 @@ use ring::digest::{Context, SHA256};
 
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex::io::{ReadAuthorization, VortexReadAt, tiered_read_at::TieredReadScope};
+use vortex::io::{ReadAuthorization, VortexReadAt};
 use vortex_index::file::file_version;
 use vortex_index::store::{LocalGeneration, LocalIndexStore};
 use vortex_index::{
@@ -466,7 +466,7 @@ pub(super) async fn open(
             .map(|(artifact, _)| artifact.size)
             .sum::<u64>()
             <= MAX_RETAINED_ROUTING_BYTES;
-    let posting =
+    let (posting, scope) =
         object.posting_reader(broker, &domain, layout.posting_start, layout.posting.size)?;
     let store = Arc::new(PinnedStore {
         generation: generation.clone(),
@@ -474,7 +474,6 @@ pub(super) async fn open(
         lease: Mutex::new(lease),
     });
     check("remote_provider_open")?;
-    let scope = TieredReadScope::new(domain.into(), authorize)?;
     let index = provider(root)?
         .with_posting_cache(node.cache.clone(), scope)
         .with_routing_cache(generation.routes.clone())

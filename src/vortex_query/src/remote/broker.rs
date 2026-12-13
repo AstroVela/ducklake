@@ -28,6 +28,9 @@ pub(super) const MAX_RANGE: usize = 1024 * 1024;
 pub(crate) const MAX_OPEN_REQUEST: usize = 1024 * 1024;
 const MAX_DESCRIPTOR: usize = 4 * 1024 * 1024;
 const MAX_ERROR: usize = 512;
+// One gap of at most eight pages. The cache also limits it to half of
+// the missing bytes and charges the entire response to the I/O budget.
+const MAX_POSTING_GAP: u64 = 8 * BLOCK as u64;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -321,7 +324,7 @@ enum RangeAccess {
     // authorization. Each origin GET also checks the view before and after I/O.
     CacheOrigin,
     // Exposed to the index store independently of the posting cache.
-    ExternalPosting,
+    ExternalPosting(Arc<ReadAuthorization>),
 }
 
 struct ObjectRange {
@@ -339,9 +342,9 @@ impl VortexReadAt for ObjectRange {
     }
 
     fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
-        match self.access {
+        match &self.access {
             RangeAccess::CacheOrigin => None,
-            RangeAccess::ExternalPosting => Some(self.broker.authorization()),
+            RangeAccess::ExternalPosting(check) => Some(Arc::clone(check)),
         }
     }
 
@@ -350,7 +353,11 @@ impl VortexReadAt for ObjectRange {
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
-        Some(CoalesceConfig::new(0, MAX_RANGE as u64))
+        let distance = match self.access {
+            RangeAccess::CacheOrigin => 0,
+            RangeAccess::ExternalPosting(_) => MAX_POSTING_GAP,
+        };
+        Some(CoalesceConfig::new(distance, MAX_RANGE as u64))
     }
 
     fn concurrency(&self) -> usize {
@@ -442,14 +449,19 @@ impl Object {
         sharing_domain: &str,
         start: u64,
         size: u64,
-    ) -> VortexResult<Arc<dyn VortexReadAt>> {
-        Ok(Arc::new(self.range(
+    ) -> VortexResult<(Arc<dyn VortexReadAt>, TieredReadScope)> {
+        // Bind the independently usable posting origin and its cache to
+        // the same live check. Each boundary still invokes it afresh.
+        let scope = TieredReadScope::new(sharing_domain.into(), broker.authorization())?
+            .with_gap_coalescing();
+        let source = self.range(
             broker,
             sharing_domain,
             start,
             size,
-            RangeAccess::ExternalPosting,
-        )?))
+            RangeAccess::ExternalPosting(scope.read_authorization()),
+        )?;
+        Ok((Arc::new(source), scope))
     }
 
     pub(super) fn cached_reader(
@@ -768,6 +780,91 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn posting_cache_joins_only_misses_and_rechecks_the_current_view() -> VortexResult<()> {
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        let cache = Arc::new(
+            TieredReadCache::open(
+                directory.path(),
+                TieredReadOptions {
+                    memory_bytes: 8 * BLOCK,
+                    disk_bytes: 16 * 1024 * 1024,
+                    block_bytes: BLOCK,
+                    in_flight_bytes: 3 * BLOCK,
+                    max_range_bytes: 3 * BLOCK,
+                    concurrency: NonZeroUsize::MIN,
+                },
+            )
+            .await?,
+        );
+        let mut index = object(Role::Index);
+        index.size = 4 * BLOCK as u64;
+        let start = BLOCK as u64;
+        let size = 3 * BLOCK as u64;
+        let attach = |broker: &Arc<Broker>| {
+            let (source, access) = index.posting_reader(broker, "table", start, size)?;
+            let object = TieredObject {
+                access,
+                versioned_uri: source.uri().unwrap().clone(),
+                integrity: "sealed".into(),
+                size,
+            };
+            cache.reader(
+                object,
+                source,
+                Arc::new(|_, bytes| {
+                    vortex_ensure!(bytes == [7; BLOCK], "Bad posting page");
+                    Ok(())
+                }),
+            )
+        };
+        let allow = || (json!({"op":"authorize"}), Reply::Allow);
+        let ranges = vec![(2 * start, 1), (0, 1)];
+        let (broker, server) = scripted_broker(vec![
+            allow(), // before lookup
+            allow(), // before dispatch
+            (
+                json!({"op":"read","role":"index","offset":start,"length":size}),
+                Reply::Bytes(3 * BLOCK),
+            ),
+            allow(), // before return
+        ])?;
+        let reader = attach(&broker)?;
+        let pages = reader
+            .read_many(ranges.clone(), Alignment::none(), 1)
+            .await?;
+        assert_eq!(pages.len(), 2);
+        server.join().unwrap();
+        drop(reader);
+
+        // Prove both pages hit across views without any GET for the gap,
+        // then deny the next delivery using this second view.
+        let (broker, server) = scripted_broker(vec![
+            allow(),
+            allow(),
+            allow(),
+            (json!({"op":"authorize"}), Reply::Revoke),
+        ])?;
+        let reader = attach(&broker)?;
+        for page in reader
+            .read_many(ranges.clone(), Alignment::none(), 1)
+            .await?
+        {
+            assert_eq!(page.try_into_host()?.await?.as_slice(), &[7]);
+        }
+        assert!(
+            reader
+                .read_many(ranges, Alignment::none(), 1)
+                .await
+                .is_err_and(|error| error.to_string().contains("revoked"))
+        );
+        server.join().unwrap();
+        drop(reader);
+        Arc::into_inner(cache).unwrap().close().await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn external_posting_keeps_its_live_authorization_and_bounds() -> VortexResult<()> {
         let (broker, server) = scripted_broker(vec![
             (json!({"op":"authorize"}), Reply::Allow),
@@ -778,7 +875,12 @@ mod tests {
             ),
             (json!({"op":"authorize"}), Reply::Revoke),
         ])?;
-        let reader = object(Role::Index).posting_reader(&broker, "table", 32, 8)?;
+        let (reader, scope) = object(Role::Index).posting_reader(&broker, "table", 32, 8)?;
+        assert!(Arc::ptr_eq(
+            &reader.read_authorization().unwrap(),
+            &scope.read_authorization()
+        ));
+        assert_eq!(reader.coalesce_config().unwrap().distance, MAX_POSTING_GAP);
         assert_eq!(reader.size().await?, 8);
         reader.read_at(8, 0, Alignment::none()).await?;
         assert!(reader.read_at(7, 2, Alignment::none()).await.is_err());
