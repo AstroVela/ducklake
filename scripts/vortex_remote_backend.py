@@ -13,6 +13,7 @@ import hashlib
 import http.client
 import json
 import re
+from select import POLLIN, poll
 import ssl
 from urllib.parse import parse_qs, urlsplit
 import uuid
@@ -183,7 +184,14 @@ class RangeConnection:
         origin = (parsed.scheme, parsed.hostname, parsed.port)
         if self._connection is not None:
             require(self._origin == origin and self._guard is guard, "RANGE_CONNECTION_SCOPE_CHANGED")
-            return self._connection
+            # A peer can retire an idle socket while SQL is paused. Before
+            # writing any request bytes, discard EOF, errors or unsolicited data.
+            sock = self._connection.sock
+            events = poll()
+            events.register(sock, POLLIN)
+            if not events.poll(0) and (parsed.scheme != "https" or not sock.pending()):
+                return self._connection
+            self.close()
 
         if parsed.scheme == "https":
             context = ssl.create_default_context()
@@ -236,6 +244,7 @@ def _send_once(ticket, body=None, *, connect_timeout=30, read_timeout=30, range_
             # Only a fully consumed, validated range can leave an idle socket.
             drained = (
                 range_connection is not None and response.status == 206 and not response.will_close
+                and all(token.strip().lower() != "close" for token in response.getheader("Connection", "").split(","))
                 and response.length == 0 and response.isclosed() and connection.sock is not None
             )
         keep = drained
@@ -351,7 +360,7 @@ class S3Objects:
                 and response.getheader("ETag") == etag
                 and response.getheader("Content-Range") == f"bytes {offset}-{end}/{size}"
                 and response.getheader("Transfer-Encoding") is None
-                and response.getheader("Content-Length") == str(length)
+                and re.fullmatch(r"[ \t]*[0-9]+[ \t]*", response.getheader("Content-Length", ""))
                 and response.length == length,
                 "OBJECT_RANGE_RESPONSE_MISMATCH",
             )

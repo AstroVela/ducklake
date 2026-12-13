@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import stat
 import sys
@@ -105,6 +106,7 @@ class RangeTransportTests(unittest.TestCase):
         self.guard.remaining.return_value = 5
         self.guard.raw_socket.side_effect = self.connect
         self.sockets = []
+        self.peers = []
         self.replies = []
         self.authorize = Mock()
         self.store = S3Objects.__new__(S3Objects)
@@ -112,9 +114,9 @@ class RangeTransportTests(unittest.TestCase):
         self.store.client = Mock()
         self.store.client.meta.config.connect_timeout = 10
         self.store.client.meta.config.read_timeout = 10
-        self.store.client.generate_presigned_url.side_effect = [
-            f"http://127.0.0.1/{i}?versionId=v&X-Amz-SignedHeaders=host%3Brange" for i in range(4)
-        ]
+        self.origin = "http://127.0.0.1"
+        sign = self.store.client.generate_presigned_url
+        sign.side_effect = lambda *a, **kw: f"{self.origin}/{sign.call_count}?versionId=v&X-Amz-SignedHeaders=host%3Brange"
         self.obj = PinnedObject("fixture/postings", "posting", "v", '"e"', 4, "sha", "hashes")
         self.view = self.new_view()
 
@@ -127,7 +129,13 @@ class RangeTransportTests(unittest.TestCase):
         return view
 
     def connect(self, address, timeout, source, registered):
+        local, peer = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(peer.close)
+        self.peers.append(peer)
         sock = Mock()
+        sock.fileno.return_value = local.fileno()
+        sock.close.side_effect = local.close
         sock.makefile.side_effect = lambda mode: io.BytesIO(self.replies.pop(0))
         registered.callback(self.guard.release, sock)
         self.sockets.append(sock)
@@ -152,9 +160,9 @@ class RangeTransportTests(unittest.TestCase):
             sock, = self.sockets
             sock.settimeout.assert_called_with(1)
             first, second = sock.sendall.call_args_list
-            self.assertIn(b"GET /0?", first.args[0])
+            self.assertIn(b"GET /1?", first.args[0])
             self.assertIn(b"Range: bytes=0-1", first.args[0])
-            self.assertIn(b"GET /1?", second.args[0])
+            self.assertIn(b"GET /2?", second.args[0])
             self.assertIn(b"Range: bytes=2-3", second.args[0])
             self.authorize.side_effect = ContractError("REVOKED")
             with self.assertRaisesRegex(ContractError, "REVOKED"):
@@ -168,14 +176,34 @@ class RangeTransportTests(unittest.TestCase):
             self.assertEqual(len(self.sockets), 2)
 
     def test_server_close_retires_socket_before_next_range(self):
-        self.replies = [self.reply(extra="Connection: close\r\n"), self.reply(2)]
+        for i, extra in enumerate(("Connection: close\r\n", "Connection: Foo\r\nConnection: ClOsE\r\n"), 1):
+            self.replies = [self.reply(extra=extra), self.reply(2)]
+            view = self.new_view()
+            with self.subTest(extra=extra), http_request_guard(self.guard):
+                view.read(self.obj.key, 0, 2)
+                self.guard.release.assert_called_with(self.sockets[-1])
+                view.read(self.obj.key, 2, 2)
+                self.assertEqual(len(self.sockets), 2 * i)
+                view._finish(False)
+                self.assertEqual(self.guard.release.call_count, 2 * i)
+
+    def test_idle_eof_before_send_opens_fresh_socket_without_replay(self):
+        self.replies = [self.reply(), self.reply(2)]
         with http_request_guard(self.guard):
             self.view.read(self.obj.key, 0, 2)
-            self.guard.release.assert_called_once_with(self.sockets[0])
-            self.view.read(self.obj.key, 2, 2)
+            self.peers[0].close()
+            self.assertEqual(self.view.read(self.obj.key, 2, 2), b"ok")
         self.assertEqual(len(self.sockets), 2)
-        self.view._finish(False)
-        self.assertEqual(self.guard.release.call_count, 2)
+        self.guard.release.assert_called_once_with(self.sockets[0])
+        for sock in self.sockets:
+            sock.sendall.assert_called_once()
+
+    def test_content_length_allows_decimal_padding_and_whitespace(self):
+        self.replies = [self.reply().replace(b"Length: 2", b"Length: 02 \t"), self.reply(2)]
+        with http_request_guard(self.guard):
+            self.assertEqual(self.view.read(self.obj.key, 0, 2), b"ok")
+            self.assertEqual(self.view.read(self.obj.key, 2, 2), b"ok")
+        self.assertEqual(len(self.sockets), 1)
 
     def test_stale_connection_and_bad_response_never_replay(self):
         cases = (
@@ -184,6 +212,7 @@ class RangeTransportTests(unittest.TestCase):
             (self.reply(), ContractError),
             (self.reply(2, "Content-Length: 2\r\n"), ContractError),
             (self.reply(2, "Transfer-Encoding: identity\r\n"), ContractError),
+            (self.reply(2).replace(b"Length: 2", b"Length: +2"), ContractError),
             (self.reply(2).replace(b"206", b"200"), ContractError),
             (self.reply(2).replace(b"id: v", b"id: w"), ContractError),
             (self.reply(2).replace(b'"e"', b'"f"'), ContractError),
@@ -191,9 +220,6 @@ class RangeTransportTests(unittest.TestCase):
         with http_request_guard(self.guard):
             for i, (reply, error) in enumerate(cases, 1):
                 with self.subTest(reply=reply):
-                    self.store.client.generate_presigned_url.side_effect = [
-                        "http://127.0.0.1/?versionId=v&X-Amz-SignedHeaders=host%3Brange"
-                    ] * 2
                     self.replies = [self.reply(), reply]
                     view = self.new_view()
                     view.read(self.obj.key, 0, 2)
@@ -209,13 +235,12 @@ class RangeTransportTests(unittest.TestCase):
             with self.subTest(cause=cause):
                 self.replies = [self.reply()]
                 self.guard.remaining.side_effect = None
-                urls = ["http://127.0.0.1/?versionId=v&X-Amz-SignedHeaders=host%3Brange"] * 2
-                if cause == "origin":
-                    urls[1] = urls[1].replace("127.0.0.1", "127.0.0.1:8080")
-                self.store.client.generate_presigned_url.side_effect = urls
+                self.origin = "http://127.0.0.1"
                 view = self.new_view()
                 with http_request_guard(self.guard):
                     view.read(self.obj.key, 0, 2)
+                if cause == "origin":
+                    self.origin += ":8080"
                 if cause == "deadline":
                     self.guard.remaining.side_effect = ContractError("DEADLINE")
                 with http_request_guard(None if cause == "guard" else self.guard):
