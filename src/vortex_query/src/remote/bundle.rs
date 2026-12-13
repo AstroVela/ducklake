@@ -10,7 +10,7 @@ use ring::digest::{Context, SHA256};
 
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex::io::{VortexReadAt, tiered_read_at::TieredReadScope};
+use vortex::io::{ReadAuthorization, VortexReadAt, tiered_read_at::TieredReadScope};
 use vortex_index::file::file_version;
 use vortex_index::store::{LocalGeneration, LocalIndexStore};
 use vortex_index::{
@@ -215,18 +215,26 @@ struct Generation {
 pub(super) struct Generations(Mutex<Option<Arc<Generation>>>);
 
 impl Generations {
-    fn lookup(
+    async fn lookup(
         &self,
         domain: &str,
         revision: u64,
         object: &Object,
+        authorize: &ReadAuthorization,
     ) -> VortexResult<Option<Arc<Generation>>> {
         let latest = self
             .0
             .lock()
             .map_err(|_| vortex_err!("Static B generation lock poisoned"))?
             .clone();
-        Ok(latest.filter(|g| g.revision == revision && g.domain == domain && &g.object == object))
+        let hit =
+            latest.filter(|g| g.revision == revision && g.domain == domain && &g.object == object);
+        if hit.is_some() {
+            // No tiered read guards a retained manifest. Pin the selected
+            // generation and release the slot lock before contacting the broker.
+            authorize().await?;
+        }
+        Ok(hit)
     }
 
     fn publish(&self, generation: Arc<Generation>) -> VortexResult<()> {
@@ -388,13 +396,17 @@ pub(super) async fn open(
     let domain = descriptor.sharing_domain();
     let object = &descriptor.index;
     let routing = &node.routing;
+    let authorize = broker.authorization();
     let cached = routing
         .generations
-        .lookup(&domain, descriptor.index_revision, object)?;
+        .lookup(
+            &domain,
+            descriptor.index_revision,
+            object,
+            authorize.as_ref(),
+        )
+        .await?;
     let (generation, reader) = if let Some(generation) = cached {
-        // A cache hit does not perform a tiered read. Authorize this reader
-        // explicitly before consuming even the retained manifest.
-        broker.authorization()().await?;
         (generation, None)
     } else {
         let reader = object.cached_reader(broker, &node.cache, &domain)?;
@@ -444,7 +456,7 @@ pub(super) async fn open(
         lease: Mutex::new(lease),
     });
     check("remote_provider_open")?;
-    let scope = TieredReadScope::new(domain.into(), broker.authorization())?;
+    let scope = TieredReadScope::new(domain.into(), authorize)?;
     let index = provider(root)?
         .with_posting_cache(node.cache.clone(), scope)
         .with_routing_cache(generation.routes.clone())
@@ -462,7 +474,7 @@ pub(super) async fn open(
 mod tests {
     use std::sync::Mutex;
 
-    use futures::future::BoxFuture;
+    use futures::{FutureExt, future::BoxFuture};
     use vortex::array::buffer::BufferHandle;
 
     use super::*;
@@ -642,14 +654,18 @@ mod tests {
         })
     }
 
-    #[test]
-    fn reuse_requires_an_exact_seal_and_pins_the_selected_generation() -> VortexResult<()> {
+    fn allow() -> BoxFuture<'static, VortexResult<()>> {
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    #[tokio::test]
+    async fn reuse_requires_an_exact_seal_and_pins_the_selected_generation() -> VortexResult<()> {
         let cache = Generations::default();
         let first = generation(1);
         let object = first.object.clone();
         cache.publish(first.clone())?;
-        assert!(cache.lookup("other", 1, &object)?.is_none());
-        assert!(cache.lookup("table", 2, &object)?.is_none());
+        assert!(cache.lookup("other", 1, &object, &allow).await?.is_none());
+        assert!(cache.lookup("table", 2, &object, &allow).await?.is_none());
         for (key, value) in [
             ("role", "source".into()),
             ("key", "other".into()),
@@ -662,20 +678,44 @@ mod tests {
             let mut changed = seal();
             changed[key] = value;
             let changed = serde_json::from_value(changed).unwrap();
-            assert!(cache.lookup("table", 1, &changed)?.is_none(), "{key}");
+            assert!(
+                cache.lookup("table", 1, &changed, &allow).await?.is_none(),
+                "{key}"
+            );
         }
-        let pinned = cache.lookup("table", 1, &object)?.unwrap();
+        let pinned = cache.lookup("table", 1, &object, &allow).await?.unwrap();
         assert!(Arc::ptr_eq(&pinned, &first));
         drop(first);
         cache.publish(generation(2))?;
-        assert!(cache.lookup("table", 1, &object)?.is_none());
-        let second = cache.lookup("table", 2, &object)?.unwrap();
+        assert!(cache.lookup("table", 1, &object, &allow).await?.is_none());
+        let second = cache.lookup("table", 2, &object, &allow).await?.unwrap();
         assert!(!Arc::ptr_eq(&pinned.routes, &second.routes));
         let mut snapshot = pinned.metadata.snapshot.clone();
         verify_metadata(&pinned.metadata, &snapshot, "vector")?;
         assert!(verify_metadata(&pinned.metadata, &snapshot, "other").is_err());
         snapshot.version = "2".into();
         assert!(verify_metadata(&pinned.metadata, &snapshot, "vector").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_denied_hit_cannot_return_the_pinned_manifest_or_turn_into_a_miss() -> VortexResult<()>
+    {
+        let cache = Arc::new(Generations::default());
+        let first = generation(1);
+        cache.publish(first.clone())?;
+        let slot = cache.clone();
+        let deny = move || {
+            assert!(slot.0.try_lock().is_ok());
+            futures::future::ready(Err(vortex_err!("revoked"))).boxed()
+        };
+        let denied = cache.lookup("table", 1, &first.object, &deny).await;
+        assert!(matches!(denied, Err(e) if e.to_string().contains("revoked")));
+        let next = cache
+            .lookup("table", 1, &first.object, &allow)
+            .await?
+            .unwrap();
+        assert!(Arc::ptr_eq(&next, &first));
         Ok(())
     }
 

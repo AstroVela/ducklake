@@ -1190,7 +1190,8 @@ def check_cache_recovery(args, server, store, query, index_key, posting_start, t
         rows = lease / "spfresh" / "rows.bin"
         identity = rows.stat()
         assert not (lease / "spfresh" / "native" / "postings.bin").exists()
-        # A retained generation must not grant access to a new denied reader.
+        # Deny the first recheck on a warm node. Cleanup must release the
+        # rejected reader and leave the verified files usable by a later query.
         view = server.bound._materialization_view
 
         def deny_recheck(*args, include_identity=True):
