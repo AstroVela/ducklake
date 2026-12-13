@@ -17,7 +17,7 @@ use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex::io::{
     CoalesceConfig, ReadAuthorization, VortexReadAt,
-    tiered_read_at::{TieredObject, TieredReadCache, TieredReadScope},
+    tiered_read_at::{TieredObject, TieredReadAt, TieredReadCache, TieredReadScope},
 };
 
 use super::{AttachedCapture, StaticBinding, Target};
@@ -458,7 +458,8 @@ impl Object {
         cache: &Arc<TieredReadCache>,
         sharing_domain: &str,
     ) -> VortexResult<Arc<dyn VortexReadAt>> {
-        self.cached_range(broker, cache, sharing_domain, 0..self.size, BLOCK)
+        let reader = self.cached_range(broker, cache, sharing_domain, 0..self.size, BLOCK)?;
+        Ok(Arc::new(reader))
     }
 
     // Staging consumes every byte in consecutive MAX_RANGE windows. Use one
@@ -471,7 +472,10 @@ impl Object {
         sharing_domain: &str,
         range: Range<u64>,
     ) -> VortexResult<Arc<dyn VortexReadAt>> {
-        self.cached_range(broker, cache, sharing_domain, range, MAX_RANGE)
+        let reader = self.cached_range(broker, cache, sharing_domain, range, MAX_RANGE)?;
+        // The sealed digest table gives each 4 KiB block its own expected
+        // hash. Only dense metadata windows warrant splitting this work.
+        Ok(Arc::new(reader.with_parallel_verification()))
     }
 
     fn cached_range(
@@ -481,7 +485,7 @@ impl Object {
         sharing_domain: &str,
         range: Range<u64>,
         entry_bytes: usize,
-    ) -> VortexResult<Arc<dyn VortexReadAt>> {
+    ) -> VortexResult<TieredReadAt> {
         vortex_ensure!(
             range.start <= range.end
                 && range.end <= self.size
@@ -518,7 +522,7 @@ impl Object {
             integrity: vortex_index::file::file_version(&block_hashes).into(),
             size,
         };
-        Ok(Arc::new(cache.reader_with_entry_size(
+        cache.reader_with_entry_size(
             identity,
             Arc::new(source),
             Arc::new(move |offset, bytes| {
@@ -536,7 +540,7 @@ impl Object {
                 Ok(())
             }),
             entry_bytes,
-        )?))
+        )
     }
 }
 
@@ -675,6 +679,31 @@ mod tests {
         );
         server.join().unwrap();
         drop(reader);
+        // Prove the second view hits the first view's entry before testing
+        // revocation. A miss would also authorize twice before its first GET.
+        let (broker, server) = scripted_broker(vec![
+            allow(),
+            allow(),
+            allow(),
+            (json!({"op":"authorize"}), Reply::Revoke),
+        ])?;
+        let reader = index.cached_metadata(&broker, &cache, "table", first..posting)?;
+        let hit = reader
+            .read_at(0, 1, Alignment::none())
+            .await?
+            .try_into_host()?
+            .await?;
+        assert_eq!(hit.as_slice(), &[7]);
+        // Revoke the same view at the final check before returning the byte.
+        assert!(
+            reader
+                .read_at(0, 1, Alignment::none())
+                .await
+                .is_err_and(|e| e.to_string().contains("revoked"))
+        );
+        server.join().unwrap();
+        drop(reader);
+
         // Change only the final verification block of the full window.
         // A new seal must miss the old entry and reject the entire fill.
         index
