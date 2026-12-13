@@ -679,11 +679,22 @@ mod tests {
         );
         server.join().unwrap();
         drop(reader);
-        // A second view must still authorize the verified hit before it
-        // can expose even one byte. No origin request is allowed here.
-        let (broker, server) =
-            scripted_broker(vec![allow(), (json!({"op":"authorize"}), Reply::Revoke)])?;
+        // Prove the second view hits the first view's entry before testing
+        // revocation. A miss would also authorize twice before its first GET.
+        let (broker, server) = scripted_broker(vec![
+            allow(),
+            allow(),
+            allow(),
+            (json!({"op":"authorize"}), Reply::Revoke),
+        ])?;
         let reader = index.cached_metadata(&broker, &cache, "table", first..posting)?;
+        let hit = reader
+            .read_at(0, 1, Alignment::none())
+            .await?
+            .try_into_host()?
+            .await?;
+        assert_eq!(hit.as_slice(), &[7]);
+        // Revoke the same view at the final check before returning the byte.
         assert!(
             reader
                 .read_at(0, 1, Alignment::none())
