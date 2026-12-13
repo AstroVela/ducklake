@@ -198,6 +198,46 @@ class RangeTransportTests(unittest.TestCase):
         for sock in self.sockets:
             sock.sendall.assert_called_once()
 
+    def test_buffered_tls_bytes_prevent_reuse_even_when_fd_is_idle(self):
+        self.origin = "https://127.0.0.1"
+        self.replies = [self.reply(), self.reply(2)]
+        context = Mock(minimum_version=ssl.TLSVersion.TLSv1_2)
+        context.wrap_socket.side_effect = lambda sock, **kw: sock
+        with patch("vortex_remote_backend.ssl.create_default_context", return_value=context), http_request_guard(self.guard):
+            self.view.read(self.obj.key, 0, 2)
+            self.sockets[0].pending.return_value = 1
+            self.assertEqual(self.view.read(self.obj.key, 2, 2), b"ok")
+        self.guard.release.assert_called_once_with(self.sockets[0])
+        self.assertEqual(len(self.sockets), 2)
+        for sock in self.sockets:
+            sock.sendall.assert_called_once()
+
+    def test_second_get_remains_cancellable_after_the_first_guard_scope(self):
+        from time import monotonic
+        from test_vane_vortex_s3_cache_workload import OriginDeadline
+
+        guard = OriginDeadline(monotonic() + 10)
+        local, peer = socket.socketpair()
+        with local, peer:
+            sock = Mock(wraps=local)
+            sock.setsockopt = Mock()  # No TCP options on a Unix socket pair.
+            guard.open_socket = Mock(return_value=(sock, guard.register(local)))
+            peer.sendall(self.reply())
+            with http_request_guard(guard):
+                self.assertEqual(self.view.read(self.obj.key, 0, 2), b"ok")
+
+            def cancel_after_send(data):
+                local.sendall(data)
+                self.assertEqual(guard.expire(), 1)
+
+            sock.sendall.side_effect = cancel_after_send
+            with http_request_guard(guard), self.assertRaises(ConnectionError):
+                self.view.read(self.obj.key, 2, 2)
+            guard.open_socket.assert_called_once()
+            self.assertEqual(sock.sendall.call_count, 2)
+            self.assertFalse(guard.sockets)
+            sock.close.assert_called_once()
+
     def test_content_length_allows_decimal_padding_and_whitespace(self):
         self.replies = [self.reply().replace(b"Length: 2", b"Length: 02 \t"), self.reply(2)]
         with http_request_guard(self.guard):
