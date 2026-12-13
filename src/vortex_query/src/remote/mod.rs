@@ -42,7 +42,6 @@ use vortex_index::{
     IndexSource, RowAddress, RowFilter, SearchMode, Snapshot, SourceBatch, SourceFile,
     VectorSearchOptions,
 };
-use vortex_index_spfresh::SpFreshRoutingCache;
 
 use broker::{BLOCK, MAX_OBJECT, MAX_RANGE};
 pub(crate) use broker::{Broker, MAX_OPEN_REQUEST};
@@ -290,7 +289,7 @@ impl StaticBinding {
 // Drop native routing and its verified lease before removing the workspace.
 // The entry owns no broker, ReadView, posting reader or block cache reference.
 struct Routing {
-    cache: Arc<SpFreshRoutingCache>,
+    generations: bundle::Generations,
     workspace: tempfile::TempDir,
 }
 
@@ -306,7 +305,6 @@ struct Node {
     routing: Routing,
     runtime: tokio::runtime::Runtime,
     cache: Arc<TieredReadCache>,
-    scratch: PathBuf,
     socket: PathBuf,
 }
 
@@ -426,15 +424,11 @@ impl Node {
             };
         Ok(Self {
             routing: Routing {
-                cache: Arc::new(SpFreshRoutingCache::new(
-                    MAX_RETAINED_ROUTING_BYTES,
-                    MAX_SOURCE_ROWS,
-                )),
+                generations: bundle::Generations::default(),
                 workspace,
             },
             runtime,
             cache: Arc::new(cache),
-            scratch,
             socket,
         })
     }
@@ -516,7 +510,6 @@ pub(crate) fn close_node() -> VortexResult<()> {
         routing,
         runtime,
         cache,
-        scratch,
         socket,
     } = node;
     let cache = match Arc::try_unwrap(cache) {
@@ -526,7 +519,6 @@ pub(crate) fn close_node() -> VortexResult<()> {
                 routing,
                 runtime,
                 cache,
-                scratch,
                 socket,
             }));
             return Err(vortex_err!("DUCKLAKE_CACHE_IN_USE"));
@@ -693,7 +685,6 @@ pub(crate) fn search(
                 fresh.push((entry, reader));
             }
         }
-        let workspace = create_workspace(&node.scratch)?;
         let domain = descriptor.sharing_domain();
         let snapshot = descriptor.binding.snapshot(&descriptor.source.sha);
         let fields = descriptor.binding.fields();
@@ -717,15 +708,7 @@ pub(crate) fn search(
             "Static B source row count mismatches the seal"
         );
         check("remote_bundle_open")?;
-        let index = bundle::open(
-            &descriptor,
-            &broker,
-            &node,
-            workspace.path(),
-            (&snapshot, &fields[0]),
-            check,
-        )
-        .await?;
+        let index = bundle::open(&descriptor, &broker, &node, &snapshot, &fields[0], check).await?;
         check("remote_predicate")?;
         let b_eligible = match category {
             Some(category) => {
