@@ -707,6 +707,17 @@ pub(crate) fn validate_vector_shapes(
     })
 }
 
+fn vector_offsets<T: Copy + TryInto<usize>>(offsets: &[T]) -> VortexResult<Vec<usize>> {
+    offsets
+        .iter()
+        .map(|&offset| {
+            offset
+                .try_into()
+                .map_err(|_| vortex_err!("Invalid DuckLake list offset"))
+        })
+        .collect()
+}
+
 // Both B and F decode each retained list backing once per chunk and copy
 // selected ranges directly; F shares an independent backing-byte limit.
 pub(crate) fn decode_vectors(
@@ -732,14 +743,7 @@ pub(crate) fn decode_vectors(
         validate_vector_view(view, dimension, context)?;
         let offsets = view.offsets().clone().execute::<PrimitiveArray>(context)?;
         let offsets = vortex::array::match_each_integer_ptype!(offsets.ptype(), |O| {
-            offsets
-                .as_slice::<O>()
-                .iter()
-                .map(|offset| {
-                    usize::try_from(*offset)
-                        .map_err(|_| vortex_err!("Invalid DuckLake list offset"))
-                })
-                .collect::<VortexResult<Vec<_>>>()
+            vector_offsets(offsets.as_slice::<O>())
         })?;
         if offsets.len() != view.len() {
             vortex_bail!("DuckLake vector projection returned unexpected list offsets");
@@ -871,6 +875,13 @@ mod tests {
     use vortex::VortexSessionDefault;
     use vortex::array::arrays::ConstantArray;
     use vortex::scalar::Scalar;
+
+    #[test]
+    fn checked_integer_offsets_preserve_order_and_reject_negative_values() -> VortexResult<()> {
+        assert_eq!(vector_offsets(&[9_u16, 0, 9])?, [9, 0, 9]);
+        assert!(vector_offsets(&[0_i64, -1]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn ranked_views_charge_selected_bytes_and_own_results_after_admission() -> VortexResult<()> {
