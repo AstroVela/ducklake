@@ -75,14 +75,37 @@ CLOSE_STAGES = tuple(dict.fromkeys(["dispatch", *(label for _, label in CLOSE_MA
 
 # These markers subdivide base_index_open without moving the outer boundaries.
 # Each interval includes any nested authorization work and transport waits.
-BASE_OPEN_MARKERS = (
-    ("remote_source_open", "source_open"),
-    ("remote_bundle_open", "bundle_manifest"),
-    ("remote_metadata_stage", "metadata_stage"),
-    ("remote_store_open", "store_open"),
-    ("remote_provider_open", "provider_open"),
-)
-BASE_OPEN_STAGES = ("prepare", *(label for _, label in BASE_OPEN_MARKERS))
+def base_open_markers(phase):
+    # The fixed SIFT-Small generation fits the node's retention budget.
+    metadata = "remote_metadata_stage" if phase == "nvme_restart" else "remote_metadata_reuse"
+    return (
+        ("remote_source_open", "source_open"),
+        ("remote_bundle_open", "bundle_manifest"),
+        (metadata, "metadata_stage"),
+        ("remote_store_open", "store_open"),
+        ("remote_provider_open", "provider_open"),
+    )
+
+
+BASE_OPEN_STAGES = ("prepare", *(label for _, label in base_open_markers("nvme_restart")))
+METADATA_MARKERS = {"remote_meta_read": "read", "remote_meta_hash": "hash", "remote_meta_write": "files"}
+
+
+def metadata_stages(phase, keys):
+    # A window can span files and a file can span windows. Each chunk
+    # must be hashed and written in that order, including the last one.
+    if phase == "same_process_repeat":
+        require(not keys, "PROFILE_METADATA_REUSE")
+        return ["reuse"]
+    stages = ["files"]
+    allowed = {"read"}
+    for key in keys:
+        stage = METADATA_MARKERS.get(key)
+        require(stage in allowed, "PROFILE_METADATA_SEQUENCE")
+        stages.append(stage)
+        allowed = {"read": {"hash"}, "hash": {"files"}, "files": {"read", "hash"}}[stage]
+    require(keys and stages[-1] == "files", "PROFILE_METADATA_SEQUENCE")
+    return stages
 
 
 # Starting at remote_b_vectors, each nonempty scan batch appends this
@@ -344,7 +367,9 @@ def decode_profile(response, start, stop, trace, *, phase, filtered, b_candidate
         (marker, label) for marker, label in RANKED_TAKE_MARKERS
         if (base_hit or not label.startswith("base_")) and (fresh_hit or not label.startswith("fresh_"))
     ]
-    fixed = len(MARKERS) + len(CAPTURE_MARKERS) + 1 + len(BASE_OPEN_MARKERS) + len(take_markers)
+    base_keys = base_open_markers(phase)
+    meta_keys = [field.partition("=")[0] for field in fields if field.startswith("remote_meta_")]
+    fixed = len(MARKERS) + len(CAPTURE_MARKERS) + 1 + len(base_keys) + len(meta_keys) + len(take_markers)
     extra = len(fields) - fixed
     batches, remainder = divmod(extra, len(RESCORE_MARKERS))
     require(sep and not remainder and 1 <= batches <= b_candidates, "PROFILE_MISSING_TIMELINE")
@@ -373,7 +398,12 @@ def decode_profile(response, start, stop, trace, *, phase, filtered, b_candidate
         elif expected == "remote_open" and label == "local_prepare":
             node_ready = stamp(NODE_MARKERS[phase])
         elif label == "base_index_open":
-            base_markers = [stamp(key) for key, _ in BASE_OPEN_MARKERS]
+            base_markers = []
+            for key, stage in base_keys:
+                base_markers.append(stamp(key))
+                if stage == "metadata_stage":
+                    meta_stages = metadata_stages(phase, meta_keys)
+                    meta_stamps = [stamp(name) for name in meta_keys]
         elif label == "base_rescore":
             score_stamps = [stamp(key) for _ in range(batches) for key, _ in RESCORE_MARKERS]
             require(sum(sizes) == b_candidates, "PROFILE_RESCORE_BATCH")
@@ -480,6 +510,11 @@ def decode_profile(response, start, stop, trace, *, phase, filtered, b_candidate
         "base_open", BASE_OPEN_STAGES, start, stamps[base:base + 2], base_markers, frames, intervals,
         transaction_ns["base_index_open"], calls["base_index_open"],
     ))
+    detail.update(split_stage(
+        "metadata", meta_stages, start, base_markers[2:4], meta_stamps, frames, intervals,
+        detail["base_open_transaction_ns"]["metadata_stage"], detail["base_open_recheck_count"]["metadata_stage"],
+    ))
+    detail["metadata_stages"] = meta_stages
     score = labels.index("base_rescore")
     score_stages = ("read", *(label for _ in sizes for _, label in RESCORE_MARKERS))
     detail.update(split_stage(
@@ -604,6 +639,8 @@ def summarize_profiles(pairs, phase):
             "admission": breakdown("admission", ADMISSION_STAGES, "broker_admission"),
             "close": breakdown("close", CLOSE_STAGES, "broker_close"),
             "base_open": substage_summary("base_open", BASE_OPEN_STAGES),
+            "metadata": substage_summary("metadata", ("read", "hash", "files", "reuse")),
+            "metadata_windows": sum(p["metadata_stages"].count("read") for p in profiles),
             "base_rescore": substage_summary("base_rescore", RESCORE_STAGES),
             "base_rescore_batches": sum(len(p["base_rescore_batch_rows"]) for p in profiles),
             "ranked_take": substage_summary("ranked_take", RANKED_TAKE_STAGES),
