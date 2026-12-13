@@ -148,13 +148,13 @@ class ReaderSession:
             "READER_VIEW_OWNER_MISMATCH",
         )
 
-    def pinned_view(self, c, reader, *, include_identity):
-        # The caller already holds the control row. Use a fresh READ COMMITTED
-        # statement after that lock, including on every cache hit. An anchor
-        # row preserves the specific rejection even if a joined row is gone.
+    def pin_query(self, reader, *, include_identity):
+        # Execute only after taking the control lock, with a fresh READ
+        # COMMITTED snapshot. The anchor preserves the specific rejection
+        # even if a joined row has disappeared.
         session = canonical_uuid(self.id)
         identity = ",b.identity" if include_identity else ""
-        row = c.execute(
+        return (
             f"""SELECT t.layout,s.state,s.fence,s.owner_uuid,s.lock_key,s.backend_pid,s.backend_start,
                 EXISTS ({LIFETIME_LOCK_SQL}) AS lifetime_held,
                 EXISTS ({OWNED_VIEW_SQL}) AS owns_view,
@@ -169,13 +169,16 @@ class ReaderSession:
                 *_lifetime_parameters(self.key, self.pid, self.started),
                 reader, session, self.fence, reader, session, reader,
             ),
-        ).fetchone()
+        )
+
+    def checked_view(self, row, reader, *, include_identity):
         self.metadata.require_layout(row)
         self._require_owner(row)
         self._require_connection()
         require(row["lifetime_held"], "READER_DISCONNECTED")
         require(row["owns_view"], "READER_VIEW_OWNER_MISMATCH")
         require(row["table_uuid"] is not None, "VIEW_CLOSED")
+        require(row["id"] == reader, "READVIEW_BINDING_CHANGED")
         require(set(row["pins"]) == set(row["units"]), "VIEW_NOT_PINNED")
         fields = ("id", "kind", "root", "revision", "units", "closed", "table_uuid", "snapshot_id")
         if include_identity:

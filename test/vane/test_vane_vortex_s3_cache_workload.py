@@ -1550,8 +1550,8 @@ def run(args):
                 "base_rescore_markers": warm.RESCORE_MARKERS,
                 "ranked_take_markers": warm.RANKED_TAKE_MARKERS,
                 "helper": file_fingerprint(Path(warm.__file__)),
-                "rechecks": "nested PostgreSQL materialization-view checks, excluding admission and transaction framing",
-                "transaction_markers": ["begin", "entered", "leaving", "rolled_back"],
+                "rechecks": "live view checks including the SQL batch and result validation, excluding admission",
+                "transaction_markers": ["batch_submit", "batch_return"],
             }
         report["stage"] = "dataset"
         rows, routes, order = make_rows(read_fvecs(args.data_dir / BASE_FILE, BASE_ROWS))

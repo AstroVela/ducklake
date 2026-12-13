@@ -173,17 +173,6 @@ class WarmTrace:
 
 
 @contextmanager
-def _observe_transaction(transaction, frames):
-    require(len(frames) < MAX_CHECKS, "PROFILE_TRANSACTION_COUNT")
-    begin = monotonic_ns()
-    with transaction:
-        entered = monotonic_ns()
-        yield
-        leaving = monotonic_ns()
-    frames.append((begin, entered, leaving, monotonic_ns()))
-
-
-@contextmanager
 def _observe_retirement(transaction, events):
     events.append(("transaction_begin", monotonic_ns()))
     with transaction:
@@ -199,10 +188,17 @@ class ProfiledBackend(Backend):
         retirement = _retirement.get()
         if retirement is not None and not rollback:
             return _observe_retirement(transaction, retirement)
-        frames = _range_transactions.get() if rollback else None
+        return transaction
+
+    def _range_transaction(self, c):
+        frames = _range_transactions.get()
         if frames is None:
-            return transaction
-        return _observe_transaction(transaction, frames)
+            return super()._range_transaction(c)
+        require(len(frames) < MAX_CHECKS, "PROFILE_TRANSACTION_COUNT")
+        begin = monotonic_ns()
+        cur = super()._range_transaction(c)
+        frames.append((begin, monotonic_ns()))
+        return cur
 
     def connect(self):
         events = _admission.get()
@@ -341,7 +337,7 @@ def split_stage(name, stages, start, bounds, markers, frames, intervals, total_t
     counts = dict.fromkeys(stages, 0)
     for key, (left, right) in zip(stages, pairwise(edges), strict=True):
         times[key] += right - left
-        transactions[key] += sum(max(0, min(right, d) - max(left, a)) for a, _, _, d in frames)
+        transactions[key] += sum(max(0, min(right, d) - max(left, a)) for a, d in frames)
         counts[key] += sum(left <= start + a < right for a, _ in intervals)
     require(
         sum(times.values()) == end - begin and sum(transactions.values()) == total_tx
@@ -447,27 +443,23 @@ def decode_profile(response, start, stop, trace, *, phase, filtered, b_candidate
     frames = trace.transactions
     require(len(frames) == len(checks) - 1, "PROFILE_TRANSACTION_COUNT")
     transaction_ns = dict.fromkeys(STAGES, 0)
-    begin_ns = dict.fromkeys(STAGES, 0)
-    rollback_ns = dict.fromkeys(STAGES, 0)
     for (owner, full, left, right), frame in zip(checks[1:], frames, strict=True):
         require(owner == reader and not full, "PROFILE_CHECK_OWNER")
         require(
-            isinstance(frame, (tuple, list)) and len(frame) == 4 and all(type(t) is int for t in frame),
+            isinstance(frame, (tuple, list)) and len(frame) == 2 and all(type(t) is int for t in frame),
             "PROFILE_TRANSACTION_FRAME",
         )
-        opened_tx, entered, leaving, closed_tx = frame
+        opened_tx, closed_tx = frame
         require(
-            previous <= opened_tx < entered <= left < right <= leaving < closed_tx <= stamps[close + 1],
+            previous <= left <= opened_tx < closed_tx <= right <= stamps[close + 1],
             "PROFILE_TRANSACTION_ORDER",
         )
-        previous = closed_tx
+        previous = right
         intervals.append((left - start, right - start))
         # Split a crossing span by overlap. These nested durations are NOT
         # additive with the enclosing stage times. Count a call at its start.
         for label, (begin, end) in zip(labels, pairwise(stamps)):
             transaction_ns[label] += max(0, min(closed_tx, end) - max(opened_tx, begin))
-            begin_ns[label] += max(0, min(entered, end) - max(opened_tx, begin))
-            rollback_ns[label] += max(0, min(closed_tx, end) - max(leaving, begin))
             nested[label] += max(0, min(right, end) - max(left, begin))
             calls[label] += int(begin <= left < end)
     # Every query in this fixture reads both B and F. Read batching varies,
@@ -487,7 +479,7 @@ def decode_profile(response, start, stop, trace, *, phase, filtered, b_candidate
         delivery.append("inline_business")
     delivery.extend(("publish", "broker_close"))
     boundary = stamps[labels.index("remote_delivery")]
-    tail = [(left, right) for left, _, _, right in frames if right > boundary]
+    tail = [(a, b) for _, _, a, b in checks[1:] if b > boundary]
     require(len(tail) == len(delivery), "PROFILE_DELIVERY_CHECK_COUNT")
     for name, (left, right) in zip(delivery, tail):
         i = labels.index(name)
@@ -495,19 +487,15 @@ def decode_profile(response, start, stop, trace, *, phase, filtered, b_candidate
     require(
         sum(times.values()) == stop - start and sum(calls.values()) == len(intervals)
         and sum(nested.values()) == sum(b - a for a, b in intervals)
-        and sum(transaction_ns.values()) == sum(d - a for a, _, _, d in frames)
-        and sum(begin_ns.values()) == sum(b - a for a, b, _, _ in frames)
-        and sum(rollback_ns.values()) == sum(d - c for _, _, c, d in frames)
-        and all(
-            begin_ns[k] + nested[k] + rollback_ns[k] <= transaction_ns[k] <= times[k] for k in STAGES
-        ),
+        and sum(transaction_ns.values()) == sum(d - a for a, d in frames)
+        and all(transaction_ns[k] <= nested[k] <= times[k] for k in STAGES),
         "PROFILE_ACCOUNTING",
     )
     require(trace.closed_reader == reader, "PROFILE_CLOSE_OWNER")
     require(tuple(key for key, _ in trace.retirement) == tuple(key for key, _ in CLOSE_MARKERS[2:]),
             "PROFILE_CLOSE_SEQUENCE")
     detail.update(partition("close", start, ("dispatch", *(label for _, label in CLOSE_MARKERS)), [
-        stamps[close], frames[-1][0], frames[-1][-1], *(t for _, t in trace.retirement), stamps[close + 1],
+        stamps[close], *checks[-1][2:], *(t for _, t in trace.retirement), stamps[close + 1],
     ]))
     base = labels.index("base_index_open")
     detail.update(split_stage(
@@ -532,7 +520,7 @@ def decode_profile(response, start, stop, trace, *, phase, filtered, b_candidate
     score_edges = [stamps[score], *score_stamps, stamps[score + 1]]
     for i, (label, (left, right)) in enumerate(zip(score_stages, pairwise(score_edges), strict=True)):
         if label == "read":
-            complete = sum(left <= a and d <= right for a, _, _, d in frames)
+            complete = sum(left <= a and d <= right for _, _, a, d in checks[1:])
             require(complete >= (2 if i == 0 else 1), "PROFILE_MISSING_CHECK_RESCORE_READ")
     take = labels.index("ranked_take")
     take_stages = ("prepare", *(label for _, label in take_markers))
@@ -550,7 +538,7 @@ def decode_profile(response, start, stop, trace, *, phase, filtered, b_candidate
         "initial_check_offsets_ns": (opened - start, ready - start),
         "recheck_offsets_ns": intervals,
         "transaction_offsets_ns": [[t - start for t in frame] for frame in frames],
-        "transaction_ns": transaction_ns, "begin_ns": begin_ns, "rollback_ns": rollback_ns,
+        "transaction_ns": transaction_ns,
     }
 
 
@@ -569,8 +557,6 @@ def summarize_profiles(pairs, phase):
             transactions = total_ns("transaction_ns")
             return {
                 "mean_transaction_ms": round(transactions / count / 1e6, 3),
-                "mean_begin_ms": round(total_ns("begin_ns") / count / 1e6, 3),
-                "mean_rollback_ms": round(total_ns("rollback_ns") / count / 1e6, 3),
                 "mean_outside_transaction_ms": round((elapsed - transactions) / count / 1e6, 3),
             }
 

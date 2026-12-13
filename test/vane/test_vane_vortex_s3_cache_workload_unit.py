@@ -95,7 +95,7 @@ class WarmProfileTests(unittest.TestCase):
         return "reader", False, start, start + 100_000
 
     def frames(self, checks):
-        return [(a - 30_000, a - 10_000, b + 10_000, b + 40_000) for _, _, a, b in checks[1:]]
+        return [(a + 1_000, b - 1_000) for _, _, a, b in checks[1:]]
 
     def decode(self, checks, *, inline_hit=False, filtered=False, response=None, end=None, frames=None,
                base_hit=True, fresh_hit=False, phase="same_process_repeat", closed_reader="reader"):
@@ -157,17 +157,17 @@ class WarmProfileTests(unittest.TestCase):
     def test_close_partitions_final_recheck_and_reader_retirement(self):
         _, sample = self.decode(self.checks)
         self.assertEqual(sample["close_ns"], {
-            "dispatch": 170_000, "final_recheck": 170_000, "range_release": 60_000, "setup": 100_000,
+            "dispatch": 200_000, "final_recheck": 100_000, "range_release": 100_000, "setup": 100_000,
             "postgres_connect": 50_000, "begin": 50_000, "retire": 50_000, "commit": 50_000,
             "disconnect": 50_000, "reply": 250_000,
         })
         self.assertEqual(sum(sample["close_ns"].values()), sample["stage_ns"]["broker_close"])
-        self.assertEqual(sample["close_ns"]["final_recheck"], sample["transaction_ns"]["broker_close"])
+        self.assertEqual(sample["close_ns"]["final_recheck"], sample["recheck_ns"]["broker_close"])
         with self.assertRaisesRegex(ContractError, "PROFILE_CLOSE_OWNER"):
             self.decode(self.checks, closed_reader="other")
         events = self.retirement
         for bad in (
-            events[:-1], events[::-1], events + events, [("cleanup_begin", 20_330_000), *events[1:]],
+            events[:-1], events[::-1], events + events, [("cleanup_begin", 20_290_000), *events[1:]],
             [*events[:-1], ("cleanup_end", 21_000_000)],
         ):
             self.retirement = bad
@@ -231,7 +231,7 @@ class WarmProfileTests(unittest.TestCase):
             })
             self.assertEqual(summary["tail"]["max"]["query_id"], p95_id + 1)
             self.assertEqual(summary["tail"]["p99"], summary["tail"]["max"])
-            self.assertEqual(summary["close"]["final_recheck"]["mean_ms"], 0.17)
+            self.assertEqual(summary["close"]["final_recheck"]["mean_ms"], 0.1)
             self.assertEqual(summary["local"]["acquire_node"]["mean_ms"], 0.1)
 
     def test_rescore_sums_multiple_batches_and_crossing_transactions(self):
@@ -240,7 +240,7 @@ class WarmProfileTests(unittest.TestCase):
             "remote_b_decode_3=11400000,remote_b_distance=11450000,remote_b_next=11500000,"
             "remote_b_decode_7=11600000,remote_b_distance=11700000",
         )
-        prefetch = ("reader", False, 11_440_000, 11_450_000)
+        prefetch = ("reader", False, 11_440_000, 11_475_000)
         delivery = ("reader", False, 11_530_000, 11_560_000)
         checks = [*self.checks[:5], prefetch, delivery, *self.checks[5:]]
         _, sample = self.decode(checks, response=response)
@@ -248,12 +248,12 @@ class WarmProfileTests(unittest.TestCase):
         self.assertEqual(sample["base_rescore_ns"], {"read": 700_000, "decode": 150_000, "distance": 150_000})
         self.assertEqual(sample["base_rescore_recheck_count"], {"read": 4, "decode": 1, "distance": 0})
         self.assertEqual(sample["base_rescore_transaction_ns"], {
-            "read": 650_000, "decode": 40_000, "distance": 40_000,
+            "read": 321_000, "decode": 9_000, "distance": 24_000,
         })
         for bad in (
             [row for row in checks if row != delivery],
             [row for row in checks if row != self.checks[5]],
-            [("reader", False, 11_540_000, 11_570_000) if row == delivery else row for row in checks],
+            [("reader", False, 11_540_000, 11_601_000) if row == delivery else row for row in checks],
         ):
             with self.subTest(bad=bad), self.assertRaisesRegex(ContractError, "PROFILE_MISSING_CHECK_RESCORE_READ"):
                 self.decode(bad, response=response)
@@ -282,7 +282,10 @@ class WarmProfileTests(unittest.TestCase):
             self.decode(self.checks, response=outside)
 
     def test_ranked_take_matches_routes_and_splits_crossing_transactions(self):
-        checks = [*self.checks[:-3], ("reader", False, 15_400_000, 15_500_000), *self.checks[-3:]]
+        checks = [
+            *self.checks[:-4], ("reader", False, 15_200_000, 15_360_000),
+            ("reader", False, 15_400_000, 15_500_000), *self.checks[-3:],
+        ]
         _, sample = self.decode(checks, fresh_hit=True)
         self.assertEqual(sample["ranked_take_offsets_ns"], [
             15_000_000, 15_100_000, 15_300_000, 15_400_000, 15_700_000, 15_900_000, 16_000_000,
@@ -290,8 +293,8 @@ class WarmProfileTests(unittest.TestCase):
         self.assertEqual(sample["ranked_take_recheck_count"], {
             "prepare": 0, "base_read": 1, "base_decode": 0, "fresh_read": 1, "fresh_decode": 0, "restore": 0,
         })
-        self.assertEqual(sample["ranked_take_transaction_ns"]["base_decode"], 70_000)
-        self.assertEqual(sample["ranked_take_transaction_ns"]["fresh_read"], 140_000)
+        self.assertEqual(sample["ranked_take_transaction_ns"]["base_decode"], 59_000)
+        self.assertEqual(sample["ranked_take_transaction_ns"]["fresh_read"], 98_000)
         self.assertEqual(sum(sample["ranked_take_ns"].values()), sample["stage_ns"]["ranked_take"])
         self.assertEqual(sum(sample["ranked_take_transaction_ns"].values()), sample["transaction_ns"]["ranked_take"])
         _, base = self.decode(self.checks)
@@ -330,8 +333,8 @@ class WarmProfileTests(unittest.TestCase):
             8_000_000, 8_100_000, 8_250_000, 8_400_000, 8_700_000, 8_900_000, 9_000_000,
         ])
         self.assertEqual(sum(sample["base_open_ns"].values()), sample["stage_ns"]["base_index_open"])
-        self.assertEqual(sample["base_open_transaction_ns"]["source_open"], 80_000)
-        self.assertEqual(sample["base_open_transaction_ns"]["bundle_manifest"], 90_000)
+        self.assertEqual(sample["base_open_transaction_ns"]["source_open"], 49_000)
+        self.assertEqual(sample["base_open_transaction_ns"]["bundle_manifest"], 49_000)
         self.assertEqual(sample["base_open_recheck_count"]["source_open"], 1)
         self.assertEqual(sample["base_open_recheck_count"]["bundle_manifest"], 0)
 
@@ -356,12 +359,12 @@ class WarmProfileTests(unittest.TestCase):
         extra = ("remote_meta_hash=8610000,remote_meta_write=8620000,remote_meta_read=8630000,"
                  "remote_meta_hash=8640000,remote_meta_write=8650000,")
         response = restart.replace("remote_store_open=", extra + "remote_store_open=")
-        checks = [*self.checks[:2], ("reader", False, 8_450_000, 8_470_000), *self.checks[2:]]
+        checks = [*self.checks[:2], ("reader", False, 8_450_000, 8_520_000), *self.checks[2:]]
         _, sample = self.decode(checks, phase=phase, response=response)
         self.assertEqual(sample["metadata_stages"].count("read"), 2)
         self.assertEqual(sample["metadata_ns"], {"files": 120_000, "read": 60_000, "hash": 120_000})
         self.assertEqual(sample["metadata_recheck_count"], {"files": 0, "read": 1, "hash": 0})
-        self.assertEqual(sample["metadata_transaction_ns"], {"files": 30_000, "read": 50_000, "hash": 10_000})
+        self.assertEqual(sample["metadata_transaction_ns"], {"files": 0, "read": 49_000, "hash": 19_000})
         _, warm = self.decode(self.checks)
         self.assertEqual(warm["metadata_ns"], {"reuse": 300_000})
         for bad in (
@@ -399,8 +402,8 @@ class WarmProfileTests(unittest.TestCase):
             "prepare": 0, "source_open": 1, "bundle_manifest": 1, "metadata_stage": 1,
             "store_open": 0, "provider_open": 1,
         })
-        self.assertEqual(sample["base_open_transaction_ns"]["store_open"], 30_000)
-        self.assertEqual(sample["base_open_transaction_ns"]["provider_open"], 80_000)
+        self.assertEqual(sample["base_open_transaction_ns"]["store_open"], 0)
+        self.assertEqual(sample["base_open_transaction_ns"]["provider_open"], 38_000)
 
     def test_stage_partition_and_nested_rechecks(self):
         payload, sample = self.decode(self.checks)
@@ -416,30 +419,26 @@ class WarmProfileTests(unittest.TestCase):
 
     def test_recheck_transaction_spans_crossing_stages(self):
         _, sample = self.decode(self.checks)
-        self.assertEqual(sample["transaction_ns"]["spfresh_search"], 730_000)
-        self.assertEqual(sample["transaction_ns"]["base_rescore"], 140_000 + 110_000 + 130_000 + 170_000)
-        self.assertEqual(sample["begin_ns"]["spfresh_search"], 20_000)
-        self.assertEqual(sample["rollback_ns"]["base_rescore"], 120_000)
-        self.assertEqual(sum(sample["transaction_ns"].values()), 1_700_000 + 11 * 70_000)
-        self.assertEqual(sum(sample["begin_ns"].values()), 11 * 20_000)
-        self.assertEqual(sum(sample["rollback_ns"].values()), 11 * 30_000)
+        self.assertEqual(sample["transaction_ns"]["spfresh_search"], 699_000)
+        self.assertEqual(sample["transaction_ns"]["base_rescore"], 99_000 + 38_000 + 58_000 + 98_000)
+        self.assertEqual(sum(sample["transaction_ns"].values()), 1_700_000 - 11 * 2_000)
 
-    def test_transactions_must_enclose_exactly_one_recheck(self):
+    def test_each_recheck_must_enclose_one_complete_batch(self):
         frames = self.frames(self.checks)
-        a, b, c, d = frames[0]
+        a, b = frames[0]
         for bad in (
             [], frames[1:], [*frames, frames[-1]], frames[::-1],
-            [(a, b, c), *frames[1:]], [(a, b, None, d), *frames[1:]],
-            [(a, a, c, d), *frames[1:]], [(a, b + 20_000, c, d), *frames[1:]],
-            [(a, b, c - 20_000, d), *frames[1:]], [(a, b, c, frames[1][0] + 1), *frames[1:]],
-            [*frames[:-1], (*frames[-1][:3], 21_100_000)],
+            [(a,), *frames[1:]], [(a, None), *frames[1:]],
+            [(a, a), *frames[1:]], [(a - 2_000, b), *frames[1:]],
+            [(a, b + 2_000), *frames[1:]], [*frames[:-1], (frames[-1][0], 21_100_000)],
         ):
             with self.subTest(bad=bad), self.assertRaisesRegex(ContractError, "PROFILE_TRANSACTION"):
                 self.decode(self.checks, frames=bad)
-        # The inner proof fits in publish, but the rollback would cross into close.
-        frames[-2] = (*frames[-2][:3], 20_050_000)
+        # The SQL batch fits in publish but client validation crosses into close.
+        checks = self.checks.copy()
+        checks[-2] = (*checks[-2][:3], 20_050_000)
         with self.assertRaisesRegex(ContractError, "PROFILE_CHECK_WINDOW_PUBLISH"):
-            self.decode(self.checks, frames=frames)
+            self.decode(checks, frames=frames)
 
     def test_broker_admission_partitions_nested_work_once(self):
         _, sample = self.decode(self.checks)
@@ -556,16 +555,14 @@ class WarmProfileTests(unittest.TestCase):
         })
         self.assertEqual(result["all"]["rechecks"], 23)
         self.assertEqual(result["all"]["mean_recheck_ms"], 1.75)
-        self.assertEqual(result["all"]["mean_transaction_ms"], 2.555)
-        self.assertEqual(result["all"]["mean_begin_ms"], 0.23)
-        self.assertEqual(result["all"]["mean_rollback_ms"], 0.345)
-        self.assertEqual(result["all"]["mean_outside_transaction_ms"], 20.945)
-        self.assertEqual(result["all"]["stages"]["base_rescore"]["mean_transaction_ms"], 0.55)
+        self.assertEqual(result["all"]["mean_transaction_ms"], 1.727)
+        self.assertEqual(result["all"]["mean_outside_transaction_ms"], 21.773)
+        self.assertEqual(result["all"]["stages"]["base_rescore"]["mean_transaction_ms"], 0.293)
         self.assertEqual(result["all"]["base_open"]["source_open"], {
-            "mean_ms": 0.15, "p95_ms": 0.15, "mean_transaction_ms": 0.08,
-            "mean_outside_transaction_ms": 0.07, "rechecks": 2,
+            "mean_ms": 0.15, "p95_ms": 0.15, "mean_transaction_ms": 0.049,
+            "mean_outside_transaction_ms": 0.101, "rechecks": 2,
         })
-        self.assertEqual(result["filtered"]["stages"]["base_predicate"]["mean_transaction_ms"], 0.17)
+        self.assertEqual(result["filtered"]["stages"]["base_predicate"]["mean_transaction_ms"], 0.098)
         self.assertEqual(result["all"]["recheck_share_pct"], round(350 / 47, 3))
         self.assertEqual(result["all"]["stages"]["client_receive"]["p50_ms"], 1)
 
@@ -576,28 +573,25 @@ class WarmProfileTests(unittest.TestCase):
 
         @contextmanager
         def ranges(catalog, session, reader):
-            with backend._transaction(connection, rollback=True):
-                pass
+            backend._range_transaction(connection)
             yield reader
-            with backend._transaction(connection, rollback=True):
-                pass
+            backend._range_transaction(connection)
 
         with patch.object(w.warm.AttachedCatalog, "open_ranges", ranges):
             with catalog.collect() as trace:
                 with catalog.open_ranges(None, "reader"):
-                    with backend._transaction(connection, rollback=True):
-                        pass
+                    backend._range_transaction(connection)
                     with backend._transaction(connection):
                         pass
-                with backend._transaction(connection, rollback=True):
-                    pass
+                backend._range_transaction(connection)
                 self.assertEqual(len(trace.transactions), 2)
+                self.assertTrue(all(a < b for a, b in trace.transactions))
             with self.assertRaisesRegex(ContractError, "READER_FENCED"), catalog.collect() as failed:
                 with catalog.open_ranges(None, "reader"):
-                    with backend._transaction(connection, rollback=True):
-                        raise ContractError("READER_FENCED")
-            with backend._transaction(connection, rollback=True):
-                pass
+                    connection.execute.side_effect = ContractError("READER_FENCED")
+                    backend._range_transaction(connection)
+            connection.execute.side_effect = None
+            backend._range_transaction(connection)
             self.assertFalse(failed.transactions)
             self.assertIsNone(w.warm._range_transactions.get())
 
