@@ -209,6 +209,20 @@ class ColdRangeProfileTests(unittest.TestCase):
         self.assertEqual(rows[-1]["received_bytes"], 2)
         self.assertNotIn("private", json.dumps(sample))
 
+    def test_invalid_range_values_never_reach_the_failure_report(self):
+        store = object.__new__(w.WorkloadObjects)
+        store.origin_lock, store.origin_events = Lock(), []
+        store.origin_guard, store.prefix = None, "fixture/"
+        key = "fixture/private-key"
+        roles = {(key, "version"): "source"}
+        with store.capture_cold_ranges() as timings:
+            for offset, length in [("private", {"reason": "private"}), (True, 3), (0, 1.5)]:
+                with self.assertRaisesRegex(ContractError, "BAD_OBJECT_RANGE"):
+                    store.read_range_once(key, "version", "tag", 4, offset, length, connection=Mock())
+        rows = w.cold_profile.failed_rows(0, store.origin_events, timings, roles, {})
+        self.assertEqual([(r["offset"], r["length"]) for r in rows], [(None, None), (None, 3), (0, None)])
+        self.assertNotIn("private", json.dumps(rows))
+
     def test_ambiguous_timestamps_and_unpaired_attempts_fail(self):
         for mode in ("missing", "duplicate", "crossing", "mismatch", "reused", "late", "clock", "partial"):
             with self.subTest(mode=mode):

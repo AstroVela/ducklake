@@ -115,6 +115,11 @@ def failed_rows(start, events, timings, roles, successes):
     for kind, token, entry in events:
         if kind == "attempt":
             row = range_row(start, entry, timings.get(token, {}), roles)
+            # Attempts precede adapter validation. A rejected request might
+            # carry arbitrary JSON instead of numeric bounds.
+            for field in ("offset", "length"):
+                if type(row[field]) is not int:
+                    row[field] = None
             row["state"] = "complete" if token in observed else "late" if token in successes else "failed"
             rows.append(row)
     return rows
