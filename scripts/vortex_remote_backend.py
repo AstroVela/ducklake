@@ -9,12 +9,14 @@ from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from email.errors import MissingHeaderBodySeparatorDefect
+import argparse
 import base64
 import hashlib
 import http.client
 import json
 import re
 from select import POLLIN, poll
+import socket
 import ssl
 from urllib.parse import parse_qs, urlsplit
 import uuid
@@ -175,10 +177,28 @@ def http_request_guard(guard):
         _HTTP_REQUEST_GUARD.reset(token)
 
 
+def add_range_buffer_argument(parser):
+    def buffer_bytes(value):
+        size = int(value)
+        if not 0 < size <= MAX_RANGE_BYTES:
+            raise argparse.ArgumentTypeError(f"expected 1 to {MAX_RANGE_BYTES} bytes")
+        return size
+
+    parser.add_argument(
+        "--s3-range-rcvbuf-bytes", type=buffer_bytes, metavar="BYTES",
+        help=f"Minimum SO_RCVBUF on reusable S3 range connections (1..{MAX_RANGE_BYTES}, default: OS policy)",
+    )
+
+
 class RangeConnection:
     """At most one idle transport, owned and serialized by a single range view."""
 
-    def __init__(self):
+    def __init__(self, *, rcvbuf_bytes=None):
+        require(
+            rcvbuf_bytes is None or (type(rcvbuf_bytes) is int and 0 < rcvbuf_bytes <= MAX_RANGE_BYTES),
+            "BAD_RANGE_RECEIVE_BUFFER",
+        )
+        self._rcvbuf_bytes = rcvbuf_bytes
         self._connection = self._origin = self._guard = None
         self._registered = ExitStack()
 
@@ -211,6 +231,18 @@ class RangeConnection:
                 address, timeout, source, registered,
             )
         connection.connect()
+        # The same socket serves all ranges in this view. Leave OS autotuning
+        # alone unless a deployment explicitly requests a larger buffer.
+        minimum = self._rcvbuf_bytes
+        if minimum is not None:
+            sock = connection.sock
+            if sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < minimum:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, minimum)
+                # Kernels may clamp the request or include bookkeeping space.
+                require(
+                    sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) >= minimum,
+                    "RANGE_RECEIVE_BUFFER_TOO_SMALL",
+                )
         return connection
 
     def close(self):
@@ -265,7 +297,7 @@ def dispatch(ticket, body=None):
 
 
 class S3Objects:
-    def __init__(self, client, bucket, prefix):
+    def __init__(self, client, bucket, prefix, *, range_rcvbuf_bytes=None):
         endpoint = urlsplit(client.meta.endpoint_url)
         require(
             endpoint.scheme == "https" or (endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1"),
@@ -273,6 +305,10 @@ class S3Objects:
         )
         require(re.fullmatch(r"[a-z0-9/-]+/", prefix), "BAD_PREFIX")
         self.client, self.bucket, self.prefix = pin_s3_region(client), bucket, prefix
+        self.range_rcvbuf_bytes = range_rcvbuf_bytes
+
+    def range_connection(self):
+        return RangeConnection(rcvbuf_bytes=self.range_rcvbuf_bytes)
 
     def profile(self):
         versioning = self.client.get_bucket_versioning(Bucket=self.bucket)

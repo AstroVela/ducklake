@@ -406,11 +406,12 @@ class RemoteSearchServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
 def main():
     import boto3
     from vortex_postgres_metadata import TypedMetadata
-    from vortex_remote_backend import Backend, S3Objects, pinned_sdk_core, s3_client_config
+    from vortex_remote_backend import Backend, S3Objects, add_range_buffer_argument, pinned_sdk_core, s3_client_config
 
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("socket", "pg-schema", "s3-endpoint", "s3-region", "bucket", "prefix"):
         parser.add_argument("--" + name, required=True)
+    add_range_buffer_argument(parser)
     args = parser.parse_args()
     # The credential provider remains configurable for deployment; SDK
     # models, plugins and client-side monitoring are pinned by the adapter.
@@ -423,7 +424,7 @@ def main():
     backend = Backend(
         os.environ["DUCKLAKE_VORTEX_PG_DSN"],
         args.pg_schema,
-        S3Objects(client, args.bucket, args.prefix),
+        S3Objects(client, args.bucket, args.prefix, range_rcvbuf_bytes=args.s3_range_rcvbuf_bytes),
     )
 
     def stop(_signum, _frame):

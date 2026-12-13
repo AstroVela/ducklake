@@ -70,8 +70,8 @@ def row(i):
 
 
 class AuditedObjects(S3Objects):
-    def __init__(self, *args):
-        super().__init__(*args)
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.query_only = False
         self.ranges = []
         self.on_range = None
