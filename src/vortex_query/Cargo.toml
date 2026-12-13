@@ -23,7 +23,7 @@ serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
-vortex = { git = "https://github.com/AstroVela/vortex.git", rev = "610550ef7cbd5706ece4cfc6a46a79cc315f1a08", features = ["tokio"] }
-vortex-index = { git = "https://github.com/AstroVela/vortex.git", rev = "610550ef7cbd5706ece4cfc6a46a79cc315f1a08", features = ["file", "local-store", "range-io"] }
-vortex-index-spfresh = { git = "https://github.com/AstroVela/vortex.git", rev = "610550ef7cbd5706ece4cfc6a46a79cc315f1a08", features = ["native", "tiered-cache"] }
-vortex-onpair = { git = "https://github.com/AstroVela/vortex.git", rev = "610550ef7cbd5706ece4cfc6a46a79cc315f1a08" }
+vortex = { git = "https://github.com/AstroVela/vortex.git", rev = "bd7fe47274fa0bd0bd6773a25515889703a53db5", features = ["tokio"] }
+vortex-index = { git = "https://github.com/AstroVela/vortex.git", rev = "bd7fe47274fa0bd0bd6773a25515889703a53db5", features = ["file", "local-store", "range-io"] }
+vortex-index-spfresh = { git = "https://github.com/AstroVela/vortex.git", rev = "bd7fe47274fa0bd0bd6773a25515889703a53db5", features = ["native", "tiered-cache"] }
+vortex-onpair = { git = "https://github.com/AstroVela/vortex.git", rev = "bd7fe47274fa0bd0bd6773a25515889703a53db5" }
