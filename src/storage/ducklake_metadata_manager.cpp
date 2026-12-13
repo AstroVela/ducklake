@@ -638,30 +638,69 @@ bool DuckLakeMetadataManager::HasPostgresInlineRowsForFlush(const string &table_
 }
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
-// Only for fixed relations locked and checked by VerifyAttachedMetadata. Substitute
-// the schema last so a literal placeholder in a quoted name is never reinterpreted.
-static unique_ptr<QueryResult> QueryVortexInventory(DuckLakeTransaction &transaction, string query) {
+static unique_ptr<QueryResult> QueryVerifiedVortexMetadata(DuckLakeTransaction &transaction, string query) {
 	if (transaction.GetPostgresCaptureAccessSignature().empty()) {
 		throw InternalException("DuckLake Vortex inventory requires verified PostgreSQL metadata");
 	}
-	auto &catalog = transaction.GetCatalog();
-	query = StringUtil::Replace(query, "{METADATA_CATALOG}",
-	                            DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()));
-	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
-	                                                 DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
+	auto alias = DuckLakeUtil::SQLLiteralToString(transaction.GetCatalog().MetadataDatabaseName());
+	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias,
 	                                                 DuckLakeUtil::SQLLiteralToString(query)));
+}
+
+// Check row policies in the same PostgreSQL statement that reads each inventory.
+// Even an empty or completely filtered inventory must return the policy result.
+// Names come from fixed relations, never from physical inline table names.
+static unique_ptr<QueryResult> QueryVortexInventory(DuckLakeTransaction &transaction, const vector<string> &relations,
+                                                    string query, const string &order_by) {
+	auto schema = DuckLakeUtil::SQLIdentifierToString(transaction.GetCatalog().MetadataSchemaName());
+	string policies;
+	for (auto &relation : relations) {
+		if (!policies.empty()) {
+			policies += " OR ";
+		}
+		auto name = schema + "." + DuckLakeUtil::SQLIdentifierToString(relation);
+		policies += "pg_catalog.row_security_active(" + DuckLakeUtil::PostgresStringLiteral(name) + "::regclass)";
+	}
+	query = StringUtil::Replace(query, "{METADATA_CATALOG}", schema);
+	auto guarded = StringUtil::Format(R"(
+SELECT inventory.*, guard.filtered
+FROM (SELECT %s AS filtered) AS guard
+LEFT JOIN LATERAL (
+    SELECT entries.*, true AS present FROM (%s) AS entries WHERE NOT guard.filtered
+) AS inventory ON true
+ORDER BY %s
+)", policies, query, order_by);
+	return QueryVerifiedVortexMetadata(transaction, std::move(guarded));
+}
+
+template <class ROW>
+static bool HasVortexInventoryRow(QueryResult &result, const ROW &row) {
+	auto columns = result.ColumnCount();
+	if (row.template GetValue<bool>(columns - 1)) {
+		throw InvalidInputException("Vortex attachments require unfiltered DuckLake metadata");
+	}
+	return !row.IsNull(columns - 2);
 }
 
 vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadVortexInlineTableRegistry(TableIndex table_id,
                                                                                         DuckLakeSnapshot snapshot) {
 	constexpr idx_t MAX_INLINE_TABLES = 64;
 	// Exclude future layouts before applying the relation budget or probing their permissions.
-	auto result = QueryVortexInventory(
-	    transaction, StringUtil::Format("SELECT table_name, schema_version FROM {METADATA_CATALOG}.ducklake_inlined_data_tables "
-	                                    "WHERE table_id = %llu AND schema_version <= %llu "
-	                                    "ORDER BY schema_version, table_name LIMIT %llu",
-	                                    table_id.index, snapshot.schema_version, MAX_INLINE_TABLES + 1));
-	auto tables = ParseInlinedTableRegistry(*result);
+	auto query = StringUtil::Format(R"(
+SELECT table_name, schema_version FROM {METADATA_CATALOG}.ducklake_inlined_data_tables
+WHERE table_id = %llu AND schema_version <= %llu ORDER BY schema_version, table_name LIMIT %llu
+)", table_id.index, snapshot.schema_version, MAX_INLINE_TABLES + 1);
+	auto result = QueryVortexInventory(transaction, {"ducklake_inlined_data_tables"}, std::move(query),
+	                                   "schema_version, table_name");
+	if (result->HasError()) {
+		result->GetErrorObject().Throw("Failed to read DuckLake inline table registry: ");
+	}
+	vector<DuckLakeInlinedTableInfo> tables;
+	for (auto &row : *result) {
+		if (HasVortexInventoryRow(*result, row)) {
+			tables.push_back({row.GetValue<string>(0), row.GetValue<idx_t>(1)});
+		}
+	}
 	if (tables.size() > MAX_INLINE_TABLES) {
 		throw InvalidInputException("DuckLake Vortex inline table registry exceeds its relation budget");
 	}
@@ -895,7 +934,8 @@ DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnaps
 		// catalog in a single projection on this verified transaction.
 		auto read_catalog = [&](DuckLakeSnapshot s, string query) {
 			SubstituteSnapshotPlaceholders(s, query);
-			return QueryVortexInventory(transaction, std::move(query));
+			auto schema = DuckLakeUtil::SQLIdentifierToString(ducklake_catalog.MetadataSchemaName());
+			return QueryVerifiedVortexMetadata(transaction, StringUtil::Replace(query, "{METADATA_CATALOG}", schema));
 		};
 		return BuildCatalogForSnapshot(snapshot, read_catalog, ducklake_catalog.DataPath(), ducklake_catalog.Separator(),
 		                               false, true);
@@ -2514,24 +2554,27 @@ SELECT files.*, EXISTS (
     WHERE table_id = %llu AND begin_snapshot <= %llu AND (end_snapshot IS NULL OR end_snapshot > %llu)
       AND data_file_id IN (SELECT data_file_id FROM files)
 ) AS has_external_deletes
-FROM files ORDER BY data_file_id
+FROM files
 )", GetFileSelectList("ducklake_data_file"), table_id.index, snapshot.snapshot_id, snapshot.snapshot_id,
 	                                max_files + 1, table_id.index, snapshot.snapshot_id, snapshot.snapshot_id);
-	auto result = QueryVortexInventory(transaction, std::move(query));
+	auto result = QueryVortexInventory(transaction, {"ducklake_data_file", "ducklake_delete_file"}, std::move(query),
+	                                   "data_file_id");
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to read DuckLake Vortex snapshot inventory: ");
 	}
 	vector<DuckLakeVortexSnapshotFile> files;
 	idx_t total_rows = 0, total_bytes = 0;
+	bool has_external_deletes = false;
 	for (auto &row : *result) {
+		if (!HasVortexInventoryRow(*result, row)) {
+			continue;
+		}
 		if ((!row.IsNull(3) && row.GetValue<idx_t>(3) > snapshot.snapshot_id) || !row.IsNull(4)) {
 			throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached Vortex file needs a row filter or field mapping");
 		}
 		idx_t column = 5;
 		auto data = ReadDataFile(table, row, column, IsEncrypted());
-		if (row.GetValue<bool>(column)) {
-			throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached Vortex source has an external deletion file");
-		}
+		has_external_deletes = row.GetValue<bool>(column);
 		auto row_count = row.GetValue<idx_t>(1);
 		if (data.data_format != DataFileFormat::VORTEX || !data.encryption_key.empty()) {
 			throw InvalidInputException("Attached Vortex search requires unencrypted Vortex files");
@@ -2547,6 +2590,9 @@ FROM files ORDER BY data_file_id
 	}
 	if (files.empty() || files.size() > max_files) {
 		throw InvalidInputException("DuckLake Vortex snapshot has no source or exceeds its file count budget");
+	}
+	if (has_external_deletes) {
+		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached Vortex source has an external deletion file");
 	}
 	auto inlined_table = GetInlinedDeletionTableName(table_id, snapshot);
 	if (!inlined_table.empty()) {

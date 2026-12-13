@@ -168,26 +168,17 @@ def native_oracle(sql, catalog):
     )
 
 
-def wait_for_postgres(observer, pending, event, text, role="r6_single_slot", *, relation=None):
+def wait_for_postgres(observer, pending, event, text, role="r6_single_slot"):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         if pending.done():
             pending.result()
             raise AssertionError("The SQL statement finished before interruption")
-        if relation is not None:
-            # pg_stat_activity can truncate a long preflight before the target name.
-            match = observer.execute(
-                "SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid "
-                "WHERE a.usename=%s AND a.wait_event=%s AND l.locktype='relation' "
-                "AND NOT l.granted AND l.relation=to_regclass(%s)",
-                (role, event, relation),
-            ).fetchone()
-        else:
-            match = observer.execute(
-                "SELECT pid FROM pg_stat_activity WHERE usename=%s "
-                "AND wait_event=%s AND query LIKE %s",
-                (role, event, f"%{text}%"),
-            ).fetchone()
+        match = observer.execute(
+            "SELECT pid FROM pg_stat_activity WHERE usename=%s "
+            "AND wait_event=%s AND query LIKE %s",
+            (role, event, f"%{text}%"),
+        ).fetchone()
         if match:
             return match["pid"]
         time.sleep(0.01)
@@ -266,7 +257,7 @@ def check_cancelled_metadata(
                     f"LOCK TABLE native_meta.{table} IN ACCESS EXCLUSIVE MODE"
                 )
                 pending = pool.submit(reader, statement, "Interrupted")
-                wait_for_postgres(observer, pending, "relation", table, relation=f"native_meta.{table}")
+                wait_for_postgres(observer, pending, "relation", table)
                 interrupt(pending)
             if default_catalog:
                 reader("USE memory")
@@ -535,6 +526,17 @@ def check_postgres_tls(reader, services):
 def check_capture_inventories(reader, backend, name, original):
     statement = "SELECT attachment FROM ducklake_vortex_remote_source('quoted_reader','main','items')"
     with backend.connect() as postgres:
+        # A missing source relation is an identity change. Do not try to lock
+        # it in the initial catalog probe before validating its OID.
+        data_file = pg_sql.Identifier(name, "ducklake_data_file")
+        renamed = pg_sql.Identifier(name, "moved_data_file")
+        postgres.execute(pg_sql.SQL("ALTER TABLE {} RENAME TO moved_data_file").format(data_file))
+        try:
+            reader(statement, "DUCKLAKE_NATIVE_METADATA_CHANGED")
+        finally:
+            postgres.execute(pg_sql.SQL("ALTER TABLE {} RENAME TO ducklake_data_file").format(renamed))
+        assert describe(reader, "quoted_reader") == original
+
         # A warm schema cache must not mask newly enabled policies, including
         # policies on an empty relation or a registry with no visible layouts.
         for relation in ("ducklake_inlined_data_tables", "ducklake_data_file", "ducklake_delete_file"):
@@ -1472,7 +1474,8 @@ def check_postgres_catalog_lock_interrupt(args, writer, services, backend, data,
     schema = "catalog_lock_meta"
     attach(writer, services.dsn, "catalog_lock", directory, schema)
     create_table(writer, "catalog_lock", data, 128)
-    dsn = make_conninfo(services.dsn, application_name="r6_catalog_wait")
+    role = "r6_catalog_reader"
+    dsn = make_conninfo(services.dsn, user=role, application_name="r6_catalog_wait")
     probe = (
         "SELECT 1,'cache_gate',1 FROM catalog_lock_meta.r6_cache_gate "
         "WHERE ${SCHEMA}='catalog_lock_meta'"
@@ -1491,27 +1494,29 @@ def check_postgres_catalog_lock_interrupt(args, writer, services, backend, data,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         locker.execute(f"CREATE TABLE {schema}.r6_cache_gate(id bigint)")
+        locker.execute(f"CREATE ROLE {role} LOGIN BYPASSRLS")
+        locker.execute(f"GRANT USAGE ON SCHEMA {schema} TO {role}")
+        locker.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}")
         attach(reader, dsn, "catalog_lock", directory, schema, read_only=True)
         assert describe(reader, "catalog_lock")["file"]["rows"] == 128
         writer("CREATE TABLE catalog_lock.neighbor(id BIGINT)")
         # A nonempty tag forces the scanner catalog path whose lock is under test.
         writer("COMMENT ON TABLE catalog_lock.neighbor IS 'scanner lock test'")
-        reader("CALL pg_clear_cache()")
         reader("HOLDER SET pg_staleness_query_enabled=true")
         reader(f"HOLDER SET pg_staleness_query={literal(probe)}")
-        with locker.transaction():
-            locker.execute(
-                f"LOCK TABLE {schema}.r6_cache_gate IN ACCESS EXCLUSIVE MODE"
-            )
+
+        def pause_after_preflight(expected_error):
+            reader("CALL pg_clear_cache()")
+            locker.execute(f"LOCK TABLE {schema}.r6_cache_gate IN ACCESS EXCLUSIVE MODE")
             reader(
                 "START HOLDER SELECT count(*) FROM __ducklake_metadata_catalog_lock."
                 f"{schema}.ducklake_table"
             )
-            wait_for_postgres(observer, Future(), "relation", "r6_cache_gate", "r6")
+            wait_for_postgres(observer, Future(), "relation", "r6_cache_gate", role)
             pending = pool.submit(
                 reader,
                 "SELECT attachment FROM ducklake_vortex_remote_source('catalog_lock','main','items')",
-                "Interrupted",
+                expected_error,
             )
             deadline = time.monotonic() + 5
             # On this cold schema miss the auxiliary relation probe is the
@@ -1524,10 +1529,35 @@ def check_postgres_catalog_lock_interrupt(args, writer, services, backend, data,
                 time.sleep(0.01)
             time.sleep(0.05)
             assert not pending.done()
+            return pending
+
+        with locker.transaction():
+            pending = pause_after_preflight("Interrupted")
             os.kill(pid[0], signal.SIGUSR1)
             pending.result(timeout=3)
         reader("JOIN HOLDER")
-        assert describe(reader, "catalog_lock")["file"]["rows"] == 128
+        capture = describe(reader, "catalog_lock")
+        assert capture["file"]["rows"] == 128
+
+        # Locks on the inventory cannot prevent role changes during catalog
+        # loading. Losing BYPASSRLS must not make a live delete disappear.
+        writer("CREATE TABLE catalog_lock.sibling(id BIGINT)")
+        locker.execute(f"ALTER TABLE {schema}.ducklake_delete_file ENABLE ROW LEVEL SECURITY")
+        locker.execute(
+            f"INSERT INTO {schema}.ducklake_delete_file(delete_file_id,table_id,data_file_id,begin_snapshot) "
+            "VALUES (101,%s,%s,%s)",
+            (capture["table"]["table_id"], capture["file"]["id"], capture["snapshot_id"]),
+        )
+        with locker.transaction():
+            pending = pause_after_preflight("require unfiltered DuckLake metadata")
+            observer.execute(f"ALTER ROLE {role} NOBYPASSRLS")
+        pending.result(timeout=5)
+        reader("JOIN HOLDER")
+        locker.execute(f"ALTER TABLE {schema}.ducklake_delete_file DISABLE ROW LEVEL SECURITY")
+        reader(
+            "SELECT attachment FROM ducklake_vortex_remote_source('catalog_lock','main','items')",
+            "external deletion file",
+        )
 
 
 def check_postgres_pool_reset_interrupt(args, services, backend, root):
