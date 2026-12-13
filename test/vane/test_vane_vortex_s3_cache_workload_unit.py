@@ -65,6 +65,115 @@ def origin_events(*entries):
     return events
 
 
+class ColdRangeProfileTests(unittest.TestCase):
+    def test_receive_progress_uses_one_body_read_and_restores_methods(self):
+        class Socket:
+            def recv_into(self, buf):
+                buf[:] = b"ab"
+                return 2
+
+        class Response:
+            def read(self, n):
+                sizes.append(n)
+                a, b = bytearray(2), bytearray(2)
+                for block in (a, b):
+                    sock.recv_into(block)
+                return b"h" + a + b
+
+        class Channel:
+            def getresponse(self):
+                return reply
+
+        class Transport:
+            def open(self, *args):
+                return channel
+
+        sizes = []
+        sock, reply, channel, transport = Socket(), Response(), Channel(), Transport()
+        channel.sock = sock
+        for _ in range(2):
+            row = {}
+            with w.cold_profile.observe(transport, row):
+                response = transport.open().getresponse()
+                self.assertEqual(response.read(5), b"habab")
+            self.assertEqual((row["received_bytes"], row["receives"]), (4, 2))
+            self.assertEqual(row["longest_receive"]["bytes"], 2)
+            self.assertIn(row["longest_receive"]["previous_bytes"], (0, 2))
+            self.assertLessEqual(row["longest_receive"]["ns"], row["body_ns"])
+            self.assertLessEqual(row["headers_ns"] + row["body_ns"], row["stop"] - row["start"])
+            for obj, name in [(sock, "recv_into"), (channel, "getresponse"), (reply, "read"), (transport, "open")]:
+                self.assertNotIn(name, vars(obj))
+        self.assertEqual(sizes, [5, 5])
+
+    def test_buffered_body_and_failed_receive(self):
+        sock = Mock()
+        sock.recv_into = Mock(side_effect=TimeoutError("read"))
+        previous = sock.recv_into
+        row = {}
+        self.assertEqual(w.cold_profile.read_body(lambda n: b"abc", sock, row, 3), b"abc")
+        self.assertEqual((row["receives"], row["received_bytes"], row["longest_receive"]), (0, 0, None))
+        previous.assert_not_called()
+        with self.assertRaisesRegex(TimeoutError, "read"):
+            w.cold_profile.read_body(lambda: sock.recv_into(bytearray(3)), sock, {})
+        self.assertIs(sock.recv_into, previous)
+        previous.assert_called_once()
+
+    def fixture(self):
+        marks = [f"{key}={n * 100}" for n, (key, _) in enumerate(w.cold_profile.BOUNDARIES)]
+        encoded = ",".join(marks) + "\t[]"
+        entry = ("private-key", "private-version", 4096, 512)
+        events = origin_events(entry, entry)
+        timings = {
+            events[0][1]: dict(start=420, stop=490, headers_ns=10, body_ns=35),
+            events[2][1]: dict(start=710, stop=790, headers_ns=11, body_ns=62),
+        }
+        return encoded, events, timings, {entry[:2]: "source"}
+
+    def test_match_repeated_extent_by_attempt_and_isolate_projection(self):
+        encoded, events, timings, roles = self.fixture()
+        data, rows = w.cold_profile.decode(encoded, 0, 1000, events, timings, roles)
+        self.assertEqual(data, "[]")
+        self.assertEqual([r["stage"] for r in rows], ["base_rescore", "ranked_take"])
+        self.assertEqual([r["body_ns"] for r in rows], [35, 62])
+        self.assertEqual([r["adapter_ns"] for r in rows], [70, 80])
+        self.assertNotIn("private", json.dumps(rows))
+
+    def test_ambiguous_timestamps_and_unpaired_attempts_fail(self):
+        for mode in ("missing", "duplicate", "crossing", "mismatch", "late", "clock", "partial"):
+            with self.subTest(mode=mode):
+                encoded, events, timings, roles = self.fixture()
+                if mode == "missing":
+                    encoded = encoded.replace("remote_ann=300,", "")
+                elif mode == "duplicate":
+                    encoded = encoded.replace("remote_ann=300", "remote_ann=300,remote_ann=310")
+                elif mode == "crossing":
+                    timings[events[0][1]]["stop"] = 501
+                elif mode == "mismatch":
+                    events[1], events[3] = events[3], events[1]
+                elif mode == "late":
+                    events.pop()
+                elif mode == "clock":
+                    encoded = encoded.replace("remote_ann=300", "remote_ann=199")
+                else:
+                    timings[events[0][1]].pop("body_ns")
+                with self.assertRaisesRegex(ContractError, "COLD_PROFILE_"):
+                    w.cold_profile.decode(encoded, 0, 1000, events, timings, roles)
+
+    def test_capture_is_scoped_and_aborts_cleanly(self):
+        store = object.__new__(w.WorkloadObjects)
+        store.origin_lock, store.origin_events = Lock(), []
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            with store.capture_cold_ranges() as timings:
+                token = object()
+                self.assertIs(store.record_origin("attempt", token, ()), timings[token])
+                with self.assertRaisesRegex(ContractError, "COLD_PROFILE_ACTIVE"):
+                    with store.capture_cold_ranges():
+                        self.fail("nested trace accepted")
+                raise RuntimeError("cancelled")
+        self.assertIsNone(store.record_origin("attempt", object(), ()))
+        self.assertEqual(len(timings), 1)
+
+
 class WarmProfileTests(unittest.TestCase):
     def setUp(self):
         self.scale = 1_000_000
@@ -983,7 +1092,7 @@ class WorkloadTests(unittest.TestCase):
             return wrong
 
         with TemporaryDirectory() as directory:
-            workload.args = Mock(output_dir=Path(directory))
+            workload.args = Mock(output_dir=Path(directory), profile_cold_ranges=False)
             workload.prepared_client = Mock(return_value=nullcontext(Mock()))
             workload.measure = measure
             record = {"query_id": query.number}
