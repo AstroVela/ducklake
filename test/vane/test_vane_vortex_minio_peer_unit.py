@@ -3,6 +3,7 @@
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vortex_minio_peer as peer
 from vortex_remote_backend import ContractError
+from vortex_remote_services import MINIO_MAX_BYTES
 
 
 class PrivateInputs(unittest.TestCase):
@@ -96,6 +98,44 @@ class PrivateInputs(unittest.TestCase):
             details = peer.peer_failure("start_minio", AssertionError(message))
             self.assertEqual(details.get("check"), code)
             self.assertNotIn(message, str(details))
+
+    def test_reject_fifo_and_oversized_binary_without_copy(self):
+        out = self.path.parent / "server"
+        out.mkdir(mode=0o700)
+        fifo = out / "pipe"
+        os.mkfifo(fifo)
+        large = out / "sparse"
+        with large.open("wb") as f:
+            f.truncate(MINIO_MAX_BYTES + 1)
+        for source in (fifo, large):
+            args = Mock(output_dir=out, minio=source, address="192.0.2.2", port=9000)
+            with self.assertRaisesRegex(AssertionError, "bounded regular"), peer.PeerServer(args, {}):
+                self.fail("unexpected server")
+            self.assertEqual(set(out.iterdir()), {fifo, large})
+
+    def test_stop_during_copy_prevents_process_launch(self):
+        out = self.path.parent / "server"
+        out.mkdir(mode=0o700)
+        args = Mock(output_dir=out, minio=self.path, address="192.0.2.2", port=9000)
+        server = peer.PeerServer(args, {})
+        with patch.object(peer.Services, "prepare_minio", side_effect=lambda: setattr(server, "stopped", True)), \
+                patch.object(peer.Services, "start_s3") as start, self.assertRaisesRegex(ContractError, "CANCELLED"), \
+                server:
+            self.fail("unexpected server")
+        start.assert_not_called()
+        self.assertEqual(list(out.iterdir()), [])
+
+    def test_startup_timeout_releases_owned_paths(self):
+        out = self.path.parent / "server"
+        out.mkdir(mode=0o700)
+        args = Mock(output_dir=out, minio=self.path, address="192.0.2.2", port=9000)
+        with patch.object(peer.signal, "signal"), patch.object(peer.signal, "alarm") as alarm, \
+                patch.object(peer.Services, "prepare_minio", side_effect=lambda: peer.cancel(peer.signal.SIGALRM, None)), \
+                self.assertRaisesRegex(ContractError, "PEER_DEADLINE"):
+            peer.serve(args, {})
+        alarm.assert_any_call(55)
+        alarm.assert_called_with(0)
+        self.assertEqual(list(out.iterdir()), [])
 
     def test_failure_report_omits_exception_message_and_session(self):
         out = self.path.parent / "output"

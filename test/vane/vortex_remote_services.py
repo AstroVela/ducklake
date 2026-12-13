@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from vortex_remote_backend import pin_s3_region, pinned_sdk_core
 
 MINIO_SHA = "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f"
+MINIO_MAX_BYTES = 128 * 1024 * 1024
 
 
 def port():
@@ -292,9 +293,17 @@ class Services(LocalPostgres):
     def prepare_minio(self):
         # The new service root is 0700. Hash the actual private copy, not
         # the potentially replaced source, and use it for every restart.
-        with self.minio_source.open("rb") as source, self.minio.open("xb") as target:
-            self.owns_minio = True
-            shutil.copyfileobj(source, target, 1024 * 1024)
+        fd = os.open(self.minio_source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MINIO_MAX_BYTES:
+                raise AssertionError("Expected bounded regular MinIO executable")
+            with self.minio.open("xb") as target:
+                self.owns_minio = True
+                while chunk := source.read(1024 * 1024):
+                    if target.tell() + len(chunk) > info.st_size:
+                        raise AssertionError("MinIO executable grew during copy")
+                    target.write(chunk)
         digest = hashlib.sha256()
         with self.minio.open("rb") as binary:
             while chunk := binary.read(1024 * 1024):

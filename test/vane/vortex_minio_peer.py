@@ -63,6 +63,7 @@ class PeerServer(Services):
 
     def __init__(self, args, report):
         self.report = report
+        self.stopped = False
         endpoint(args.address, args.port)
         super().__init__(args.output_dir / "service", None, args.minio, args.output_dir / "objects",
                          s3_tls=True, private_socket=True)
@@ -73,16 +74,22 @@ class PeerServer(Services):
         self.root.mkdir(mode=0o700)
         return self.enter_minio()
 
+    def stage(self, name):
+        self.report["stage"] = name
+        require(not self.stopped, "PEER_CANCELLED")
+
     def prepare_minio(self):
-        self.report["stage"] = "verify_minio"
+        self.stage("verify_minio")
         super().prepare_minio()
 
     def start_s3(self):
-        self.report["stage"] = "start_minio"
+        self.stage("start_minio")
         super().start_s3()
-        self.report["stage"] = "create_bucket"
+        self.stage("create_bucket")
 
     def __exit__(self, *args):
+        # A startup timeout must not interrupt the bounded process shutdown.
+        signal.alarm(0)
         try:
             super().__exit__(*args)
         finally:
@@ -93,6 +100,7 @@ class PeerServer(Services):
 
 
 def prepare_session(server):
+    server.stage("certificate")
     with patch.dict(os.environ):
         os.environ.pop("SSL_CERT_FILE", None)
         expect_certificate_error(server.endpoint + "/minio/health/ready")
@@ -100,6 +108,7 @@ def prepare_session(server):
     grants = []
     store = S3Objects(server.root_client, server.bucket, PREFIX)
     for role, data in payloads().items():
+        server.stage("publish_" + role)
         key = PREFIX + role
         headers = dispatch(store.ticket(key, data=data, condition="*"), data)
         version = headers["x-amz-version-id"]
@@ -109,6 +118,7 @@ def prepare_session(server):
             ["s3:GetObjectVersion"], [f"arn:aws:s3:::{server.bucket}/{key}"],
             Condition={"StringEquals": {"s3:versionid": version}},
         ))
+    server.stage("issue_session")
     admin = fixed_sdk_session(REGION, {
         "aws_access_key_id": "r6-admin", "aws_secret_access_key": server.secret,
     })
@@ -120,15 +130,21 @@ def prepare_session(server):
             RoleArn="arn:aws:iam::000000000000:role/vortex-range-peer", RoleSessionName="vortex-range-peer",
             Policy=json.dumps(policy(grants), separators=(",", ":")), DurationSeconds=SESSION_SECONDS,
         )["Credentials"]
-    with closing(client(
-        server.endpoint, issued["AccessKeyId"], issued["SecretAccessKey"],
-        session_token=issued["SessionToken"], verify=str(server.s3_ca),
-    )) as reader:
-        target = dict(Bucket=server.bucket, Key=PREFIX + "source")
-        expect_denied(reader.get_object, **target)
-        expect_denied(reader.get_object, **target, VersionId=objects["index"]["version"])
-        expect_denied(reader.put_object, **target, Body=b"denied")
-        expect_denied(reader.delete_object, **target, VersionId=objects["source"]["version"])
+
+    def denied(stage, operation, **params):
+        # MinIO can retire a socket after a 403. Keep each negative control
+        # independent, with one attempt, before opening any measured connection.
+        server.stage(stage)
+        with closing(client(
+            server.endpoint, issued["AccessKeyId"], issued["SecretAccessKey"],
+            session_token=issued["SessionToken"], verify=str(server.s3_ca),
+        )) as reader:
+            expect_denied(getattr(reader, operation), Bucket=server.bucket, Key=PREFIX + "source", **params)
+
+    denied("deny_current", "get_object")
+    denied("deny_version", "get_object", VersionId=objects["index"]["version"])
+    denied("deny_put", "put_object", Body=b"denied")
+    denied("deny_delete", "delete_object", VersionId=objects["source"]["version"])
     return {
         "schema": 1, "address": server.s3_host, "port": server.s3_port, "bucket": server.bucket,
         "certificate": server.s3_ca.read_text(), "minio_sha256": server.minio_sha256,
@@ -138,36 +154,36 @@ def prepare_session(server):
 
 
 def serve(args, report):
-    stopped = False
+    server = PeerServer(args, report)
 
     def stop(*_):
-        nonlocal stopped
-        stopped = True
+        server.stopped = True
 
     # MinIO is in its own session. A remote terminal hangup must still stop it.
     for sig in STOP_SIGNALS:
         signal.signal(sig, stop)
+    signal.signal(signal.SIGALRM, cancel)
+    signal.alarm(55)
     path = args.output_dir / "session.json"
-    server = PeerServer(args, report)
     with server, closing(server.root_client), patch.dict(os.environ, {"SSL_CERT_FILE": str(server.s3_ca)}):
-        report["stage"] = "prepare"
         session = prepare_session(server)
+        signal.alarm(0)
         report["minio_sha256"] = server.minio_sha256
         report["certificate_sha256"] = hashlib.sha256(session["certificate"].encode()).hexdigest()
         report["untrusted_certificate"] = "rejected"
         report["read_only_controls"] = "passed"
-        report["stage"] = "serving"
+        server.stage("serving")
         try:
             # The only transferable file contains version-scoped temporary credentials.
             tmp = path.with_suffix(".tmp")
             with tmp.open("x") as f:
                 os.fchmod(f.fileno(), 0o600)
                 json.dump(session, f)
-            require(not stopped and server.s3.poll() is None, "PEER_SERVER_EXIT")
+            require(not server.stopped and server.s3.poll() is None, "PEER_SERVER_EXIT")
             tmp.rename(path)
             print("MinIO ready. Private session.json expires within 30 minutes.", flush=True)
             until = monotonic() + max(0, session["expires"] - time())
-            while monotonic() < until and not stopped:
+            while monotonic() < until and not server.stopped:
                 require(server.s3.poll() is None, "PEER_SERVER_EXIT")
                 sleep(0.25)
         finally:
@@ -382,6 +398,8 @@ def cancel(signum, _):
 def peer_failure(stage, error):
     details = failure_details(stage, error)
     codes = {
+        "Expected bounded regular MinIO executable": "PEER_MINIO_BAD_INPUT",
+        "MinIO executable grew during copy": "PEER_MINIO_INPUT_CHANGED",
         "Test service executable differs from repository pin": "PEER_MINIO_PIN_MISMATCH",
         "Owned test service exited before readiness": "PEER_MINIO_EARLY_EXIT",
         "Owned test service readiness deadline exceeded": "PEER_MINIO_READY_TIMEOUT",
@@ -402,16 +420,16 @@ def main():
     try:
         require(len(report["cpus"]) == 1, "PEER_ONE_CPU_PER_SIDE")
         with qualification_environment():
-            if args.mode == "serve":
-                serve(args, report)
-            else:
-                for sig in (*STOP_SIGNALS, signal.SIGALRM):
-                    signal.signal(sig, cancel)
-                signal.alarm(SESSION_SECONDS)
-                try:
+            try:
+                if args.mode == "serve":
+                    serve(args, report)
+                else:
+                    for sig in (*STOP_SIGNALS, signal.SIGALRM):
+                        signal.signal(sig, cancel)
+                    signal.alarm(SESSION_SECONDS)
                     run(args, report)
-                finally:
-                    signal.alarm(0)
+            finally:
+                signal.alarm(0)
         report.update(status="passed", stage="complete")
     except Exception as error:
         report["failure"] = peer_failure(report["stage"], error)
