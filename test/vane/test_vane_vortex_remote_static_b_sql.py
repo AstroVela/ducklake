@@ -1154,7 +1154,12 @@ def check_cache_recovery(args, server, store, query, index_key, posting_start, t
                 child.stdin.write(query + "\n")
                 child.stdin.flush()
                 assert parked.wait(10), "SQL did not reach a posting read after staging"
-                assert list(workspace.glob("query-*/*/manifest.json"))
+                (routing,) = workspace.glob("query-*")
+                (lease,) = routing.iterdir()
+                assert lease.name.startswith(".vortex-index-")
+                assert (lease / "spfresh" / "rows.bin").stat().st_mode & 0o777 == 0o400
+                assert not list(routing.glob("*/manifest.json"))
+                assert not (lease / "spfresh" / "native" / "postings.bin").exists()
                 child.kill()
                 assert child.wait(timeout=5) == -signal.SIGKILL
             finally:
@@ -1165,7 +1170,7 @@ def check_cache_recovery(args, server, store, query, index_key, posting_start, t
         store.on_range = None
     require_no_pins(backend)
     stale = set(workspace.glob("query-*"))
-    assert len(stale) == 2, "Expected abandoned staging and routing workspaces"
+    assert len(stale) == 1, "Expected one abandoned routing workspace"
     keep = cache / "other-file"
     keep.write_text("keep")
     archive = workspace / "query-archive"
@@ -1185,6 +1190,18 @@ def check_cache_recovery(args, server, store, query, index_key, posting_start, t
         rows = lease / "spfresh" / "rows.bin"
         identity = rows.stat()
         assert not (lease / "spfresh" / "native" / "postings.bin").exists()
+        # Deny the first recheck on a warm node. Cleanup must release the
+        # rejected reader and leave the verified files usable by a later query.
+        view = server.bound._materialization_view
+
+        def deny_recheck(*args, include_identity=True):
+            if not include_identity:
+                raise ContractError("READER_FENCED")
+            return view(*args, include_identity=True)
+
+        with patch.object(server.bound, "_materialization_view", deny_recheck):
+            sql(ranked_ids, "READER_FENCED")
+        require_no_pins(backend)
         assert json.loads(sql(ranked_ids)) == first
         require_no_pins(backend)
         assert set(workspace.glob("query-*")) == {archive, routing}

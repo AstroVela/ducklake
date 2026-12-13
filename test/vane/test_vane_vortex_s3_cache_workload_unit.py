@@ -120,8 +120,10 @@ class WarmProfileTests(unittest.TestCase):
                 events.append(f"{w.warm.NODE_MARKERS[phase]}=4100000")
             if name == "remote_admitted":
                 offsets = (100_000, 250_000, 400_000, 700_000, 900_000)
-                for (key, _), offset in zip(w.warm.BASE_OPEN_MARKERS, offsets, strict=True):
+                for (key, _), offset in zip(w.warm.base_open_markers(phase), offsets, strict=True):
                     events.append(f"{key}={stamp + offset}")
+                    if key == "remote_metadata_stage":
+                        events.extend(("remote_meta_read=8450000", "remote_meta_hash=8500000", "remote_meta_write=8600000"))
             if name == "remote_b_vectors":
                 events.extend(("remote_b_decode_10=11400000", "remote_b_distance=11600000", "remote_b_next=11800000"))
             if name == "remote_ranked_take":
@@ -332,6 +334,33 @@ class WarmProfileTests(unittest.TestCase):
         self.assertEqual(sample["base_open_transaction_ns"]["bundle_manifest"], 90_000)
         self.assertEqual(sample["base_open_recheck_count"]["source_open"], 1)
         self.assertEqual(sample["base_open_recheck_count"]["bundle_manifest"], 0)
+
+    def test_metadata_windows_and_files_partition_stage(self):
+        phase = "nvme_restart"
+        restart = self.response(phase=phase)
+        extra = ("remote_meta_hash=8610000,remote_meta_write=8620000,remote_meta_read=8630000,"
+                 "remote_meta_hash=8640000,remote_meta_write=8650000,")
+        response = restart.replace("remote_store_open=", extra + "remote_store_open=")
+        checks = [*self.checks[:2], ("reader", False, 8_450_000, 8_470_000), *self.checks[2:]]
+        _, sample = self.decode(checks, phase=phase, response=response)
+        self.assertEqual(sample["metadata_stages"].count("read"), 2)
+        self.assertEqual(sample["metadata_ns"], {"files": 120_000, "read": 60_000, "hash": 120_000})
+        self.assertEqual(sample["metadata_recheck_count"], {"files": 0, "read": 1, "hash": 0})
+        self.assertEqual(sample["metadata_transaction_ns"], {"files": 30_000, "read": 50_000, "hash": 10_000})
+        _, warm = self.decode(self.checks)
+        self.assertEqual(warm["metadata_ns"], {"reuse": 300_000})
+        for bad in (
+            restart.replace("remote_metadata_stage=", "remote_metadata_reuse="),
+            restart.replace("remote_meta_read=8450000,", ""),
+            restart.replace("remote_meta_hash=", "remote_meta_write="),
+            restart.replace("remote_meta_write=8600000,", ""),
+            restart.replace("remote_meta_hash=8500000", "remote_meta_hash=8450000"),
+            restart.replace("remote_meta_write=8600000", "remote_meta_write=8700000"),
+        ):
+            with self.subTest(response=bad), self.assertRaises(ContractError):
+                self.decode(self.checks, phase=phase, response=bad)
+        with self.assertRaisesRegex(ContractError, "PROFILE_METADATA_REUSE"):
+            self.decode(self.checks, response=self.response().replace("remote_store_open=", extra + "remote_store_open="))
 
     def test_base_open_requires_exact_nested_timeline(self):
         good = self.response()

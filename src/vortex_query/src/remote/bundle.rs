@@ -1,18 +1,26 @@
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use ring::digest::{Context, SHA256};
 
 use vortex::buffer::{Alignment, ByteBuffer};
-use vortex::error::{VortexResult, vortex_ensure, vortex_err};
-use vortex::io::{VortexReadAt, tiered_read_at::TieredReadScope};
+use vortex::error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex::io::{ReadAuthorization, VortexReadAt, tiered_read_at::TieredReadScope};
 use vortex_index::file::file_version;
 use vortex_index::store::{LocalGeneration, LocalIndexStore};
-use vortex_index::{Index, IndexArtifact, IndexMetadata, IndexProvider, IndexStore, Snapshot};
-use vortex_index_spfresh::{SPFRESH_FORMAT_VERSION, SPFRESH_ID};
+use vortex_index::{
+    Index, IndexArtifact, IndexMetadata, IndexProvider, IndexStore, LocalArtifactLease,
+    LocalIndexFiles, Snapshot,
+};
+use vortex_index_spfresh::{SPFRESH_FORMAT_VERSION, SPFRESH_ID, SpFreshRoutingCache};
 
-use super::Node;
-use super::broker::{BLOCK, Broker, Descriptor, MAX_OBJECT, MAX_RANGE};
+use super::broker::{BLOCK, Broker, Descriptor, MAX_OBJECT, MAX_RANGE, Object};
+use super::{MAX_RETAINED_ROUTING_BYTES, MAX_SOURCE_ROWS, Node};
 use crate::{LIMITS, provider};
 
 const MAGIC: &[u8; 8] = b"DLSPB001";
@@ -152,6 +160,7 @@ async fn stage_metadata(
                 .ok_or_else(|| vortex_err!("Invalid Static B artifact path"))?,
         )?;
         let mut staged = File::create_new(file)?;
+        let mut digest = Context::new(&SHA256);
         let mut written = 0u64;
         while written < artifact.size {
             if pending.is_empty() {
@@ -159,11 +168,16 @@ async fn stage_metadata(
                 // End non-final windows on cache block boundaries.
                 let limit = MAX_RANGE as u64 - cursor % BLOCK as u64;
                 let len = (end - cursor).min(limit) as usize;
+                check("remote_meta_read")?;
                 pending = read(reader, cursor, len).await?;
                 vortex_ensure!(pending.len() == len, "Short Static B metadata read");
             }
             let take = pending.len().min((artifact.size - written) as usize);
-            staged.write_all(&pending.as_slice()[..take])?;
+            let bytes = &pending.as_slice()[..take];
+            check("remote_meta_hash")?;
+            digest.update(bytes);
+            check("remote_meta_write")?;
+            staged.write_all(bytes)?;
             written += take as u64;
             pending = if take == pending.len() {
                 ByteBuffer::empty()
@@ -171,85 +185,296 @@ async fn stage_metadata(
                 pending.slice_unaligned(take..)
             };
         }
+        let checksum = format!(
+            "sha256:{:x}",
+            base16ct::HexDisplay(digest.finish().as_ref())
+        );
+        vortex_ensure!(
+            checksum == artifact.checksum,
+            "Static B artifact checksum mismatch: {}",
+            artifact.path
+        );
+        staged.set_permissions(fs::Permissions::from_mode(0o400))?;
     }
     Ok(())
+}
+
+// One immutable seal and its own Vortex routing slot are published together.
+// Cloning the outer Arc pins both through a concurrent generation replacement.
+// No cached object owns the query's broker, posting reader or authorization.
+struct Generation {
+    domain: String,
+    revision: u64,
+    object: Object,
+    metadata: IndexMetadata,
+    manifest_len: usize,
+    routes: Arc<SpFreshRoutingCache>,
+}
+
+#[derive(Default)]
+pub(super) struct Generations(Mutex<Option<Arc<Generation>>>);
+
+impl Generations {
+    async fn lookup(
+        &self,
+        domain: &str,
+        revision: u64,
+        object: &Object,
+        authorize: &ReadAuthorization,
+    ) -> VortexResult<Option<Arc<Generation>>> {
+        let latest = self
+            .0
+            .lock()
+            .map_err(|_| vortex_err!("Static B generation lock poisoned"))?
+            .clone();
+        let hit =
+            latest.filter(|g| g.revision == revision && g.domain == domain && &g.object == object);
+        if hit.is_some() {
+            // No tiered read guards a retained manifest. Pin the selected
+            // generation and release the slot lock before contacting the broker.
+            authorize().await?;
+        }
+        Ok(hit)
+    }
+
+    fn publish(&self, generation: Arc<Generation>) -> VortexResult<()> {
+        let old = self
+            .0
+            .lock()
+            .map_err(|_| vortex_err!("Static B generation lock poisoned"))?
+            .replace(generation);
+        // Native teardown and scratch cleanup can block.
+        drop(old);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Lease(tempfile::TempDir);
+
+impl LocalArtifactLease for Lease {
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+// A single open can transfer exactly one complete, already verified lease.
+// On a routing hit Vortex validates the inventory without asking for files.
+struct PinnedStore {
+    generation: Arc<Generation>,
+    posting: Arc<dyn VortexReadAt>,
+    lease: Mutex<Option<Lease>>,
+}
+
+#[async_trait]
+impl IndexStore for PinnedStore {
+    async fn read(&self, _: &IndexArtifact) -> VortexResult<Bytes> {
+        vortex_bail!("Static B supports only private files and bounded posting reads")
+    }
+
+    async fn write(&self, _: &str, _: Bytes) -> VortexResult<IndexArtifact> {
+        vortex_bail!("Static B is read-only")
+    }
+
+    fn range_reader(
+        &self,
+        artifact: &IndexArtifact,
+    ) -> VortexResult<Option<Arc<dyn VortexReadAt>>> {
+        if artifact.path != POSTING {
+            return Ok(None);
+        }
+        vortex_ensure!(
+            self.generation.metadata.artifacts.contains(artifact),
+            "Unsealed Static B posting"
+        );
+        Ok(Some(self.posting.clone()))
+    }
+
+    fn as_local_files(&self) -> Option<&dyn LocalIndexFiles> {
+        Some(self)
+    }
+}
+
+impl LocalIndexFiles for PinnedStore {
+    fn import_file(&self, _: &str, _: &Path) -> VortexResult<IndexArtifact> {
+        vortex_bail!("Static B is read-only")
+    }
+
+    fn validate_materialization(
+        &self,
+        files: &[IndexArtifact],
+        max_bytes: u64,
+    ) -> VortexResult<()> {
+        // verify_metadata rejected duplicates and layout bounded every size
+        // and their sum before this store was constructed.
+        let fixed = self
+            .generation
+            .metadata
+            .artifacts
+            .iter()
+            .filter(|a| a.path != POSTING);
+        vortex_ensure!(fixed.eq(files), "Static B fixed inventory mismatch");
+        vortex_ensure!(
+            files.iter().map(|a| a.size).sum::<u64>() <= max_bytes,
+            "Static B lease exceeds its byte budget"
+        );
+        Ok(())
+    }
+
+    fn materialize(
+        &self,
+        files: &[IndexArtifact],
+        root: &Path,
+        max_bytes: u64,
+    ) -> VortexResult<Box<dyn LocalArtifactLease>> {
+        self.validate_materialization(files, max_bytes)?;
+        let lease = self
+            .lease
+            .lock()
+            .map_err(|_| vortex_err!("Static B lease lock poisoned"))?
+            .take()
+            .ok_or_else(|| vortex_err!("Static B verified lease unavailable"))?;
+        vortex_ensure!(
+            lease.path().parent() == Some(root),
+            "Static B lease root mismatch"
+        );
+        Ok(Box::new(lease))
+    }
+}
+
+async fn prepare_lease(
+    reader: &dyn VortexReadAt,
+    root: &Path,
+    metadata: &[(&IndexArtifact, u64)],
+    check: &dyn Fn(&str) -> VortexResult<()>,
+) -> VortexResult<Lease> {
+    let directory = tempfile::Builder::new()
+        .prefix(".vortex-index-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)?;
+    stage_metadata(reader, directory.path(), metadata, check).await?;
+    Ok(Lease(directory))
+}
+
+async fn read_manifest(
+    reader: &dyn VortexReadAt,
+    size: u64,
+) -> VortexResult<(IndexMetadata, usize)> {
+    vortex_ensure!(
+        size >= HEADER_BYTES as u64,
+        "Static B index object is too small"
+    );
+    let header = read(reader, 0, HEADER_BYTES).await?;
+    vortex_ensure!(
+        header.len() == HEADER_BYTES && &header[..8] == MAGIC,
+        "Unsupported Static B bundle format"
+    );
+    let length = u32::from_le_bytes(
+        header[8..]
+            .try_into()
+            .map_err(|_| vortex_err!("Invalid Static B bundle header"))?,
+    ) as usize;
+    vortex_ensure!(
+        (1..=LIMITS.max_manifest_bytes).contains(&length) && (HEADER_BYTES + length) as u64 <= size,
+        "Invalid Static B manifest length"
+    );
+    let manifest = read(reader, HEADER_BYTES as u64, length).await?;
+    vortex_ensure!(manifest.len() == length, "Short Static B manifest");
+    let metadata = serde_json::from_slice(manifest.as_slice())
+        .map_err(|error| vortex_err!("Invalid Static B manifest: {error}"))?;
+    Ok((metadata, length))
 }
 
 pub(super) async fn open(
     descriptor: &Descriptor,
     broker: &Arc<Broker>,
     node: &Node,
-    scratch: &Path,
-    (snapshot, field): (&Snapshot, &str),
+    snapshot: &Snapshot,
+    field: &str,
     check: &dyn Fn(&str) -> VortexResult<()>,
 ) -> VortexResult<Arc<dyn Index>> {
     let domain = descriptor.sharing_domain();
-    let reader = descriptor
-        .index
-        .cached_reader(broker, &node.cache, &domain)?;
+    let object = &descriptor.index;
+    let routing = &node.routing;
+    let authorize = broker.authorization();
+    let cached = routing
+        .generations
+        .lookup(
+            &domain,
+            descriptor.index_revision,
+            object,
+            authorize.as_ref(),
+        )
+        .await?;
+    let (generation, reader) = if let Some(generation) = cached {
+        (generation, None)
+    } else {
+        let reader = object.cached_reader(broker, &node.cache, &domain)?;
+        let (metadata, manifest_len) = read_manifest(reader.as_ref(), object.size).await?;
+        let generation = Arc::new(Generation {
+            domain: domain.clone(),
+            revision: descriptor.index_revision,
+            object: object.clone(),
+            metadata,
+            manifest_len,
+            routes: Arc::new(SpFreshRoutingCache::new(
+                MAX_RETAINED_ROUTING_BYTES,
+                MAX_SOURCE_ROWS,
+            )),
+        });
+        (generation, Some(reader))
+    };
+    let metadata = &generation.metadata;
+    verify_metadata(metadata, snapshot, field)?;
+    let layout = layout(metadata, generation.manifest_len)?;
     vortex_ensure!(
-        descriptor.index.size >= HEADER_BYTES as u64,
-        "Static B index object is too small"
-    );
-    let header = read(reader.as_ref(), 0, HEADER_BYTES).await?;
-    vortex_ensure!(&header[..8] == MAGIC, "Unsupported Static B bundle format");
-    let length = u32::from_le_bytes(
-        header[8..12]
-            .try_into()
-            .map_err(|_| vortex_err!("Invalid Static B bundle header"))?,
-    ) as usize;
-    vortex_ensure!(
-        (1..=LIMITS.max_manifest_bytes).contains(&length)
-            && (HEADER_BYTES + length) as u64 <= descriptor.index.size,
-        "Invalid Static B manifest length"
-    );
-    let manifest = read(reader.as_ref(), HEADER_BYTES as u64, length).await?;
-    let metadata: IndexMetadata = serde_json::from_slice(manifest.as_slice())
-        .map_err(|error| vortex_err!("Invalid Static B manifest: {error}"))?;
-    verify_metadata(&metadata, snapshot, field)?;
-    let layout = layout(&metadata, length)?;
-    vortex_ensure!(
-        layout.size == descriptor.index.size,
+        layout.size == object.size,
         "Static B bundle length mismatch"
     );
 
-    check("remote_metadata_stage")?;
-    let generation = LocalGeneration {
-        generation: metadata.generation.clone(),
-        manifest: IndexArtifact {
-            path: "manifest.json".into(),
-            size: length as u64,
-            checksum: file_version(manifest.as_slice()),
-        },
+    let root = routing.workspace.path();
+    let lease = if let Some(reader) = reader {
+        check("remote_metadata_stage")?;
+        Some(prepare_lease(reader.as_ref(), root, &layout.metadata, check).await?)
+    } else {
+        check("remote_metadata_reuse")?;
+        None
     };
-    let generation_path = scratch.join(&generation.generation);
-    let artifacts = generation_path.join("artifacts");
-    fs::create_dir_all(&artifacts)?;
-    fs::write(generation_path.join("manifest.json"), manifest.as_slice())?;
-    stage_metadata(reader.as_ref(), &artifacts, &layout.metadata, check).await?;
     check("remote_store_open")?;
-    let posting = descriptor.index.posting_reader(
-        broker,
-        &domain,
-        layout.posting_start,
-        layout.posting.size,
-    )?;
-    let (store, metadata) = LocalIndexStore::prepare_open(scratch, &generation, snapshot, LIMITS)?
-        .with_external_artifact(layout.posting, posting)?;
+    let publish = lease.is_some()
+        && layout
+            .metadata
+            .iter()
+            .map(|(artifact, _)| artifact.size)
+            .sum::<u64>()
+            <= MAX_RETAINED_ROUTING_BYTES;
+    let posting =
+        object.posting_reader(broker, &domain, layout.posting_start, layout.posting.size)?;
+    let store = Arc::new(PinnedStore {
+        generation: generation.clone(),
+        posting,
+        lease: Mutex::new(lease),
+    });
     check("remote_provider_open")?;
-    let scope = TieredReadScope::new(domain.into(), broker.authorization())?;
-    provider(node.routing.workspace.path())?
+    let scope = TieredReadScope::new(domain.into(), authorize)?;
+    let index = provider(root)?
         .with_posting_cache(node.cache.clone(), scope)
-        .with_routing_cache(node.routing.cache.clone())
-        .open(&metadata, store)
-        .await
+        .with_routing_cache(generation.routes.clone())
+        .open(metadata, store)
+        .await?;
+    // The source binding bounds rows by MAX_SOURCE_ROWS and the raw provider
+    // verifies complete row coverage before publishing its routing slot.
+    if publish {
+        routing.generations.publish(generation)?;
+    }
+    Ok(index)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
-    use futures::future::BoxFuture;
+    use futures::{FutureExt, future::BoxFuture};
     use vortex::array::buffer::BufferHandle;
 
     use super::*;
@@ -285,7 +510,7 @@ mod tests {
         IndexArtifact {
             path: path.to_owned(),
             size: size as u64,
-            checksum: String::new(),
+            checksum: file_version(&vec![0u8; size]),
         }
     }
 
@@ -299,9 +524,10 @@ mod tests {
             artifact("spfresh/rows", 7),
         ];
         let mut end = start;
-        let metadata = files.map(|a| {
+        let metadata = files.map(|mut a| {
             let offset = end;
             end += a.size as usize;
+            a.checksum = file_version(&(offset..end).map(|i| (i % 251) as u8).collect::<Vec<_>>());
             (a, offset as u64)
         });
         let entries = metadata
@@ -347,8 +573,9 @@ mod tests {
             short_at: None,
         };
         let interrupt = |stage: &str| {
-            assert_eq!(stage, "remote_wait");
-            vortex_ensure!(!scratch.path().join("head").exists(), "cancelled");
+            if stage == "remote_wait" {
+                vortex_ensure!(!scratch.path().join("head").exists(), "cancelled");
+            }
             Ok(())
         };
         let entries = [(&head, 0), (&rows, 3)];
@@ -382,6 +609,157 @@ mod tests {
             );
             assert!(!scratch.path().join("rows").exists());
         }
+        Ok(())
+    }
+
+    fn seal() -> serde_json::Value {
+        serde_json::json!({
+            "role": "index", "key": "index.bin", "version": "v1", "etag": "e1",
+            "size": BLOCK + 1, "sha": "0".repeat(64), "range_hashes": "1".repeat(128)
+        })
+    }
+
+    fn generation(revision: u64) -> Arc<Generation> {
+        let metadata = IndexMetadata {
+            format_version: 1,
+            name: "vector".into(),
+            generation: "generation-a".into(),
+            backend: SPFRESH_ID.into(),
+            backend_version: SPFRESH_FORMAT_VERSION,
+            snapshot: Snapshot {
+                dataset_id: "table".into(),
+                version: "1".into(),
+                schema_fingerprint: "schema".into(),
+                files: vec![vortex_index::SourceFile {
+                    id: 1,
+                    uri: "data".into(),
+                    version: "v1".into(),
+                    row_count: 128,
+                }],
+            },
+            fields: vec!["vector".into()],
+            covered_files: vec![1],
+            artifacts: vec![artifact("rows", 5), artifact(POSTING, 1)],
+        };
+        Arc::new(Generation {
+            domain: "table".into(),
+            revision,
+            object: serde_json::from_value(seal()).unwrap(),
+            manifest_len: serde_json::to_vec(&metadata).unwrap().len(),
+            metadata,
+            routes: Arc::new(SpFreshRoutingCache::new(
+                MAX_RETAINED_ROUTING_BYTES,
+                MAX_SOURCE_ROWS,
+            )),
+        })
+    }
+
+    fn allow() -> BoxFuture<'static, VortexResult<()>> {
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    #[tokio::test]
+    async fn reuse_requires_an_exact_seal_and_pins_the_selected_generation() -> VortexResult<()> {
+        let cache = Generations::default();
+        let first = generation(1);
+        let object = first.object.clone();
+        cache.publish(first.clone())?;
+        assert!(cache.lookup("other", 1, &object, &allow).await?.is_none());
+        assert!(cache.lookup("table", 2, &object, &allow).await?.is_none());
+        for (key, value) in [
+            ("role", "source".into()),
+            ("key", "other".into()),
+            ("version", "v2".into()),
+            ("etag", "e2".into()),
+            ("size", (BLOCK + 2).into()),
+            ("sha", "1".repeat(64).into()),
+            ("range_hashes", "0".repeat(128).into()),
+        ] {
+            let mut changed = seal();
+            changed[key] = value;
+            let changed = serde_json::from_value(changed).unwrap();
+            assert!(
+                cache.lookup("table", 1, &changed, &allow).await?.is_none(),
+                "{key}"
+            );
+        }
+        let pinned = cache.lookup("table", 1, &object, &allow).await?.unwrap();
+        assert!(Arc::ptr_eq(&pinned, &first));
+        drop(first);
+        cache.publish(generation(2))?;
+        assert!(cache.lookup("table", 1, &object, &allow).await?.is_none());
+        let second = cache.lookup("table", 2, &object, &allow).await?.unwrap();
+        assert!(!Arc::ptr_eq(&pinned.routes, &second.routes));
+        let mut snapshot = pinned.metadata.snapshot.clone();
+        verify_metadata(&pinned.metadata, &snapshot, "vector")?;
+        assert!(verify_metadata(&pinned.metadata, &snapshot, "other").is_err());
+        snapshot.version = "2".into();
+        assert!(verify_metadata(&pinned.metadata, &snapshot, "vector").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_denied_hit_cannot_return_the_pinned_manifest_or_turn_into_a_miss() -> VortexResult<()>
+    {
+        let cache = Arc::new(Generations::default());
+        let first = generation(1);
+        cache.publish(first.clone())?;
+        let slot = cache.clone();
+        let deny = move || {
+            assert!(slot.0.try_lock().is_ok());
+            futures::future::ready(Err(vortex_err!("revoked"))).boxed()
+        };
+        let denied = cache.lookup("table", 1, &first.object, &deny).await;
+        assert!(matches!(denied, Err(e) if e.to_string().contains("revoked")));
+        let next = cache
+            .lookup("table", 1, &first.object, &allow)
+            .await?
+            .unwrap();
+        assert!(Arc::ptr_eq(&next, &first));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lease_is_verified_and_transferred_only_once() -> VortexResult<()> {
+        let root = tempfile::tempdir()?;
+        let generation = generation(1);
+        let files = &generation.metadata.artifacts;
+        let fixed = &files[..1];
+        let entries = [(&fixed[0], 0)];
+        let corrupt = ByteBuffer::from(vec![1u8; 5]);
+        let error = prepare_lease(&corrupt, root.path(), &entries, &|_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("checksum mismatch"));
+        assert!(root.path().read_dir()?.next().is_none());
+
+        let source = ByteBuffer::from(vec![0u8; 5]);
+        let lease = prepare_lease(&source, root.path(), &entries, &|_| Ok(())).await?;
+        let path = lease.path().to_owned();
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(path.join("rows"))?.permissions().mode() & 0o777,
+            0o400
+        );
+        let store = PinnedStore {
+            generation: generation.clone(),
+            posting: Arc::new(ByteBuffer::from(vec![0u8; 1])),
+            lease: Mutex::new(Some(lease)),
+        };
+        assert!(store.range_reader(&fixed[0])?.is_none());
+        assert!(store.range_reader(&artifact(POSTING, 2)).is_err());
+        assert!(store.range_reader(&files[1])?.is_some());
+        assert!(store.materialize(fixed, root.path(), 4).is_err());
+        assert!(store.materialize(files, root.path(), 6).is_err());
+        assert!(store.materialize(&[], root.path(), 5).is_err());
+        let transferred = store.materialize(fixed, root.path(), 5)?;
+        assert_eq!(transferred.path(), path);
+        store.validate_materialization(fixed, 5)?;
+        assert!(store.materialize(fixed, root.path(), 5).is_err());
+        drop(store);
+        assert_eq!(fs::read(path.join("rows"))?, [0u8; 5]);
+        drop(transferred);
+        assert!(!path.exists());
         Ok(())
     }
 }

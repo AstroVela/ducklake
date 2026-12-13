@@ -35,7 +35,7 @@ pub(super) enum Role {
     Index,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Object {
     pub key: String,
