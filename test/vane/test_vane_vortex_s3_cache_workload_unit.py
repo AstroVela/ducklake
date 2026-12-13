@@ -398,6 +398,34 @@ class WarmProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ContractError, "PROFILE_"):
                     w.cold_profile.first_get(0, native, requests, trace)
 
+    def test_invalid_opening_keeps_failed_range_evidence_after_broker_join(self):
+        native, _, trace = self.cold_opening()
+        workload = object.__new__(w.Workload)
+        workload.store = Mock(origin_lock=Lock(), origin_events=[])
+        workload.deadline = 100
+        entry = ("private-key", "private-version", 4096, 512)
+        workload.object_roles = {entry[:2]: "source"}
+        events = origin_events(entry)
+        timings = {events[0][1]: dict(start=8_190_000, stop=8_240_000, headers_ns=100, body_ns=200)}
+
+        def sql(*_, **__):
+            workload.store.origin_events.extend(events)
+            marks = (f"{k}={t}" for k, t in native if k != "remote_node_opened")
+            return ",".join(marks) + "\t[]"
+
+        sample = {}
+        with (patch.object(w, "monotonic", return_value=1), patch.object(w, "perf_counter_ns", side_effect=(0, self.end)),
+              self.assertRaisesRegex(ContractError, "COLD_PROFILE_OPEN_SEQUENCE")):
+            workload.measure(sql, w.Query(0, [0.] * w.DIMENSION, None), sample, cold_trace=(timings, trace))
+        self.assertNotIn("first_get", sample)
+        self.assertNotIn("cold_ranges", sample)
+        self.assertNotIn("failed_cold_ranges_after_join", sample)
+        workload.finish_origin_accounting({"pairs": [{"cold": sample}]}, 0, len(events), complete=False)
+        row, = sample["failed_cold_ranges_after_join"]
+        self.assertEqual((row["state"], row["body_ns"]), ("complete", 200))
+        self.assertNotIn("stage", row)
+        self.assertNotIn("private", json.dumps(sample))
+
     def test_first_get_summary_ranks_the_actual_prefix_and_breaks_ties_by_id(self):
         pairs = []
         for i in range(100):

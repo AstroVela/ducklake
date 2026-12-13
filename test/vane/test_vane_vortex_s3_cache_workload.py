@@ -1028,10 +1028,11 @@ class Workload:
                 timings, trace = cold_trace
                 with self.store.origin_lock:
                     events = self.store.origin_events[mark:end]
-                response, sample["cold_ranges"], native = cold_profile.decode(
-                    response, start, stop, events, timings, self.object_roles,
-                )
-                sample["first_get"] = cold_profile.first_get(start, native, sample["cold_ranges"], trace)
+                response, ranges, native = cold_profile.decode(response, start, stop, events, timings, self.object_roles)
+                first_get = cold_profile.first_get(start, native, ranges, trace)
+                # Publish together. An invalid opening timeline must still
+                # take the failed-query path after the broker has joined.
+                sample.update(cold_ranges=ranges, first_get=first_get)
             elif profile is not None:
                 # Use the validated cold result to require the exact B/F/T
                 # business routes on the same-process repeat.
