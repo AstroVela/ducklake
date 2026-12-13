@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           repository: AstroVela/vortex
-          ref: d4fc38b1f84dfd2ee4805b687ad08df3dc7fb771
+          ref: 18a9dbd826ce7c4b75179ad94d01086714bae93e
           path: vortex-source
           persist-credentials: false
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0

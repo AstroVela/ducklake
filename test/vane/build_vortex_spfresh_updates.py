@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 
 SPFRESH = "5893eb61ee3b18610b6b00f1939be7dae1af8904"
-VORTEX = "d4fc38b1f84dfd2ee4805b687ad08df3dc7fb771"
+VORTEX = "18a9dbd826ce7c4b75179ad94d01086714bae93e"
 HERE = Path(__file__).resolve().parent
 
 
