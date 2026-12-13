@@ -172,7 +172,7 @@ class ColdRangeProfileTests(unittest.TestCase):
     def test_match_repeated_extent_by_attempt_and_isolate_projection(self):
         encoded, events, timings, roles = self.fixture()
         before = {key: dict(row) for key, row in timings.items()}
-        data, rows = w.cold_profile.decode(encoded, 0, 1000, events, timings, roles)
+        data, rows, _ = w.cold_profile.decode(encoded, 0, 1000, events, timings, roles)
         self.assertEqual(timings, before)
         self.assertEqual(data, "[]")
         self.assertEqual([r["stage"] for r in rows], ["base_rescore", "ranked_take"])
@@ -198,7 +198,7 @@ class ColdRangeProfileTests(unittest.TestCase):
         sample = {}
         with (patch.object(w, "monotonic", return_value=1), patch.object(w, "perf_counter_ns", side_effect=(10, 900)),
               self.assertRaisesRegex(TimeoutError, "SQL deadline")):
-            workload.measure(sql, w.Query(0, [0.] * w.DIMENSION, None), sample, cold_timings=timings)
+            workload.measure(sql, w.Query(0, [0.] * w.DIMENSION, None), sample, cold_trace=(timings, None))
         self.assertNotIn("cold_ranges", sample)
         self.assertNotIn("latency_ns", sample)
         workload.store.origin_events.append(late)
@@ -329,6 +329,120 @@ class WarmProfileTests(unittest.TestCase):
                     events.extend(("remote_take_f_read=15400000", "remote_take_f_decode=15700000"))
                 events.append("remote_take_restore=15900000")
         return ",".join(events) + '\t{"hits":[]}'
+
+    def cold_opening(self):
+        # These markers use the same driver as a restarted worker. The
+        # first GET and its initial recheck both fit in source_open.
+        raw = self.response(phase="nvme_restart").split("\t")[0]
+        native = [(k, int(t)) for k, t in (entry.split("=") for entry in raw.split(","))]
+        requests = [dict(stage="base_index_open", role="source", start_ns=8_190_000, adapter_ns=50_000)]
+        checks = [self.checks[0], ("reader", False, 8_110_000, 8_150_000), *self.checks[2:]]
+        trace = w.warm.WarmTrace(checks, list(self.events), self.frames(checks), closed_reader="reader")
+        return native, requests, trace
+
+    def test_first_get_ends_before_adapter_and_counts_each_check_once(self):
+        native, requests, trace = self.cold_opening()
+        profile = w.cold_profile.first_get(0, native, requests, trace)
+        self.assertEqual(profile["elapsed_ns"], requests[0]["start_ns"])
+        self.assertEqual(profile["stage_offsets_ns"], [
+            0, 1_000_000, 2_000_000, 3_000_000, 4_000_000, 7_000_000, 8_000_000, 8_100_000, 8_190_000,
+        ])
+        self.assertEqual(sum(profile["stage_ns"].values()), profile["elapsed_ns"])
+        for field, stage in (("capture", "native_capture"), ("local", "local_prepare"),
+                             ("admission", "broker_admission")):
+            self.assertEqual(sum(profile[field + "_ns"].values()), profile["stage_ns"][stage])
+        self.assertEqual(profile["capture_ns"]["snapshot"], 100_000)
+        self.assertEqual(profile["local_ns"], {"acquire_node": 100_000, "prepare_files": 2_900_000})
+        self.assertEqual(profile["admission_ns"]["postgres_connect"], 100_000)
+        self.assertEqual(profile["admission_ns"]["initial_check"], 50_000)
+        self.assertEqual(profile["recheck_offsets_ns"], [[8_110_000, 8_150_000]])
+        self.assertEqual((profile["recheck_ns"], profile["transaction_ns"]), (40_000, 38_000))
+        self.assertNotIn("reader", json.dumps(profile))
+
+    def test_first_get_rejects_ambiguous_opening_or_broker_checks(self):
+        for mode in ("missing", "reused", "duplicate", "order", "empty", "index", "early", "late", "owner",
+                     "initial", "admission", "recheck", "frame", "crossing", "no_check"):
+            with self.subTest(mode=mode):
+                native, requests, trace = self.cold_opening()
+                if mode == "missing":
+                    native.pop(3)
+                elif mode == "reused":
+                    native[10] = ("remote_node_reused", 4_100_000)
+                elif mode == "duplicate":
+                    native.append(("remote_open", self.end))
+                elif mode == "order":
+                    native[11] = ("remote_open_f", 4_000_000)
+                elif mode == "empty":
+                    requests.clear()
+                elif mode == "index":
+                    requests[0]["role"] = "index"
+                elif mode == "early":
+                    requests[0]["start_ns"] = 8_090_000
+                elif mode == "late":
+                    requests[0]["adapter_ns"] = 61_000
+                elif mode == "owner":
+                    trace.closed_reader = "other"
+                elif mode == "initial":
+                    trace.checks[0] = ("reader", True, 7_600_000, 7_700_000)
+                elif mode == "admission":
+                    trace.admission.pop(1)
+                elif mode == "recheck":
+                    trace.checks[1] = ("other", False, 8_110_000, 8_150_000)
+                elif mode == "frame":
+                    trace.transactions[0] = (8_120_000, 8_151_000)
+                elif mode == "crossing":
+                    trace.checks[1] = ("reader", False, 8_110_000, 8_190_001)
+                elif mode == "no_check":
+                    trace.checks.pop(1)
+                    trace.transactions.pop(0)
+                with self.assertRaisesRegex(ContractError, "PROFILE_"):
+                    w.cold_profile.first_get(0, native, requests, trace)
+
+    def test_invalid_opening_keeps_failed_range_evidence_after_broker_join(self):
+        native, _, trace = self.cold_opening()
+        workload = object.__new__(w.Workload)
+        workload.store = Mock(origin_lock=Lock(), origin_events=[])
+        workload.deadline = 100
+        entry = ("private-key", "private-version", 4096, 512)
+        workload.object_roles = {entry[:2]: "source"}
+        events = origin_events(entry)
+        timings = {events[0][1]: dict(start=8_190_000, stop=8_240_000, headers_ns=100, body_ns=200)}
+
+        def sql(*_, **__):
+            workload.store.origin_events.extend(events)
+            marks = (f"{k}={t}" for k, t in native if k != "remote_node_opened")
+            return ",".join(marks) + "\t[]"
+
+        sample = {}
+        with (patch.object(w, "monotonic", return_value=1), patch.object(w, "perf_counter_ns", side_effect=(0, self.end)),
+              self.assertRaisesRegex(ContractError, "COLD_PROFILE_OPEN_SEQUENCE")):
+            workload.measure(sql, w.Query(0, [0.] * w.DIMENSION, None), sample, cold_trace=(timings, trace))
+        self.assertNotIn("first_get", sample)
+        self.assertNotIn("cold_ranges", sample)
+        self.assertNotIn("failed_cold_ranges_after_join", sample)
+        workload.finish_origin_accounting({"pairs": [{"cold": sample}]}, 0, len(events), complete=False)
+        row, = sample["failed_cold_ranges_after_join"]
+        self.assertEqual((row["state"], row["body_ns"]), ("complete", 200))
+        self.assertNotIn("stage", row)
+        self.assertNotIn("private", json.dumps(sample))
+
+    def test_first_get_summary_ranks_the_actual_prefix_and_breaks_ties_by_id(self):
+        pairs = []
+        for i in range(100):
+            native, requests, trace = self.cold_opening()
+            requests[0]["start_ns"] += min(i, 98) * 100
+            profile = w.cold_profile.first_get(0, native, requests, trace)
+            pairs.append({"query_id": i, "group": "filtered" if i % 2 else "unfiltered",
+                          "cold": {"latency_ns": self.end - i, "first_get": profile}})
+        summary = w.summarize_first_get(pairs[::-1])
+        self.assertEqual(summary["all"]["queries"], 100)
+        self.assertEqual(summary["filtered"]["queries"], 50)
+        self.assertEqual(summary["unfiltered"]["tail"]["max"]["query_id"], 98)
+        for field, i in (("p95", 94), ("p99", 98), ("max", 99)):
+            tail = summary["all"]["tail"][field]
+            self.assertEqual(tail["query_id"], i)
+            self.assertEqual(tail["elapsed_ns"], sum(tail["stage_ns"].values()))
+            self.assertEqual(summary["all"][field + "_ms"], round(tail["elapsed_ns"] / 1e6, 3))
 
     def test_restart_requires_new_node_and_warm_requires_reuse(self):
         for phase, other in (("nvme_restart", "same_process_repeat"), ("same_process_repeat", "nvme_restart")):

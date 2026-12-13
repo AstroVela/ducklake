@@ -981,10 +981,10 @@ class Workload:
 
     def measure(
         self, sql, query, sample, *, timeline=None, record=None, device_stage=None, gap=None,
-        profile=None, cold_timings=None,
+        profile=None, cold_trace=None,
     ):
         statement = query.statement()
-        if profile is not None or cold_timings is not None:
+        if profile is not None or cold_trace is not None:
             statement = "PROFILE VORTEX " + statement
         remaining = self.deadline - monotonic()
         require(remaining > 0, "WORKLOAD_TIME_BUDGET")
@@ -1024,13 +1024,16 @@ class Workload:
             sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
             self.observe_ranges(mark, sample, end)
             require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
-            if cold_timings is not None:
+            if cold_trace is not None:
+                timings, trace = cold_trace
                 with self.store.origin_lock:
                     events = self.store.origin_events[mark:end]
-                response, sample["cold_ranges"] = cold_profile.decode(
-                    response, start, stop, events, cold_timings, self.object_roles,
-                )
-            if profile is not None:
+                response, ranges, native = cold_profile.decode(response, start, stop, events, timings, self.object_roles)
+                first_get = cold_profile.first_get(start, native, ranges, trace)
+                # Publish together. An invalid opening timeline must still
+                # take the failed-query path after the broker has joined.
+                sample.update(cold_ranges=ranges, first_get=first_get)
+            elif profile is not None:
                 # Use the validated cold result to require the exact B/F/T
                 # business routes on the same-process repeat.
                 routes = record["quality"]["routes"]
@@ -1053,10 +1056,10 @@ class Workload:
             if response_returned:
                 sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
             if mark is not None:
-                if cold_timings is not None and "cold_ranges" not in sample:
+                if cold_trace is not None and "cold_ranges" not in sample:
                     # A failed query aborts the workload. Its broker may
                     # still be updating the current request until join.
-                    self.failed_cold = sample, start, mark, end, cold_timings
+                    self.failed_cold = sample, start, mark, end, cold_trace[0]
                 try:
                     self.observe_ranges(mark, sample, end)
                 except BaseException as error:
@@ -1187,8 +1190,8 @@ class Workload:
                     record["stage"] = "cold_query"
                     cold = record["cold"] = {}
                     if self.args.profile_cold_ranges:
-                        with self.store.capture_cold_ranges() as timings:
-                            initial = self.measure(first, query, cold, cold_timings=timings)
+                        with self.store.capture_cold_ranges() as timings, self.server.attached.collect() as trace:
+                            initial = self.measure(first, query, cold, cold_trace=(timings, trace))
                     else:
                         initial = self.measure(first, query, cold)
                     record["stage"] = "cold_validation"
@@ -1440,10 +1443,42 @@ def summarize_pairs(pairs):
     }
 
 
+def summarize_first_get(pairs):
+    # Select tail queries by time to the adapter, independent of the full
+    # SQL latency or the marginal percentile of any one component.
+    def summary(group):
+        profiles = [pair["cold"]["first_get"] for pair in group]
+
+        def metrics(values):
+            return {
+                "mean_ms": round(sum(values) / len(values) / 1e6, 3),
+                **{f"p{p}_ms": round(nearest_rank(values, p) / 1e6, 3) for p in (50, 95, 99)},
+                "max_ms": round(max(values) / 1e6, 3),
+            }
+
+        ordered = sorted(group, key=lambda pair: (pair["cold"]["first_get"]["elapsed_ns"], pair["query_id"]))
+        result = {"queries": len(group), **metrics([p["elapsed_ns"] for p in profiles])}
+        for name in ("stage", "capture", "local", "admission"):
+            field = name + "_ns"
+            result[name] = {key: metrics([p[field][key] for p in profiles]) for key in profiles[0][field]}
+        result["tail"] = {}
+        for name, percent in (("p95", 95), ("p99", 99), ("max", 100)):
+            pair = ordered[(len(group) * percent - 1) // 100]
+            profile = pair["cold"]["first_get"]
+            result["tail"][name] = {"query_id": pair["query_id"], "elapsed_ns": profile["elapsed_ns"],
+                                    "stage_ns": profile["stage_ns"]}
+        return result
+
+    return {"all": summary(pairs), **{
+        name: summary([p for p in pairs if p["group"] == name]) for name in ("filtered", "unfiltered")
+    }}
+
+
 def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline):
     report["stage"] = "metadata_initialize"
     phases = profile_phases(args)
-    backend_type = warm.ProfiledBackend if phases else Backend
+    profile_broker = args.profile_cold_ranges or phases
+    backend_type = warm.ProfiledBackend if profile_broker else Backend
     backend = backend_type(metadata_dsn, "r6_cache_workload", store)
     backend.initialize(str(uuid4()), str(uuid4()))
     metadata = TypedMetadata(backend)
@@ -1453,7 +1488,7 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
     try:
         broker_context = RemoteSearchServer(args.output_dir / "workload.sock", BoundCatalog(backend, metadata))
         with preserved_exit(broker_context, report, "broker_cleanup", "broker_cleanup_failure") as server:
-            if phases:
+            if profile_broker:
                 server.attached = warm.ProfiledAttachedCatalog(backend, metadata)
             thread = Thread(target=server.serve_forever)
             thread.start()
@@ -1478,6 +1513,8 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
                     if len(report["pairs"]) % 10 == 0 or len(report["pairs"]) == len(queries):
                         print(f"Paired queries: {len(report['pairs'])}/{len(queries)}", flush=True)
                 report["paired_summary"] = summarize_pairs(report["pairs"])
+                if args.profile_cold_ranges:
+                    report["cold_range_profile"]["first_get_summary"] = summarize_first_get(report["pairs"])
                 for phase in phases:
                     report[warm.PROFILE_KEYS[phase]]["summary"] = warm.summarize_profiles(report["pairs"], phase)
                 hot = queries[:HOT_QUERIES]
@@ -1529,7 +1566,8 @@ def parse_args():
     for name in ("driver", "pack", "pg-bin", "minio", "postgres-extension", "data-dir", "output-dir", "object-data-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--strace", type=Path, default=shutil.which("strace"))
-    parser.add_argument("--profile-cold-ranges", action="store_true", help="Trace HTTP reads in paired cold SQL")
+    parser.add_argument("--profile-cold-ranges", action="store_true",
+                        help="Trace startup through the first GET and HTTP reads in paired cold SQL")
     parser.add_argument("--profile-restart", action="store_true", help="Profile the first paired query after restart")
     parser.add_argument("--profile-warm", action="store_true", help="Profile each paired same-process RAM repeat")
     parser.add_argument("--query-count", type=int, choices=(8, 16, 32, 64, 100), default=100)
@@ -1588,6 +1626,9 @@ def run(args):
             report["cold_range_profile"] = {
                 "clock": "CLOCK_MONOTONIC", "cpu_clock": "thread_time_ns",
                 "boundaries": cold_profile.BOUNDARIES, "helper": file_fingerprint(Path(cold_profile.__file__)),
+                "opening": cold_profile.OPENING, "capture_markers": warm.CAPTURE_MARKERS,
+                "local_markers": cold_profile.LOCAL_MARKERS, "admission_markers": warm.ADMISSION_MARKERS,
+                "broker_helper": file_fingerprint(Path(warm.__file__)),
             }
         phases = profile_phases(args)
         for phase in phases:
@@ -1654,6 +1695,8 @@ def run(args):
         if args.profile_cold_ranges:
             require(file_fingerprint(Path(cold_profile.__file__)) == report["cold_range_profile"]["helper"],
                     "WORKLOAD_COLD_PROFILE_CHANGED")
+            require(file_fingerprint(Path(warm.__file__)) == report["cold_range_profile"]["broker_helper"],
+                    "PROFILE_HELPER_CHANGED")
         for phase in phases:
             require(file_fingerprint(Path(warm.__file__)) == report[warm.PROFILE_KEYS[phase]]["helper"],
                     "PROFILE_HELPER_CHANGED")
