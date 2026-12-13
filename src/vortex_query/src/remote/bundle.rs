@@ -153,10 +153,7 @@ async fn stage_metadata(
     // separates fixed metadata from the independently addressed posting.
     let end = offset + last.size;
     let mut next = 0u64;
-    if !pending.is_empty() {
-        check("remote_meta_prefix")?;
-    }
-    for &(artifact, start) in metadata {
+    for (index, &(artifact, start)) in metadata.iter().enumerate() {
         // Several small files can share a window without another await.
         check("remote_wait")?;
         let file = artifacts.join(&artifact.path);
@@ -167,6 +164,9 @@ async fn stage_metadata(
         let mut staged = File::create_new(file)?;
         let mut digest = Context::new(&SHA256);
         let mut written = 0u64;
+        if index == 0 && !pending.is_empty() {
+            check("remote_meta_prefix")?;
+        }
         while written < artifact.size {
             if pending.is_empty() {
                 let cursor = start + written;

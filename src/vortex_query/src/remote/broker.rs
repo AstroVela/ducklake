@@ -624,6 +624,7 @@ mod tests {
                 Reply::Bytes(3 * BLOCK),
             ),
             allow(),
+            allow(), // the out-of-bounds request also authorizes before checking its extent
         ])?;
         for extent in [1..posting, first..posting - 1, first..index.size + 1] {
             assert!(
@@ -643,7 +644,7 @@ mod tests {
             reader
                 .read_at(3 * first, 1, Alignment::none())
                 .await
-                .is_err()
+                .is_err_and(|e| e.to_string().contains("exceeds object size"))
         );
         server.join().unwrap();
         drop(reader);
