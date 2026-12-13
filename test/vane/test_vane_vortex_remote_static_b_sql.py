@@ -85,8 +85,8 @@ class AuditedObjects(S3Objects):
         assert not self.query_only, "Full-version GET during native SQL"
         return super().read_exact_once(*args, **kwargs)
 
-    def read_range_once(self, key, version, etag, size, offset, length):
-        data = super().read_range_once(key, version, etag, size, offset, length)
+    def read_range_once(self, key, version, etag, size, offset, length, *, connection=None):
+        data = super().read_range_once(key, version, etag, size, offset, length, connection=connection)
         self.ranges.append((key, version, offset, length))
         if self.on_range:
             self.on_range(key, offset)

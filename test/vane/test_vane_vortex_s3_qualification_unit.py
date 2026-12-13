@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import stat
 import sys
@@ -29,7 +30,8 @@ sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_qualification as q
 from test_vane_vortex_remote_static_b_sql import sql_environment
-from vortex_remote_backend import ContractError, S3Objects, s3_client_config
+from vortex_bound_catalog import PinnedObject, RangeReadView
+from vortex_remote_backend import ContractError, RangeConnection, S3Objects, http_request_guard, s3_client_config
 import vortex_static_b_broker as production_broker
 import vortex_remote_services as local_services
 from vortex_remote_services import client as local_service_client
@@ -94,6 +96,200 @@ class AuditClient:
 
 def entry(key, version, latest=True):
     return {"Key": key, "VersionId": version, "IsLatest": latest}
+
+
+class RangeTransportTests(unittest.TestCase):
+    """Exercise the real HTTP/1.1 request and response state machine on in-memory sockets."""
+
+    def setUp(self):
+        self.guard = Mock()
+        self.guard.remaining.return_value = 5
+        self.guard.raw_socket.side_effect = self.connect
+        self.sockets = []
+        self.peers = []
+        self.replies = []
+        self.authorize = Mock()
+        self.store = S3Objects.__new__(S3Objects)
+        self.store.prefix, self.store.bucket = "fixture/", BUCKET
+        self.store.client = Mock()
+        self.store.client.meta.config.connect_timeout = 10
+        self.store.client.meta.config.read_timeout = 10
+        self.origin = "http://127.0.0.1"
+        sign = self.store.client.generate_presigned_url
+        sign.side_effect = lambda *a, **kw: f"{self.origin}/{sign.call_count}?versionId=v&X-Amz-SignedHeaders=host%3Brange"
+        self.obj = PinnedObject("fixture/postings", "posting", "v", '"e"', 4, "sha", "hashes")
+        self.view = self.new_view()
+
+    def new_view(self):
+        view = RangeReadView(
+            {self.obj.key: self.obj}, {"snapshot_id": 1, "identity": {}}, "catalog",
+            self.authorize, self.store, RangeConnection(),
+        )
+        self.addCleanup(view._finish, False)
+        return view
+
+    def connect(self, address, timeout, source, registered):
+        local, peer = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(peer.close)
+        self.peers.append(peer)
+        sock = Mock()
+        sock.fileno.return_value = local.fileno()
+        sock.close.side_effect = local.close
+        sock.makefile.side_effect = lambda mode: io.BytesIO(self.replies.pop(0))
+        registered.callback(self.guard.release, sock)
+        self.sockets.append(sock)
+        return sock
+
+    @staticmethod
+    def reply(offset=0, extra="", body=b"ok"):
+        return (
+            f'HTTP/1.1 206 Partial Content\r\nx-amz-version-id: v\r\nETag: "e"\r\n'
+            f'Content-Range: bytes {offset}-{offset + 1}/4\r\nContent-Length: 2\r\n{extra}\r\n'
+        ).encode() + body
+
+    def test_reuse_rechecks_budgets_signatures_and_authorization(self):
+        self.replies = [self.reply(), self.reply(2), self.reply()]
+        with http_request_guard(self.guard):
+            self.assertEqual(self.view.read(self.obj.key, 0, 2), b"ok")
+            self.guard.release.assert_not_called()
+            self.guard.remaining.return_value = 1
+            self.assertEqual(self.view.read(self.obj.key, 2, 2), b"ok")
+            self.assertEqual(self.authorize.call_count, 4)
+            self.assertEqual(self.store.client.generate_presigned_url.call_count, 2)
+            sock, = self.sockets
+            sock.settimeout.assert_called_with(1)
+            first, second = sock.sendall.call_args_list
+            self.assertIn(b"GET /1?", first.args[0])
+            self.assertIn(b"Range: bytes=0-1", first.args[0])
+            self.assertIn(b"GET /2?", second.args[0])
+            self.assertIn(b"Range: bytes=2-3", second.args[0])
+            self.authorize.side_effect = ContractError("REVOKED")
+            with self.assertRaisesRegex(ContractError, "REVOKED"):
+                self.view._finish(True)
+            sock.close.assert_called_once()
+            self.guard.release.assert_called_once_with(sock)
+            with self.assertRaisesRegex(ContractError, "RANGE_VIEW_RELEASED"):
+                self.view.read(self.obj.key, 0, 2)
+            self.authorize.side_effect = None
+            self.new_view().read(self.obj.key, 0, 2)
+            self.assertEqual(len(self.sockets), 2)
+
+    def test_server_close_retires_socket_before_next_range(self):
+        for i, extra in enumerate(("Connection: close\r\n", "Connection: Foo\r\nConnection: ClOsE\r\n"), 1):
+            self.replies = [self.reply(extra=extra), self.reply(2)]
+            view = self.new_view()
+            with self.subTest(extra=extra), http_request_guard(self.guard):
+                view.read(self.obj.key, 0, 2)
+                self.guard.release.assert_called_with(self.sockets[-1])
+                view.read(self.obj.key, 2, 2)
+                self.assertEqual(len(self.sockets), 2 * i)
+                view._finish(False)
+                self.assertEqual(self.guard.release.call_count, 2 * i)
+
+    def test_idle_eof_before_send_opens_fresh_socket_without_replay(self):
+        self.replies = [self.reply(), self.reply(2)]
+        with http_request_guard(self.guard):
+            self.view.read(self.obj.key, 0, 2)
+            self.peers[0].close()
+            self.assertEqual(self.view.read(self.obj.key, 2, 2), b"ok")
+        self.assertEqual(len(self.sockets), 2)
+        self.guard.release.assert_called_once_with(self.sockets[0])
+        for sock in self.sockets:
+            sock.sendall.assert_called_once()
+
+    def test_buffered_tls_bytes_prevent_reuse_even_when_fd_is_idle(self):
+        self.origin = "https://127.0.0.1"
+        self.replies = [self.reply(), self.reply(2)]
+        context = Mock(minimum_version=ssl.TLSVersion.TLSv1_2)
+        context.wrap_socket.side_effect = lambda sock, **kw: sock
+        with patch("vortex_remote_backend.ssl.create_default_context", return_value=context), http_request_guard(self.guard):
+            self.view.read(self.obj.key, 0, 2)
+            self.sockets[0].pending.return_value = 1
+            self.assertEqual(self.view.read(self.obj.key, 2, 2), b"ok")
+        self.guard.release.assert_called_once_with(self.sockets[0])
+        self.assertEqual(len(self.sockets), 2)
+        for sock in self.sockets:
+            sock.sendall.assert_called_once()
+
+    def test_second_get_remains_cancellable_after_the_first_guard_scope(self):
+        from time import monotonic
+        from test_vane_vortex_s3_cache_workload import OriginDeadline
+
+        guard = OriginDeadline(monotonic() + 10)
+        local, peer = socket.socketpair()
+        with local, peer:
+            sock = Mock(wraps=local)
+            sock.setsockopt = Mock()  # No TCP options on a Unix socket pair.
+            guard.open_socket = Mock(return_value=(sock, guard.register(local)))
+            peer.sendall(self.reply())
+            with http_request_guard(guard):
+                self.assertEqual(self.view.read(self.obj.key, 0, 2), b"ok")
+
+            def cancel_after_send(data):
+                local.sendall(data)
+                self.assertEqual(guard.expire(), 1)
+
+            sock.sendall.side_effect = cancel_after_send
+            with http_request_guard(guard), self.assertRaises(ConnectionError):
+                self.view.read(self.obj.key, 2, 2)
+            guard.open_socket.assert_called_once()
+            self.assertEqual(sock.sendall.call_count, 2)
+            self.assertFalse(guard.sockets)
+            sock.close.assert_called_once()
+
+    def test_content_length_allows_decimal_padding_and_whitespace(self):
+        self.replies = [self.reply().replace(b"Length: 2", b"Length: 02 \t"), self.reply(2)]
+        with http_request_guard(self.guard):
+            self.assertEqual(self.view.read(self.obj.key, 0, 2), b"ok")
+            self.assertEqual(self.view.read(self.obj.key, 2, 2), b"ok")
+        self.assertEqual(len(self.sockets), 1)
+
+    def test_stale_connection_and_bad_response_never_replay(self):
+        cases = (
+            (b"", ConnectionError),
+            (self.reply(2, body=b"x"), ContractError),
+            (self.reply(), ContractError),
+            (self.reply(2, "Content-Length: 2\r\n"), ContractError),
+            (self.reply(2, "Bad Header: x\r\nContent-Length: 9\r\nConnection: close\r\n"), ContractError),
+            (self.reply(2, "X-Test: 1\r\r\nContent-Length: 9\r\nConnection: close\r\n"), ContractError),
+            (self.reply(2, "Transfer-Encoding: identity\r\n"), ContractError),
+            (self.reply(2).replace(b"Length: 2", b"Length: +2"), ContractError),
+            (self.reply(2).replace(b"206", b"200"), ContractError),
+            (self.reply(2).replace(b"id: v", b"id: w"), ContractError),
+            (self.reply(2).replace(b'"e"', b'"f"'), ContractError),
+        )
+        with http_request_guard(self.guard):
+            for i, (reply, error) in enumerate(cases, 1):
+                with self.subTest(reply=reply):
+                    self.replies = [self.reply(), reply]
+                    view = self.new_view()
+                    view.read(self.obj.key, 0, 2)
+                    with self.assertRaises(error):
+                        view.read(self.obj.key, 2, 2)
+                    self.assertEqual(len(self.sockets), i)
+                    self.assertEqual(self.sockets[-1].sendall.call_count, 2)
+                    self.sockets[-1].close.assert_called_once()
+                    self.assertEqual(self.guard.release.call_count, i)
+
+    def test_expiry_or_changed_scope_blocks_request_before_send(self):
+        for cause in ("deadline", "origin", "guard"):
+            with self.subTest(cause=cause):
+                self.replies = [self.reply()]
+                self.guard.remaining.side_effect = None
+                self.origin = "http://127.0.0.1"
+                view = self.new_view()
+                with http_request_guard(self.guard):
+                    view.read(self.obj.key, 0, 2)
+                if cause == "origin":
+                    self.origin += ":8080"
+                if cause == "deadline":
+                    self.guard.remaining.side_effect = ContractError("DEADLINE")
+                with http_request_guard(None if cause == "guard" else self.guard):
+                    with self.assertRaisesRegex(ContractError, "DEADLINE|RANGE_CONNECTION_SCOPE_CHANGED"):
+                        view.read(self.obj.key, 2, 2)
+                self.sockets[-1].sendall.assert_called_once()
+                self.sockets[-1].close.assert_called_once()
 
 
 class QualificationGuards(unittest.TestCase):

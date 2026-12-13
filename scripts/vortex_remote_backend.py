@@ -8,11 +8,13 @@ No operation retries, schema migration, local storage or alternate backend.
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from email.errors import MissingHeaderBodySeparatorDefect
 import base64
 import hashlib
 import http.client
 import json
 import re
+from select import POLLIN, poll
 import ssl
 from urllib.parse import parse_qs, urlsplit
 import uuid
@@ -172,39 +174,84 @@ def http_request_guard(guard):
         _HTTP_REQUEST_GUARD.reset(token)
 
 
-@contextmanager
-def _send_once(ticket, body=None, *, connect_timeout=30, read_timeout=30):
-    guard = _HTTP_REQUEST_GUARD.get()
-    if guard is not None:
-        connect_timeout = min(connect_timeout, guard.remaining())
-    parsed = urlsplit(ticket.url)
-    require(parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1"), "HTTPS_REQUIRED")
-    if parsed.scheme == "https":
-        context = ssl.create_default_context()
-        if context.minimum_version < ssl.TLSVersion.TLSv1_2:
-            context.minimum_version = ssl.TLSVersion.TLSv1_2
-        connection = http.client.HTTPSConnection(
-            parsed.hostname, parsed.port, timeout=connect_timeout, context=context
-        )
-    else:
-        connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=connect_timeout)
-    with ExitStack() as registered:
+class RangeConnection:
+    """At most one idle transport, owned and serialized by a single range view."""
+
+    def __init__(self):
+        self._connection = self._origin = self._guard = None
+        self._registered = ExitStack()
+
+    def open(self, parsed, guard, timeout):
+        origin = (parsed.scheme, parsed.hostname, parsed.port)
+        if self._connection is not None:
+            require(self._origin == origin and self._guard is guard, "RANGE_CONNECTION_SCOPE_CHANGED")
+            # A peer can retire an idle socket while SQL is paused. Before
+            # writing any request bytes, discard EOF, errors or unsolicited data.
+            sock = self._connection.sock
+            events = poll()
+            events.register(sock, POLLIN)
+            if not events.poll(0) and (parsed.scheme != "https" or not sock.pending()):
+                return self._connection
+            self.close()
+
+        if parsed.scheme == "https":
+            context = ssl.create_default_context()
+            if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+            connection = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout, context=context)
+        else:
+            connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+        self._connection, self._origin, self._guard = connection, origin, guard
+        connection.auto_open = False
         if guard is not None:
-            # The raw socket must be registered before TCP/TLS setup, not
-            # only after HTTPSConnection.connect() completes its handshake.
+            # Register before TCP/TLS setup. Keep cancellation live across GETs.
+            registered = self._registered
             connection._create_connection = lambda address, timeout, source: guard.raw_socket(
                 address, timeout, source, registered,
             )
+        connection.connect()
+        return connection
+
+    def close(self):
+        connection = self._connection
+        self._connection = self._origin = self._guard = None
         try:
-            connection.connect()
-            if guard is not None:
-                read_timeout = min(read_timeout, guard.remaining())
-            connection.sock.settimeout(read_timeout)
-            connection.request(ticket.method, parsed.path + "?" + parsed.query, body=body, headers=dict(ticket.headers))
-            with closing(connection.getresponse()) as response:
-                yield response
+            if connection is not None:
+                connection.close()
         finally:
-            connection.close()
+            self._registered.close()
+
+
+@contextmanager
+def _send_once(ticket, body=None, *, connect_timeout=30, read_timeout=30, range_connection=None):
+    transport = range_connection if range_connection is not None else RangeConnection()
+    keep = False
+    try:
+        guard = _HTTP_REQUEST_GUARD.get()
+        if guard is not None:
+            connect_timeout = min(connect_timeout, guard.remaining())
+        parsed = urlsplit(ticket.url)
+        require(parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1"), "HTTPS_REQUIRED")
+        headers = dict(ticket.headers)
+        if range_connection is not None:
+            require(ticket.method == "GET" and body is None and "Range" in headers, "RANGE_GET_REQUIRED")
+        connection = transport.open(parsed, guard, connect_timeout)
+        if guard is not None:
+            read_timeout = min(read_timeout, guard.remaining())
+        connection.sock.settimeout(read_timeout)
+        connection.request(ticket.method, parsed.path + "?" + parsed.query, body=body, headers=headers)
+        with closing(connection.getresponse()) as response:
+            yield response
+            # Only a fully consumed, validated range can leave an idle socket.
+            drained = (
+                range_connection is not None and response.status == 206 and not response.will_close
+                and all(token.strip().lower() != "close" for token in response.getheader("Connection", "").split(","))
+                and response.length == 0 and response.isclosed() and connection.sock is not None
+            )
+        keep = drained
+    finally:
+        if not keep:
+            transport.close()
 
 
 def dispatch(ticket, body=None):
@@ -290,7 +337,7 @@ class S3Objects:
             require(len(data) == size, "INCOMPLETE_OBJECT")
             return {"version": version_id, "etag": etag, "data": data, "sha": sha(data), "size": size}
 
-    def read_range_once(self, key, version, etag, size, offset, length):
+    def read_range_once(self, key, version, etag, size, offset, length, *, connection=None):
         """Serve one bounded, signed range from a version captured by the caller."""
         self.key(key)
         require(version and version != "null", "EXACT_VERSION_REQUIRED")
@@ -304,12 +351,22 @@ class S3Objects:
         params = {"Bucket": self.bucket, "Key": key, "VersionId": version, "Range": header}
         ticket = self._signed_ticket("get_object", "GET", params, {"Range": header})
         config = self.client.meta.config
-        with _send_once(ticket, connect_timeout=config.connect_timeout, read_timeout=config.read_timeout) as response:
+        with _send_once(
+            ticket, connect_timeout=config.connect_timeout, read_timeout=config.read_timeout,
+            range_connection=connection,
+        ) as response:
             require(response.status == 206, f"HTTP_{response.status}")
+            # http.client passes only the header block to the email parser.
+            # A bad header or extra CR can turn later framing fields into
+            # payload, even without a reported parser defect.
             require(
-                response.getheader("x-amz-version-id") == version
+                not any(isinstance(d, MissingHeaderBodySeparatorDefect) for d in response.headers.defects)
+                and not response.headers.get_payload()
+                and response.getheader("x-amz-version-id") == version
                 and response.getheader("ETag") == etag
                 and response.getheader("Content-Range") == f"bytes {offset}-{end}/{size}"
+                and response.getheader("Transfer-Encoding") is None
+                and re.fullmatch(r"[ \t]*[0-9]+[ \t]*", response.getheader("Content-Length", ""))
                 and response.length == length,
                 "OBJECT_RANGE_RESPONSE_MISMATCH",
             )

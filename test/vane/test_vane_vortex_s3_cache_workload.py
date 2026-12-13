@@ -857,7 +857,7 @@ class WorkloadObjects(AuditedObjects):
         with self.origin_lock:
             self.origin_events.append((kind, token, entry))
 
-    def read_range_once(self, key, version, etag, size, offset, length):
+    def read_range_once(self, key, version, etag, size, offset, length, *, connection=None):
         # A single append-only event stream gives one cursor for attempts
         # and validated 206 successes, including a response that finishes
         # after the native SQL worker has already been cancelled.
@@ -867,7 +867,7 @@ class WorkloadObjects(AuditedObjects):
         # Handler threads do not inherit the main thread's ContextVar; bind
         # the same session guard around the actual shared range adapter.
         with http_request_guard(self.origin_guard):
-            data = super().read_range_once(key, version, etag, size, offset, length)
+            data = super().read_range_once(key, version, etag, size, offset, length, connection=connection)
         self.record_origin("success", token, entry)
         return data
 

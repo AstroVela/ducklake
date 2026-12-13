@@ -16,7 +16,7 @@ from types import MappingProxyType
 
 from psycopg.types.json import Jsonb
 
-from vortex_remote_backend import CommitUnknown, LIMITS, RANGE_BLOCK_BYTES, canonical, require, sha
+from vortex_remote_backend import CommitUnknown, LIMITS, RANGE_BLOCK_BYTES, RangeConnection, canonical, require, sha
 from vortex_postgres_metadata import MAX_EPOCH, canonical_uuid, encoded_row, integer, normalized
 from vortex_reader_sessions import ReaderSession
 
@@ -61,13 +61,14 @@ class PinnedObject:
 class RangeReadView:
     """Objects and visibility from an owned query, valid while its operation lock is held."""
 
-    def __init__(self, objects, captured, catalog_uuid, authorize, store):
+    def __init__(self, objects, captured, catalog_uuid, authorize, store, connection):
         self.objects = MappingProxyType(objects)
         self.snapshot_id = captured["snapshot_id"]
         self.catalog_uuid = catalog_uuid
         self.identity = captured["identity"]
         self._authorize = authorize
         self._store = store
+        self._connection = connection
         self._active = True
         self._lock = Lock()
 
@@ -86,7 +87,9 @@ class RangeReadView:
             self._check()
             obj = self.objects.get(key)
             require(obj is not None, "OBJECT_NOT_IN_READVIEW")
-            data = self._store.read_range_once(obj.key, obj.version, obj.etag, obj.size, offset, length)
+            data = self._store.read_range_once(
+                obj.key, obj.version, obj.etag, obj.size, offset, length, connection=self._connection,
+            )
             self._check()
             return data
 
@@ -97,6 +100,8 @@ class RangeReadView:
                     self._check()
             finally:
                 self._active = False
+                if self._connection is not None:
+                    self._connection.close()
 
 
 class BoundCatalog:
@@ -679,7 +684,10 @@ class BoundCatalog:
                     current = self._materialization_view(c, session, reader_id, include_identity=not static_b)
                     require(current == expected, "READVIEW_BINDING_CHANGED")
 
-            ranges = RangeReadView(objects, captured, catalog_uuid, authorize, self.backend.objects)
+            ranges = RangeReadView(
+                objects, captured, catalog_uuid, authorize, self.backend.objects,
+                RangeConnection() if static_b else None,
+            )
             completed = False
             try:
                 yield ranges
