@@ -615,18 +615,23 @@ class BoundCatalog:
             require(bound["state"] == "ready", "OBJECT_RETIRING")
             if static_b:
                 require(bound["identity"] == identity["source"], "SOURCE_BINDING_CHANGED")
-            c.execute("INSERT INTO refs VALUES('reader',%s,%s)", (reader_id, unit))
+        # Write the view and all pins in one statement under the control lock.
+        # Derive the references from exactly the units recorded on the reader.
         c.execute(
-            "INSERT INTO readers VALUES(%s,%s,%s,%s,%s,false)",
-            (reader_id, kind, identity["root"], identity["revision"], Jsonb(units)),
-        )
-        c.execute(
-            "INSERT INTO bound_readers VALUES(%s,%s,%s,%s)",
-            (reader_id, canonical_uuid(table_uuid), identity["query"]["snapshot_id"], Jsonb(identity)),
-        )
-        c.execute(
-            "INSERT INTO reader_session_views(reader,session_uuid,session_fence) VALUES(%s,%s,%s)",
-            (reader_id, canonical_uuid(session.id), session.fence),
+            """WITH opened AS (
+                INSERT INTO readers VALUES(%s,%s,%s,%s,%s,false) RETURNING id,units
+            ), pins AS (
+                INSERT INTO refs SELECT 'reader',id,jsonb_array_elements_text(units) FROM opened
+            ), binding AS (
+                INSERT INTO bound_readers SELECT id,%s,%s,%s FROM opened RETURNING reader
+            )
+            INSERT INTO reader_session_views(reader,session_uuid,session_fence)
+            SELECT reader,%s,%s FROM binding""",
+            (
+                reader_id, kind, identity["root"], identity["revision"], Jsonb(units),
+                canonical_uuid(table_uuid), identity["query"]["snapshot_id"], Jsonb(identity),
+                canonical_uuid(session.id), session.fence,
+            ),
         )
 
     def _materialization_view(self, c, session, reader_id, *, include_identity=True):
