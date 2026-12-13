@@ -1,6 +1,6 @@
 """Explicit PostgreSQL reader ownership; no TTL, reconnect or orphan adoption."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import struct
 
 from psycopg.types.json import Jsonb
@@ -30,19 +30,43 @@ def _lifetime_lock_held(c, key, pid, started):
     return c.execute(LIFETIME_LOCK_SQL, _lifetime_parameters(key, pid, started)).fetchone() is not None
 
 
+def _operation_connection(backend, shared):
+    # A broker owns the shared connection for exactly one query. Ordinary
+    # multi-view sessions instead own a fresh connection for each operation.
+    return closing(backend.connect()) if shared is None else nullcontext(shared)
+
+
 class ReaderSession:
     def __init__(self, backend, metadata, session_uuid, owner_uuid, connection, row):
         self.backend, self.metadata = backend, metadata
         self.id, self.owner, self.connection = session_uuid, owner_uuid, connection
         self.fence, self.key = row["fence"], row["lock_key"]
         self.pid, self.started = row["backend_pid"], row["backend_start"]
+        self._broker_connection = None
 
     @classmethod
     def open(cls, backend, metadata, session_uuid, owner_uuid):
+        return cls._register(backend, metadata, session_uuid, owner_uuid, None)
+
+    @classmethod
+    @contextmanager
+    def broker(cls, backend, metadata, session_uuid, owner_uuid):
+        """Lend one operation connection to this private reader until its final check."""
+        with closing(backend.connect()) as operation:
+            session = cls._register(backend, metadata, session_uuid, owner_uuid, operation)
+            session._broker_connection = operation
+            try:
+                yield session
+            finally:
+                session._broker_connection = None
+
+    @classmethod
+    def _register(cls, backend, metadata, session_uuid, owner_uuid, operation):
         parsed, owner = canonical_uuid(session_uuid), canonical_uuid(owner_uuid)
         connection = None
         try:
-            with backend.transaction() as (c, state):
+            with _operation_connection(backend, operation) as c, backend._transaction(c):
+                state = backend._control(c)
                 metadata.catalog(c)
                 require(
                     not c.execute("SELECT 1 FROM reader_sessions WHERE session_uuid=%s", (parsed,)).fetchone(),
@@ -104,7 +128,8 @@ class ReaderSession:
     @contextmanager
     def operation(self, backend, metadata):
         require(self.backend is backend and self.metadata is metadata, "READER_CATALOG_MISMATCH")
-        with backend.transaction() as (c, state):
+        with _operation_connection(backend, self._broker_connection) as c, backend._transaction(c):
+            state = backend._control(c)
             self.require_active(c)
             yield c, state
             self.require_lock(c)
@@ -112,7 +137,7 @@ class ReaderSession:
     @contextmanager
     def serialized_operation(self, backend, metadata):
         require(self.backend is backend and self.metadata is metadata, "READER_CATALOG_MISMATCH")
-        with closing(backend.connect()) as c:
+        with _operation_connection(backend, self._broker_connection) as c:
             # Keep the session operation ordered through local completion and disconnect.
             c.execute("SELECT pg_advisory_lock(%s::integer,%s::integer)", _operation_key(self.key))
             yield c

@@ -12,18 +12,22 @@ import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from unittest.mock import Mock, patch
 
+import psycopg
+from psycopg.pq import TransactionStatus
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 
 import vortex_static_b_broker as broker
+from postgres_commit_proxy import CommitProxy
 from vortex_bound_catalog import BoundCatalog, pack_binding
 from vortex_postgres_metadata import MetadataError, TypedMetadata
 from vortex_reader_sessions import ReaderReclaimer
@@ -31,6 +35,7 @@ from vortex_remote_backend import (
     RANGE_BLOCK_BYTES,
     Backend,
     Budget,
+    CommitUnknown,
     ContractError,
     S3Objects,
     dispatch,
@@ -685,6 +690,144 @@ def check_pinned_view(bound, context):
     require_no_pins(backend)
 
 
+def check_broker_connections(server, context):
+    """Track the real handler's three distinct connections and transaction boundaries."""
+    backend = server.bound.backend
+    connect, transaction = backend.connect, backend._transaction
+    connections, transactions = [], []
+
+    def observe_connect():
+        if len(connections) == 2:
+            operation, lifetime = connections
+            assert operation.closed and not lifetime.closed
+        connection = connect()
+        connections.append(connection)
+        return connection
+
+    @contextmanager
+    def observe_transaction(c, *, rollback=False):
+        with transaction(c, rollback=rollback):
+            yield
+        assert c.info.transaction_status == TransactionStatus.IDLE
+        transactions.append((c, rollback))
+
+    with (
+        patch.object(backend, "connect", observe_connect),
+        patch.object(backend, "_transaction", observe_transaction),
+        broker_peer(server.path, context) as (_, stream),
+    ):
+        operation, lifetime = connections
+        assert operation is not lifetime
+        with connect() as probe:
+            locks = probe.execute(
+                "SELECT pid,objsubid FROM pg_locks WHERE locktype='advisory' "
+                "AND granted AND pid IN (%s,%s)",
+                (operation.info.backend_pid, lifetime.info.backend_pid),
+            ).fetchall()
+            assert {(r["pid"], r["objsubid"]) for r in locks} == {
+                (lifetime.info.backend_pid, 1), (operation.info.backend_pid, 2)
+            }
+
+        def during_read(*_):
+            assert operation.info.transaction_status == TransactionStatus.IDLE
+            assert transactions == [(operation, False)] * 2 + [(operation, True)] * 2
+
+        # A real GET is bracketed by checks, with no open transaction during I/O.
+        with patch.object(backend.objects, "on_range", side_effect=during_read) as callback:
+            send_request(stream, {"op": "read", "role": "source", "offset": 0, "length": RANGE_BLOCK_BYTES})
+            assert len(response(stream)) == RANGE_BLOCK_BYTES
+            callback.assert_called_once()
+        assert transactions == [(operation, False)] * 2 + [(operation, True)] * 3
+        for name in ("authorize", "deliver", "close"):
+            send_request(stream, {"op": name})
+            assert not response(stream)
+    operation, lifetime, cleanup = connections
+    assert cleanup is not operation and cleanup is not lifetime
+    assert all(c.closed for c in connections)
+    # Separate commits for registration and capture. Initial, pre/post GET,
+    # authorize, deliver and final checks each end in their own rollback.
+    assert transactions == [(operation, False)] * 2 + [(operation, True)] * 6 + [(cleanup, False)]
+    require_no_pins(backend)
+
+
+def check_broker_failures(bound, context, services):
+    backend = bound.backend
+    connect = backend.connect
+
+    @contextmanager
+    def query(operation, reader):
+        def connections():
+            yield operation
+            lifetime = connect()
+            yield lifetime
+            assert operation.closed and not lifetime.closed
+            yield connect()
+
+        with (
+            patch.object(backend, "connect", side_effect=connections()),
+            bound.broker_session(str(uuid.uuid4()), str(uuid.uuid4()), reader) as session,
+        ):
+            yield session
+
+    # Abort after the actual pin writes with the control row locked. A
+    # cleanup that waits behind the failed transaction would block here.
+    pin = bound._pin_view
+
+    def abort(c, *args):
+        pin(c, *args)
+        raise ContractError("INJECTED_AFTER_PIN")
+
+    reader = str(uuid.uuid4())
+    with closing(connect()) as operation, patch.object(bound, "_pin_view", abort):
+        try:
+            with query(operation, reader) as session:
+                bound.capture(session, *context, reader, kind="static_b")
+        except ContractError as error:
+            assert str(error) == "INJECTED_AFTER_PIN"
+        else:
+            raise AssertionError("Capture abort hidden")
+        assert operation.closed and session.connection.closed
+    require_no_pins(backend)
+
+    for mode in ("before_forward", "ack_lost"):
+        reader = str(uuid.uuid4())
+        # Route only the operation through the fault injector. The proxy
+        # shuts down every connection routed through it when it drops COMMIT.
+        with CommitProxy("127.0.0.1", services.pg_port, mode) as proxy:
+            routed = Backend(services.dsn + f" port={proxy.port}", backend.schema, backend.objects)
+            with closing(routed.connect()) as operation:
+                try:
+                    with query(operation, reader) as session:
+                        proxy.armed.set()
+                        bound.capture(session, *context, reader, kind="static_b")
+                except CommitUnknown:
+                    pass
+                else:
+                    raise AssertionError("Capture COMMIT uncertainty hidden")
+            assert proxy.dropped.wait(5) and proxy.observation["injected"] == 1
+            assert proxy.observation["server_committed"] == (mode == "ack_lost")
+            assert operation.closed and session.connection.closed
+        require_no_pins(backend)
+
+    reader = str(uuid.uuid4())
+    with closing(connect()) as operation, connect() as probe:
+        lost = False
+        try:
+            with query(operation, reader) as session:
+                bound.capture(session, *context, reader, kind="static_b")
+                with bound.open_ranges(session, reader) as view:
+                    assert probe.execute(
+                        "SELECT pg_terminate_backend(%s, 5000) AS stopped", (operation.info.backend_pid,)
+                    ).fetchone()["stopped"]
+                    lost = True
+                    view.authorize()
+                    raise AssertionError("Authorized after losing the operation lock")
+        except psycopg.OperationalError:
+            assert lost
+        assert operation.closed and session.connection.closed
+    require_no_pins(backend)
+
+
 def check_idle_view(server, context):
     with (
         patch.object(server, "frame_timeout", 0.15),
@@ -1155,6 +1298,8 @@ def exercise(args, services):
             cancel_during_range(args, backend, socket, store, query)
             cancel_during_delivery(args, backend, socket, query)
             check_pinned_view(server.bound, context)
+            check_broker_connections(server, context)
+            check_broker_failures(server.bound, context, services)
             check_idle_view(server, context)
             check_cancelled_origin_limit(args, server, store, context, query)
             check_reader_lifetime(server, store, context, active_get=False)

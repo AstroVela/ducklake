@@ -485,6 +485,21 @@ class BoundCatalog:
     def open_session(self, session_uuid, owner_uuid):
         return ReaderSession.open(self.backend, self.metadata, session_uuid, owner_uuid)
 
+    @contextmanager
+    def broker_session(self, session_uuid, owner_uuid, reader_id):
+        session = None
+        try:
+            with ReaderSession.broker(self.backend, self.metadata, session_uuid, owner_uuid) as session:
+                yield session
+        finally:
+            # The operation connection must be closed before cleanup, including
+            # on failed capture/COMMIT. Keep the lifetime holder until retirement.
+            if session is not None:
+                try:
+                    self.close_broker_query(session, reader_id)
+                finally:
+                    session.disconnect()
+
     def close_session(self, session):
         with session.serialized_operation(self.backend, self.metadata) as c:
             try:
