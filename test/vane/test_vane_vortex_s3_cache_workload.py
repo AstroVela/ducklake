@@ -48,7 +48,7 @@ from test_vane_vortex_s3_qualification import (
 )
 from vortex_bound_catalog import BoundCatalog
 from vortex_postgres_metadata import TypedMetadata
-from vortex_remote_backend import Backend, ContractError, add_range_buffer_argument, http_request_guard, require
+from vortex_remote_backend import Backend, ContractError, add_range_mss_argument, http_request_guard, require
 from vortex_remote_services import Services
 from vortex_static_b_broker import RemoteSearchServer
 import vortex_cold_profile as cold_profile
@@ -577,8 +577,8 @@ class OriginDeadline:
                 self.release(interrupter)
             raise
 
-    def raw_socket(self, address, timeout, source_address, lifetime):
-        sock, interrupter = self.open_socket(address, timeout, source_address)
+    def raw_socket(self, address, timeout, source_address, lifetime, options):
+        sock, interrupter = self.open_socket(address, timeout, source_address, options)
         lifetime.callback(self.release, interrupter)
         return sock
 
@@ -859,8 +859,8 @@ class WorkloadObjects(AuditedObjects):
             with self.origin_lock:
                 self.cold_timings = None
 
-    def __init__(self, *args, origin_guard, range_rcvbuf_bytes=None):
-        super().__init__(*args, range_rcvbuf_bytes=range_rcvbuf_bytes)
+    def __init__(self, *args, origin_guard, range_mss_bytes=None):
+        super().__init__(*args, range_mss_bytes=range_mss_bytes)
         self.origin_guard = origin_guard
         self.origin_events = []
         self.origin_lock = Lock()
@@ -1566,7 +1566,7 @@ def parse_args():
     for name in ("driver", "pack", "pg-bin", "minio", "postgres-extension", "data-dir", "output-dir", "object-data-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--strace", type=Path, default=shutil.which("strace"))
-    add_range_buffer_argument(parser)
+    add_range_mss_argument(parser)
     parser.add_argument("--profile-cold-ranges", action="store_true",
                         help="Trace startup through the first GET and HTTP reads in paired cold SQL")
     parser.add_argument("--profile-restart", action="store_true", help="Profile the first paired query after restart")
@@ -1609,7 +1609,7 @@ def run(args):
         "hot_query_ids": list(range(HOT_QUERIES)), "hot_repeats": HOT_REPEATS,
         "minimum_recall_at_10": MINIMUM_RECALL,
         "provider": "minio-https-sts", "client_model": "serial-closed-loop",
-        "signed_postgres_required": True, "s3_range_rcvbuf_bytes": args.s3_range_rcvbuf_bytes,
+        "signed_postgres_required": True, "s3_range_mss_bytes": args.s3_range_mss_bytes,
         "session_seconds": SESSION_SECONDS, "measurement_budget_seconds": MEASUREMENT_SECONDS,
         "metadata_timeouts": {"connect_seconds": PG_CONNECT_SECONDS, "statement_ms": PG_STATEMENT_MS},
     }
@@ -1670,7 +1670,7 @@ def run(args):
                 origin_guard = OriginDeadline(deadline)
                 store = WorkloadObjects(
                     broker, services.bucket, prefixes.broker, origin_guard=origin_guard,
-                    range_rcvbuf_bytes=args.s3_range_rcvbuf_bytes,
+                    range_mss_bytes=args.s3_range_mss_bytes,
                 )
                 report["stage"] = "measurement_session"
                 with (
