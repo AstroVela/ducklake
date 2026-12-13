@@ -26,6 +26,7 @@ from botocore.session import Session as BotocoreSession
 from botocore.utils import S3RegionRedirectorv2
 import psycopg
 from psycopg import sql
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -439,6 +440,10 @@ CREATE TABLE gc (unit text PRIMARY KEY REFERENCES units(id), nonce uuid NOT NULL
 """
 
 
+CONTROL_QUERY = "SELECT * FROM control WHERE singleton"
+LOCK_CONTROL = CONTROL_QUERY + " FOR UPDATE"
+
+
 class Backend:
     """Storage/transaction primitives and single-root fixtures in a fresh schema.
 
@@ -500,8 +505,10 @@ class Backend:
             raise
 
     def _control(self, c, token=None, *, lock=True):
-        query = "SELECT * FROM control WHERE singleton"
-        state = c.execute(query + " FOR UPDATE" if lock else query).fetchone()
+        state = c.execute(LOCK_CONTROL if lock else CONTROL_QUERY).fetchone()
+        return self._checked_control(state, token)
+
+    def _checked_control(self, state, token=None):
         require(state and state["layout"] == STORAGE_LAYOUT, "UNSUPPORTED_LAYOUT")
         require(
             state["bucket"] == self.objects.bucket
@@ -512,6 +519,52 @@ class Backend:
         if token is not None:
             require(state["owner"] == token, "FENCED")
         return state
+
+    @contextmanager
+    def range_plans(self, c, query, params):
+        """Bind the two plans to one view on its private operation connection."""
+        require(c.info.transaction_status == TransactionStatus.IDLE, "RANGE_TRANSACTION_ACTIVE")
+        # Automatic plan eviction on ROLLBACK can issue DEALLOCATE ALL.
+        # This connection serves only the current operation until release.
+        threshold = c.prepare_threshold
+        c.prepare_threshold = None
+        try:
+            # ClientCursor quotes the immutable parameters for SQL PREPARE.
+            with psycopg.ClientCursor(c) as cur:
+                cur.execute(
+                    f"PREPARE vortex_control AS {LOCK_CONTROL}; PREPARE vortex_pins AS {query}", params,
+                )
+            yield
+            c.execute("DEALLOCATE vortex_control; DEALLOCATE vortex_pins", prepare=False)
+        except BaseException:
+            # A partial batch can leave an aborted transaction or one plan.
+            # Discard the private connection without issuing more commands.
+            c.close()
+            raise
+        finally:
+            c.prepare_threshold = threshold
+
+    def _range_transaction(self, c):
+        # One simple-query message, still two separate statements. The pin
+        # SELECT takes its READ COMMITTED snapshot *after* any lock wait.
+        return c.execute(
+            "BEGIN ISOLATION LEVEL READ COMMITTED; EXECUTE vortex_control; EXECUTE vortex_pins; ROLLBACK",
+            prepare=False,
+        )
+
+    def range_row(self, c):
+        require(c.info.transaction_status == TransactionStatus.IDLE, "RANGE_TRANSACTION_ACTIVE")
+        with self._range_transaction(c) as cur:
+            require(cur.statusmessage == "BEGIN" and cur.nextset(), "BAD_RANGE_TRANSACTION")
+            self._checked_control(cur.fetchone())
+            require(cur.nextset(), "BAD_RANGE_TRANSACTION")
+            row = cur.fetchone()
+            require(
+                cur.nextset() and cur.statusmessage == "ROLLBACK" and not cur.nextset()
+                and c.info.transaction_status == TransactionStatus.IDLE,
+                "BAD_RANGE_TRANSACTION",
+            )
+            return row
 
     @contextmanager
     def transaction(self, token=None):

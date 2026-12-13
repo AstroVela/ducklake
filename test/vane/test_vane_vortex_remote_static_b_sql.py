@@ -577,7 +577,7 @@ def broker_peer(path, context):
 
 
 def check_pinned_view(bound, context):
-    """Exercise the two-statement validation, including a blocked reader."""
+    """Exercise the prepared control and pin statements, including a blocked reader."""
     backend = bound.backend
     session = bound.open_session(str(uuid.uuid4()), str(uuid.uuid4()))
     reader = str(uuid.uuid4())
@@ -593,16 +593,24 @@ def check_pinned_view(bound, context):
     try:
         bound.capture(session, *context, reader, kind="static_b")
         with backend.connect() as c:
-            def recheck():
-                return bound._materialization_view(c, session, reader, include_identity=False)
+            def recheck(connection=c):
+                return bound._materialization_view(connection, session, reader, include_identity=False)
+
+            def admission():
+                return bound._materialization_view(c, session, reader)
+
+            def plans():
+                return backend.range_plans(c, *session.pin_query(reader, include_identity=False))
+
+            def prepared():
+                return c.execute(
+                    "SELECT name,generic_plans FROM pg_prepared_statements "
+                    "WHERE name IN ('vortex_control','vortex_pins') ORDER BY name"
+                ).fetchall()
 
             with c.transaction(force_rollback=True):
-                full = bound._materialization_view(c, session, reader)
+                full = admission()
                 assert full.pop("identity")["source"]["table_uuid"] == context[1]
-                counted = Mock(wraps=c)
-                assert bound._materialization_view(counted, session, reader, include_identity=False) == full
-                assert counted.execute.call_count == 2
-                assert "FOR UPDATE" in counted.execute.call_args_list[0].args[0]
 
             # Use non-default session settings. The two lock/proof statements
             # must still see READ COMMITTED, and writes must still force sync.
@@ -616,12 +624,37 @@ def check_pinned_view(bound, context):
             c.execute("SET synchronous_commit=off")
             defaults = {"isolation": "serializable", "sync": "off"}
             assert settings() == defaults
-            for rollback in (True, False, True):
+            threshold = c.prepare_threshold
+            with plans():
+                assert c.prepare_threshold is None
+                counted = Mock(wraps=c)
+                counted.info = c.info
+                for _ in range(8):
+                    assert recheck(counted) == full
+                    assert c.info.transaction_status == TransactionStatus.IDLE
+                    assert settings() == defaults
+                assert counted.execute.call_count == 8
+                for call in counted.execute.call_args_list:
+                    assert call.args == (
+                        "BEGIN ISOLATION LEVEL READ COMMITTED; EXECUTE vortex_control; EXECUTE vortex_pins; ROLLBACK",
+                    )
+                    assert call.kwargs == {"prepare": False}
+                assert prepared() == [
+                    {"name": name, "generic_plans": 8} for name in ("vortex_control", "vortex_pins")
+                ]
+                with c.transaction(force_rollback=True):
+                    expect("RANGE_TRANSACTION_ACTIVE", recheck)
+                    assert c.info.transaction_status == TransactionStatus.INTRANS
+                expect("READVIEW_BINDING_CHANGED", lambda: bound._materialization_view(
+                    c, session, str(uuid.uuid4()), include_identity=False,
+                ))
+            assert not prepared() and c.prepare_threshold == threshold
+            for rollback in (True, False):
                 counted = Mock(wraps=c)
                 with backend._transaction(counted, rollback=rollback):
                     assert settings() == {"isolation": "read committed", "sync": "off" if rollback else "on"}
                     if rollback:
-                        assert bound._materialization_view(counted, session, reader, include_identity=False) == full
+                        assert bound._materialization_view(counted, session, reader)["id"] == reader
                 calls = [call.args[0] for call in counted.execute.call_args_list]
                 assert calls[0] == "BEGIN ISOLATION LEVEL READ COMMITTED"
                 if rollback:
@@ -631,6 +664,22 @@ def check_pinned_view(bound, context):
                 assert settings() == defaults
             c.execute("RESET default_transaction_isolation")
             c.execute("RESET synchronous_commit")
+
+            # Lose the pin plan after preparation. The second EXECUTE fails
+            # after the control lock has already been taken. Do not resubmit
+            # the batch or leave a failed transaction on the operation socket.
+            with backend.connect() as broken:
+                counted = Mock(wraps=broken)
+                counted.info = broken.info
+                try:
+                    with backend.range_plans(broken, *session.pin_query(reader, include_identity=False)):
+                        broken.execute("DEALLOCATE vortex_pins")
+                        recheck(counted)
+                except psycopg.errors.InvalidSqlStatementName:
+                    assert counted.execute.call_count == 1
+                    assert broken.closed
+                else:
+                    raise AssertionError("Missing pin plan did not fail the ReadView")
 
             # Each change is private to a rolled-back transaction. Preserve
             # both rejection precedence and the distinction between failures.
@@ -646,7 +695,7 @@ def check_pinned_view(bound, context):
             ):
                 with c.transaction(force_rollback=True):
                     assert c.execute(statement, params).rowcount
-                    expect(code, recheck)
+                    expect(code, admission)
 
             # The owner row and connection stay live, but the exact lifetime
             # lock must also be present on that backend.
@@ -654,8 +703,9 @@ def check_pinned_view(bound, context):
                 "SELECT pg_advisory_unlock(%s) AS released", (session.key,)
             ).fetchone()["released"]
             try:
-                with c.transaction(force_rollback=True):
+                with plans():
                     expect("READER_DISCONNECTED", recheck)
+                    assert c.info.transaction_status == TransactionStatus.IDLE
             finally:
                 session.connection.execute("SELECT pg_advisory_lock(%s)", (session.key,))
 
@@ -711,9 +761,21 @@ def check_broker_connections(server, context):
         assert c.info.transaction_status == TransactionStatus.IDLE
         transactions.append((c, rollback))
 
+    execute_batch = backend._range_transaction
+    batches = []
+
+    def observe_batch(c):
+        assert c.info.transaction_status == TransactionStatus.IDLE
+        cursor = execute_batch(c)
+        assert c.info.transaction_status == TransactionStatus.IDLE
+        transactions.append((c, True))
+        batches.append(c)
+        return cursor
+
     with (
         patch.object(backend, "connect", observe_connect),
         patch.object(backend, "_transaction", observe_transaction),
+        patch.object(backend, "_range_transaction", observe_batch),
         broker_peer(server.path, context) as (_, stream),
     ):
         operation, lifetime = connections
@@ -747,6 +809,7 @@ def check_broker_connections(server, context):
     # Separate commits for registration and capture. Initial, pre/post GET,
     # authorize, deliver and final checks each end in their own rollback.
     assert transactions == [(operation, False)] * 2 + [(operation, True)] * 6 + [(cleanup, False)]
+    assert batches == [operation] * 5
     require_no_pins(backend)
 
 

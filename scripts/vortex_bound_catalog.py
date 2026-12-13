@@ -5,7 +5,7 @@ inferred from the storage fixture's catalog-wide table seed, and no old layout
 or unbound request is adopted on failure.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
@@ -630,10 +630,12 @@ class BoundCatalog:
         )
 
     def _materialization_view(self, c, session, reader_id, *, include_identity=True):
-        # Keep this lock in a separate statement. A control-lock waiter
-        # must see the preceding owner's committed changes to refs and views.
-        self.backend._control(c)
-        return session.pinned_view(c, reader_id, include_identity=include_identity)
+        if include_identity:
+            self.backend._control(c)
+            row = c.execute(*session.pin_query(reader_id, include_identity=True)).fetchone()
+        else:
+            row = self.backend.range_row(c)
+        return session.checked_view(row, reader_id, include_identity=include_identity)
 
     def _accept_materialization(self, c, session, reader_id, view):
         with self.backend._transaction(c):
@@ -649,7 +651,7 @@ class BoundCatalog:
     @contextmanager
     def open_ranges(self, session, reader_id):
         """Hold one bound vector view through range reads and final query authorization."""
-        with session.serialized_operation(self.backend, self.metadata) as c:
+        with session.serialized_operation(self.backend, self.metadata) as c, ExitStack() as stack:
             with self.backend._transaction(c, rollback=True):
                 captured = self._materialization_view(c, session, reader_id)
                 static_b = captured["kind"] in ("static_b", "attached_b")
@@ -679,10 +681,16 @@ class BoundCatalog:
             # full binding once and rechecks the same pin and fence on each read.
             expected = {k: v for k, v in captured.items() if k != "identity"} if static_b else captured
 
+            if static_b:
+                stack.enter_context(self.backend.range_plans(c, *session.pin_query(reader_id, include_identity=False)))
+
             def authorize():
-                with self.backend._transaction(c, rollback=True):
-                    current = self._materialization_view(c, session, reader_id, include_identity=not static_b)
-                    require(current == expected, "READVIEW_BINDING_CHANGED")
+                if static_b:
+                    current = self._materialization_view(c, session, reader_id, include_identity=False)
+                else:
+                    with self.backend._transaction(c, rollback=True):
+                        current = self._materialization_view(c, session, reader_id)
+                require(current == expected, "READVIEW_BINDING_CHANGED")
 
             ranges = RangeReadView(
                 objects, captured, catalog_uuid, authorize, self.backend.objects,
