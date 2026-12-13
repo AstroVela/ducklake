@@ -4,6 +4,7 @@
 import copy
 from contextlib import contextmanager, nullcontext
 import hashlib
+import http.client
 import json
 import os
 import signal
@@ -118,6 +119,45 @@ class ColdRangeProfileTests(unittest.TestCase):
         self.assertIs(sock.recv_into, previous)
         previous.assert_called_once()
 
+    def test_http_read_excludes_body_buffered_during_headers(self):
+        class LocalSocket(socket.socket):
+            pass
+
+        left, peer = socket.socketpair()
+        with peer, LocalSocket(fileno=left.detach()) as sock:
+            data = b"a" * 16384
+            peer.sendall(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 16384\r\n\r\n" + data)
+            peer.shutdown(socket.SHUT_WR)
+            with http.client.HTTPResponse(sock) as reply:
+                reply.begin()
+                row = {}
+                self.assertEqual(w.cold_profile.read_body(reply.read, sock, row, len(data)), data)
+                self.assertGreater(row["received_bytes"], 0)
+                self.assertLess(row["received_bytes"], len(data))
+                self.assertNotIn("recv_into", vars(sock))
+
+    def test_timeout_retains_partial_progress_and_restores_hooks(self):
+        sock = Mock()
+        sock.recv_into = Mock(side_effect=[2, TimeoutError("read")])
+        original = sock.recv_into
+
+        def read(n):
+            sock.recv_into(bytearray(n))
+            sock.recv_into(bytearray(n - 2))
+
+        reply, conn, transport = Mock(read=read), Mock(sock=sock), Mock()
+        conn.getresponse = Mock(return_value=reply)
+        transport.open = Mock(return_value=conn)
+        row = {}
+        with self.assertRaisesRegex(TimeoutError, "read"), w.cold_profile.observe(transport, row):
+            transport.open().getresponse().read(5)
+        self.assertIs(sock.recv_into, original)
+        self.assertIs(reply.read, read)
+        self.assertEqual((row["received_bytes"], row["receives"]), (2, 1))
+        self.assertEqual(row["longest_receive"]["bytes"], 2)
+        self.assertLessEqual(row["failed_receive_ns"], row["body_ns"])
+        self.assertLessEqual(row["headers_ns"] + row["body_ns"], row["stop"] - row["start"])
+
     def fixture(self):
         marks = [f"{key}={n * 100}" for n, (key, _) in enumerate(w.cold_profile.BOUNDARIES)]
         encoded = ",".join(marks) + "\t[]"
@@ -131,15 +171,46 @@ class ColdRangeProfileTests(unittest.TestCase):
 
     def test_match_repeated_extent_by_attempt_and_isolate_projection(self):
         encoded, events, timings, roles = self.fixture()
+        before = {key: dict(row) for key, row in timings.items()}
         data, rows = w.cold_profile.decode(encoded, 0, 1000, events, timings, roles)
+        self.assertEqual(timings, before)
         self.assertEqual(data, "[]")
         self.assertEqual([r["stage"] for r in rows], ["base_rescore", "ranked_take"])
         self.assertEqual([r["body_ns"] for r in rows], [35, 62])
         self.assertEqual([r["adapter_ns"] for r in rows], [70, 80])
         self.assertNotIn("private", json.dumps(rows))
 
+    def test_failed_sql_retains_complete_partial_and_late_ranges_after_join(self):
+        _, events, timings, roles = self.fixture()
+        workload = object.__new__(w.Workload)
+        workload.deadline = 100
+        workload.store = Mock(origin_lock=Lock(), origin_events=[])
+        workload.object_roles = roles
+        late = events.pop()
+        failed = object()
+        timings[failed] = dict(start=800, stop=930, received_bytes=2, failed_receive_ns=100)
+        events.append(("attempt", failed, late[2]))
+
+        def sql(*_, **__):
+            workload.store.origin_events.extend(events)
+            raise TimeoutError("SQL deadline")
+
+        sample = {}
+        with (patch.object(w, "monotonic", return_value=1), patch.object(w, "perf_counter_ns", side_effect=(10, 900)),
+              self.assertRaisesRegex(TimeoutError, "SQL deadline")):
+            workload.measure(sql, w.Query(0, [0.] * w.DIMENSION, None), sample, cold_timings=timings)
+        self.assertNotIn("cold_ranges", sample)
+        self.assertNotIn("latency_ns", sample)
+        workload.store.origin_events.append(late)
+        workload.finish_origin_accounting({"pairs": [{"cold": sample}]}, 0, len(events), complete=False)
+        rows = sample["failed_cold_ranges_after_join"]
+        self.assertEqual([r["state"] for r in rows], ["complete", "late", "failed"])
+        self.assertEqual([r["adapter_ns"] for r in rows], [70, 80, 130])
+        self.assertEqual(rows[-1]["received_bytes"], 2)
+        self.assertNotIn("private", json.dumps(sample))
+
     def test_ambiguous_timestamps_and_unpaired_attempts_fail(self):
-        for mode in ("missing", "duplicate", "crossing", "mismatch", "late", "clock", "partial"):
+        for mode in ("missing", "duplicate", "crossing", "mismatch", "reused", "late", "clock", "partial"):
             with self.subTest(mode=mode):
                 encoded, events, timings, roles = self.fixture()
                 if mode == "missing":
@@ -150,6 +221,8 @@ class ColdRangeProfileTests(unittest.TestCase):
                     timings[events[0][1]]["stop"] = 501
                 elif mode == "mismatch":
                     events[1], events[3] = events[3], events[1]
+                elif mode == "reused":
+                    events[2:] = events[:2]
                 elif mode == "late":
                     events.pop()
                 elif mode == "clock":

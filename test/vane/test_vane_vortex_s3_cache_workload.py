@@ -897,6 +897,8 @@ def profile_phases(args):
 
 
 class Workload:
+    failed_cold = None
+
     def __init__(self, args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline):
         self.args, self.metadata_dsn, self.server, self.store = args, metadata_dsn, server, store
         self.data_path, self.identity, self.rows, self.routes = data_path, identity, rows, routes
@@ -1051,6 +1053,10 @@ class Workload:
             if response_returned:
                 sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
             if mark is not None:
+                if cold_timings is not None and "cold_ranges" not in sample:
+                    # A failed query aborts the workload. Its broker may
+                    # still be updating the current request until join.
+                    self.failed_cold = sample, start, mark, end, cold_timings
                 try:
                     self.observe_ranges(mark, sample, end)
                 except BaseException as error:
@@ -1104,6 +1110,14 @@ class Workload:
         # final success to its attempt token even if all queries returned and
         # only a soft tier gate failed. Preserve the response-time counters.
         successes = {token: entry for kind, token, entry in self.store.origin_events[:end] if kind == "success"}
+        if self.failed_cold is not None:
+            sample, clock, mark, cursor, timings = self.failed_cold
+            try:
+                sample["failed_cold_ranges_after_join"] = cold_profile.failed_rows(
+                    clock, self.store.origin_events[mark:cursor], timings, self.object_roles, successes,
+                )
+            except BaseException as error:
+                sample["cold_profile_failure"] = failure_details("broker_join_cold_profile", error)
         fields = ("s3_range_get_attempts", "s3_range_gets", "s3_bytes")
         attribution_mismatches = 0
         for interval, observation in self.origin_observations(report):
@@ -1637,6 +1651,9 @@ def run(args):
         report["stage"] = "artifact_identity"
         require(native_fingerprints(args) == report["native_artifacts"], "WORKLOAD_NATIVE_ARTIFACT_CHANGED")
         require(file_fingerprint(Path(__file__).resolve())["sha256"] == report["runner_sha256"], "WORKLOAD_RUNNER_CHANGED")
+        if args.profile_cold_ranges:
+            require(file_fingerprint(Path(cold_profile.__file__)) == report["cold_range_profile"]["helper"],
+                    "WORKLOAD_COLD_PROFILE_CHANGED")
         for phase in phases:
             require(file_fingerprint(Path(warm.__file__)) == report[warm.PROFILE_KEYS[phase]]["helper"],
                     "PROFILE_HELPER_CHANGED")
@@ -1670,6 +1687,8 @@ def run(args):
         report["elapsed_seconds"] = round(monotonic() - started, 3)
         (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     output = {"status": report["status"], "paired_summary": report["paired_summary"]}
+    if args.profile_cold_ranges:
+        output["cold_range_profile"] = report["cold_range_profile"]
     for phase in phases:
         key = warm.PROFILE_KEYS[phase]
         output[key] = report[key]
