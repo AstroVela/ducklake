@@ -607,6 +607,16 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         postgres_log.seek(0, os.SEEK_END)
         assert describe(reader, "quoted_reader") == original
         statements = postgres_log.readlines()
+
+    def auxiliary_scans(log):
+        copies = [line for line in log if "COPY (" in line]
+        probes = [line for line in copies if "pg_catalog.has_table_privilege" in line]
+        assert len(probes) == 1 and "ducklake_column_tag" in probes[0], probes
+        return [line for line in copies if "ducklake_tag" in line and line not in probes]
+
+    # A new verified schema with empty auxiliary relations only needs the
+    # existence probe. Exercise it with quotes and literal braces in the name.
+    assert not auxiliary_scans(statements)
     for relation, limit in (
         ("ducklake_data_file", 2),
         ("ducklake_delete_file", 1),
@@ -682,6 +692,14 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     attach(reader, dsn, "quoted_history", source, name, snapshot=before_delete, read_only=True)
     assert describe(reader, "quoted_history") == original
     reader("DETACH quoted_history")
+
+    # A new schema version with tags must read the full catalog again.
+    writer("COMMENT ON TABLE literal_schema.items IS 'retained tag'")
+    tagged = describe(writer, "literal_schema")
+    with (services.root / "postgres.log").open() as log:
+        log.seek(0, os.SEEK_END)
+        assert describe(reader, "quoted_reader") == tagged
+        assert auxiliary_scans(log)
 
     with backend.connect() as postgres:
         postgres.execute(
@@ -3638,6 +3656,17 @@ def search_checks(
     reader(native_search("metadata_refresh"), "permission denied")
     with server.bound.backend.connect() as c:
         c.execute("GRANT SELECT ON native_meta.ducklake_column TO no_delete_access")
+    assert json.loads(reader(native_search("metadata_refresh")))["hits"] == expected_after
+    assert len(store.ranges) == cold
+
+    # A column grant passes a zero-row lock probe but does not authorize
+    # skipping the remaining projection, even when the table has no rows.
+    with server.bound.backend.connect() as c:
+        c.execute("REVOKE SELECT ON native_meta.ducklake_macro FROM no_delete_access")
+        c.execute("GRANT SELECT(macro_id) ON native_meta.ducklake_macro TO no_delete_access")
+    reader(native_search("metadata_refresh"), "permission denied")
+    with server.bound.backend.connect() as c:
+        c.execute("GRANT SELECT ON native_meta.ducklake_macro TO no_delete_access")
     assert json.loads(reader(native_search("metadata_refresh")))["hits"] == expected_after
     assert len(store.ranges) == cold
 
