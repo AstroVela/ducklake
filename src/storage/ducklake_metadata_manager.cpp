@@ -638,16 +638,29 @@ bool DuckLakeMetadataManager::HasPostgresInlineRowsForFlush(const string &table_
 }
 
 #ifdef DUCKLAKE_ENABLE_VORTEX
+// Only for fixed relations locked and checked by VerifyAttachedMetadata. Substitute
+// the schema last so a literal placeholder in a quoted name is never reinterpreted.
+static unique_ptr<QueryResult> QueryVortexInventory(DuckLakeTransaction &transaction, string query) {
+	if (transaction.GetPostgresCaptureAccessSignature().empty()) {
+		throw InternalException("DuckLake Vortex inventory requires verified PostgreSQL metadata");
+	}
+	auto &catalog = transaction.GetCatalog();
+	query = StringUtil::Replace(query, "{METADATA_CATALOG}",
+	                            DuckLakeUtil::SQLIdentifierToString(catalog.MetadataSchemaName()));
+	return transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)",
+	                                                 DuckLakeUtil::SQLLiteralToString(catalog.MetadataDatabaseName()),
+	                                                 DuckLakeUtil::SQLLiteralToString(query)));
+}
+
 vector<DuckLakeInlinedTableInfo> DuckLakeMetadataManager::ReadVortexInlineTableRegistry(TableIndex table_id,
                                                                                         DuckLakeSnapshot snapshot) {
 	constexpr idx_t MAX_INLINE_TABLES = 64;
-	// Later physical layouts cannot contain rows visible at this historical snapshot.
-	// Exclude them before applying the relation budget or probing their permissions.
-	auto filter = StringUtil::Format(" WHERE table_id = %llu AND schema_version <= %llu "
-	                                 "ORDER BY schema_version, table_name LIMIT %llu",
-	                                 table_id.index, snapshot.schema_version, MAX_INLINE_TABLES + 1);
-	auto result =
-	    QueryPostgresVortexRelation("ducklake_inlined_data_tables", "table_name, schema_version", filter);
+	// Exclude future layouts before applying the relation budget or probing their permissions.
+	auto result = QueryVortexInventory(
+	    transaction, StringUtil::Format("SELECT table_name, schema_version FROM {METADATA_CATALOG}.ducklake_inlined_data_tables "
+	                                    "WHERE table_id = %llu AND schema_version <= %llu "
+	                                    "ORDER BY schema_version, table_name LIMIT %llu",
+	                                    table_id.index, snapshot.schema_version, MAX_INLINE_TABLES + 1));
 	auto tables = ParseInlinedTableRegistry(*result);
 	if (tables.size() > MAX_INLINE_TABLES) {
 		throw InvalidInputException("DuckLake Vortex inline table registry exceeds its relation budget");
@@ -875,48 +888,59 @@ static bool EmptyVortexCatalogRelations(DuckLakeTransaction &transaction) {
 #endif
 
 DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnapshot snapshot) {
-	bool empty_auxiliary_relations = false;
-#ifdef DUCKLAKE_ENABLE_VORTEX
-	empty_auxiliary_relations = EmptyVortexCatalogRelations(transaction);
-#endif
 	auto &ducklake_catalog = transaction.GetCatalog();
+#ifdef DUCKLAKE_ENABLE_VORTEX
+	if (EmptyVortexCatalogRelations(transaction)) {
+		// With no nested tag lists, PostgreSQL can join and sort the whole
+		// catalog in a single projection on this verified transaction.
+		auto read_catalog = [&](DuckLakeSnapshot s, string query) {
+			SubstituteSnapshotPlaceholders(s, query);
+			return QueryVortexInventory(transaction, std::move(query));
+		};
+		return BuildCatalogForSnapshot(snapshot, read_catalog, ducklake_catalog.DataPath(), ducklake_catalog.Separator(),
+		                               false, true);
+	}
+#endif
 	return BuildCatalogForSnapshot(
 	    snapshot, [this](DuckLakeSnapshot s, string q) { return Query(s, q); }, ducklake_catalog.DataPath(),
-	    ducklake_catalog.Separator(), !ducklake_catalog.HasPostgresMetadata(), empty_auxiliary_relations);
+	    ducklake_catalog.Separator(), !ducklake_catalog.HasPostgresMetadata());
 }
 
 DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(
     DuckLakeSnapshot snapshot, const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
     const string &base_data_path, const string &separator, bool include_inline_tables, bool empty_auxiliary_relations) {
 	DuckLakeCatalogInfo catalog;
-	// load the schema information
-	auto result = query_executor(snapshot, R"(
-SELECT schema_id, schema_uuid::VARCHAR, schema_name, path, path_is_relative
-FROM {METADATA_CATALOG}.ducklake_schema
-WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_snapshot IS NULL)
-)");
-	if (result->HasError()) {
-		result->GetErrorObject().Throw("Failed to get schema information from DuckLake: ");
-	}
 	map<SchemaIndex, idx_t> schema_map;
-	for (auto &row : *result) {
+	auto add_schema = [&](SchemaIndex id, string uuid, string name, const Value &stored_path, const Value &relative) {
 		DuckLakeSchemaInfo schema;
-		schema.id = SchemaIndex(row.GetValue<uint64_t>(0));
-		schema.uuid = row.GetValue<string>(1);
-		schema.name = row.GetValue<string>(2);
-		if (row.IsNull(3)) {
-			// no path provided - fallback to base data path
+		schema.id = id;
+		schema.uuid = std::move(uuid);
+		schema.name = std::move(name);
+		if (stored_path.IsNull()) {
 			schema.path = base_data_path;
 		} else {
-			// path is provided - load it
 			DuckLakePath path;
-			path.path = row.GetValue<string>(3);
-			path.path_is_relative = row.GetValue<bool>(4);
-
+			path.path = stored_path.GetValue<string>();
+			path.path_is_relative = relative.GetValue<bool>();
 			schema.path = FromRelativePath(path, base_data_path, separator);
 		}
 		schema_map[schema.id] = catalog.schemas.size();
 		catalog.schemas.push_back(std::move(schema));
+	};
+	const string schema_query = R"(
+SELECT schema_id, schema_uuid::VARCHAR AS schema_uuid, schema_name, path, path_is_relative
+FROM {METADATA_CATALOG}.ducklake_schema
+WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_snapshot IS NULL)
+)";
+	if (!empty_auxiliary_relations) {
+		auto schemas = query_executor(snapshot, schema_query);
+		if (schemas->HasError()) {
+			schemas->GetErrorObject().Throw("Failed to get schema information from DuckLake: ");
+		}
+		for (auto &row : *schemas) {
+			add_schema(SchemaIndex(row.GetValue<uint64_t>(0)), row.GetValue<string>(1), row.GetValue<string>(2),
+			           row.GetBaseValue(3), row.GetBaseValue(4));
+		}
 	}
 
 	static const vector<pair<string, string>> TAG_FIELDS = {
@@ -955,28 +979,45 @@ WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_s
 	))", ListAggregation(TAG_FIELDS));
 	}
 
-	// load the table information
-	result = query_executor(snapshot,
-	                        StringUtil::Format(R"(
+	auto table_query = StringUtil::Format(R"(
 SELECT schema_id, tbl.table_id, table_uuid::VARCHAR, table_name,
 	%s AS tag,
 	%s AS inlined_data_tables,
 	path, path_is_relative,
 	col.column_id, column_name, column_type, initial_default, default_value, nulls_allowed, parent_column,
-	%s AS column_tags, default_value_type
+	%s AS column_tags, default_value_type%s
 FROM {METADATA_CATALOG}.ducklake_table tbl
 LEFT JOIN {METADATA_CATALOG}.ducklake_column col USING (table_id)
 WHERE {SNAPSHOT_ID} >= tbl.begin_snapshot AND ({SNAPSHOT_ID} < tbl.end_snapshot OR tbl.end_snapshot IS NULL)
   AND (({SNAPSHOT_ID} >= col.begin_snapshot AND ({SNAPSHOT_ID} < col.end_snapshot OR col.end_snapshot IS NULL)) OR column_id IS NULL)
-ORDER BY table_id, parent_column NULLS FIRST, column_order
-)",
-	                                           table_tags, inlined_data_tables, column_tags));
+)", table_tags, inlined_data_tables, column_tags,
+	                           empty_auxiliary_relations ? ", false AS is_schema, col.column_order" : "");
+	if (empty_auxiliary_relations) {
+		// Use the table projection's UUID, name and path slots for schema rows.
+		// An explicit discriminator preserves empty schemas, orphan detection and
+		// tables with missing columns. Parents must precede children in both modes.
+		table_query += StringUtil::Format(R"(
+UNION ALL
+SELECT schema_id, NULL, schema_uuid, schema_name, NULL, NULL, path, path_is_relative,
+       NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, true, NULL
+FROM (%s) AS schemas
+ORDER BY is_schema DESC, table_id, parent_column NULLS FIRST, column_order
+)", schema_query);
+	} else {
+		table_query += "ORDER BY table_id, parent_column NULLS FIRST, column_order";
+	}
+	auto result = query_executor(snapshot, std::move(table_query));
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to get table information from DuckLake: ");
 	}
 	const idx_t COLUMN_INDEX_START = 8;
 	auto &tables = catalog.tables;
 	for (auto &row : *result) {
+		if (empty_auxiliary_relations && row.GetValue<bool>(17)) {
+			add_schema(SchemaIndex(row.GetValue<uint64_t>(0)), row.GetValue<string>(2), row.GetValue<string>(3),
+			           row.GetBaseValue(6), row.GetBaseValue(7));
+			continue;
+		}
 		auto table_id = TableIndex(row.GetValue<uint64_t>(1));
 
 		// check if this column belongs to the current table or not
@@ -2459,11 +2500,24 @@ vector<DuckLakeVortexSnapshotFile>
 DuckLakeMetadataManager::GetVortexSnapshotFiles(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot, idx_t max_files) {
 	constexpr idx_t MAX_ROWS = 100000 + 8192;
 	const auto table_id = table.GetTableId();
-	auto projection = "data_file_id, record_count, begin_snapshot, partial_max, mapping_id, " +
-	                  GetFileSelectList("ducklake_data_file");
-	auto data_filter =
-	    StringUtil::Format(" AND table_id = %llu ORDER BY data_file_id LIMIT %llu", table_id.index, max_files + 1);
-	auto result = QueryVisibleVortexRelation(snapshot, "ducklake_data_file", projection, data_filter);
+	// Scope the external delete check to the same bounded visible files. The
+	// scalar EXISTS cannot multiply file rows or hide a file with multiple deletes.
+	auto query = StringUtil::Format(R"(
+WITH files AS (
+    SELECT data_file_id, record_count, begin_snapshot, partial_max, mapping_id, %s
+    FROM {METADATA_CATALOG}.ducklake_data_file
+    WHERE table_id = %llu AND begin_snapshot <= %llu AND (end_snapshot IS NULL OR end_snapshot > %llu)
+    ORDER BY data_file_id LIMIT %llu
+)
+SELECT files.*, EXISTS (
+    SELECT 1 FROM {METADATA_CATALOG}.ducklake_delete_file
+    WHERE table_id = %llu AND begin_snapshot <= %llu AND (end_snapshot IS NULL OR end_snapshot > %llu)
+      AND data_file_id IN (SELECT data_file_id FROM files)
+) AS has_external_deletes
+FROM files ORDER BY data_file_id
+)", GetFileSelectList("ducklake_data_file"), table_id.index, snapshot.snapshot_id, snapshot.snapshot_id,
+	                                max_files + 1, table_id.index, snapshot.snapshot_id, snapshot.snapshot_id);
+	auto result = QueryVortexInventory(transaction, std::move(query));
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to read DuckLake Vortex snapshot inventory: ");
 	}
@@ -2475,6 +2529,9 @@ DuckLakeMetadataManager::GetVortexSnapshotFiles(DuckLakeTableEntry &table, DuckL
 		}
 		idx_t column = 5;
 		auto data = ReadDataFile(table, row, column, IsEncrypted());
+		if (row.GetValue<bool>(column)) {
+			throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached Vortex source has an external deletion file");
+		}
 		auto row_count = row.GetValue<idx_t>(1);
 		if (data.data_format != DataFileFormat::VORTEX || !data.encryption_key.empty()) {
 			throw InvalidInputException("Attached Vortex search requires unencrypted Vortex files");
@@ -2491,25 +2548,15 @@ DuckLakeMetadataManager::GetVortexSnapshotFiles(DuckLakeTableEntry &table, DuckL
 	if (files.empty() || files.size() > max_files) {
 		throw InvalidInputException("DuckLake Vortex snapshot has no source or exceeds its file count budget");
 	}
-	string file_ids;
-	for (const auto &file : files) {
-		if (!file_ids.empty()) {
-			file_ids += ",";
-		}
-		file_ids += to_string(file.id.index);
-	}
-	auto delete_filter =
-	    StringUtil::Format(" AND table_id = %llu AND data_file_id IN (%s) LIMIT 1", table_id.index, file_ids);
-	auto external = QueryVisibleVortexRelation(snapshot, "ducklake_delete_file", "1 AS present", delete_filter);
-	if (external->HasError()) {
-		external->GetErrorObject().Throw("Failed to read DuckLake Vortex deletion inventory: ");
-	}
-	auto delete_file = external->Fetch();
-	if (delete_file && delete_file->size() != 0) {
-		throw InvalidInputException("UNCOVERED_STATIC_B_ROWS: attached Vortex source has an external deletion file");
-	}
 	auto inlined_table = GetInlinedDeletionTableName(table_id, snapshot);
 	if (!inlined_table.empty()) {
+		string file_ids;
+		for (const auto &file : files) {
+			if (!file_ids.empty()) {
+				file_ids += ",";
+			}
+			file_ids += to_string(file.id.index);
+		}
 		auto predicate = StringUtil::Format(" WHERE file_id IN (%s) AND begin_snapshot <= %llu LIMIT %llu", file_ids,
 		                                    snapshot.snapshot_id, total_rows + 1);
 		auto inlined = QueryPostgresVortexRelation(inlined_table, "DISTINCT file_id, row_id", predicate);

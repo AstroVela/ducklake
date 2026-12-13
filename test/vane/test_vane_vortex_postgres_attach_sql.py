@@ -168,17 +168,26 @@ def native_oracle(sql, catalog):
     )
 
 
-def wait_for_postgres(observer, pending, event, text, role="r6_single_slot"):
+def wait_for_postgres(observer, pending, event, text, role="r6_single_slot", *, relation=None):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         if pending.done():
             pending.result()
             raise AssertionError("The SQL statement finished before interruption")
-        match = observer.execute(
-            "SELECT pid FROM pg_stat_activity WHERE usename=%s "
-            "AND wait_event=%s AND query LIKE %s",
-            (role, event, f"%{text}%"),
-        ).fetchone()
+        if relation is not None:
+            # pg_stat_activity can truncate a long preflight before the target name.
+            match = observer.execute(
+                "SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid "
+                "WHERE a.usename=%s AND a.wait_event=%s AND l.locktype='relation' "
+                "AND NOT l.granted AND l.relation=to_regclass(%s)",
+                (role, event, relation),
+            ).fetchone()
+        else:
+            match = observer.execute(
+                "SELECT pid FROM pg_stat_activity WHERE usename=%s "
+                "AND wait_event=%s AND query LIKE %s",
+                (role, event, f"%{text}%"),
+            ).fetchone()
         if match:
             return match["pid"]
         time.sleep(0.01)
@@ -257,7 +266,7 @@ def check_cancelled_metadata(
                     f"LOCK TABLE native_meta.{table} IN ACCESS EXCLUSIVE MODE"
                 )
                 pending = pool.submit(reader, statement, "Interrupted")
-                wait_for_postgres(observer, pending, "relation", table)
+                wait_for_postgres(observer, pending, "relation", table, relation=f"native_meta.{table}")
                 interrupt(pending)
             if default_catalog:
                 reader("USE memory")
@@ -523,6 +532,58 @@ def check_postgres_tls(reader, services):
     reader("DETACH tls_reader")
 
 
+def check_capture_inventories(reader, backend, name, original):
+    statement = "SELECT attachment FROM ducklake_vortex_remote_source('quoted_reader','main','items')"
+    with backend.connect() as postgres:
+        # A warm schema cache must not mask newly enabled policies, including
+        # policies on an empty relation or a registry with no visible layouts.
+        for relation in ("ducklake_inlined_data_tables", "ducklake_data_file", "ducklake_delete_file"):
+            table = pg_sql.Identifier(name, relation)
+            postgres.execute(pg_sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(table))
+            reader(statement, "require unfiltered DuckLake metadata")
+            postgres.execute(pg_sql.SQL("ALTER TABLE {} DISABLE ROW LEVEL SECURITY").format(table))
+            assert describe(reader, "quoted_reader") == original
+
+        # Column-level access passes a zero-row lock probe. Revoke a required
+        # column on the cached catalog and on both inventory projections.
+        for relation, column in (
+            ("ducklake_column", "column_id"),
+            ("ducklake_inlined_data_tables", "table_id"),
+            ("ducklake_data_file", "data_file_id"),
+            ("ducklake_delete_file", "data_file_id"),
+        ):
+            table = pg_sql.Identifier(name, relation)
+            postgres.execute(pg_sql.SQL("REVOKE SELECT ON {} FROM r6_namespace").format(table))
+            postgres.execute(pg_sql.SQL("GRANT SELECT({}) ON {} TO r6_namespace").format(
+                pg_sql.Identifier(column), table
+            ))
+            reader(statement, "permission denied")
+            postgres.execute(pg_sql.SQL("GRANT SELECT ON {} TO r6_namespace").format(table))
+            assert describe(reader, "quoted_reader") == original
+
+        deletes = pg_sql.Identifier(name, "ducklake_delete_file")
+        snapshot = original["snapshot_id"]
+        source = original["file"]["id"]
+        table_id = original["table"]["table_id"]
+        insert = pg_sql.SQL(
+            "INSERT INTO {}(delete_file_id,table_id,data_file_id,begin_snapshot,end_snapshot) "
+            "VALUES (%s,%s,%s,%s,%s)"
+        ).format(deletes)
+        # A future delete, an expired delete and unrelated rows cannot veto this source.
+        for event in (
+            (101, table_id, source, snapshot + 1, None),
+            (102, table_id, source, snapshot - 1, snapshot),
+            (103, table_id, source + 1, snapshot, None),
+            (104, table_id + 1, source, snapshot, None),
+        ):
+            postgres.execute(insert, event)
+        assert describe(reader, "quoted_reader") == original
+        postgres.execute(insert, (105, table_id, source, snapshot, None))
+        reader(statement, "external deletion file")
+        postgres.execute(pg_sql.SQL("DELETE FROM {} WHERE delete_file_id BETWEEN 101 AND 105").format(deletes))
+        assert describe(reader, "quoted_reader") == original
+
+
 def check_postgres_namespace(reader, writer, backend, services, data, root):
     name = "lake{SNAPSHOT_ID}\\n'quoted"
     source = root / "literal-data"
@@ -601,42 +662,44 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     )
     reader("USE quoted_reader")
     # Advance the schema version after USE so the unqualified function binds cold.
-    writer("CREATE TABLE literal_schema.unrelated(id BIGINT)")
+    writer("CREATE SCHEMA literal_schema.empty_schema")
+    writer("CREATE TABLE literal_schema.unrelated(id BIGINT, nested STRUCT(v INTEGER, a BIGINT[]))")
     original = describe(writer, "literal_schema")
     with (services.root / "postgres.log").open() as postgres_log:
         postgres_log.seek(0, os.SEEK_END)
         assert describe(reader, "quoted_reader") == original
         statements = postgres_log.readlines()
 
-    def auxiliary_scans(log):
-        copies = [line for line in log if "COPY (" in line]
-        probes = [line for line in copies if "pg_catalog.has_table_privilege" in line]
-        assert len(probes) == 1 and "ducklake_column_tag" in probes[0], probes
+    def verified_copies(log):
+        entries = []
+        for line in log:
+            if entries and line.startswith("\t"):
+                entries[-1] += line
+            else:
+                entries.append(line)
+        copies = [entry for entry in entries if "COPY (" in entry]
         # Binding the unqualified function can first populate the ordinary
-        # catalog. Only count scans in the separate verified capture.
-        verified = copies[copies.index(probes[0]) + 1:]
-        assert any('"ducklake_schema"' in line for line in verified), verified
-        return [line for line in verified if '"ducklake_tag"' in line]
+        # catalog. Only count reads following the verified schema cache miss.
+        probes = [entry for entry in copies if "pg_catalog.has_table_privilege" in entry]
+        assert len(probes) == 1 and "ducklake_column_tag" in probes[0], probes
+        return copies[copies.index(probes[0]) + 1:]
 
-    # A new verified schema with empty auxiliary relations only needs the
-    # existence probe. Exercise it with quotes and literal braces in the name.
-    assert not auxiliary_scans(statements)
-    for relation, limit in (
-        ("ducklake_data_file", 2),
-        ("ducklake_delete_file", 1),
-        ("ducklake_inlined_data_tables", 65),
-    ):
-        # The metadata guard first takes a zero-row relation lock; it must
-        # not perform an inventory read. Count only the bounded data query.
-        inventory = [
-            entry
-            for entry in statements
-            if "COPY (" in entry and relation in entry and "AS relation_probe" not in entry
-        ]
-        assert len(inventory) == 1, inventory
-        if relation != "ducklake_inlined_data_tables":
-            assert "end_snapshot IS NULL" in inventory[0], inventory[0]
-        assert f"LIMIT {limit}" in inventory[0], inventory[0]
+    verified = verified_copies(statements)
+    # The schema, tables and columns share one projection on an empty auxiliary
+    # catalog, even with quotes, backslashes and literal braces in the schema name.
+    catalogs = [e for e in verified if "is_schema" in e]
+    assert len(catalogs) == 1, verified
+    assert all(r in catalogs[0] for r in (".ducklake_schema", ".ducklake_table", ".ducklake_column"))
+    assert not any('"ducklake_tag"' in e for e in verified), verified
+    # Each fixed inventory is read once. The registry excludes future layouts
+    # before the cap. The deletion test runs inside the bounded file query.
+    inventory = [e for e in verified if "ducklake_inlined_data_tables" in e]
+    assert len(inventory) == 1 and "schema_version <=" in inventory[0] and "LIMIT 65" in inventory[0], inventory
+    files = [e for e in verified if "ducklake_data_file" in e or "ducklake_delete_file" in e]
+    assert len(files) == 1 and "LIMIT 2" in files[0] and "has_external_deletes" in files[0], files
+    assert files[0].count("end_snapshot IS NULL") == 2, files
+
+    check_capture_inventories(reader, backend, name, original)
 
     # Without table SELECT, the normal projection must still reject a role
     # missing required columns, even here with no auxiliary rows.
@@ -717,7 +780,9 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     with (services.root / "postgres.log").open() as log:
         log.seek(0, os.SEEK_END)
         assert describe(reader, "quoted_reader") == tagged
-        assert auxiliary_scans(log)
+        full = verified_copies(log)
+        assert any('"ducklake_tag"' in e for e in full), full
+        assert not any("is_schema" in e for e in full), full
 
     with backend.connect() as postgres:
         postgres.execute(
@@ -1429,6 +1494,8 @@ def check_postgres_catalog_lock_interrupt(args, writer, services, backend, data,
         attach(reader, dsn, "catalog_lock", directory, schema, read_only=True)
         assert describe(reader, "catalog_lock")["file"]["rows"] == 128
         writer("CREATE TABLE catalog_lock.neighbor(id BIGINT)")
+        # A nonempty tag forces the scanner catalog path whose lock is under test.
+        writer("COMMENT ON TABLE catalog_lock.neighbor IS 'scanner lock test'")
         reader("CALL pg_clear_cache()")
         reader("HOLDER SET pg_staleness_query_enabled=true")
         reader(f"HOLDER SET pg_staleness_query={literal(probe)}")

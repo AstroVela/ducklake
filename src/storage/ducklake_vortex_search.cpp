@@ -79,6 +79,16 @@ NativeMetadataIdentity VerifyAttachedMetadata(DuckLakeTransaction &transaction) 
 		qualified += "(SELECT 1 FROM " + schema_identifier + "." + DuckLakeUtil::SQLIdentifierToString(relation) +
 		             " LIMIT 0)";
 	}
+	// Every capture also needs the inline registry and both file inventories. Check
+	// their exact regclasses under the same locks, without adding uncached rows to
+	// the schema cache signature. Physical inline tables still need individual checks.
+	string inventory_policies;
+	for (auto relation : {"ducklake_inlined_data_tables", "ducklake_data_file", "ducklake_delete_file"}) {
+		auto name = schema_identifier + "." + DuckLakeUtil::SQLIdentifierToString(relation);
+		qualified += " UNION ALL (SELECT 1 FROM " + name + " LIMIT 0)";
+		inventory_policies += " OR pg_catalog.row_security_active(" + DuckLakeUtil::PostgresStringLiteral(name) +
+		                      "::regclass)";
+	}
 	auto sql = Value(StringUtil::Format(R"(
 WITH cached_relations AS (
     SELECT c.oid, n.oid AS schema_oid, c.relrowsecurity
@@ -89,7 +99,7 @@ WITH cached_relations AS (
     SELECT oid FROM pg_catalog.pg_namespace WHERE nspname=%s
 )
 SELECT pg_catalog.current_setting('transaction_isolation'),
-       EXISTS (SELECT 1 FROM cached_relations c WHERE c.relrowsecurity AND pg_catalog.row_security_active(c.oid)),
+       EXISTS (SELECT 1 FROM cached_relations c WHERE c.relrowsecurity AND pg_catalog.row_security_active(c.oid))%s,
        COALESCE((SELECT pg_catalog.string_agg(
            c.oid::text || ':' || a.attnum::text || ':' ||
            pg_catalog.has_column_privilege(c.oid,a.attnum,'SELECT')::text || ':' ||
@@ -104,7 +114,7 @@ SELECT pg_catalog.current_setting('transaction_isolation'),
         WHERE c.relname='ducklake_data_file' AND c.relkind='r') AS data_file_oid,
        (SELECT c.oid::bigint FROM pg_catalog.pg_class c JOIN native_namespace n ON n.oid=c.relnamespace
         WHERE c.relname='ducklake_files_scheduled_for_deletion' AND c.relkind='r') AS cleanup_queue_oid
-	)", schema, names, qualified, schema)).ToSQLString();
+	)", schema, names, qualified, schema, inventory_policies)).ToSQLString();
 	auto result = transaction.ExecuteRaw(StringUtil::Format("SELECT * FROM postgres_query(%s, %s)", alias, sql));
 	if (result->HasError()) {
 		result->ThrowError();
