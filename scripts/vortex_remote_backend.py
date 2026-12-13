@@ -9,12 +9,15 @@ from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from email.errors import MissingHeaderBodySeparatorDefect
+from functools import partial
+import argparse
 import base64
 import hashlib
 import http.client
 import json
 import re
 from select import POLLIN, poll
+import socket
 import ssl
 from urllib.parse import parse_qs, urlsplit
 import uuid
@@ -29,10 +32,13 @@ from psycopg import sql
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from urllib3.util.connection import create_connection
 
 
 MIB = 1024 * 1024
 MAX_RANGE_BYTES = MIB
+# Linux TCP_MIN_MSS and MAX_TCP_WINDOW for TCP_MAXSEG.
+MIN_TCP_MSS, MAX_TCP_MSS = 88, 32767
 RANGE_BLOCK_BYTES = 4096
 STORAGE_LAYOUT = 2
 LIMITS = {
@@ -175,10 +181,28 @@ def http_request_guard(guard):
         _HTTP_REQUEST_GUARD.reset(token)
 
 
+def add_range_mss_argument(parser):
+    def mss_bytes(value):
+        size = int(value)
+        if not MIN_TCP_MSS <= size <= MAX_TCP_MSS:
+            raise argparse.ArgumentTypeError(f"expected {MIN_TCP_MSS} to {MAX_TCP_MSS} bytes")
+        return size
+
+    parser.add_argument(
+        "--s3-range-mss-bytes", type=mss_bytes, metavar="BYTES",
+        help=f"Set TCP_MAXSEG before S3 range connects ({MIN_TCP_MSS}..{MAX_TCP_MSS}, default: OS policy)",
+    )
+
+
 class RangeConnection:
     """At most one idle transport, owned and serialized by a single range view."""
 
-    def __init__(self):
+    def __init__(self, *, mss_bytes=None):
+        require(
+            mss_bytes is None or (type(mss_bytes) is int and MIN_TCP_MSS <= mss_bytes <= MAX_TCP_MSS),
+            "BAD_RANGE_TCP_MSS",
+        )
+        self._mss_bytes = mss_bytes
         self._connection = self._origin = self._guard = None
         self._registered = ExitStack()
 
@@ -204,12 +228,19 @@ class RangeConnection:
             connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
         self._connection, self._origin, self._guard = connection, origin, guard
         connection.auto_open = False
+        # Linux advertises the requested MSS at the handshake. Only tune the
+        # range socket, before connect, and leave receive autotuning intact.
+        options = ()
+        if self._mss_bytes is not None:
+            options = ((socket.IPPROTO_TCP, socket.TCP_MAXSEG, self._mss_bytes),)
         if guard is not None:
             # Register before TCP/TLS setup. Keep cancellation live across GETs.
             registered = self._registered
             connection._create_connection = lambda address, timeout, source: guard.raw_socket(
-                address, timeout, source, registered,
+                address, timeout, source, registered, options,
             )
+        elif options:
+            connection._create_connection = partial(create_connection, socket_options=options)
         connection.connect()
         return connection
 
@@ -265,7 +296,7 @@ def dispatch(ticket, body=None):
 
 
 class S3Objects:
-    def __init__(self, client, bucket, prefix):
+    def __init__(self, client, bucket, prefix, *, range_mss_bytes=None):
         endpoint = urlsplit(client.meta.endpoint_url)
         require(
             endpoint.scheme == "https" or (endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1"),
@@ -273,6 +304,10 @@ class S3Objects:
         )
         require(re.fullmatch(r"[a-z0-9/-]+/", prefix), "BAD_PREFIX")
         self.client, self.bucket, self.prefix = pin_s3_region(client), bucket, prefix
+        self.range_mss_bytes = range_mss_bytes
+
+    def range_connection(self):
+        return RangeConnection(mss_bytes=self.range_mss_bytes)
 
     def profile(self):
         versioning = self.client.get_bucket_versioning(Bucket=self.bucket)

@@ -16,7 +16,7 @@ from types import MappingProxyType
 
 from psycopg.types.json import Jsonb
 
-from vortex_remote_backend import CommitUnknown, LIMITS, RANGE_BLOCK_BYTES, RangeConnection, canonical, require, sha
+from vortex_remote_backend import CommitUnknown, LIMITS, RANGE_BLOCK_BYTES, canonical, require, sha
 from vortex_postgres_metadata import MAX_EPOCH, canonical_uuid, encoded_row, integer, normalized
 from vortex_reader_sessions import ReaderSession
 
@@ -699,7 +699,7 @@ class BoundCatalog:
 
             ranges = RangeReadView(
                 objects, captured, catalog_uuid, authorize, self.backend.objects,
-                RangeConnection() if static_b else None,
+                self.backend.objects.range_connection() if static_b else None,
             )
             completed = False
             try:

@@ -2,7 +2,7 @@
 """Offline guards for the S3 qualification fixture, not an AWS emulator."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 import copy
 import hashlib
 import io
@@ -15,7 +15,7 @@ import stat
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
 import boto3
@@ -31,7 +31,10 @@ sys.path.insert(0, str(HERE))
 import test_vane_vortex_s3_qualification as q
 from test_vane_vortex_remote_static_b_sql import sql_environment
 from vortex_bound_catalog import PinnedObject, RangeReadView
-from vortex_remote_backend import ContractError, RangeConnection, S3Objects, http_request_guard, s3_client_config
+from vortex_remote_backend import (
+    MAX_TCP_MSS, MIN_TCP_MSS, ContractError, RangeConnection, S3Objects, add_range_mss_argument, http_request_guard,
+    s3_client_config,
+)
 import vortex_static_b_broker as production_broker
 import vortex_remote_services as local_services
 from vortex_remote_services import client as local_service_client
@@ -120,20 +123,23 @@ class RangeTransportTests(unittest.TestCase):
         self.obj = PinnedObject("fixture/postings", "posting", "v", '"e"', 4, "sha", "hashes")
         self.view = self.new_view()
 
-    def new_view(self):
+    def new_view(self, mss_bytes=None):
+        self.store.range_mss_bytes = mss_bytes
         view = RangeReadView(
             {self.obj.key: self.obj}, {"snapshot_id": 1, "identity": {}}, "catalog",
-            self.authorize, self.store, RangeConnection(),
+            self.authorize, self.store, self.store.range_connection(),
         )
         self.addCleanup(view._finish, False)
         return view
 
-    def connect(self, address, timeout, source, registered):
+    def connect(self, address, timeout, source, registered, options):
         local, peer = socket.socketpair()
         self.addCleanup(local.close)
         self.addCleanup(peer.close)
         self.peers.append(peer)
         sock = Mock()
+        for option in options:
+            sock.setsockopt(*option)
         sock.fileno.return_value = local.fileno()
         sock.close.side_effect = local.close
         sock.makefile.side_effect = lambda mode: io.BytesIO(self.replies.pop(0))
@@ -159,6 +165,7 @@ class RangeTransportTests(unittest.TestCase):
             self.assertEqual(self.store.client.generate_presigned_url.call_count, 2)
             sock, = self.sockets
             sock.settimeout.assert_called_with(1)
+            self.assertEqual(self.guard.raw_socket.call_args.args[-1], ())
             first, second = sock.sendall.call_args_list
             self.assertIn(b"GET /1?", first.args[0])
             self.assertIn(b"Range: bytes=0-1", first.args[0])
@@ -174,6 +181,118 @@ class RangeTransportTests(unittest.TestCase):
             self.authorize.side_effect = None
             self.new_view().read(self.obj.key, 0, 2)
             self.assertEqual(len(self.sockets), 2)
+
+    def test_range_mss_bounds(self):
+        parser = argparse.ArgumentParser()
+        add_range_mss_argument(parser)
+        self.assertIsNone(parser.parse_args([]).s3_range_mss_bytes)
+        for n in (MIN_TCP_MSS, MAX_TCP_MSS):
+            args = parser.parse_args(["--s3-range-mss-bytes", str(n)])
+            self.assertEqual(args.s3_range_mss_bytes, n)
+        for n in (True, 0, -1, 1.5, MIN_TCP_MSS - 1, MAX_TCP_MSS + 1):
+            with self.subTest(n=n), self.assertRaisesRegex(ContractError, "BAD_RANGE_TCP_MSS"):
+                RangeConnection(mss_bytes=n)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(["--s3-range-mss-bytes", str(n)])
+
+    def test_mss_on_each_fresh_tls_socket_and_never_on_reuse(self):
+        self.origin = "https://127.0.0.1"
+        self.replies = [self.reply(), self.reply(2, "Connection: close\r\n"), self.reply()]
+        context = Mock(minimum_version=ssl.TLSVersion.TLSv1_2)
+        opt = (socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1460)
+
+        def wrap(sock, **kwargs):
+            sock.setsockopt.assert_any_call(*opt)
+            sock.pending.return_value = 0
+            return sock
+
+        context.wrap_socket.side_effect = wrap
+        view = self.new_view(1460)
+        with patch("vortex_remote_backend.ssl.create_default_context", return_value=context), http_request_guard(self.guard):
+            for offset in (0, 2, 0):
+                self.assertEqual(view.read(self.obj.key, offset, 2), b"ok")
+        self.assertEqual(self.guard.raw_socket.call_count, 2)
+        self.assertEqual([s.sendall.call_count for s in self.sockets], [2, 1])
+        for sock in self.sockets:
+            self.assertEqual(sock.setsockopt.call_args_list.count(call(*opt)), 1)
+
+    def test_production_mss_before_tcp_connect_and_no_request_on_option_error(self):
+        opt = (socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1460)
+        target = ("127.0.0.1", 80)
+        answers = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", target)]
+        for fail in (False, True):
+            view = self.new_view(1460)
+            sock = Mock()
+            sock.makefile.return_value = io.BytesIO(self.reply())
+            if fail:
+                sock.setsockopt.side_effect = OSError("MSS rejected")
+            with (
+                self.subTest(fail=fail),
+                patch("socket.getaddrinfo", return_value=answers),
+                patch("socket.socket", return_value=sock) as make,
+            ):
+                if fail:
+                    with self.assertRaisesRegex(OSError, "MSS rejected"):
+                        view.read(self.obj.key, 0, 2)
+                    sock.connect.assert_not_called()
+                    sock.sendall.assert_not_called()
+                    sock.close.assert_called_once()
+                else:
+                    self.assertEqual(view.read(self.obj.key, 0, 2), b"ok")
+                    self.assertLess(sock.method_calls.index(call.setsockopt(*opt)),
+                                    sock.method_calls.index(call.connect(target)))
+                    sock.sendall.assert_called_once()
+                make.assert_called_once()
+                sock.setsockopt.assert_any_call(*opt)
+
+    def test_mss_on_every_resolved_address_with_one_http_attempt(self):
+        self.origin = "https://fixture.invalid"
+        opt = (socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1460)
+        answers = [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 80))
+            for ip in ("127.0.0.2", "127.0.0.1")
+        ]
+        failed, connected = Mock(), Mock()
+        failed.setsockopt.side_effect = OSError("first address rejected MSS")
+        connected.makefile.return_value = io.BytesIO(self.reply())
+        context = Mock(minimum_version=ssl.TLSVersion.TLSv1_2)
+        context.wrap_socket.side_effect = lambda sock, **kw: sock
+        view = self.new_view(1460)
+        with (
+            patch("vortex_remote_backend.ssl.create_default_context", return_value=context),
+            patch("socket.getaddrinfo", return_value=answers),
+            patch("socket.socket", side_effect=[failed, connected]),
+        ):
+            self.assertEqual(view.read(self.obj.key, 0, 2), b"ok")
+        failed.setsockopt.assert_called_once_with(*opt)
+        failed.connect.assert_not_called()
+        failed.sendall.assert_not_called()
+        failed.close.assert_called_once()
+        connected.setsockopt.assert_any_call(*opt)
+        connected.connect.assert_called_once_with(answers[1][-1])
+        connected.sendall.assert_called_once()
+        self.store.client.generate_presigned_url.assert_called_once()
+
+    def test_bad_mss_releases_registered_socket_before_connect(self):
+        from time import monotonic
+        from test_vane_vortex_s3_cache_workload import OriginDeadline
+
+        guard = OriginDeadline(monotonic() + 10)
+        sock = Mock()
+        sock.setsockopt.side_effect = OSError("MSS rejected")
+        interrupted = Mock()
+        with (
+            patch("socket.socket", return_value=sock),
+            patch("socket.fromfd", return_value=interrupted),
+            http_request_guard(guard),
+            self.assertRaisesRegex(OSError, "MSS rejected"),
+        ):
+            self.new_view(1460).read(self.obj.key, 0, 2)
+        self.assertFalse(guard.sockets)
+        sock.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1460)
+        sock.connect.assert_not_called()
+        sock.close.assert_called_once()
+        interrupted.close.assert_called_once()
 
     def test_server_close_retires_socket_before_next_range(self):
         for i, extra in enumerate(("Connection: close\r\n", "Connection: Foo\r\nConnection: ClOsE\r\n"), 1):
