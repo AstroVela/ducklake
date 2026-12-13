@@ -697,15 +697,28 @@ def check_pinned_view(bound, context):
                     assert c.execute(statement, params).rowcount
                     expect(code, admission)
 
-            # The owner row and connection stay live, but the exact lifetime
-            # lock must also be present on that backend.
+            # Even matching session metadata cannot validate a reused PID
+            # with the wrong start timestamp. The physical backend wins.
+            with c.transaction(force_rollback=True):
+                changed = c.execute(
+                    "UPDATE reader_sessions SET backend_start=backend_start + interval '1 second' "
+                    "WHERE session_uuid=%s RETURNING backend_start", (session.id,),
+                ).fetchone()["backend_start"]
+                with patch.object(session, "started", changed):
+                    expect("READER_DISCONNECTED", lambda: session.require_active(c))
+
+            # A different backend holding the exact same advisory key cannot
+            # stand in for the original live session.
             assert session.connection.execute(
                 "SELECT pg_advisory_unlock(%s) AS released", (session.key,)
             ).fetchone()["released"]
             try:
-                with plans():
-                    expect("READER_DISCONNECTED", recheck)
-                    assert c.info.transaction_status == TransactionStatus.IDLE
+                with backend.connect() as other:
+                    other.execute("SELECT pg_advisory_lock(%s)", (session.key,))
+                    expect("READER_DISCONNECTED", lambda: session.require_active(c))
+                    with plans():
+                        expect("READER_DISCONNECTED", recheck)
+                        assert c.info.transaction_status == TransactionStatus.IDLE
             finally:
                 session.connection.execute("SELECT pg_advisory_lock(%s)", (session.key,))
 

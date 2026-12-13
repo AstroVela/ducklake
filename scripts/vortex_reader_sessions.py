@@ -14,10 +14,13 @@ def _operation_key(lifetime_key):
     return struct.unpack("!ii", lifetime_key.to_bytes(8, "big", signed=True))
 
 
-LIFETIME_LOCK_SQL = """SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE
+# Ask for the holder's activity only. The PID can be reused, so match its
+# start timestamp as well as the exact database and both lock-key halves.
+LIFETIME_LOCK_SQL = """SELECT 1 FROM pg_catalog.pg_locks l
+    JOIN pg_catalog.pg_stat_get_activity(%s::integer) a ON a.pid=l.pid WHERE
     l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock' AND l.objsubid=1
     AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
-    AND l.pid=%s AND a.backend_start=%s AND l.classid=%s AND l.objid=%s"""
+    AND a.backend_start=%s AND l.classid=%s AND l.objid=%s"""
 OWNED_VIEW_SQL = "SELECT 1 FROM reader_session_views WHERE reader=%s AND session_uuid=%s AND session_fence=%s"
 
 
@@ -76,13 +79,11 @@ class ReaderSession:
                     bytes.fromhex(sha((str(state["catalog"]) + ":" + session_uuid).encode()))[:8], "big", signed=True
                 )
                 connection = backend.connect()
-                require(
-                    connection.execute("SELECT pg_try_advisory_lock(%s) AS held", (key,)).fetchone()["held"],
-                    "READER_LOCK_BUSY",
-                )
                 process = connection.execute(
-                    "SELECT pid,backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid()"
+                    "SELECT pid,backend_start,pg_try_advisory_lock(%s) AS held "
+                    "FROM pg_catalog.pg_stat_get_activity(pg_backend_pid())", (key,),
                 ).fetchone()
+                require(process and process["held"], "READER_LOCK_BUSY")
                 row = c.execute(
                     "INSERT INTO reader_sessions VALUES(%s,%s,%s,%s,%s,1,'active',NULL,NULL) RETURNING *",
                     (parsed, owner, key, process["pid"], process["backend_start"]),
@@ -120,10 +121,15 @@ class ReaderSession:
         )
 
     def require_active(self, c):
-        self.metadata.catalog(c)
-        row = c.execute("SELECT * FROM reader_sessions WHERE session_uuid=%s", (canonical_uuid(self.id),)).fetchone()
+        row = c.execute(
+            f"""SELECT t.layout,s.*,EXISTS ({LIFETIME_LOCK_SQL}) AS lifetime_held
+                FROM typed_catalog t LEFT JOIN reader_sessions s ON s.session_uuid=%s WHERE t.singleton""",
+            (*_lifetime_parameters(self.key, self.pid, self.started), canonical_uuid(self.id)),
+        ).fetchone()
+        self.metadata.require_layout(row)
         self._require_owner(row)
-        self.require_lock(c)
+        self._require_connection()
+        require(row["lifetime_held"], "READER_DISCONNECTED")
 
     @contextmanager
     def operation(self, backend, metadata):

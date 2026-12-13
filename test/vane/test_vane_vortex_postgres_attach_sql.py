@@ -607,6 +607,20 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         postgres_log.seek(0, os.SEEK_END)
         assert describe(reader, "quoted_reader") == original
         statements = postgres_log.readlines()
+
+    def auxiliary_scans(log):
+        copies = [line for line in log if "COPY (" in line]
+        probes = [line for line in copies if "pg_catalog.has_table_privilege" in line]
+        assert len(probes) == 1 and "ducklake_column_tag" in probes[0], probes
+        # Binding the unqualified function can first populate the ordinary
+        # catalog. Only count scans in the separate verified capture.
+        verified = copies[copies.index(probes[0]) + 1:]
+        assert any('"ducklake_schema"' in line for line in verified), verified
+        return [line for line in verified if '"ducklake_tag"' in line]
+
+    # A new verified schema with empty auxiliary relations only needs the
+    # existence probe. Exercise it with quotes and literal braces in the name.
+    assert not auxiliary_scans(statements)
     for relation, limit in (
         ("ducklake_data_file", 2),
         ("ducklake_delete_file", 1),
@@ -623,6 +637,20 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
         if relation != "ducklake_inlined_data_tables":
             assert "end_snapshot IS NULL" in inventory[0], inventory[0]
         assert f"LIMIT {limit}" in inventory[0], inventory[0]
+
+    # Without table SELECT, the normal projection must still reject a role
+    # missing required columns, even here with no auxiliary rows.
+    macros = pg_sql.Identifier(name, "ducklake_macro")
+    with backend.connect() as postgres:
+        postgres.execute(pg_sql.SQL("REVOKE SELECT ON {} FROM r6_namespace").format(macros))
+        postgres.execute(pg_sql.SQL("GRANT SELECT(macro_id) ON {} TO r6_namespace").format(macros))
+    reader(
+        "SELECT attachment FROM ducklake_vortex_remote_source('quoted_reader','main','items')",
+        "permission denied",
+    )
+    with backend.connect() as postgres:
+        postgres.execute(pg_sql.SQL("GRANT SELECT ON {} TO r6_namespace").format(macros))
+    assert describe(reader, "quoted_reader") == original
     assert reader("SELECT count(*) FROM quoted_reader.items") == "128"
     assert reader("SELECT id FROM quoted_reader.items WHERE id=5") == "5"
     writer("DELETE FROM literal_schema.items WHERE id=5")
@@ -682,6 +710,14 @@ def check_postgres_namespace(reader, writer, backend, services, data, root):
     attach(reader, dsn, "quoted_history", source, name, snapshot=before_delete, read_only=True)
     assert describe(reader, "quoted_history") == original
     reader("DETACH quoted_history")
+
+    # A new schema version with tags must read the full catalog again.
+    writer("COMMENT ON TABLE literal_schema.items IS 'retained tag'")
+    tagged = describe(writer, "literal_schema")
+    with (services.root / "postgres.log").open() as log:
+        log.seek(0, os.SEEK_END)
+        assert describe(reader, "quoted_reader") == tagged
+        assert auxiliary_scans(log)
 
     with backend.connect() as postgres:
         postgres.execute(
@@ -1411,9 +1447,11 @@ def check_postgres_catalog_lock_interrupt(args, writer, services, backend, data,
                 "Interrupted",
             )
             deadline = time.monotonic() + 5
+            # On this cold schema miss the auxiliary relation probe is the
+            # last query before the scanner waits for the held catalog lock.
             while not observer.execute(
                 "SELECT 1 FROM pg_stat_activity WHERE application_name='r6_catalog_wait' "
-                "AND state='idle in transaction' AND query LIKE '%SELECT snapshot_id%'"
+                "AND state='idle in transaction' AND query LIKE '%pg_catalog.has_table_privilege(%ducklake_tag%'"
             ).fetchone():
                 assert time.monotonic() < deadline and not pending.done()
                 time.sleep(0.01)

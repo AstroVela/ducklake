@@ -25,7 +25,6 @@ use crate::{LIMITS, provider};
 
 const MAGIC: &[u8; 8] = b"DLSPB001";
 const HEADER_BYTES: usize = 12;
-const METADATA_ENTRY_BYTES: usize = 64 * 1024;
 const POSTING: &str = "spfresh/native/postings.bin";
 
 struct BundleLayout<'a> {
@@ -452,13 +451,8 @@ pub(super) async fn open(
         let start = (HEADER_BYTES + generation.manifest_len + prefix.len()) as u64;
         // Even the last full cache entry may only read through the padding.
         // Posting pages stay on their own reader with the node's default granularity.
-        let fixed = object.cached_range(
-            broker,
-            &node.cache,
-            &domain,
-            start..layout.posting_start,
-            METADATA_ENTRY_BYTES,
-        )?;
+        let fixed =
+            object.cached_metadata(broker, &node.cache, &domain, start..layout.posting_start)?;
         Some(prepare_lease(fixed.as_ref(), prefix, root, &layout.metadata, check).await?)
     } else {
         check("remote_metadata_reuse")?;

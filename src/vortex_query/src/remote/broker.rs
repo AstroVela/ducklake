@@ -461,7 +461,20 @@ impl Object {
         self.cached_range(broker, cache, sharing_domain, 0..self.size, BLOCK)
     }
 
-    pub(super) fn cached_range(
+    // Staging consumes every byte in consecutive MAX_RANGE windows. Use one
+    // cache entry per window, including a clipped final entry. The seal still
+    // authenticates each BLOCK independently on both fills and hits.
+    pub(super) fn cached_metadata(
+        &self,
+        broker: &Arc<Broker>,
+        cache: &Arc<TieredReadCache>,
+        sharing_domain: &str,
+        range: Range<u64>,
+    ) -> VortexResult<Arc<dyn VortexReadAt>> {
+        self.cached_range(broker, cache, sharing_domain, range, MAX_RANGE)
+    }
+
+    fn cached_range(
         &self,
         broker: &Arc<Broker>,
         cache: &Arc<TieredReadCache>,
@@ -598,29 +611,37 @@ mod tests {
             TieredReadCache::open(
                 directory.path(),
                 TieredReadOptions {
-                    memory_bytes: 8 * BLOCK,
+                    memory_bytes: 2 * MAX_RANGE,
                     disk_bytes: 16 * 1024 * 1024,
                     block_bytes: BLOCK,
-                    in_flight_bytes: 4 * BLOCK,
-                    max_range_bytes: 4 * BLOCK,
+                    in_flight_bytes: MAX_RANGE,
+                    max_range_bytes: MAX_RANGE,
                     concurrency: NonZeroUsize::MIN,
                 },
             )
             .await?,
         );
         let mut index = object(Role::Index);
-        index.size = (5 * BLOCK) as u64;
+        index.size = (MAX_RANGE + 5 * BLOCK) as u64;
         // The manifest and posting blocks do not have the fixed files' checksum.
         let other = "0".repeat(64);
-        index.range_hashes = format!("{other}{}{other}", index.sha.repeat(3));
+        index.range_hashes = format!("{other}{}{other}", index.sha.repeat(MAX_RANGE / BLOCK + 3));
         let first = BLOCK as u64;
-        let posting = 4 * first;
+        let last = first + MAX_RANGE as u64;
+        let posting = last + 3 * first;
         let allow = || (json!({"op":"authorize"}), Reply::Allow);
         let (broker, server) = scripted_broker(vec![
             allow(),
             allow(),
             (
-                json!({"op":"read","role":"index","offset":first,"length":3 * BLOCK}),
+                json!({"op":"read","role":"index","offset":first,"length":MAX_RANGE}),
+                Reply::Bytes(MAX_RANGE),
+            ),
+            allow(),
+            allow(),
+            allow(),
+            (
+                json!({"op":"read","role":"index","offset":last,"length":3 * BLOCK}),
                 Reply::Bytes(3 * BLOCK),
             ),
             allow(),
@@ -629,22 +650,50 @@ mod tests {
         for extent in [1..posting, first..posting - 1, first..index.size + 1] {
             assert!(
                 index
-                    .cached_range(&broker, &cache, "table", extent, 4 * BLOCK)
+                    .cached_metadata(&broker, &cache, "table", extent)
                     .is_err()
             );
         }
-        let reader = index.cached_range(&broker, &cache, "table", first..posting, 4 * BLOCK)?;
+        let reader = index.cached_metadata(&broker, &cache, "table", first..posting)?;
+        let window = reader
+            .read_at(0, MAX_RANGE, Alignment::none())
+            .await?
+            .try_into_host()?
+            .await?;
+        assert_eq!(window.len(), MAX_RANGE);
         let tail = reader
-            .read_at(3 * first - 1, 1, Alignment::none())
+            .read_at(posting - first - 1, 1, Alignment::none())
             .await?
             .try_into_host()?
             .await?;
         assert_eq!(tail.as_slice(), &[7]);
         assert!(
             reader
-                .read_at(3 * first, 1, Alignment::none())
+                .read_at(posting - first, 1, Alignment::none())
                 .await
                 .is_err_and(|e| e.to_string().contains("exceeds object size"))
+        );
+        server.join().unwrap();
+        drop(reader);
+        // Change only the final verification block of the full window.
+        // A new seal must miss the old entry and reject the entire fill.
+        index
+            .range_hashes
+            .replace_range(MAX_RANGE / BLOCK * 64..(MAX_RANGE / BLOCK + 1) * 64, &other);
+        let (broker, server) = scripted_broker(vec![
+            allow(),
+            allow(),
+            (
+                json!({"op":"read","role":"index","offset":first,"length":MAX_RANGE}),
+                Reply::Bytes(MAX_RANGE),
+            ),
+        ])?;
+        let reader = index.cached_metadata(&broker, &cache, "table", first..posting)?;
+        assert!(
+            reader
+                .read_at(0, MAX_RANGE, Alignment::none())
+                .await
+                .is_err_and(|e| e.to_string().contains("block checksum mismatch"))
         );
         server.join().unwrap();
         drop(reader);
