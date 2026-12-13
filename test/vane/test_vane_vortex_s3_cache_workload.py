@@ -3,7 +3,7 @@
 
 import argparse
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import errno
 import hashlib
@@ -51,6 +51,7 @@ from vortex_postgres_metadata import TypedMetadata
 from vortex_remote_backend import Backend, ContractError, http_request_guard, require
 from vortex_remote_services import Services
 from vortex_static_b_broker import RemoteSearchServer
+import vortex_cold_profile as cold_profile
 import vortex_warm_profile as warm
 
 
@@ -845,6 +846,19 @@ def build_snapshot(args, metadata_dsn, server, rows, routes, order, deadline):
 
 
 class WorkloadObjects(AuditedObjects):
+    cold_timings = None
+
+    @contextmanager
+    def capture_cold_ranges(self):
+        with self.origin_lock:
+            require(self.cold_timings is None, "COLD_PROFILE_ACTIVE")
+            self.cold_timings = timings = {}
+        try:
+            yield timings
+        finally:
+            with self.origin_lock:
+                self.cold_timings = None
+
     def __init__(self, *args, origin_guard):
         super().__init__(*args)
         self.origin_guard = origin_guard
@@ -856,6 +870,9 @@ class WorkloadObjects(AuditedObjects):
         # sampling. Never hold it across network or trace I/O.
         with self.origin_lock:
             self.origin_events.append((kind, token, entry))
+            if kind == "attempt" and self.cold_timings is not None:
+                self.cold_timings[token] = timing = {}
+                return timing
 
     def read_range_once(self, key, version, etag, size, offset, length, *, connection=None):
         # A single append-only event stream gives one cursor for attempts
@@ -863,10 +880,11 @@ class WorkloadObjects(AuditedObjects):
         # after the native SQL worker has already been cancelled.
         entry = (key, version, offset, length)
         token = object()
-        self.record_origin("attempt", token, entry)
+        timing = self.record_origin("attempt", token, entry)
         # Handler threads do not inherit the main thread's ContextVar; bind
         # the same session guard around the actual shared range adapter.
-        with http_request_guard(self.origin_guard):
+        probe = cold_profile.observe(connection, timing) if timing is not None else nullcontext()
+        with http_request_guard(self.origin_guard), probe:
             data = super().read_range_once(key, version, etag, size, offset, length, connection=connection)
         self.record_origin("success", token, entry)
         return data
@@ -879,6 +897,8 @@ def profile_phases(args):
 
 
 class Workload:
+    failed_cold = None
+
     def __init__(self, args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline):
         self.args, self.metadata_dsn, self.server, self.store = args, metadata_dsn, server, store
         self.data_path, self.identity, self.rows, self.routes = data_path, identity, rows, routes
@@ -959,9 +979,12 @@ class Workload:
                     self.attach(sql)
                 yield sql
 
-    def measure(self, sql, query, sample, *, timeline=None, record=None, device_stage=None, gap=None, profile=None):
+    def measure(
+        self, sql, query, sample, *, timeline=None, record=None, device_stage=None, gap=None,
+        profile=None, cold_timings=None,
+    ):
         statement = query.statement()
-        if profile is not None:
+        if profile is not None or cold_timings is not None:
             statement = "PROFILE VORTEX " + statement
         remaining = self.deadline - monotonic()
         require(remaining > 0, "WORKLOAD_TIME_BUDGET")
@@ -1001,6 +1024,12 @@ class Workload:
             sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
             self.observe_ranges(mark, sample, end)
             require(monotonic() <= self.deadline, "WORKLOAD_TIME_BUDGET")
+            if cold_timings is not None:
+                with self.store.origin_lock:
+                    events = self.store.origin_events[mark:end]
+                response, sample["cold_ranges"] = cold_profile.decode(
+                    response, start, stop, events, cold_timings, self.object_roles,
+                )
             if profile is not None:
                 # Use the validated cold result to require the exact B/F/T
                 # business routes on the same-process repeat.
@@ -1024,6 +1053,10 @@ class Workload:
             if response_returned:
                 sample.update(response_complete=True, latency_ns=latency, latency_ms=round(latency / 1e6, 3))
             if mark is not None:
+                if cold_timings is not None and "cold_ranges" not in sample:
+                    # A failed query aborts the workload. Its broker may
+                    # still be updating the current request until join.
+                    self.failed_cold = sample, start, mark, end, cold_timings
                 try:
                     self.observe_ranges(mark, sample, end)
                 except BaseException as error:
@@ -1077,6 +1110,14 @@ class Workload:
         # final success to its attempt token even if all queries returned and
         # only a soft tier gate failed. Preserve the response-time counters.
         successes = {token: entry for kind, token, entry in self.store.origin_events[:end] if kind == "success"}
+        if self.failed_cold is not None:
+            sample, clock, mark, cursor, timings = self.failed_cold
+            try:
+                sample["failed_cold_ranges_after_join"] = cold_profile.failed_rows(
+                    clock, self.store.origin_events[mark:cursor], timings, self.object_roles, successes,
+                )
+            except BaseException as error:
+                sample["cold_profile_failure"] = failure_details("broker_join_cold_profile", error)
         fields = ("s3_range_get_attempts", "s3_range_gets", "s3_bytes")
         attribution_mismatches = 0
         for interval, observation in self.origin_observations(report):
@@ -1145,7 +1186,11 @@ class Workload:
                 with self.prepared_client(cache, workers.setdefault("cold", {})) as first:
                     record["stage"] = "cold_query"
                     cold = record["cold"] = {}
-                    initial = self.measure(first, query, cold)
+                    if self.args.profile_cold_ranges:
+                        with self.store.capture_cold_ranges() as timings:
+                            initial = self.measure(first, query, cold, cold_timings=timings)
+                    else:
+                        initial = self.measure(first, query, cold)
                     record["stage"] = "cold_validation"
                     try:
                         record["quality"] = validate_result(initial, query, oracle, self.rows, self.routes, self.identity)
@@ -1484,6 +1529,7 @@ def parse_args():
     for name in ("driver", "pack", "pg-bin", "minio", "postgres-extension", "data-dir", "output-dir", "object-data-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--strace", type=Path, default=shutil.which("strace"))
+    parser.add_argument("--profile-cold-ranges", action="store_true", help="Trace HTTP reads in paired cold SQL")
     parser.add_argument("--profile-restart", action="store_true", help="Profile the first paired query after restart")
     parser.add_argument("--profile-warm", action="store_true", help="Profile each paired same-process RAM repeat")
     parser.add_argument("--query-count", type=int, choices=(8, 16, 32, 64, 100), default=100)
@@ -1538,6 +1584,11 @@ def run(args):
             "strace": subprocess.check_output([args.strace, "--version"], text=True, timeout=5).splitlines()[0],
         }
         report["runner_sha256"] = file_fingerprint(Path(__file__).resolve())["sha256"]
+        if args.profile_cold_ranges:
+            report["cold_range_profile"] = {
+                "clock": "CLOCK_MONOTONIC", "cpu_clock": "thread_time_ns",
+                "boundaries": cold_profile.BOUNDARIES, "helper": file_fingerprint(Path(cold_profile.__file__)),
+            }
         phases = profile_phases(args)
         for phase in phases:
             report[warm.PROFILE_KEYS[phase]] = {
@@ -1600,6 +1651,9 @@ def run(args):
         report["stage"] = "artifact_identity"
         require(native_fingerprints(args) == report["native_artifacts"], "WORKLOAD_NATIVE_ARTIFACT_CHANGED")
         require(file_fingerprint(Path(__file__).resolve())["sha256"] == report["runner_sha256"], "WORKLOAD_RUNNER_CHANGED")
+        if args.profile_cold_ranges:
+            require(file_fingerprint(Path(cold_profile.__file__)) == report["cold_range_profile"]["helper"],
+                    "WORKLOAD_COLD_PROFILE_CHANGED")
         for phase in phases:
             require(file_fingerprint(Path(warm.__file__)) == report[warm.PROFILE_KEYS[phase]]["helper"],
                     "PROFILE_HELPER_CHANGED")
@@ -1633,6 +1687,8 @@ def run(args):
         report["elapsed_seconds"] = round(monotonic() - started, 3)
         (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     output = {"status": report["status"], "paired_summary": report["paired_summary"]}
+    if args.profile_cold_ranges:
+        output["cold_range_profile"] = report["cold_range_profile"]
     for phase in phases:
         key = warm.PROFILE_KEYS[phase]
         output[key] = report[key]
