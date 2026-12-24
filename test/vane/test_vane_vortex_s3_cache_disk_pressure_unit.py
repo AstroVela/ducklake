@@ -17,6 +17,7 @@ sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_disk_pressure as d
 import vortex_foyer_residency as r
+import vortex_hot_refetch as analysis
 from test_vane_vortex_s3_cache_pressure_unit import counters
 from vortex_remote_backend import ContractError
 
@@ -238,6 +239,67 @@ class RegionTests(unittest.TestCase):
         self.index(4, [(6, 4200)])
         with self.assertRaisesRegex(ContractError, "REGION_BACKGROUND_HOT_WRITE"):
             result("replay", 201, 5)
+
+
+class RefetchAnalysisTests(unittest.TestCase):
+    def test_schedule_rejects_mislabelled_table_or_worker_order(self):
+        runs = [{"scenario": name, "mode": mode} for name, mode in (
+            ("seed", "diagnostic"), ("disk", "diagnostic"), ("seed", "timed"),
+            ("disk", "timed"), ("control", "diagnostic"), ("control", "timed"),
+        )]
+        for order in d.ORDERS:
+            report = dict(query_count=100, scenarios=d.plans(100, order, 10, 3), runs=runs,
+                          background_order=order, hot_every=10, hot_shift=3, reverse=True)
+            analysis.check_schedule(report)
+            with self.assertRaisesRegex(ValueError, "worker order"):
+                analysis.check_schedule({**report, "reverse": False})
+            other = "rotate" if order == "natural" else "natural"
+            with self.assertRaisesRegex(ValueError, "Background order"):
+                analysis.check_schedule({**report, "background_order": other})
+
+    def test_replay_distinguishes_absence_before_and_reuse_during_the_group(self):
+        def row(q, fills=0, mark=None):
+            data = {
+                "query_id": q, "s3_range_gets": int(fills > 0),
+                "cache": {"source_fills": {"entries": fills}, "disk_hits": {"entries": 0},
+                          "memory_hits": {"entries": 1}},
+            }
+            if mark is not None:
+                heads, last, counts, placed = mark
+                data["regions"] = {
+                    "heads": heads + [0] * (16 - len(heads)), "last": last, "placed": placed,
+                    "hot_per_region": counts + [0] * (16 - len(counts)),
+                }
+            return data
+
+        def group(fills, mark):
+            return [row(0, fills), row(1), row(2), row(3, mark=mark)]
+
+        initial = ([1, 2, 3], 3, [0, 1, 1], [[0, 1], [1, 2]])
+        before = ([1, 4, 3], 4, [0, 0, 1], [])
+        after = ([1, 4, 5], 6, [0, 0, 2], [[0, 2], [1, 2]])
+        retained = ([1, 4, 5], 6, [0, 0, 2], [])
+        phases = {
+            "recovered": {"samples": [row(100, mark=([1], 1, [0], []))]},
+            "prime": {"samples": group(2, initial)},
+            "fill": {"samples": [row(200, 1, before), *group(2, after)]},
+            "revisit": {"samples": [row(100, mark=retained)]},
+            "replay": {"samples": [row(200, mark=retained), *group(0, retained)]},
+        }
+        first, repeated = list(analysis.hot_groups(phases, 1))
+        self.assertEqual((first["absent_before"], first["absent_after"]), (1, 0))
+        self.assertEqual((first["refilled_absent"], first["refilled_present"]), (1, 1))
+        self.assertEqual((first["regions_retired_between"], first["regions_retired_during"]), (1, 1))
+        self.assertEqual(repeated["refilled_absent"] + repeated["refilled_present"], 0)
+        self.assertEqual(repeated["background_position"], 2)
+        bad = deepcopy(phases)
+        bad["fill"]["samples"][-1]["regions"]["hot_per_region"][2] = 1
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            list(analysis.hot_groups(bad, 1))
+        bad = deepcopy(phases)
+        del bad["replay"]["samples"][0]["regions"]
+        with self.assertRaisesRegex(ValueError, "Missing hot boundary"):
+            list(analysis.hot_groups(bad, 1))
 
 
 def sample(ranges, first_seen, fills):

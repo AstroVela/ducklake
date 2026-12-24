@@ -1,6 +1,6 @@
 # R6 磁盘缓存容量与重复读取
 
-[设计路线图](ducklake-vortex-design-roadmap.md) · [单表压力基线](native-vortex-s3-cache-pressure.md) · [测试入口](../test/vane/test_vane_vortex_s3_cache_disk_pressure.py)
+[设计路线图](ducklake-vortex-design-roadmap.md) · [单表压力基线](native-vortex-s3-cache-pressure.md) · [顺序与间隔实验](native-vortex-s3-cache-hot-refetch.md) · [测试入口](../test/vane/test_vane_vortex_s3_cache_disk_pressure.py)
 
 单表的 100 条 SIFT-Small 查询重放在内存淘汰后仍然零回源，缓存文件最多分配
 34.688 MiB。这里固定 16 MiB RAM、64 MiB Foyer 磁盘层和系统默认 MSS，

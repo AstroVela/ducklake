@@ -455,7 +455,7 @@ NVMe 重启首查与同进程 RAM 重查可以单独或同时采样。100 条本
 压力后再次回源。200 条热点对照均为零 GET，加入背景扫描后有 30 和 31 条热点回源。
 五组相同位置的集中回源分别占热点 GET 的 98.2% 和 97.5%。
 
-1. 固定内存与磁盘预算，改变背景表访问顺序和热点间隔，定位集中回源。再对比保护重复访问条目的准入策略，同时检查热点尾延迟、背景重复 GET、总下载量与召回。
+1. [磁盘容量基线 #148](https://github.com/AstroVela/ducklake/pull/148) 以 `68021ba3` 合入。[顺序与间隔实验](native-vortex-s3-cache-hot-refetch.md) 固定容量，独立改变表身份、换表节奏和热点间隔，并跟踪预热条目所在的磁盘区域。再对比保护重复访问条目的准入策略，同时检查热点尾延迟、背景重复 GET、总下载量与召回。
 2. 专用机器就绪后，先按实际 MTU、RTT 和带宽执行跨机 GET 对照，核对正文慢读次数、吞吐和客户端 CPU。再补充服务端发送队列、并发与端到端查询，保留换序、关闭分段计时和分层验证。
 3. 在专用 AWS bucket 与角色可用后执行真实 AWS 资格（现仅提供入口和权限模板）。
 4. 按固定 ReadView 验收多节点查询、全局 top-k 和 HA。
@@ -495,6 +495,7 @@ NVMe 重启首查与同进程 RAM 重查可以单独或同时采样。100 条本
 | [R6 MinIO 三级缓存负载](native-vortex-s3-cache-workload.md) | 固定 SIFT-Small 100 查询，B/F/T 正确性、配对尾延迟、NVMe／RAM 独立证据和串行闭环吞吐 |
 | [R6 单节点缓存压力](native-vortex-s3-cache-pressure.md) | 递增工作集、热点与背景混合、分层命中、内存淘汰、重复回源与资源占用 |
 | [R6 磁盘容量测试](native-vortex-s3-cache-disk-pressure.md) | 固定 64 MiB 设备、跨表有效工作集、重启恢复、重复填充与热点对照 |
+| [R6 热点集中回源](native-vortex-s3-cache-hot-refetch.md) | 整表轮换、分段轮转、热点间隔与区域复用的对照 |
 | [R6 跨机 MinIO Range GET](native-vortex-minio-peer.md) | 独立服务端与客户端、同机隔离网络、固定区间和历史请求回放、MSS 换序对照 |
 | [R7 本地 SPFresh 增删与旧 ReadView](native-vortex-spfresh-updates.md) | RocksDB／Add/Delete、关闭 checkpoint、物理行身份、旧视图与受预算回收 |
 | [R7 受控 LIRE 重平衡](native-vortex-spfresh-lire.md) | 显式单线程推进、持久 posting 与 version、最近分区核对和同输入 merge 对照 |
