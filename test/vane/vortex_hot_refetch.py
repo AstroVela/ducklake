@@ -11,6 +11,12 @@ from pathlib import Path
 HOT = [0, 1, 2, 3]
 SLOTS = 16
 MIB = 1 << 20
+INPUT_FIELDS = (
+    "dataset", "quality", "cpu_affinity", "query_count", "native_artifacts", "minio_sha256",
+    "disk_runner", "pressure_runner", "runner_sha256", "region_observer",
+    "cache_nvme", "minio_object_device", "minio_and_cache_share_device", "environment",
+)
+ORIGIN = ("s3_range_get_attempts", "s3_range_gets", "s3_bytes")
 
 
 def check(condition, message):
@@ -31,9 +37,36 @@ def misses(samples):
     return sum(row["s3_range_gets"] > 0 for row in samples)
 
 
+def check_inputs(report, reference):
+    inputs = {k: report[k] for k in INPUT_FIELDS}
+    check(reference is None or reference == inputs, "Inputs, environment, runner, results or routes differ across runs")
+    return inputs
+
+
+def check_gates(count, gates):
+    expected = {"recall", "origin_accounting", "workers", "hot_control", "disk_recovery"}
+    if count == 100:
+        expected.update(("over_capacity", "background_refetch", "probe_refetch"))
+    check(set(gates) == expected and all(v is True for v in gates.values()), "Missing or failed pressure gates")
+
+
+def check_origin(row):
+    ranges = row["ranges"]
+    byte_count = sum(size for _, _, size in ranges)
+    check(row["response_complete"] and all(size > 0 for _, _, size in ranges)
+          and row["s3_range_get_attempts"] == row["s3_range_gets"] == len(ranges)
+          and row["s3_bytes"] == byte_count
+          and all(row[k] == row["origin_after_broker_join"][k] for k in ORIGIN), "Inconsistent query origin evidence")
+    if "cache" in row:
+        fills = row["cache"]["source_fills"]
+        check(0 <= fills["bytes"] <= byte_count and bool(fills["bytes"]) == bool(fills["entries"]),
+              "Fill without origin bytes")
+
+
 def check_schedule(report):
     count, order = report["query_count"], report["background_order"]
     check(count in (8, 100) and order in ("natural", "rotate", "stripe"), "Unknown treatment")
+    check(report["hot_every"] in ((4, 8) if count == 8 else (10, 20, 25, 50)), "Invalid hot interval")
     check(0 <= report["hot_shift"] < report["hot_every"], "Invalid hot shift")
     plan = report["scenarios"]
     sweep = plan["disk"]["fill"]
@@ -149,8 +182,12 @@ def hot_groups(phases, seed):
 
 def summarize(report):
     check(report["workload"] == "disk-pressure-v2" and report["status"] == "passed"
-          and report["gates"] and all(report["gates"].values()) and report.get("region_observer"),
+          and report.get("region_observer") and report["signed_postgres_required"],
           "Expected a successful disk pressure run with --observe-regions")
+    check_gates(report["query_count"], report["gates"])
+    accounting = report["origin_accounting"]
+    check(accounting["passed"] and not accounting["attempt_attribution_mismatches"]
+          and not any(accounting["unattributed"].values()), "Unattributed origin traffic")
     check(report["cache_budget_bytes"] == {"ram": 16 * MIB, "disk": 64 * MIB}
           and report["s3_range_mss_bytes"] is None, "Cache or TCP settings changed")
     check_schedule(report)
@@ -159,17 +196,30 @@ def summarize(report):
     every, shift = label["hot_every"], label["hot_shift"]
     plan = report["scenarios"]
     index = {}
+    totals = dict.fromkeys(ORIGIN, 0)
     for run in report["runs"]:
         name, mode = run["scenario"], run["mode"]
         check(run["state"] == "complete" and not run["worker_failures"] and
               run.get("disabled_stats_verified", False) == (mode == "timed"), "Invalid worker evidence")
         phases = run["phases"]
         check(list(phases) == list(plan[name]), "Unexpected phase order")
+        worker = run["worker"]
+        subtotal = dict.fromkeys(ORIGIN, 0)
         for phase, record in phases.items():
             check([r["query_id"] for r in record["samples"]] == plan[name][phase], "Unexpected query order")
+            for row in record["samples"]:
+                check_origin(row)
+                for k in ORIGIN:
+                    subtotal[k] += row[k]
             if (name, mode) != ("disk", "diagnostic"):
                 check(not any("regions" in r for r in record["samples"]), "Observer outside diagnostic sweep")
+        for k in ORIGIN:
+            check(not worker["startup"][k] and subtotal[k] == worker["worker_total"][k]
+                  == worker["origin_after_broker_join"][k], "Inconsistent worker origin totals")
+            totals[k] += subtotal[k]
         index[name, mode] = phases
+    check(all(totals[k] == accounting["worker_totals"][k] == accounting["after_broker_join"][k] for k in ORIGIN),
+          "Inconsistent report origin totals")
     disk = index["disk", "timed"]
     control = index["control", "timed"]["replay"]["samples"]
     background, hot = [], []
@@ -224,13 +274,7 @@ def main():
     reference, cases, totals, groups = None, set(), [], []
     for path in args.reports:
         report = json.loads(path.read_text())
-        inputs = {k: report[k] for k in (
-            "dataset", "quality", "cpu_affinity", "query_count", "native_artifacts", "minio_sha256",
-            "disk_runner", "pressure_runner", "runner_sha256", "region_observer",
-        )}
-        if reference is None:
-            reference = inputs
-        check(reference == inputs, "Inputs, runner, results or routes differ across runs")
+        reference = check_inputs(report, reference)
         key = tuple(report[k] for k in ("background_order", "hot_every", "hot_shift", "reverse"))
         check(key not in cases, "Duplicate case")
         cases.add(key)

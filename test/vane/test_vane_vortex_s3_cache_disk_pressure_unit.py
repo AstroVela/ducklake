@@ -242,6 +242,44 @@ class RegionTests(unittest.TestCase):
 
 
 class RefetchAnalysisTests(unittest.TestCase):
+    def test_pair_rejects_device_or_environment_change(self):
+        report = dict.fromkeys(analysis.INPUT_FIELDS, "fixed")
+        report.update(cache_nvme={"major_minor": "259:2"}, minio_object_device="259:2",
+                      minio_and_cache_share_device=True, environment={"kernel": "6.17"})
+        ref = analysis.check_inputs(report, None)
+        analysis.check_inputs({**report, "reverse": True, "hot_every": 10}, ref)
+        for changes in (
+            {"minio_object_device": "259:3", "minio_and_cache_share_device": False},
+            {"cache_nvme": {"major_minor": "259:2", "filesystem": "ext4"}},
+            {"environment": {"kernel": "6.18"}},
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "differ across runs"):
+                analysis.check_inputs({**report, **changes}, ref)
+
+    def test_rejects_incomplete_gate_set(self):
+        gates = dict.fromkeys(("recall", "workers", "hot_control", "disk_recovery", "origin_accounting"), True)
+        analysis.check_gates(8, gates)
+        with self.assertRaisesRegex(ValueError, "gates"):
+            analysis.check_gates(100, gates)
+        gates.update(over_capacity=True, background_refetch=True, probe_refetch=True)
+        analysis.check_gates(100, gates)
+        for name in gates:
+            with self.subTest(gate=name), self.assertRaisesRegex(ValueError, "gates"):
+                analysis.check_gates(100, {**gates, name: False})
+
+    def test_rejects_inconsistent_origin_counts_before_grouping(self):
+        totals = dict(s3_range_get_attempts=2, s3_range_gets=2, s3_bytes=1052672)
+        row = dict(**totals, ranges=[[0, 0, 4096], [0, 4096, 1048576]],
+                   response_complete=True, origin_after_broker_join=totals)
+        analysis.check_origin(row)
+        for key, value in (
+            ("s3_range_gets", 0), ("s3_range_get_attempts", 1), ("s3_bytes", 0),
+            ("ranges", [[0, 0, 4096], [0, 4096, 4096]]), ("response_complete", False),
+            ("origin_after_broker_join", {**totals, "s3_bytes": 1}),
+        ):
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "origin"):
+                analysis.check_origin({**row, key: value})
+
     def test_schedule_rejects_mislabelled_table_or_worker_order(self):
         runs = [{"scenario": name, "mode": mode} for name, mode in (
             ("seed", "diagnostic"), ("disk", "diagnostic"), ("seed", "timed"),

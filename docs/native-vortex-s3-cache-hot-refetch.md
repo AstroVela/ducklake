@@ -97,6 +97,9 @@ taskset -c "$cpus" python -I test/vane/vortex_hot_refetch.py \
 ```
 
 `summary.csv` 每个条件每轮一行，`groups.csv` 每四条热点一行，从 1 开始编号。
+只配对数据集、结果与路由、二进制和脚本指纹、CPU、软件环境、NVMe 设备和 MinIO
+设备信息一致的报告。每份正式报告必须通过八项检查。逐条核对 GET、尝试次数、
+区间数、字节数和 broker 退出后的计数，再分别核对各进程和整份报告的回源总量。
 `background_position` 是两遍累计完成的背景查询数，排除探针和热点。
 `preceding_table` 是上一条背景查询的表号，从 0 起。
 `regions_retired_between` 统计两组间采样可见的旧区域消失次数，包括两遍之间的探针。
