@@ -242,6 +242,52 @@ class RegionTests(unittest.TestCase):
 
 
 class RefetchAnalysisTests(unittest.TestCase):
+    def test_reordered_hot_groups_cannot_move_a_burst_to_an_earlier_boundary(self):
+        def event(q, start, gets):
+            return dict(query_id=q, origin_event_start=start, origin_event_end=start + 2 * gets,
+                        s3_range_get_attempts=gets, s3_range_gets=gets)
+
+        def replay(events):
+            cursor = 0
+            for row in events:
+                cursor = analysis.advance_cursor(row, cursor)
+            return cursor
+
+        hits = [event(q, 0, 0) for q in range(4)]
+        background = [event(200, 0, 1)]
+        burst = [event(q, 2 + q * 2, 1) for q in range(4)]
+        self.assertEqual(replay(hits + background + burst), 10)
+        with self.assertRaisesRegex(ValueError, "origin events"):
+            replay(burst + background + hits)
+        with self.assertRaisesRegex(ValueError, "origin events"):
+            replay([{**background[0], "origin_event_end": 1}])
+
+    def test_recovery_and_revisit_observations_are_required(self):
+        for phase in ("recovered", "revisit"):
+            with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "observation point"):
+                list(analysis.region_windows({phase: {"samples": [{"query_id": 100}]}}))
+
+    def test_region_windows_count_reuse_and_report_out_of_order_retirements(self):
+        def row(q, heads=None, counts=None):
+            item = dict(query_id=q, s3_range_gets=1, cache=dict(source_fills={"bytes": 4096}, memory_evictions=2))
+            if heads is not None:
+                item["regions"] = dict(heads=heads + [0] * 13, hot_per_region=counts + [0] * 13, placed=[])
+            return item
+
+        samples = [row(200), row(209, [1, 3, 5], [3, 2, 4]), row(219, [0, 3, 7], [0, 2, 0]),
+                   row(229, [9, 0, 7], [0, 0, 0])]
+        phases = {"fill": {"samples": samples}}
+        first, reused, cleared = list(analysis.region_windows(phases))
+        self.assertEqual((first["queries"], first["fill_bytes"], first["memory_evictions"]), (2, 8192, 4))
+        self.assertIsNone(first["oldest_retired"])
+        self.assertEqual((reused["regions_retired"], reused["regions_added"], reused["hot_lost"]), (2, 1, 7))
+        self.assertFalse(reused["oldest_retired"])
+        self.assertTrue(cleared["oldest_retired"])
+        self.assertEqual(cleared["hot_lost"], 2)
+        del samples[1]["regions"]
+        with self.assertRaisesRegex(ValueError, "observation point"):
+            list(analysis.region_windows(phases))
+
     def test_pair_rejects_device_or_environment_change(self):
         report = dict.fromkeys(analysis.INPUT_FIELDS, "fixed")
         report.update(cache_nvme={"major_minor": "259:2"}, minio_object_device="259:2",

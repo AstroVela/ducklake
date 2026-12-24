@@ -63,6 +63,14 @@ def check_origin(row):
               "Fill without origin bytes")
 
 
+def advance_cursor(interval, start):
+    # The broker appends one event per attempt and one per successful response.
+    end = start + interval["s3_range_get_attempts"] + interval["s3_range_gets"]
+    check(interval["origin_event_start"] == start and interval["origin_event_end"] == end,
+          "Out-of-order or incomplete origin events")
+    return end
+
+
 def check_schedule(report):
     count, order = report["query_count"], report["background_order"]
     check(count in (8, 100) and order in ("natural", "rotate", "stripe"), "Unknown treatment")
@@ -180,23 +188,51 @@ def hot_groups(phases, seed):
         check("regions" in batch[-1] and inventory.last == inventory.expected, "Unobserved sweep tail")
 
 
-def summarize(report):
-    check(report["workload"] == "disk-pressure-v2" and report["status"] == "passed"
-          and report.get("region_observer") and report["signed_postgres_required"],
-          "Expected a successful disk pressure run with --observe-regions")
-    check_gates(report["query_count"], report["gates"])
+def region_windows(phases):
+    """Describe what changed between consecutive diagnostic observations."""
+    previous = [0] * SLOTS
+    previous_hot = [0] * SLOTS
+    position = 0
+    for phase, record in phases.items():
+        batch = []
+        samples = record["samples"]
+        for i, row in enumerate(samples):
+            batch.append(row)
+            q = row["query_id"]
+            position += int(q >= 200)
+            boundary = i == len(samples) - 1 or samples[i + 1]["query_id"] == HOT[0]
+            expected = boundary or q == HOT[-1] or q % 10 == 9
+            check(("regions" in row) == expected, "Unexpected or missing observation point")
+            if not expected:
+                continue
+            mark = row["regions"]
+            heads = mark["heads"]
+            retired = [slot for slot, old in enumerate(previous) if old and old != heads[slot]]
+            oldest = sorted(h for h in previous if h)[:len(retired)]
+            yield {
+                "phase": phase, "background_position": position, "end_query_id": q,
+                "queries": len(batch), "live_regions": sum(bool(h) for h in heads),
+                "regions_added": sum(bool(h) and h != old for h, old in zip(heads, previous)),
+                "regions_retired": len(retired),
+                "oldest_retired": sorted(previous[s] for s in retired) == oldest if retired else None,
+                "hot_lost": sum(previous_hot[s] for s in retired),
+                "hot_added": len(mark["placed"]), "hot_present": sum(mark["hot_per_region"]),
+                "fill_bytes": sum(s["cache"]["source_fills"]["bytes"] for s in batch),
+                "memory_evictions": sum(s["cache"]["memory_evictions"] for s in batch),
+                "diagnostic_gets": gets(batch),
+            }
+            previous, previous_hot = heads, mark["hot_per_region"]
+            batch = []
+
+
+def checked_phases(report):
     accounting = report["origin_accounting"]
     check(accounting["passed"] and not accounting["attempt_attribution_mismatches"]
           and not any(accounting["unattributed"].values()), "Unattributed origin traffic")
-    check(report["cache_budget_bytes"] == {"ram": 16 * MIB, "disk": 64 * MIB}
-          and report["s3_range_mss_bytes"] is None, "Cache or TCP settings changed")
-    check_schedule(report)
-    label = {k: report[k] for k in ("background_order", "hot_every", "hot_shift", "reverse")}
-    count = report["query_count"]
-    every, shift = label["hot_every"], label["hot_shift"]
     plan = report["scenarios"]
     index = {}
     totals = dict.fromkeys(ORIGIN, 0)
+    cursor = 0
     for run in report["runs"]:
         name, mode = run["scenario"], run["mode"]
         check(run["state"] == "complete" and not run["worker_failures"] and
@@ -205,21 +241,41 @@ def summarize(report):
         check(list(phases) == list(plan[name]), "Unexpected phase order")
         worker = run["worker"]
         subtotal = dict.fromkeys(ORIGIN, 0)
+        start = cursor
+        cursor = advance_cursor(worker["startup"], start)
         for phase, record in phases.items():
             check([r["query_id"] for r in record["samples"]] == plan[name][phase], "Unexpected query order")
             for row in record["samples"]:
                 check_origin(row)
+                cursor = advance_cursor(row, cursor)
                 for k in ORIGIN:
                     subtotal[k] += row[k]
             if (name, mode) != ("disk", "diagnostic"):
                 check(not any("regions" in r for r in record["samples"]), "Observer outside diagnostic sweep")
+        check(cursor == advance_cursor(worker["worker_total"], start), "Incomplete worker event range")
         for k in ORIGIN:
             check(not worker["startup"][k] and subtotal[k] == worker["worker_total"][k]
                   == worker["origin_after_broker_join"][k], "Inconsistent worker origin totals")
             totals[k] += subtotal[k]
         index[name, mode] = phases
+    check(cursor == advance_cursor(accounting["after_broker_join"], 0), "Incomplete broker event range")
     check(all(totals[k] == accounting["worker_totals"][k] == accounting["after_broker_join"][k] for k in ORIGIN),
           "Inconsistent report origin totals")
+    return index
+
+
+def summarize(report):
+    check(report["workload"] == "disk-pressure-v2" and report["status"] == "passed"
+          and report.get("region_observer") and report["signed_postgres_required"],
+          "Expected a successful disk pressure run with --observe-regions")
+    check_gates(report["query_count"], report["gates"])
+    check(report["cache_budget_bytes"] == {"ram": 16 * MIB, "disk": 64 * MIB}
+          and report["s3_range_mss_bytes"] is None, "Cache or TCP settings changed")
+    check_schedule(report)
+    label = {k: report[k] for k in ("background_order", "hot_every", "hot_shift", "reverse")}
+    count = report["query_count"]
+    every, shift = label["hot_every"], label["hot_shift"]
+    index = checked_phases(report)
     disk = index["disk", "timed"]
     control = index["control", "timed"]["replay"]["samples"]
     background, hot = [], []
@@ -263,7 +319,12 @@ def summarize(report):
         summary[mode + "_groups_all_four"] = " ".join(str(g["group"]) for g in bursts)
         summary[mode + "_background_positions"] = " ".join(str(g["background_position"]) for g in bursts)
         summary[mode + "_gets_in_groups_all_four"] = sum(g[mode + "_gets"] for g in bursts)
-    return summary, groups
+    windows = list(region_windows(index["disk", "diagnostic"]))
+    changes = [w for w in windows if w["regions_retired"]]
+    summary["regions_retired"] = sum(w["regions_retired"] for w in changes)
+    summary["windows_with_retirements"] = len(changes)
+    summary["windows_retiring_oldest"] = sum(w["oldest_retired"] for w in changes)
+    return summary, groups, [{**label, **w} for w in windows]
 
 
 def main():
@@ -271,20 +332,21 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("reports", nargs="+", type=Path)
     args = parser.parse_args()
-    reference, cases, totals, groups = None, set(), [], []
+    reference, cases, totals, groups, windows = None, set(), [], [], []
     for path in args.reports:
         report = json.loads(path.read_text())
         reference = check_inputs(report, reference)
         key = tuple(report[k] for k in ("background_order", "hot_every", "hot_shift", "reverse"))
         check(key not in cases, "Duplicate case")
         cases.add(key)
-        total, observations = summarize(report)
+        total, observations, intervals = summarize(report)
         totals.append(total)
         groups.extend(observations)
+        windows.extend(intervals)
     for order, every, shift, reverse in cases:
         check((order, every, shift, not reverse) in cases, "Each schedule needs both worker orders")
     args.output_dir.mkdir(mode=0o700)
-    for name, rows in (("summary", totals), ("groups", groups)):
+    for name, rows in (("summary", totals), ("groups", groups), ("regions", windows)):
         with (args.output_dir / (name + ".csv")).open("w", newline="") as out:
             writer = csv.DictWriter(out, fieldnames=list(rows[0]))
             writer.writeheader()

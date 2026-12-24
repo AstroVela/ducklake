@@ -100,8 +100,17 @@ taskset -c "$cpus" python -I test/vane/vortex_hot_refetch.py \
 只配对数据集、结果与路由、二进制和脚本指纹、CPU、软件环境、NVMe 设备和 MinIO
 设备信息一致的报告。每份正式报告必须通过八项检查。逐条核对 GET、尝试次数、
 区间数、字节数和 broker 退出后的计数，再分别核对各进程和整份报告的回源总量。
+每次尝试和成功响应各占一个事件。按执行顺序检查查询、进程和整场测试的事件区间是否连续，
+防止四条查询 ID 相同的热点组互换后把回源归到错误的时间点。
 `background_position` 是两遍累计完成的背景查询数，排除探针和热点。
 `preceding_table` 是上一条背景查询的表号，从 0 起。
 `regions_retired_between` 统计两组间采样可见的旧区域消失次数，包括两遍之间的探针。
 `refilled_absent`、`refilled_present`、`unmatched_fills` 相加等于 `source_fills`。
 仅名称带 `timed` 的每组数据和 `control_mean_ms` 来自计时进程。
+
+`regions.csv` 在诊断进程中每个采样点一行。`end_query_id` 标明区间最后一条查询。
+新增区域包含被复用的槽位，首次观测也计入已恢复的区域。`hot_lost` 按消失的旧区域
+统计上次可见的热点副本，`hot_added` 为这批新写入的热点副本。存在区域消失时，
+`oldest_retired` 比较消失集合与上次观测中首序号最小的同等数量的区域。
+没有区域消失时留空，顺序不同时记为 `False` 并保留记录。这个集合比较无法区分
+同一采样区间内的回收先后，也不能证明回收器采用了哪个策略分支。
