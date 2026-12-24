@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from vortex_remote_backend import pin_s3_region, pinned_sdk_core
 
 MINIO_SHA = "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f"
+MINIO_MAX_BYTES = 128 * 1024 * 1024
 
 
 def port():
@@ -92,6 +93,8 @@ def client(endpoint, access, secret, *, session_token=None, verify=None):
 class LocalPostgres:
     """A fresh local metadata database, also used with an explicitly remote S3."""
 
+    isolate_process_group = False
+
     def __init__(self, root, pg_bin, *, postgres_tls=False, private_socket=False):
         self.root, self.pg_bin = root.resolve(), pg_bin
         self.postgres_tls, self.private_socket = postgres_tls, private_socket
@@ -122,7 +125,9 @@ class LocalPostgres:
     def spawn(self, command, name, env=None):
         log = (self.root / name).open("ab")
         self.logs.append(log)
-        p = subprocess.Popen([str(x) for x in command], stdout=log, stderr=log, env=env)
+        p = subprocess.Popen(
+            [str(x) for x in command], stdout=log, stderr=log, env=env, start_new_session=self.isolate_process_group,
+        )
         self.processes.append(p)
         return p
 
@@ -249,6 +254,8 @@ class LocalPostgres:
 
 
 class Services(LocalPostgres):
+    s3_host = "127.0.0.1"
+
     def __init__(
         self, root, pg_bin, minio, object_root, *, postgres_tls=False, s3_tls=False, private_socket=False,
     ):
@@ -267,8 +274,6 @@ class Services(LocalPostgres):
         self.s3_tls = s3_tls
         self.owns_object_root = False
         self.s3_port, self.console_port = port(), port()
-        scheme = "https" if s3_tls else "http"
-        self.endpoint = f"{scheme}://127.0.0.1:{self.s3_port}"
         self.secret = secrets.token_hex(24)
         self.bucket = "vortex-r6-" + secrets.token_hex(8)
         self.env = {
@@ -280,12 +285,25 @@ class Services(LocalPostgres):
         )
         self.s3_ca = None
 
+    @property
+    def endpoint(self):
+        scheme = "https" if self.s3_tls else "http"
+        return f"{scheme}://{self.s3_host}:{self.s3_port}"
+
     def prepare_minio(self):
         # The new service root is 0700. Hash the actual private copy, not
         # the potentially replaced source, and use it for every restart.
-        with self.minio_source.open("rb") as source, self.minio.open("xb") as target:
-            self.owns_minio = True
-            shutil.copyfileobj(source, target, 1024 * 1024)
+        fd = os.open(self.minio_source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MINIO_MAX_BYTES:
+                raise AssertionError("Expected bounded regular MinIO executable")
+            with self.minio.open("xb") as target:
+                self.owns_minio = True
+                while chunk := source.read(1024 * 1024):
+                    if target.tell() + len(chunk) > info.st_size:
+                        raise AssertionError("MinIO executable grew during copy")
+                    target.write(chunk)
         digest = hashlib.sha256()
         with self.minio.open("rb") as binary:
             while chunk := binary.read(1024 * 1024):
@@ -304,8 +322,8 @@ class Services(LocalPostgres):
                 subprocess.run(
                     [
                         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                        "-days", "1", "-subj", "/CN=127.0.0.1",
-                        "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-days", "1", "-subj", f"/CN={self.s3_host}",
+                        "-addext", f"subjectAltName=IP:{self.s3_host}",
                         "-out", str(cert), "-keyout", str(key),
                     ],
                     stdout=log,
@@ -327,7 +345,7 @@ class Services(LocalPostgres):
         # Even HTTP-only fixtures must not load a user's ~/.minio certs.
         command = [self.minio, "server", "--certs-dir", certs]
         command += [
-            "--address", f"127.0.0.1:{self.s3_port}",
+            "--address", f"{self.s3_host}:{self.s3_port}",
             "--console-address", f"127.0.0.1:{self.console_port}",
             self.object_root,
         ]
@@ -345,6 +363,9 @@ class Services(LocalPostgres):
 
     def __enter__(self):
         super().__enter__()
+        return self.enter_minio()
+
+    def enter_minio(self):
         try:
             self.object_root.mkdir(mode=0o700)
             self.owns_object_root = True
