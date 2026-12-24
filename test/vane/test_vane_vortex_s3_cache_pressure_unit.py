@@ -89,12 +89,15 @@ class PressureMathTests(unittest.TestCase):
                         {"device_write_request_bytes": False}):
                 with self.subTest(bad=bad), self.assertRaises(ContractError):
                     take(**bad)
+            with self.assertRaisesRegex(ContractError, "PRESSURE_EMPTY_CACHE"):
+                p.snapshot(lambda _: json.dumps({**counters(), "opened": False}), cache)
             (cache / "blocks").write_bytes(b"")
             with self.assertRaisesRegex(ContractError, "PRESSURE_DEVICE_SIZE"):
                 take()
 
     def test_shares_use_totals_and_exclude_evictions_and_device_io(self):
-        before = {**counters(), **dict.fromkeys(p.RESOURCE_BYTES, 100), "device_read_request_bytes": 4096}
+        before = {**counters(), **dict.fromkeys(p.RESOURCE_BYTES, 100),
+                  "opened": False, "device_read_request_bytes": 4096}
         after = deepcopy(before)
         after.update(memory_hits={"entries": 1, "bytes": 17}, disk_hits={"entries": 1, "bytes": 4096},
                      memory_evictions=9, device_read_request_bytes=12288)
@@ -113,11 +116,14 @@ class PressureMathTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ContractError):
                 p.delta(after, {**end, **bad})
         with self.assertRaisesRegex(ContractError, "PRESSURE_NO_RESOLUTIONS"):
-            p.cache_summary([{"cache": p.delta(before, before)}])
+            p.delta(after, after)
+        with self.assertRaisesRegex(ContractError, "PRESSURE_NO_COLD_FILL"):
+            p.delta({**before, "opened": True}, after)
 
 
 class PressureWorkerTests(unittest.TestCase):
-    def fixture(self, directory, *, reverse=False, change=False, leak=False, unfinished=False, recall=1.0):
+    def fixture(self, directory, *, reverse=False, change=False, leak=False, unfinished=False, recall=1.0,
+                fault=None):
         args = SimpleNamespace(query_count=8, reverse=reverse, s3_range_mss_bytes=None, output_dir=directory)
         workload = p.PressureWorkload.__new__(p.PressureWorkload)
         workload.args = args
@@ -157,6 +163,8 @@ class PressureWorkerTests(unittest.TestCase):
                     self.assertIn("not enabled", error)
                     return error
                 self.assertTrue(opened[-1] or not observed[-1])
+                if fault == "snapshot" and len(observed[-1]) == 4:
+                    raise TimeoutError("snapshot")
                 result = json.dumps(counts)
                 opened[-1] = True
                 counts["opened"] = False
@@ -178,19 +186,26 @@ class PressureWorkerTests(unittest.TestCase):
                     get(obj, number * 1024, 2048)
                 counts["source_fills"]["entries"] += 2
                 counts["source_fills"]["bytes"] += 4096
-            else:
+                counts["memory_used_bytes"] += 4096 + 2 * 40
+            elif fault != "stall" or len(observed[-1]) != 7:
                 counts["memory_hits"]["entries"] += 2
                 counts["memory_hits"]["bytes"] += 4096
             if unfinished:
                 get(("source-name", "v1"), 0, 1, complete=False)
             workload.observe_ranges(mark, sample)
+            if fault == "sql" and len(observed[-1]) == 4:
+                raise TimeoutError("sql")
             sample["latency_ns"] = 1_000_000_000 if opened[-1] else 10_000
             return [number, change and len(observed) > 1]
 
         workload.measure, workload.prepared_client = measure, prepare
-        report = {"query_count": 8}
+        report = self.report = {"query_count": 8}
         workload.configure(report, args)
-        with patch.object(w, "oracle_for"), patch.object(w, "validate_result", return_value={"recall_at_10": recall}):
+        def validate(result, *args):
+            if fault == "sql" and result[0] == 1:
+                raise ContractError("BAD_EARLY_RESULT")
+            return {"recall_at_10": recall}
+        with patch.object(w, "oracle_for"), patch.object(w, "validate_result", side_effect=validate):
             workload.execute(queries, report)
         workload.finish_origin_accounting(report, 0, len(events), complete=True)
         report = json.loads(json.dumps(report))
@@ -226,6 +241,34 @@ class PressureWorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, "PRESSURE_RESULT_CHANGED"):
                 self.fixture(Path(root), change=True)
             self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_one_stalled_probe_fails_an_otherwise_warm_replay(self):
+        with TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ContractError, "PRESSURE_NO_RESOLUTIONS"):
+                self.fixture(Path(root), fault="stall")
+            replay = self.report["runs"][-1]["phases"]["replay"]
+            self.assertEqual(replay["completed_queries"], 3)
+            self.assertNotIn("summary", replay)
+
+    def test_failed_batches_retain_ranges_and_do_not_mask_primary_failure(self):
+        for fault, count in (("sql", 3), ("snapshot", 4)):
+            with self.subTest(fault=fault), TemporaryDirectory() as root:
+                with self.assertRaisesRegex(TimeoutError, fault):
+                    self.fixture(Path(root), reverse=fault == "snapshot", fault=fault)
+                run = self.report["runs"][0]
+                self.assertEqual(run["state"], "failed")
+                self.assertEqual(run["failure"]["type"], "TimeoutError")
+                phase = run["phases"]["fill"]
+                self.assertGreater(phase["wall_ns"], 0)
+                self.assertEqual(phase["completed_queries"], count)
+                self.assertNotIn("summary", phase)
+                self.assertEqual([s["s3_repeated_bytes"] for s in phase["samples"]], [0, 2048, 2048, 2048])
+                self.assertEqual(len(phase["samples"][-1]["ranges"]), 2)
+                self.assertEqual(phase["samples"][count - 1]["recall_at_10"], 1.0)
+                if fault == "sql":
+                    self.assertEqual(phase["validation_failure"]["check"], "BAD_EARLY_RESULT")
+                    self.assertEqual(phase["samples"][1]["validation_failure"]["check"], "BAD_EARLY_RESULT")
+                self.assertEqual(list(Path(root).iterdir()), [])
 
     def test_gates_reject_missing_get_success_off_clock_get_and_low_recall(self):
         for kwargs, gate in (({"unfinished": True}, "workers"), ({"leak": True}, "workers"), ({"recall": 0.7}, "recall")):

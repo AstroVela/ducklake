@@ -97,6 +97,8 @@ def snapshot(sql, cache, *, initial=False):
     require(current["memory_used_bytes"] <= w.CACHE_BYTES["ram"], "PRESSURE_RAM_BUDGET")
     if initial:
         require(current["memory_used_bytes"] == current["memory_evictions"] == 0, "PRESSURE_NEW_CACHE_RAM")
+    else:
+        require(current["memory_used_bytes"] > 0, "PRESSURE_EMPTY_CACHE")
     info = (cache / "blocks").stat()
     require(info.st_dev == cache.parent.stat().st_dev and info.st_size == w.CACHE_BYTES["disk"],
             "PRESSURE_DEVICE_SIZE")
@@ -116,6 +118,9 @@ def delta(before, after):
         require(0 <= counts["entries"] <= counts["bytes"]
                 and bool(counts["entries"]) == bool(counts["bytes"]), "PRESSURE_COUNTER_REGRESSION")
         change[field] = counts
+    require(any(change[name]["entries"] for name in COUNTERS), "PRESSURE_NO_RESOLUTIONS")
+    if before["opened"]:
+        require(change["source_fills"]["entries"] > 0, "PRESSURE_NO_COLD_FILL")
     return change
 
 
@@ -246,30 +251,32 @@ class PressureWorkload(w.Workload):
                     # All validation and range accounting run outside the timed
                     # batch. Diagnostic probes execute in a different worker.
                     results = []
+                    primary_failed = False
                     start = perf_counter_ns()
-                    for number in ids:
-                        sample = {"query_id": number}
-                        observation["samples"].append(sample)
-                        results.append(self.measure(sql, queries[number], sample))
-                        if diagnostic:
-                            current = snapshot(sql, cache)
-                            sample["cache"] = delta(previous, current)
-                            previous = current
-                    wall_ns = perf_counter_ns() - start
-                    if not diagnostic:
-                        observation["wall_ns"] = wall_ns
-                    run["stage"] = phase + "_validation"
-                    for sample, result in zip(observation["samples"], results, strict=True):
-                        number = sample["query_id"]
-                        self.account_sample(sample, coverage)
-                        if number in references:
-                            w.compare_result(result, references[number], sample, "PRESSURE_RESULT_CHANGED")
-                        else:
-                            quality[str(number)] = w.validate_result(
-                                result, queries[number], oracles[number], self.rows, self.routes, self.identity,
-                            )
-                            references[number] = result
-                        sample["recall_at_10"] = quality[str(number)]["recall_at_10"]
+                    try:
+                        for number in ids:
+                            sample = {"query_id": number}
+                            observation["samples"].append(sample)
+                            results.append(self.measure(sql, queries[number], sample))
+                            if diagnostic:
+                                current = snapshot(sql, cache)
+                                sample["cache"] = delta(previous, current)
+                                previous = current
+                    except BaseException:
+                        primary_failed = True
+                        raise
+                    finally:
+                        wall_ns = perf_counter_ns() - start
+                        observation.update(wall_ns=wall_ns, completed_queries=len(results))
+                        if not primary_failed:
+                            run["stage"] = phase + "_validation"
+                        try:
+                            self.validate_phase(observation["samples"], results, coverage,
+                                                queries, oracles, references, quality)
+                        except BaseException as error:
+                            if not primary_failed:
+                                raise
+                            observation["validation_failure"] = w.failure_details(phase + "_validation", error)
                     samples = observation["samples"]
                     totals = observation["summary"] = summarize(samples, diagnostic=diagnostic, wall_ns=wall_ns)
                     if phase == "replay" and run["scenario"] == "mixed":
@@ -297,6 +304,35 @@ class PressureWorkload(w.Workload):
             failures.append("incomplete_get")
         if any(role["requests"] == 0 for role in samples[0]["by_role"].values()):
             failures.append("missing_cold_role")
+
+    def validate_phase(self, samples, results, coverage, queries, oracles, references, quality):
+        # A timed-out query can already have issued GETs. Finish the entire
+        # frozen prefix even when an earlier validation detects bad output.
+        first_error = None
+        for index, sample in enumerate(samples):
+            if "origin_event_end" in sample:
+                try:
+                    self.account_sample(sample, coverage)
+                except Exception as error:
+                    sample["accounting_failure"] = w.failure_details("sample_accounting", error)
+                    first_error = first_error or error
+            if index >= len(results):
+                continue
+            number, result = sample["query_id"], results[index]
+            try:
+                if number in references:
+                    w.compare_result(result, references[number], sample, "PRESSURE_RESULT_CHANGED")
+                else:
+                    quality[str(number)] = w.validate_result(
+                        result, queries[number], oracles[number], self.rows, self.routes, self.identity,
+                    )
+                    references[number] = result
+                sample["recall_at_10"] = quality[str(number)]["recall_at_10"]
+            except Exception as error:
+                sample["validation_failure"] = w.failure_details("sample_validation", error)
+                first_error = first_error or error
+        if first_error is not None:
+            raise first_error
 
     def account_sample(self, sample, coverage):
         with self.store.origin_lock:
