@@ -11,6 +11,8 @@ SPFresh 静态 B、Vortex block cache 和 R6 version/pin 契约。当时未修�
 
 [总 roadmap](ducklake-vortex-design-roadmap.md) · [RAM 热路径分解](#ram-热路径分解与-postgresql-往返) · [单查询重启验收](native-vortex-remote-static-b.md#sql-worker-restart)
 
+同一缓存上扩大工作集、观察淘汰和重复回源，见[独立压力测试](native-vortex-s3-cache-pressure.md)。
+
 ## 固定输入
 
 使用 [R5 已核验的 SIFT-Small](native-vortex-siftsmall-recall.md)，10,000 条

@@ -898,6 +898,50 @@ def profile_phases(args):
 
 class Workload:
     failed_cold = None
+    summary_key = "paired_summary"
+    requires_strace = True
+
+    @staticmethod
+    def configure(report, args):
+        report["hot_repeats"] = HOT_REPEATS
+
+    @staticmethod
+    def gates(report):
+        summary = report["paired_summary"]["all"]
+        return {
+            "recall": summary["quality"]["below_0_8"] == 0,
+            "physical_tier": (
+                summary["physical_tier_proof"]["failed"] == 0
+                and report["throughput"]["tier_gate"]["passed"]
+                and report["throughput_tier_proof"]["tier_gate"]["passed"]
+                and report["origin_accounting"]["passed"]
+            ),
+        }
+
+    def execute(self, queries, report):
+        report["stage"] = "paired_queries"
+        report["pairs"] = []
+        references = {}
+        for query in queries:
+            pair = {"query_id": query.number, "group": query.group, "category": query.category}
+            report["pairs"].append(pair)
+            result = self.pair(query, pair)
+            if query.number < HOT_QUERIES:
+                references[query.number] = result
+            if len(report["pairs"]) % 10 == 0 or len(report["pairs"]) == len(queries):
+                print(f"Paired queries: {len(report['pairs'])}/{len(queries)}", flush=True)
+        report["paired_summary"] = summarize_pairs(report["pairs"])
+        if self.args.profile_cold_ranges:
+            report["cold_range_profile"]["first_get_summary"] = summarize_first_get(report["pairs"])
+        for phase in profile_phases(self.args):
+            report[warm.PROFILE_KEYS[phase]]["summary"] = warm.summarize_profiles(report["pairs"], phase)
+        hot = queries[:HOT_QUERIES]
+        report["stage"] = "throughput"
+        report["throughput"] = {}
+        self.trace_workload(hot, references, report["throughput"])
+        report["stage"] = "throughput_tier_proof"
+        report["throughput_tier_proof"] = {}
+        self.trace_workload(hot, references, report["throughput_tier_proof"], traced=True)
 
     def __init__(self, args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline):
         self.args, self.metadata_dsn, self.server, self.store = args, metadata_dsn, server, store
@@ -1067,6 +1111,15 @@ class Workload:
             raise
 
     @staticmethod
+    def workers(report):
+        workers = [worker for pair in report["pairs"] for worker in pair["workers"].values()]
+        workers.extend(
+            worker for trace in (report["throughput"], report["throughput_tier_proof"])
+            for worker in trace["workers"].values()
+        )
+        return workers
+
+    @staticmethod
     def origin_observations(report):
         for pair in report.get("pairs", []):
             for phase in PHASES:
@@ -1147,11 +1200,7 @@ class Workload:
         accounting["attempt_attribution_mismatches"] = attribution_mismatches
         if not complete:
             return
-        workers = [worker for pair in report["pairs"] for worker in pair["workers"].values()]
-        workers.extend(
-            worker for trace in (report["throughput"], report["throughput_tier_proof"])
-            for worker in trace["workers"].values()
-        )
+        workers = self.workers(report)
         fields = ("s3_range_get_attempts", "s3_range_gets", "s3_bytes")
         totals = accounting["worker_totals"] = {key: sum(w["worker_total"][key] for w in workers) for key in fields}
         final = accounting["after_broker_join"]
@@ -1474,7 +1523,7 @@ def summarize_first_get(pairs):
     }}
 
 
-def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline):
+def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline, workload_type=Workload):
     report["stage"] = "metadata_initialize"
     phases = profile_phases(args)
     profile_broker = args.profile_cold_ranges or phases
@@ -1499,31 +1548,9 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
                     args, metadata_dsn, server, rows, routes, order, deadline,
                 )
                 store.query_only = True
-                workload = Workload(args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline)
+                workload = workload_type(args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline)
                 initial_mark = workload.range_mark()
-                report["stage"] = "paired_queries"
-                report["pairs"] = []
-                references = {}
-                for query in queries:
-                    pair = {"query_id": query.number, "group": query.group, "category": query.category}
-                    report["pairs"].append(pair)
-                    result = workload.pair(query, pair)
-                    if query.number < HOT_QUERIES:
-                        references[query.number] = result
-                    if len(report["pairs"]) % 10 == 0 or len(report["pairs"]) == len(queries):
-                        print(f"Paired queries: {len(report['pairs'])}/{len(queries)}", flush=True)
-                report["paired_summary"] = summarize_pairs(report["pairs"])
-                if args.profile_cold_ranges:
-                    report["cold_range_profile"]["first_get_summary"] = summarize_first_get(report["pairs"])
-                for phase in phases:
-                    report[warm.PROFILE_KEYS[phase]]["summary"] = warm.summarize_profiles(report["pairs"], phase)
-                hot = queries[:HOT_QUERIES]
-                report["stage"] = "throughput"
-                report["throughput"] = {}
-                workload.trace_workload(hot, references, report["throughput"])
-                report["stage"] = "throughput_tier_proof"
-                report["throughput_tier_proof"] = {}
-                workload.trace_workload(hot, references, report["throughput_tier_proof"], traced=True)
+                workload.execute(queries, report)
                 report["stage"] = "final_pin_check"
                 require_no_pins(backend)
                 require(monotonic() <= deadline, "WORKLOAD_TIME_BUDGET")
@@ -1561,10 +1588,14 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
     return sealed
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_service_arguments(parser):
     for name in ("driver", "pack", "pg-bin", "minio", "postgres-extension", "data-dir", "output-dir", "object-data-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_service_arguments(parser)
     parser.add_argument("--strace", type=Path, default=shutil.which("strace"))
     add_range_mss_argument(parser)
     parser.add_argument("--profile-cold-ranges", action="store_true",
@@ -1586,16 +1617,18 @@ def literal_output_path(path):
     return resolved
 
 
-def run(args):
+def run(args, workload_type=Workload):
     cpus = sorted(os.sched_getaffinity(0))
     require(len(cpus) == 2, "WORKLOAD_REQUIRES_TWO_CPUS")
-    require(args.strace is not None and os.access(args.strace, os.X_OK), "WORKLOAD_STRACE_REQUIRED")
-    args.strace = args.strace.resolve(strict=True)
+    if workload_type.requires_strace:
+        require(args.strace is not None and os.access(args.strace, os.X_OK), "WORKLOAD_STRACE_REQUIRED")
+        args.strace = args.strace.resolve(strict=True)
+        require(args.strace.is_file(), "WORKLOAD_EXECUTABLE_INPUT")
     for name in ("driver", "pack", "pg_bin", "minio", "postgres_extension", "data_dir"):
         setattr(args, name, getattr(args, name).resolve(strict=True))
     require(
         all(path.is_file() and os.access(path, os.X_OK) for path in (
-            args.driver, args.pack, args.minio, args.strace, args.pg_bin / "postgres", args.pg_bin / "initdb",
+            args.driver, args.pack, args.minio, args.pg_bin / "postgres", args.pg_bin / "initdb",
         )) and args.postgres_extension.is_file() and args.data_dir.is_dir(),
         "WORKLOAD_EXECUTABLE_INPUT",
     )
@@ -1606,7 +1639,7 @@ def run(args):
     report = {
         "schema": 1, "status": "running", "dataset": FILE_SHA256, "dimension": DIMENSION,
         "top_k": TOP_K, "query_count": args.query_count, "cache_budget_bytes": CACHE_BYTES,
-        "hot_query_ids": list(range(HOT_QUERIES)), "hot_repeats": HOT_REPEATS,
+        "hot_query_ids": list(range(HOT_QUERIES)),
         "minimum_recall_at_10": MINIMUM_RECALL,
         "provider": "minio-https-sts", "client_model": "serial-closed-loop",
         "signed_postgres_required": True, "s3_range_mss_bytes": args.s3_range_mss_bytes,
@@ -1620,8 +1653,12 @@ def run(args):
         report["environment"] = {
             "kernel": platform.release(), "machine": platform.machine(), "python": platform.python_version(),
             "postgres": subprocess.check_output([args.pg_bin / "postgres", "--version"], text=True, timeout=5).strip(),
-            "strace": subprocess.check_output([args.strace, "--version"], text=True, timeout=5).splitlines()[0],
         }
+        if workload_type.requires_strace:
+            report["environment"]["strace"] = subprocess.check_output(
+                [args.strace, "--version"], text=True, timeout=5,
+            ).splitlines()[0]
+        workload_type.configure(report, args)
         report["runner_sha256"] = file_fingerprint(Path(__file__).resolve())["sha256"]
         if args.profile_cold_ranges:
             report["cold_range_profile"] = {
@@ -1678,7 +1715,7 @@ def run(args):
                     guarded_sdk_client(broker, origin_guard, report),
                     http_request_guard(origin_guard),
                 ):
-                    sealed = exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline)
+                    sealed = exercise(args, metadata_dsn, store, rows, routes, order, queries, report, deadline, workload_type)
                 report["stage"] = "object_inventory"
                 inventory = audit.inventory()
                 require(
@@ -1704,19 +1741,10 @@ def run(args):
         for phase in phases:
             require(file_fingerprint(Path(warm.__file__)) == report[warm.PROFILE_KEYS[phase]]["helper"],
                     "PROFILE_HELPER_CHANGED")
-        summary = report["paired_summary"]["all"]
-        report["gates"] = {
-            "recall": summary["quality"]["below_0_8"] == 0,
-            "physical_tier": (
-                summary["physical_tier_proof"]["failed"] == 0
-                and report["throughput"]["tier_gate"]["passed"]
-                and report["throughput_tier_proof"]["tier_gate"]["passed"]
-                and report["origin_accounting"]["passed"]
-            ),
-        }
+        report["gates"] = workload_type.gates(report)
         if not report["gates"]["recall"]:
             report["status"] = "recall-gate-failed"
-        elif not report["gates"]["physical_tier"]:
+        elif not all(report["gates"].values()):
             report["status"] = "tier-gate-failed"
         else:
             report["status"] = "passed"
@@ -1733,7 +1761,7 @@ def run(args):
             report["completed_pairs"] = sum(pair.get("state") == "complete" for pair in report["pairs"])
         report["elapsed_seconds"] = round(monotonic() - started, 3)
         (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    output = {"status": report["status"], "paired_summary": report["paired_summary"]}
+    output = {"status": report["status"], workload_type.summary_key: report[workload_type.summary_key]}
     if args.profile_cold_ranges:
         output["cold_range_profile"] = report["cold_range_profile"]
     for phase in phases:

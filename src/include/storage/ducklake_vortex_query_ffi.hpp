@@ -85,6 +85,9 @@ uint8_t ducklake_vortex_remote_close(DuckLakeVortexQueryOutput *output, DuckLake
 // Quiesce the process's remote SQL work first. Busy leaves the node open.
 // Returns an owned result, freed with ducklake_vortex_query_free.
 DuckLakeVortexQueryOutput *ducklake_vortex_remote_shutdown();
+// Test driver only. Call before the first query to open a diagnostic node,
+// then between queries for cumulative counters. Free with ducklake_vortex_query_free.
+DuckLakeVortexQueryOutput *ducklake_vortex_remote_cache_stats();
 struct DuckLakeVortexInlineRef {
 	const uint8_t *source;
 	uint64_t source_len;

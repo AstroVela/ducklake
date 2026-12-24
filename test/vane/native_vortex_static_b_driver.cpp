@@ -213,6 +213,18 @@ int main(int argc, char **argv) {
 	std::string sql;
 	while (std::getline(std::cin, sql)) {
 		release_copy_test.store(false);
+		if (sql == "VORTEX CACHE STATS") {
+			std::unique_ptr<DuckLakeVortexQueryOutput, decltype(&ducklake_vortex_query_free)> stats(
+			    ducklake_vortex_remote_cache_stats(), ducklake_vortex_query_free);
+			if (auto error = ducklake_vortex_query_error(stats.get())) {
+				std::string message(error);
+				std::replace(message.begin(), message.end(), '\n', ' ');
+				std::cout << "ERROR " << message << std::endl;
+			} else {
+				std::cout << "OK " << ducklake_vortex_query_diagnostics(stats.get()) << std::endl;
+			}
+			continue;
+		}
 		if (test_interrupt && sql.compare(0, fail_flush_finalize.size(), fail_flush_finalize) == 0) {
 			auto &context = *connection.context;
 			context.RunFunctionInTransaction([&] {
