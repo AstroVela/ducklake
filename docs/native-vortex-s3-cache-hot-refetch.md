@@ -27,6 +27,19 @@
 两种进程共 2,822 条 SQL。间隔 10 的热点与对照各 400 条，共 3,622 条 SQL。
 缩短间隔会增加热点执行数，须同时看每千条背景查询对应的总回源量和每条热点的表现。
 
+### 复查探针的位置
+
+正序前四个条件中，间隔 10 的两种整表顺序都只在累计 510 条背景查询后出现四条热点
+一起回源。两遍中间恰好单独复查一次 `probe`。为分开这条 SQL 和第二遍起点的影响，
+追加一批对照。保持原表顺序，对间隔 20 和 10 分别重跑以下两种条件。
+
+- `--probe-after fill` 在首遍末尾复查，随后执行第二遍。这也是第一批的固定安排。
+- `--probe-after replay` 连续执行两遍，再复查同一探针。恢复、预热、热点、背景及复查
+  的查询内容和次数均不变。此时探针的重复填充下界反映两遍压力之后的情况。
+
+这个对照根据首批数据提出。新增参数改变了负载脚本指纹，两批各自配对、各自换序。
+对照批的中间复查和末尾复查使用同一版本的脚本，比较时使用本批重跑的基线。
+
 ## 怎样观察磁盘区域
 
 仅诊断进程的压力组启用 [只读观测](../test/vane/vortex_foyer_residency.py)。测试进程用同一
@@ -96,7 +109,32 @@ taskset -c "$cpus" python -I test/vane/vortex_hot_refetch.py \
     --output-dir "$NVME/analysis" "${reports[@]}"
 ```
 
+另用以下命令复现探针对照，沿用上面的 `run_case`、环境和 CPU。
+
+```bash
+run_case probe-smoke 8 --background-order stripe --hot-every 4 --hot-shift 2 --reverse --probe-after replay
+probes=(20-fill 20-replay 10-fill 10-replay)
+reports=()
+for run in 1 2; do
+    for ((i=0; i<${#probes[@]}; i++)); do
+        pos=$i
+        extra=()
+        if ((run == 2)); then
+            pos=$((${#probes[@]} - i - 1))
+            extra+=(--reverse)
+        fi
+        IFS=- read -r every after <<< "${probes[pos]}"
+        label="probe-$every-$after-$run"
+        run_case "$label" 100 --hot-every "$every" --probe-after "$after" "${extra[@]}"
+        reports+=("$NVME/$label/report.json")
+    done
+done
+taskset -c "$cpus" python -I test/vane/vortex_hot_refetch.py \
+    --output-dir "$NVME/probe-analysis" "${reports[@]}"
+```
+
 `summary.csv` 每个条件每轮一行，`groups.csv` 每四条热点一行，从 1 开始编号。
+`probe_after` 取自计划和两个压力进程实际执行的阶段顺序。
 只配对数据集、结果与路由、二进制和脚本指纹、CPU、软件环境、NVMe 设备和 MinIO
 设备信息一致的报告。每份正式报告必须通过八项检查。逐条核对 GET、尝试次数、
 区间数、字节数和 broker 退出后的计数，再分别核对各进程和整份报告的回源总量。
@@ -104,7 +142,7 @@ taskset -c "$cpus" python -I test/vane/vortex_hot_refetch.py \
 防止四条查询 ID 相同的热点组互换后把回源归到错误的时间点。
 `background_position` 是两遍累计完成的背景查询数，排除探针和热点。
 `preceding_table` 是上一条背景查询的表号，从 0 起。
-`regions_retired_between` 统计两组间采样可见的旧区域消失次数，包括两遍之间的探针。
+`regions_retired_between` 统计两组间采样可见的旧区域消失次数，包含在它们之间执行的探针。
 `refilled_absent`、`refilled_present`、`unmatched_fills` 相加等于 `source_fills`。
 仅名称带 `timed` 的每组数据和 `control_mean_ms` 来自计时进程。
 
