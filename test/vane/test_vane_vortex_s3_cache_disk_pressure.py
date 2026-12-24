@@ -12,6 +12,7 @@ sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_pressure as p
 import test_vane_vortex_s3_cache_workload as w
+import vortex_foyer_residency as residency
 from vortex_remote_backend import require
 
 
@@ -19,6 +20,7 @@ from vortex_remote_backend import require
 TABLES = ("items", "probe") + tuple(f"background_{i}" for i in range(5))
 PROBE = w.QUERY_ROWS
 BACKGROUND = 2 * w.QUERY_ROWS
+ORDERS = ("natural", "rotate", "stripe")
 
 
 def rotate(vector, slot):
@@ -28,15 +30,29 @@ def rotate(vector, slot):
     return vector[shift:] + vector[:shift]
 
 
-def plans(count):
+def plans(count, order="natural", every=None, shift=0):
     require(count in (8, w.QUERY_ROWS), "DISK_QUERY_COUNT")
+    require(order in ORDERS, "DISK_TABLE_ORDER")
+    # Keep the stripe size independent of the hot interval. Rotation moves
+    # every table but preserves all switch points and within-table order.
+    stripe = 4 if count == 8 else 20
+    step = stripe if order == "stripe" else count
+    slots = list(range(2, len(TABLES)))
+    if order == "rotate":
+        slots = slots[1:] + slots[:1]
+    every = default_interval(count) if every is None else every
+    require(every in ((4, 8) if count == 8 else (10, 20, 25, 50)), "DISK_HOT_INTERVAL")
+    require(0 <= shift < every, "DISK_HOT_SHIFT")
     hot = list(range(p.HOT))
-    burst = 8 if count == 8 else 20
     sweep = []
-    for slot in range(2, len(TABLES)):
-        for start in range(0, count, burst):
-            sweep.extend(slot * w.QUERY_ROWS + i for i in range(start, start + burst))
-            sweep.extend(hot)
+    position = 0
+    for start in range(0, count, step):
+        for slot in slots:
+            for i in range(start, start + step):
+                position += 1
+                sweep.append(slot * w.QUERY_ROWS + i)
+                if (position + shift) % every == 0:
+                    sweep.extend(hot)
     probes = [i for i in sweep if i < p.HOT]
     return {
         "control": {"fill": hot, "replay": probes * 2},
@@ -46,6 +62,10 @@ def plans(count):
             "revisit": [PROBE], "replay": sweep,
         },
     }
+
+
+def default_interval(count):
+    return 8 if count == 8 else 20
 
 
 def working_set(first, second, *, diagnostic):
@@ -116,12 +136,17 @@ class DiskPressureWorkload(p.PressureWorkload):
     @staticmethod
     def configure(report, args):
         require(args.s3_range_mss_bytes is None, "DISK_DEFAULT_MSS")
+        every = default_interval(args.query_count) if args.hot_every is None else args.hot_every
+        plan = plans(args.query_count, args.background_order, every, args.hot_shift)
         report.update(
-            workload="disk-pressure-v1", disk_runner=w.file_fingerprint(Path(__file__)),
+            workload="disk-pressure-v2", disk_runner=w.file_fingerprint(Path(__file__)),
             pressure_runner=w.file_fingerprint(Path(p.__file__)), tables=list(TABLES),
-            scenarios=plans(args.query_count), reverse=args.reverse, runs=[], quality={},
+            background_order=args.background_order, hot_every=every, hot_shift=args.hot_shift,
+            scenarios=plan, reverse=args.reverse, runs=[], quality={},
             disk_summary={}, evidence={},
         )
+        if args.observe_regions:
+            report["region_observer"] = w.file_fingerprint(Path(residency.__file__))
 
     def validate_query(self, result, query, oracle):
         return w.validate_result(
@@ -152,14 +177,14 @@ class DiskPressureWorkload(p.PressureWorkload):
                         requests[number] = w.Query(number, rotate(q.point, slot), q.category, TABLES[slot])
                         oracles[number] = canonical[qid]
 
-        def run(name, mode, cache, coverage):
+        def run(name, mode, cache, coverage, observe=None):
             report["stage"] = f"{name}_{mode}"
             record = {"scenario": name, "mode": mode, "worker": {}, "phases": {}}
             report["runs"].append(record)
             with w.recording(record):
                 self.measure_worker(
                     cache, coverage, record, report["scenarios"][name], requests, oracles, references,
-                    report["quality"], recovered=name == "disk",
+                    report["quality"], recovered=name == "disk", observe=observe,
                 )
             summary = report["disk_summary"].setdefault(name, {})
             for phase, values in record["phases"].items():
@@ -180,7 +205,16 @@ class DiskPressureWorkload(p.PressureWorkload):
                     # Keep the inode alive across SQL worker replacement. Both
                     # workers must use the same cache file and byte history.
                     with (cache / "blocks").open("rb") as blocks:
-                        disk = run("disk", mode, cache, coverage)
+                        observe = None
+                        if self.args.observe_regions and mode == "diagnostic":
+                            report["stage"] = "region_observer"
+                            observe = residency.HotRegions(
+                                blocks, report["scenarios"]["disk"]["fill"], p.HOT, self.deadline,
+                            )
+                        disk = run("disk", mode, cache, coverage, observe)
+                        if observe is not None:
+                            fills = sum(phase["summary"]["cache"]["source_fills"]["entries"] for phase in disk.values())
+                            require(observe.prime and observe.last == observe.seed + fills, "DISK_OBSERVATION_INCOMPLETE")
                         require(os.path.samestat(os.fstat(blocks.fileno()), (cache / "blocks").stat()),
                                 "DISK_DEVICE_REPLACED")
                     report["evidence"][mode] = evidence(seed, disk, mode)
@@ -192,6 +226,9 @@ class DiskPressureWorkload(p.PressureWorkload):
             and w.file_fingerprint(Path(p.__file__)) == report["pressure_runner"], "DISK_RUNNER_CHANGED",
         )
         quality = report["quality"]
+        if "region_observer" in report:
+            require(w.file_fingerprint(Path(residency.__file__)) == report["region_observer"],
+                    "DISK_OBSERVER_CHANGED")
         expected = {str(n) for phases in report["scenarios"].values() for ids in phases.values() for n in ids}
         require(set(quality) == expected, "DISK_MISSING_QUERY")
         summary = report["disk_summary"]
@@ -238,6 +275,10 @@ def main():
     w.add_service_arguments(parser)
     parser.add_argument("--query-count", type=int, choices=(8, w.QUERY_ROWS), default=w.QUERY_ROWS)
     parser.add_argument("--reverse", action="store_true", help="Reverse scenario and diagnostic/timing order")
+    parser.add_argument("--background-order", choices=ORDERS, default="natural")
+    parser.add_argument("--hot-every", type=int, help="Background queries per hot group (10/20/25/50, smoke 4/8)")
+    parser.add_argument("--hot-shift", type=int, default=0, help="Move all groups earlier by this many background queries")
+    parser.add_argument("--observe-regions", action="store_true", help="Track Foyer index entries in diagnostics only")
     parser.set_defaults(profile_cold_ranges=False, profile_warm=False, profile_restart=False, s3_range_mss_bytes=None)
     with w.workload_environment():
         w.run(parser.parse_args(), DiskPressureWorkload)

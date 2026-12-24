@@ -247,8 +247,10 @@ class PressureWorkload(w.Workload):
             require(not cache.exists(), "WORKLOAD_CACHE_NOT_FRESH")
             self.measure_worker(cache, coverage, run, phases, queries, oracles, references, quality)
 
-    def measure_worker(self, cache, coverage, run, phases, queries, oracles, references, quality, *, recovered=False):
+    def measure_worker(self, cache, coverage, run, phases, queries, oracles, references, quality, *,
+                       recovered=False, observe=None):
         diagnostic = run["mode"] == "diagnostic"
+        require(observe is None or diagnostic, "PRESSURE_TIMED_OBSERVER")
         run["stage"] = "attach"
         with self.prepared_client(cache, run["worker"]) as sql:
             previous = None
@@ -272,6 +274,8 @@ class PressureWorkload(w.Workload):
                             current = snapshot(sql, cache)
                             sample["cache"] = delta(previous, current, recovered=recovered)
                             previous = current
+                            if observe is not None:
+                                observe(phase, sample, current)
                 except BaseException:
                     primary_failed = True
                     raise
