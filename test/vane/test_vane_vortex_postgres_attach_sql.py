@@ -86,8 +86,8 @@ def create_table(sql, catalog, data, count, *, data_format="vortex", mixed_case=
     )
 
 
-def describe(sql, catalog="lake"):
-    statement = f"SELECT attachment FROM ducklake_vortex_remote_source('{catalog}','main','items')"
+def describe(sql, catalog="lake", table="items"):
+    statement = f"SELECT attachment FROM ducklake_vortex_remote_source({literal(catalog)},'main',{literal(table)})"
     return json.loads(sql(statement))
 
 

@@ -120,6 +120,7 @@ class Query:
     number: int
     point: list
     category: str | None
+    table: str = "items"
 
     @property
     def group(self):
@@ -130,7 +131,7 @@ class Query:
         category = "" if self.category is None else ", category:=" + literal(self.category)
         return (
             "SELECT to_json(r) FROM ducklake_vortex_search_diagnostics("
-            f"'lake','main','items','knn',{vector}::FLOAT[],{TOP_K}{category}) r"
+            f"'lake','main',{literal(self.table)},'knn',{vector}::FLOAT[],{TOP_K}{category}) r"
         )
 
 
@@ -790,59 +791,78 @@ def write_rows(path, rows, order, routes, route):
                 output.write(json.dumps({"ordinal": ordinal, **rows[row_id]}, separators=(",", ":")) + "\n")
 
 
-def insert_rows(sql, path):
+def insert_rows(sql, table, path):
     sql(
-        f"INSERT INTO lake.items SELECT id,embedding,category,payload FROM read_json({literal(path)},"
+        f"INSERT INTO lake.{table} SELECT id,embedding,category,payload FROM read_json({literal(path)},"
         "columns={ordinal:'BIGINT',id:'BIGINT',embedding:'FLOAT[]',category:'VARCHAR',payload:'VARCHAR'}) "
         "ORDER BY ordinal"
     )
 
 
-def build_snapshot(args, metadata_dsn, server, rows, routes, order, deadline):
-    root = args.output_dir
-    data_path = root / "native-data"
+def build_table(writer, table, root, pack, server, rows, routes, order, deadline):
+    require(table.isascii() and table.isidentifier(), "WORKLOAD_TABLE_NAME")
+    root.mkdir(mode=0o700, exist_ok=True)
     files = {route: root / f"rows-{route.lower()}.jsonl" for route in ROUTES}
     for route, path in files.items():
         write_rows(path, rows, order, routes, route)
+    writer(f"CREATE TABLE lake.{table}(id BIGINT,embedding FLOAT[],category VARCHAR,payload VARCHAR)")
+    writer(f"CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>{literal(table)})")
+    insert_rows(writer, table, files["B"])
+    capture = describe(writer, table=table)
+    require(capture["file"]["rows"] == B_ROWS, "WORKLOAD_WRONG_BASE_ROWS")
+    request, _, bundle = stage_base(
+        server.attached, capture, pack, root / "build", 0,
+        dimension=DIMENSION, absolute_deadline=deadline,
+    )
+    revision = server.attached.publish(*request, 1)["revision"]
+    require(revision == 1, "WORKLOAD_WRONG_REVISION")
+    bundle_bytes = len(bundle)
+    del bundle
+    insert_rows(writer, table, files["F"])
+    writer(f"CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>{literal(table)})")
+    insert_rows(writer, table, files["T"])
+    visible = json.loads(writer(
+        f"SELECT to_json(list(t)) FROM (SELECT id,embedding,category,payload FROM lake.{table} ORDER BY id)t"
+    ))
+    require(len(visible) == BASE_ROWS and {row["id"]: row for row in visible} == rows, "WORKLOAD_SNAPSHOT_DATA")
+    return {
+        "rows": dict(Counter(routes.values())),
+        "base_source_bytes": Path(capture["file"]["uri"]).stat().st_size,
+        "index_bundle_bytes": bundle_bytes,
+        "identity": {
+            "index_revision": revision,
+            "ducklake_table_id": capture["table"]["table_id"],
+            "ducklake_data_file_id": capture["file"]["id"],
+        },
+    }
+
+
+def build_snapshot(args, metadata_dsn, server, tables, routes, order, deadline):
+    root = args.output_dir
+    data_path = root / "native-data"
+    snapshots, object_tables = {}, {}
     with sql_client(
         args.driver, server.path, root / "writer-cache", args.postgres_extension,
         absolute_deadline=deadline,
     ) as writer:
         attach(writer, metadata_dsn, "lake", data_path, "native_meta")
-        writer("CREATE TABLE lake.items(id BIGINT,embedding FLOAT[],category VARCHAR,payload VARCHAR)")
-        writer("CALL ducklake_set_option('lake','experimental_data_file_format','vortex',table_name=>'items')")
-        insert_rows(writer, files["B"])
-        capture = describe(writer)
-        require(capture["file"]["rows"] == B_ROWS, "WORKLOAD_WRONG_BASE_ROWS")
-        request, _, bundle = stage_base(
-            server.attached, capture, args.pack, root / "build", 0,
-            dimension=DIMENSION, absolute_deadline=deadline,
-        )
-        revision = server.attached.publish(*request, 1)["revision"]
-        require(revision == 1, "WORKLOAD_WRONG_REVISION")
-        bundle_bytes = len(bundle)
-        del bundle
-        insert_rows(writer, files["F"])
-        writer("CALL ducklake_set_option('lake','data_inlining_row_limit',16,table_name=>'items')")
-        insert_rows(writer, files["T"])
+        for table, rows in tables.items():
+            snapshots[table] = build_table(
+                writer, table, root / table, args.pack, server, rows, routes, order, deadline,
+            )
+            sealed = origins(server.bound.backend)
+            added = sealed.keys() - object_tables.keys()
+            require(
+                object_tables.keys() <= sealed.keys()
+                and Counter(sealed[obj] for obj in added) == {"source": 1, "manifest": 1, "index": 1},
+                "WORKLOAD_TABLE_OBJECTS",
+            )
+            object_tables.update(dict.fromkeys(added, table))
         snapshot = int(writer("SELECT id FROM ducklake_current_snapshot('lake')"))
-        visible = json.loads(writer(
-            "SELECT to_json(list(t)) FROM (SELECT id,embedding,category,payload FROM lake.items ORDER BY id)t"
-        ))
-        require(len(visible) == BASE_ROWS and {row["id"]: row for row in visible} == rows, "WORKLOAD_SNAPSHOT_DATA")
+        for info in snapshots.values():
+            info["identity"]["snapshot_id"] = snapshot
     require_no_pins(server.bound.backend)
-    identity = {
-        "snapshot_id": snapshot,
-        "index_revision": revision,
-        "ducklake_table_id": capture["table"]["table_id"],
-        "ducklake_data_file_id": capture["file"]["id"],
-    }
-    return data_path, identity, {
-        "rows": dict(Counter(routes.values())),
-        "base_source_bytes": Path(capture["file"]["uri"]).stat().st_size,
-        "index_bundle_bytes": bundle_bytes,
-        "identity": identity,
-    }
+    return data_path, snapshots, object_tables
 
 
 class WorkloadObjects(AuditedObjects):
@@ -943,9 +963,14 @@ class Workload:
         report["throughput_tier_proof"] = {}
         self.trace_workload(hot, references, report["throughput_tier_proof"], traced=True)
 
-    def __init__(self, args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline):
+    @staticmethod
+    def table_rows(rows):
+        return {"items": rows}
+
+    def __init__(self, args, metadata_dsn, server, store, data_path, snapshots, tables, routes, deadline):
         self.args, self.metadata_dsn, self.server, self.store = args, metadata_dsn, server, store
-        self.data_path, self.identity, self.rows, self.routes = data_path, identity, rows, routes
+        self.data_path, self.snapshots, self.tables, self.routes = data_path, snapshots, tables, routes
+        self.identity, self.rows = snapshots["items"]["identity"], tables["items"]
         self.deadline = deadline
         self.object_roles = origins(server.bound.backend)
 
@@ -1544,17 +1569,22 @@ def exercise(args, metadata_dsn, store, rows, routes, order, queries, report, de
             primary_failed = False
             try:
                 report["stage"] = "snapshot"
-                data_path, identity, report["snapshot"] = build_snapshot(
-                    args, metadata_dsn, server, rows, routes, order, deadline,
+                tables = workload_type.table_rows(rows)
+                data_path, snapshots, object_tables = build_snapshot(
+                    args, metadata_dsn, server, tables, routes, order, deadline,
                 )
+                report["snapshot"] = snapshots["items"] if len(tables) == 1 else {"tables": snapshots}
                 store.query_only = True
-                workload = workload_type(args, metadata_dsn, server, store, data_path, identity, rows, routes, deadline)
+                workload = workload_type(args, metadata_dsn, server, store, data_path, snapshots, tables, routes, deadline)
+                require(workload.object_roles.keys() == object_tables.keys(), "WORKLOAD_CHANGED_OBJECTS")
+                workload.object_tables = object_tables
                 initial_mark = workload.range_mark()
                 workload.execute(queries, report)
                 report["stage"] = "final_pin_check"
                 require_no_pins(backend)
                 require(monotonic() <= deadline, "WORKLOAD_TIME_BUDGET")
                 sealed = set(workload.object_roles)
+                require(len(sealed) == 3 * len(tables), "WORKLOAD_OBJECT_COUNT")
             except BaseException as primary:
                 primary_failed = True
                 report.setdefault("primary_failure", failure_details(report.get("stage", "measurement"), primary))
@@ -1719,7 +1749,7 @@ def run(args, workload_type=Workload):
                 report["stage"] = "object_inventory"
                 inventory = audit.inventory()
                 require(
-                    len(sealed) == 3 and {(v.key, v.version) for v in inventory} == sealed
+                    {(v.key, v.version) for v in inventory} == sealed
                     and all(v.latest and not v.marker for v in inventory),
                     "WORKLOAD_OBJECT_INVENTORY",
                 )

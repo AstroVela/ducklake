@@ -445,7 +445,13 @@ NVMe 重启首查与同进程 RAM 重查可以单独或同时采样。100 条本
 64 MiB 磁盘和系统 MSS，单独核对内存淘汰、磁盘命中与 S3 重复字节。
 [两轮各 2,728 条 SQL](native-vortex-s3-cache-pressure.md#两轮实测) 均通过。
 100 条循环的重放每轮有 1,523 次磁盘命中，零回源。混合负载的热点查询仍全部命中内存。
-缓存文件最多分配约 34.688 MiB，下一轮需要覆盖磁盘容量压力。
+缓存文件最多分配约 34.688 MiB。[Vortex #52](https://github.com/AstroVela/vortex/pull/52)
+以 `f412fabf` 合入，更新依赖后两轮复验的命中 ID、路由和召回记录与原测量一致。
+[DuckLake #147](https://github.com/AstroVela/ducklake/pull/147) 已合入 `81c16900`。
+
+[磁盘容量测试](native-vortex-s3-cache-disk-pressure.md) 用同一快照的五张独立背景表
+对一份 64 MiB 缓存施压。另两张表分别用于探测重启后曾由磁盘恢复的数据，以及
+与纯内存对照组相同的热点序列。按条目有效载荷和逐版本 GET 区间核对工作集与重复填充。
 
 1. 将有效工作集扩大到 64 MiB 以上，分别验证磁盘回收、再次回源和热点保留。依据实测决定是否改准入或淘汰策略。
 2. 专用机器就绪后，先按实际 MTU、RTT 和带宽执行跨机 GET 对照，核对正文慢读次数、吞吐和客户端 CPU。再补充服务端发送队列、并发与端到端查询，保留换序、关闭分段计时和分层验证。
@@ -486,6 +492,7 @@ NVMe 重启首查与同进程 RAM 重查可以单独或同时采样。100 条本
 | [R6 MinIO／AWS S3 资格](native-vortex-s3-qualification.md) | HTTPS、临时角色、条件写、固定版本读、权限隔离、精确 GC、原生换代及 AWS 专用验收入口 |
 | [R6 MinIO 三级缓存负载](native-vortex-s3-cache-workload.md) | 固定 SIFT-Small 100 查询，B/F/T 正确性、配对尾延迟、NVMe／RAM 独立证据和串行闭环吞吐 |
 | [R6 单节点缓存压力](native-vortex-s3-cache-pressure.md) | 递增工作集、热点与背景混合、分层命中、内存淘汰、重复回源与资源占用 |
+| [R6 磁盘容量测试](native-vortex-s3-cache-disk-pressure.md) | 固定 64 MiB 设备、跨表有效工作集、重启恢复、重复填充与热点对照 |
 | [R6 跨机 MinIO Range GET](native-vortex-minio-peer.md) | 独立服务端与客户端、同机隔离网络、固定区间和历史请求回放、MSS 换序对照 |
 | [R7 本地 SPFresh 增删与旧 ReadView](native-vortex-spfresh-updates.md) | RocksDB／Add/Delete、关闭 checkpoint、物理行身份、旧视图与受预算回收 |
 | [R7 受控 LIRE 重平衡](native-vortex-spfresh-lire.md) | 显式单线程推进、持久 posting 与 version、最近分区核对和同输入 merge 对照 |

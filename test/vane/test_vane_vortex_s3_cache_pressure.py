@@ -107,7 +107,7 @@ def snapshot(sql, cache, *, initial=False):
     return current
 
 
-def delta(before, after):
+def delta(before, after, *, recovered=False):
     require(before["pid"] == after["pid"], "PRESSURE_WORKER_CHANGED")
     change = {field: after[field] for field in RESOURCE_BYTES}
     for field in CUMULATIVE:
@@ -120,7 +120,13 @@ def delta(before, after):
         change[field] = counts
     require(any(change[name]["entries"] for name in COUNTERS), "PRESSURE_NO_RESOLUTIONS")
     if before["opened"]:
-        require(change["source_fills"]["entries"] > 0, "PRESSURE_NO_COLD_FILL")
+        if recovered:
+            require(
+                change["disk_hits"]["entries"] > 0 and change["device_read_request_bytes"] > 0
+                and change["source_fills"]["entries"] == 0, "PRESSURE_NOT_RECOVERED",
+            )
+        else:
+            require(change["source_fills"]["entries"] > 0, "PRESSURE_NO_COLD_FILL")
     return change
 
 
@@ -160,6 +166,7 @@ def summarize(samples, *, diagnostic, wall_ns=None):
 class PressureWorkload(w.Workload):
     summary_key = "pressure_summary"
     requires_strace = False
+    mixed_phases = {("mixed", "replay")}
 
     @staticmethod
     def configure(report, args):
@@ -234,75 +241,81 @@ class PressureWorkload(w.Workload):
 
     def run_worker(self, run, phases, queries, oracles, references, quality):
         coverage = Coverage()
-        diagnostic = run["mode"] == "diagnostic"
         directory = TemporaryDirectory(prefix="pressure-", dir=self.args.output_dir)
         with w.preserved_exit(directory, run, "cache_cleanup", "cache_cleanup_failure") as root:
             cache = Path(root) / "cache"
             require(not cache.exists(), "WORKLOAD_CACHE_NOT_FRESH")
-            run["stage"] = "attach"
-            with self.prepared_client(cache, run["worker"]) as sql:
-                previous = None
-                if diagnostic:
-                    run["stage"] = "open_diagnostics"
-                    previous = run["initial"] = snapshot(sql, cache, initial=True)
-                for phase, ids in phases.items():
-                    run["stage"] = phase
-                    observation = run["phases"][phase] = {"samples": []}
-                    # All validation and range accounting run outside the timed
-                    # batch. Diagnostic probes execute in a different worker.
-                    results = []
-                    primary_failed = False
-                    start = perf_counter_ns()
+            self.measure_worker(cache, coverage, run, phases, queries, oracles, references, quality)
+
+    def measure_worker(self, cache, coverage, run, phases, queries, oracles, references, quality, *, recovered=False):
+        diagnostic = run["mode"] == "diagnostic"
+        run["stage"] = "attach"
+        with self.prepared_client(cache, run["worker"]) as sql:
+            previous = None
+            if diagnostic:
+                run["stage"] = "open_diagnostics"
+                previous = run["initial"] = snapshot(sql, cache, initial=True)
+            for phase, ids in phases.items():
+                run["stage"] = phase
+                observation = run["phases"][phase] = {"samples": []}
+                # All validation and range accounting run outside the timed
+                # batch. Diagnostic probes execute in a different worker.
+                results = []
+                primary_failed = False
+                start = perf_counter_ns()
+                try:
+                    for number in ids:
+                        sample = {"query_id": number}
+                        observation["samples"].append(sample)
+                        results.append(self.measure(sql, queries[number], sample))
+                        if diagnostic:
+                            current = snapshot(sql, cache)
+                            sample["cache"] = delta(previous, current, recovered=recovered)
+                            previous = current
+                except BaseException:
+                    primary_failed = True
+                    raise
+                finally:
+                    wall_ns = perf_counter_ns() - start
+                    observation.update(wall_ns=wall_ns, completed_queries=len(results))
+                    if not primary_failed:
+                        run["stage"] = phase + "_validation"
                     try:
-                        for number in ids:
-                            sample = {"query_id": number}
-                            observation["samples"].append(sample)
-                            results.append(self.measure(sql, queries[number], sample))
-                            if diagnostic:
-                                current = snapshot(sql, cache)
-                                sample["cache"] = delta(previous, current)
-                                previous = current
-                    except BaseException:
-                        primary_failed = True
-                        raise
-                    finally:
-                        wall_ns = perf_counter_ns() - start
-                        observation.update(wall_ns=wall_ns, completed_queries=len(results))
+                        self.validate_phase(observation["samples"], results, coverage,
+                                            queries, oracles, references, quality)
+                    except BaseException as error:
                         if not primary_failed:
-                            run["stage"] = phase + "_validation"
-                        try:
-                            self.validate_phase(observation["samples"], results, coverage,
-                                                queries, oracles, references, quality)
-                        except BaseException as error:
-                            if not primary_failed:
-                                raise
-                            observation["validation_failure"] = w.failure_details(phase + "_validation", error)
-                    samples = observation["samples"]
-                    totals = observation["summary"] = summarize(samples, diagnostic=diagnostic, wall_ns=wall_ns)
-                    if phase == "replay" and run["scenario"] == "mixed":
-                        totals["hot"] = summarize([s for s in samples if s["query_id"] < HOT], diagnostic=diagnostic)
-                        totals["background"] = summarize(
-                            [s for s in samples if s["query_id"] >= HOT], diagnostic=diagnostic,
-                        )
-                if not diagnostic:
-                    # The node must already exist with counters disabled.
-                    # Only probe after the last timed batch.
-                    run["stage"] = "timing_control"
-                    sql(CACHE_STATS, error="Cache statistics were not enabled at open")
-                    run["disabled_stats_verified"] = True
-                run["stage"] = "close"
-                require(sql(w.CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
-            run["stage"] = "device"
-            info = (cache / "blocks").stat()
-            require(info.st_dev == self.args.output_dir.stat().st_dev and info.st_size == w.CACHE_BYTES["disk"],
-                    "PRESSURE_DEVICE_SIZE")
-            run["closed_device"] = {"file_bytes": info.st_size, "allocated_bytes": info.st_blocks * 512}
+                            raise
+                        observation["validation_failure"] = w.failure_details(phase + "_validation", error)
+                samples = observation["samples"]
+                totals = observation["summary"] = summarize(samples, diagnostic=diagnostic, wall_ns=wall_ns)
+                if (run["scenario"], phase) in self.mixed_phases:
+                    totals["hot"] = summarize([s for s in samples if s["query_id"] < HOT], diagnostic=diagnostic)
+                    totals["background"] = summarize(
+                        [s for s in samples if s["query_id"] >= HOT], diagnostic=diagnostic,
+                    )
+            if not diagnostic:
+                # The node must already exist with counters disabled.
+                # Only probe after the last timed batch.
+                run["stage"] = "timing_control"
+                sql(CACHE_STATS, error="Cache statistics were not enabled at open")
+                run["disabled_stats_verified"] = True
+            run["stage"] = "close"
+            require(sql(w.CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+        run["stage"] = "device"
+        info = (cache / "blocks").stat()
+        require(info.st_dev == self.args.output_dir.stat().st_dev and info.st_size == w.CACHE_BYTES["disk"],
+                "PRESSURE_DEVICE_SIZE")
+        run["closed_device"] = {"file_bytes": info.st_size, "allocated_bytes": info.st_blocks * 512}
         run["stage"] = "worker_accounting"
         samples = [sample for phase in run["phases"].values() for sample in phase["samples"]]
         failures = run["worker_failures"] = w.worker_gate(run["scenario"], run["worker"], samples)
         if any(sample["s3_range_get_attempts"] != sample["s3_range_gets"] for sample in samples):
             failures.append("incomplete_get")
-        if any(role["requests"] == 0 for role in samples[0]["by_role"].values()):
+        if recovered:
+            if samples[0]["s3_range_get_attempts"]:
+                failures.append("recovery_get")
+        elif any(role["requests"] == 0 for role in samples[0]["by_role"].values()):
             failures.append("missing_cold_role")
 
     def validate_phase(self, samples, results, coverage, queries, oracles, references, quality):
@@ -323,9 +336,7 @@ class PressureWorkload(w.Workload):
                 if number in references:
                     w.compare_result(result, references[number], sample, "PRESSURE_RESULT_CHANGED")
                 else:
-                    quality[str(number)] = w.validate_result(
-                        result, queries[number], oracles[number], self.rows, self.routes, self.identity,
-                    )
+                    quality[str(number)] = self.validate_query(result, queries[number], oracles[number])
                     references[number] = result
                 sample["recall_at_10"] = quality[str(number)]["recall_at_10"]
             except Exception as error:
@@ -333,6 +344,9 @@ class PressureWorkload(w.Workload):
                 first_error = first_error or error
         if first_error is not None:
             raise first_error
+
+    def validate_query(self, result, query, oracle):
+        return w.validate_result(result, query, oracle, self.rows, self.routes, self.identity)
 
     def account_sample(self, sample, coverage):
         with self.store.origin_lock:
