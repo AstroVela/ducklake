@@ -81,6 +81,9 @@ def check_schedule(report):
     check(plan["disk"] == {"recovered": [100], "prime": HOT, "fill": sweep,
                            "revisit": [100], "replay": sweep}
           and plan["seed"] == {"cold": [100]} and plan["control"]["fill"] == HOT, "Unexpected probe schedule")
+    phases = list(plan["disk"])
+    check(list(plan["control"]) == ["fill", "replay"] and phases[:3] == ["recovered", "prime", "fill"],
+          "Unexpected phase order")
     background = [q for q in sweep if q not in HOT]
     check(len(background) == count * 5, "Background count changed")
     # Compute expected table and query from a linear position independently
@@ -95,6 +98,7 @@ def check_schedule(report):
     pairs = [(name, mode) for mode in modes for name in ("seed", "disk")]
     expected = pairs + controls if report["reverse"] else controls + pairs
     check([(r["scenario"], r["mode"]) for r in report["runs"]] == expected, "Unexpected worker order")
+    return phases[phases.index("revisit") - 1]
 
 
 class Inventory:
@@ -150,9 +154,10 @@ def hot_groups(phases, seed):
     check(prime and len(inventory.live) == prime, "Incomplete initial hot inventory")
     position = 0
     previous_retired = 0
-    for phase in ("fill", "replay"):
-        if phase == "replay":
-            inventory.advance(samples("revisit")[0])
+    for phase in list(phases)[2:]:
+        if phase == "revisit":
+            inventory.advance(samples(phase)[0])
+            continue
         batch = samples(phase)
         i = 0
         while i < len(batch):
@@ -271,8 +276,8 @@ def summarize(report):
     check_gates(report["query_count"], report["gates"])
     check(report["cache_budget_bytes"] == {"ram": 16 * MIB, "disk": 64 * MIB}
           and report["s3_range_mss_bytes"] is None, "Cache or TCP settings changed")
-    check_schedule(report)
     label = {k: report[k] for k in ("background_order", "hot_every", "hot_shift", "reverse")}
+    label["probe_after"] = check_schedule(report)
     count = report["query_count"]
     every, shift = label["hot_every"], label["hot_shift"]
     index = checked_phases(report)
@@ -336,15 +341,15 @@ def main():
     for path in args.reports:
         report = json.loads(path.read_text())
         reference = check_inputs(report, reference)
-        key = tuple(report[k] for k in ("background_order", "hot_every", "hot_shift", "reverse"))
+        total, observations, intervals = summarize(report)
+        key = tuple(total[k] for k in ("background_order", "hot_every", "hot_shift", "probe_after", "reverse"))
         check(key not in cases, "Duplicate case")
         cases.add(key)
-        total, observations, intervals = summarize(report)
         totals.append(total)
         groups.extend(observations)
         windows.extend(intervals)
-    for order, every, shift, reverse in cases:
-        check((order, every, shift, not reverse) in cases, "Each schedule needs both worker orders")
+    for *schedule, reverse in cases:
+        check((*schedule, not reverse) in cases, "Each schedule needs both worker orders")
     args.output_dir.mkdir(mode=0o700)
     for name, rows in (("summary", totals), ("groups", groups), ("regions", windows)):
         with (args.output_dir / (name + ".csv")).open("w", newline="") as out:

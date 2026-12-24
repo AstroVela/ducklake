@@ -30,9 +30,10 @@ def rotate(vector, slot):
     return vector[shift:] + vector[:shift]
 
 
-def plans(count, order="natural", every=None, shift=0):
+def plans(count, order="natural", every=None, shift=0, *, probe_after="fill"):
     require(count in (8, w.QUERY_ROWS), "DISK_QUERY_COUNT")
     require(order in ORDERS, "DISK_TABLE_ORDER")
+    require(probe_after in ("fill", "replay"), "DISK_PROBE_AFTER")
     # Keep the stripe size independent of the hot interval. Rotation moves
     # every table but preserves all switch points and within-table order.
     stripe = 4 if count == 8 else 20
@@ -54,13 +55,17 @@ def plans(count, order="natural", every=None, shift=0):
                 if (position + shift) % every == 0:
                     sweep.extend(hot)
     probes = [i for i in sweep if i < p.HOT]
+    # Keep the same probe and the same number of SQL calls in both treatments.
+    # In the replay treatment the two background sweeps are uninterrupted.
+    disk = {"recovered": [PROBE], "prime": hot}
+    for phase in ("fill", "replay"):
+        disk[phase] = sweep
+        if phase == probe_after:
+            disk["revisit"] = [PROBE]
     return {
         "control": {"fill": hot, "replay": probes * 2},
         "seed": {"cold": [PROBE]},
-        "disk": {
-            "recovered": [PROBE], "prime": hot, "fill": sweep,
-            "revisit": [PROBE], "replay": sweep,
-        },
+        "disk": disk,
     }
 
 
@@ -137,7 +142,7 @@ class DiskPressureWorkload(p.PressureWorkload):
     def configure(report, args):
         require(args.s3_range_mss_bytes is None, "DISK_DEFAULT_MSS")
         every = default_interval(args.query_count) if args.hot_every is None else args.hot_every
-        plan = plans(args.query_count, args.background_order, every, args.hot_shift)
+        plan = plans(args.query_count, args.background_order, every, args.hot_shift, probe_after=args.probe_after)
         report.update(
             workload="disk-pressure-v2", disk_runner=w.file_fingerprint(Path(__file__)),
             pressure_runner=w.file_fingerprint(Path(p.__file__)), tables=list(TABLES),
@@ -278,6 +283,8 @@ def main():
     parser.add_argument("--background-order", choices=ORDERS, default="natural")
     parser.add_argument("--hot-every", type=int, help="Background queries per hot group (10/20/25/50, smoke 4/8)")
     parser.add_argument("--hot-shift", type=int, default=0, help="Move all groups earlier by this many background queries")
+    parser.add_argument("--probe-after", choices=("fill", "replay"), default="fill",
+                        help="Revisit the restart probe after the first or second background sweep")
     parser.add_argument("--observe-regions", action="store_true", help="Track Foyer index entries in diagnostics only")
     parser.set_defaults(profile_cold_ranges=False, profile_warm=False, profile_restart=False, s3_range_mss_bytes=None)
     with w.workload_environment():

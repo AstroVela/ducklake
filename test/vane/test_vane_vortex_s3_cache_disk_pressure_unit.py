@@ -23,6 +23,16 @@ from vortex_remote_backend import ContractError
 
 
 class DiskPlanTests(unittest.TestCase):
+    def test_probe_position_preserves_the_work_and_sweep_order(self):
+        for count, every in ((8, 4), (100, 10), (100, 20)):
+            middle = d.plans(count, every=every)
+            end = d.plans(count, every=every, probe_after="replay")
+            self.assertEqual(middle, end)  # Same phase contents, different execution order.
+            self.assertEqual(list(middle["disk"]), ["recovered", "prime", "fill", "revisit", "replay"])
+            self.assertEqual(list(end["disk"]), ["recovered", "prime", "fill", "replay", "revisit"])
+        with self.assertRaisesRegex(ContractError, "DISK_PROBE_AFTER"):
+            d.plans(100, probe_after="prime")
+
     def test_order_cadence_and_phase_are_independent(self):
         for count, slice_size, steps in ((8, 4, (4, 8)), (100, 20, (10, 20, 25, 50))):
             for every in steps:
@@ -113,7 +123,7 @@ class DiskPlanTests(unittest.TestCase):
                 worker = d.DiskPressureWorkload.__new__(d.DiskPressureWorkload)
                 worker.args = SimpleNamespace(
                     query_count=8, output_dir=Path(root), s3_range_mss_bytes=None, reverse=reverse,
-                    background_order="natural", hot_every=None, hot_shift=0, observe_regions=False,
+                    background_order="natural", hot_every=None, hot_shift=0, observe_regions=False, probe_after="fill",
                 )
                 worker.rows, worker.routes, worker.object_roles = {}, {}, {}
                 report, paths, calls = {}, [], []
@@ -334,7 +344,12 @@ class RefetchAnalysisTests(unittest.TestCase):
         for order in d.ORDERS:
             report = dict(query_count=100, scenarios=d.plans(100, order, 10, 3), runs=runs,
                           background_order=order, hot_every=10, hot_shift=3, reverse=True)
-            analysis.check_schedule(report)
+            self.assertEqual(analysis.check_schedule(report), "fill")
+            later = d.plans(100, order, 10, 3, probe_after="replay")
+            self.assertEqual(analysis.check_schedule({**report, "scenarios": later}), "replay")
+            later["disk"] = {k: later["disk"][k] for k in ("recovered", "prime", "revisit", "fill", "replay")}
+            with self.assertRaisesRegex(ValueError, "phase order"):
+                analysis.check_schedule({**report, "scenarios": later})
             with self.assertRaisesRegex(ValueError, "worker order"):
                 analysis.check_schedule({**report, "reverse": False})
             other = "rotate" if order == "natural" else "natural"
@@ -376,6 +391,9 @@ class RefetchAnalysisTests(unittest.TestCase):
         self.assertEqual((first["regions_retired_between"], first["regions_retired_during"]), (1, 1))
         self.assertEqual(repeated["refilled_absent"] + repeated["refilled_present"], 0)
         self.assertEqual(repeated["background_position"], 2)
+        deferred = {k: phases[k] for k in ("recovered", "prime", "fill", "replay")}
+        deferred["revisit"] = {"samples": [row(100, 1, ([1, 4, 7], 7, [0, 0, 0], []))]}
+        self.assertEqual(list(analysis.hot_groups(deferred, 1)), [first, repeated])
         bad = deepcopy(phases)
         bad["fill"]["samples"][-1]["regions"]["hot_per_region"][2] = 1
         with self.assertRaisesRegex(ValueError, "inventory differs"):
@@ -454,7 +472,7 @@ class CapacityProofTests(unittest.TestCase):
         report = {"query_count": count, "origin_accounting": {"passed": True}}
         d.DiskPressureWorkload.configure(report, SimpleNamespace(
             s3_range_mss_bytes=None, query_count=count, reverse=False,
-            background_order="natural", hot_every=None, hot_shift=0, observe_regions=False,
+            background_order="natural", hot_every=None, hot_shift=0, observe_regions=False, probe_after="fill",
         ))
         for plan in report["scenarios"].values():
             for ids in plan.values():
