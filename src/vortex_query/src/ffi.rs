@@ -503,6 +503,26 @@ pub unsafe extern "C" fn ducklake_vortex_remote_close(
     finish_remote(output, true, control, context)
 }
 
+/// Open a diagnostic cache or sample the existing diagnostic node between queries.
+/// The native test driver owns the result and frees it with ducklake_vortex_query_free.
+#[unsafe(no_mangle)]
+pub extern "C" fn ducklake_vortex_remote_cache_stats() -> *mut Output {
+    let result = catch_unwind(AssertUnwindSafe(|| -> VortexResult<Output> {
+        let stats = remote::cache_stats()?;
+        Ok(Output {
+            hits: vec![],
+            diagnostics: CString::new(stats.to_string()).map_err(|e| vortex_err!("{e}"))?,
+            error: None,
+            remote: None,
+        })
+    }));
+    Box::into_raw(Box::new(match result {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => Output::error(error.to_string()),
+        Err(_) => Output::error("Static B cache statistics panicked".to_owned()),
+    }))
+}
+
 /// Close the process-owned remote cache after quiescing SQL work.
 /// Returns an owned result (free with ducklake_vortex_query_free).
 #[unsafe(no_mangle)]

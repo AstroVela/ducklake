@@ -435,13 +435,19 @@ NVMe 重启首查与同进程 RAM 重查可以单独或同时采样。100 条本
 关闭分段计时后，两轮各 100 对的冷读 SQL p95 分别上升 0.2% 和下降 1.5%。
 见[大 MTU 下的 S3 GET 正文长尾](native-vortex-s3-cache-workload.md#大-mtu-下的-s3-get-正文长尾)。
 
-[DuckLake #145](https://github.com/AstroVela/ducklake/pull/145) 已合入 `842d3f6`。
+[DuckLake #145](https://github.com/AstroVela/ducklake/pull/145) 已合入 `842d3f6`，
+[DuckLake #146](https://github.com/AstroVela/ducklake/pull/146) 已合入 `b13310d`。
 [跨机 MinIO 工具](native-vortex-minio-peer.md) 可以在服务端准备合成对象，在客户端按原始冷读区间
 执行两轮换序的签名 GET。已在同机两个独立网络验证，保留系统默认 MSS。
 
-1. 专用机器就绪后，先按实际 MTU、RTT 和带宽执行跨机 GET 对照，核对正文慢读次数、吞吐和客户端 CPU。再补充服务端发送队列、并发与端到端查询，保留换序、关闭分段计时和分层验证。继续扩大工作集。
-2. 在专用 AWS bucket 与角色可用后执行真实 AWS 资格（现仅提供入口和权限模板）。
-3. 按固定 ReadView 验收多节点查询、全局 top-k 和 HA。
+[单节点缓存压力测试](native-vortex-s3-cache-pressure.md) 在同一快照上循环 4、32、64、100 条查询，
+并在相同热点序列间插入分散查询。计时和缓存计数分进程执行，保留 16 MiB 内存、
+64 MiB 磁盘和系统 MSS，单独核对内存淘汰、磁盘命中与 S3 重复字节。
+
+1. 将有效工作集扩大到 64 MiB 以上，分别验证磁盘回收、再次回源和热点保留。依据实测决定是否改准入或淘汰策略。
+2. 专用机器就绪后，先按实际 MTU、RTT 和带宽执行跨机 GET 对照，核对正文慢读次数、吞吐和客户端 CPU。再补充服务端发送队列、并发与端到端查询，保留换序、关闭分段计时和分层验证。
+3. 在专用 AWS bucket 与角色可用后执行真实 AWS 资格（现仅提供入口和权限模板）。
+4. 按固定 ReadView 验收多节点查询、全局 top-k 和 HA。
 
 ## 12. 文档与实现导航
 
@@ -476,6 +482,7 @@ NVMe 重启首查与同进程 RAM 重查可以单独或同时采样。100 条本
 | [R6 固定版本范围读](native-vortex-remote-static-b.md)／[原生 PostgreSQL 混合查询](native-vortex-postgres-attach.md) | SPFresh posting 按需读取、B/F/T 同快照合并与普通 SQL 对照 |
 | [R6 MinIO／AWS S3 资格](native-vortex-s3-qualification.md) | HTTPS、临时角色、条件写、固定版本读、权限隔离、精确 GC、原生换代及 AWS 专用验收入口 |
 | [R6 MinIO 三级缓存负载](native-vortex-s3-cache-workload.md) | 固定 SIFT-Small 100 查询，B/F/T 正确性、配对尾延迟、NVMe／RAM 独立证据和串行闭环吞吐 |
+| [R6 单节点缓存压力](native-vortex-s3-cache-pressure.md) | 递增工作集、热点与背景混合、分层命中、内存淘汰、重复回源与资源占用 |
 | [R6 跨机 MinIO Range GET](native-vortex-minio-peer.md) | 独立服务端与客户端、同机隔离网络、固定区间和历史请求回放、MSS 换序对照 |
 | [R7 本地 SPFresh 增删与旧 ReadView](native-vortex-spfresh-updates.md) | RocksDB／Add/Delete、关闭 checkpoint、物理行身份、旧视图与受预算回收 |
 | [R7 受控 LIRE 重平衡](native-vortex-spfresh-lire.md) | 显式单线程推进、持久 posting 与 version、最近分区核对和同输入 merge 对照 |

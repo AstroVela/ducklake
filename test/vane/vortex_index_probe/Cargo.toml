@@ -12,5 +12,5 @@ bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-vortex = { git = "https://github.com/AstroVela/vortex.git", rev = "0c917f41cace04da059b97bb07044c3b52b0ca74" }
-vortex-index = { git = "https://github.com/AstroVela/vortex.git", rev = "0c917f41cace04da059b97bb07044c3b52b0ca74", features = ["file", "local-store"] }
+vortex = { git = "https://github.com/AstroVela/vortex.git", rev = "1764a6caec37ab3d900b1086710dd612b2f86afb" }
+vortex-index = { git = "https://github.com/AstroVela/vortex.git", rev = "1764a6caec37ab3d900b1086710dd612b2f86afb", features = ["file", "local-store"] }
