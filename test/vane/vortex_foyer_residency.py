@@ -82,6 +82,10 @@ class HotRegions:
 
     def read(self, expected):
         heads, records = scan(self.fd, self.checksum)
+        # The node reserves one clean region. A reclaim removes entries
+        # from the live index before zeroing the old head. Even two equal
+        # scans with all heads occupied can land in that window.
+        require(0 in heads, "REGION_PENDING_RECLAIM")
         # Only an insertion advances the sequence in this fixture. All
         # writes since the previous boundary must still be observable.
         # Existing entries must survive exactly while their head survives.

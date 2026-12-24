@@ -201,6 +201,21 @@ class RegionTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "REGION_DUPLICATE_HASH"):
             self.observer.read(2)
 
+    def test_complete_sequence_can_still_be_waiting_for_reclaim(self):
+        # Recovery and two identical reads cannot by themselves distinguish
+        # this transient state from a settled, full device.
+        self.index(0, [(1, 800)])
+        self.observer.observe("recovered", 1, False)
+        for slot in range(1, r.SLOTS):
+            self.index(slot, [(slot + 1, 800 + slot)])
+        with self.assertRaisesRegex(ContractError, "REGION_PENDING_RECLAIM"):
+            self.observer.observe("fill", r.SLOTS, False)
+        self.assertEqual(self.observer.last, 1)
+        self.blocks.seek(0)
+        self.blocks.write(bytes(r.PAGE))
+        observed = self.observer.observe("fill", r.SLOTS, False)
+        self.assertEqual(observed["heads"], [0, *range(2, r.SLOTS + 1)])
+
     def test_placement_is_anonymous_and_follows_a_region_rewrite(self):
         def result(phase, q, n):
             point = {"query_id": q}
