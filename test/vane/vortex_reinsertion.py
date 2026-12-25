@@ -59,14 +59,22 @@ def write_cost(run, policy, samples):
     check(fills > 0 and totals[IO[1]] > 0, "Empty write measurement")
     totals["write_amplification"] = round(totals[IO[1]] / fills, 6)
     before, after = initial["reinsertion"], final["reinsertion"]
+    snapshots = [s["cache"].get("reinsertion_totals") for s in samples]
     if policy == "off":
-        check(before is None and after is None, "Unexpected reinsertion counters")
+        check(before is None and after is None and all(s is None for s in snapshots),
+              "Unexpected reinsertion counters")
         totals.update(dict.fromkeys(("history_bytes", *DECISIONS), 0))
     else:
         check(policy == "recent" and before is not None and after is not None, "Missing reinsertion counters")
         totals["history_bytes"] = count(before["history_bytes"])
         check(count(after["history_bytes"]) == totals["history_bytes"] > 0
               and all(count(before[k]) == 0 for k in DECISIONS), "Invalid history or starting counters")
+        previous = before
+        for current in (*snapshots, after):
+            check(current is not None and current["history_bytes"] == totals["history_bytes"]
+                  and all(count(current[k]) >= previous[k] for k in DECISIONS),
+                  "Reinsertion counters missing or decreased")
+            previous = current
         totals.update({k: count(after[k]) for k in DECISIONS})
         size = after["selected_aligned_bytes"]
         check(after["enqueue_attempts"] <= after["selected"]

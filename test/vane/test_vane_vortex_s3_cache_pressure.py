@@ -22,6 +22,7 @@ from vortex_remote_backend import require
 
 COUNTERS = ("memory_hits", "disk_hits", "source_fills")
 CUMULATIVE = ("memory_evictions", "device_read_request_bytes", "device_write_request_bytes")
+REINSERTION = ("examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes")
 RESOURCE_BYTES = ("memory_used_bytes", "allocated_bytes", "worker_rss_bytes", "worker_hwm_bytes")
 MODES = ("timed", "diagnostic")
 HOT = w.HOT_QUERIES
@@ -110,9 +111,24 @@ def validate_snapshot(current, cache, *, initial):
     return current
 
 
+def check_reinsertion(before, after):
+    previous, current = before.get("reinsertion"), after.get("reinsertion")
+    if previous is None and current is None:
+        return
+    require(previous is not None and current is not None
+            and current["history_bytes"] == previous["history_bytes"] > 0
+            and all(type(current[k]) is int and current[k] >= previous[k] >= 0 for k in REINSERTION),
+            "PRESSURE_REINSERTION_REGRESSION")
+
+
 def delta(before, after, *, recovered=False):
     require(before["pid"] == after["pid"], "PRESSURE_WORKER_CHANGED")
     change = {field: after[field] for field in RESOURCE_BYTES}
+    check_reinsertion(before, after)
+    if after.get("reinsertion") is not None:
+        # Unlike per-query hit deltas, asynchronous decisions can lag their
+        # triggering fills. Keep the cumulative observations through close.
+        change["reinsertion_totals"] = after["reinsertion"]
     for field in CUMULATIVE:
         change[field] = after[field] - before[field]
         require(change[field] >= 0, "PRESSURE_COUNTER_REGRESSION")

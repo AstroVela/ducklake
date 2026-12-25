@@ -180,6 +180,8 @@ class DiskPressureWorkload(p.PressureWorkload):
         run["initial"] = p.validate_snapshot(initial, cache, initial=True)
         require(initial["pid"] == opened["pid"] and (initial["reinsertion"] is None) == (policy == "off"),
                 "DISK_EXPERIMENT_MODE")
+        if policy == "recent":
+            require(all(initial["reinsertion"][k] == 0 for k in p.REINSERTION), "DISK_EXPERIMENT_INITIAL")
         return initial
 
     def close_worker_cache(self, sql, run, previous):
@@ -191,6 +193,7 @@ class DiskPressureWorkload(p.PressureWorkload):
                 and all(final[k] == previous[k] for k in (*p.COUNTERS, "memory_evictions", "memory_used_bytes"))
                 and all(final[k] >= previous[k] for k in p.CUMULATIVE), "DISK_EXPERIMENT_CLOSE")
         final.update(p.rss(final["pid"]))
+        p.check_reinsertion(previous, final)
         decisions = final["reinsertion"]
         if self.args.reinsertion == "off":
             require(decisions is None, "DISK_UNEXPECTED_REINSERTION")

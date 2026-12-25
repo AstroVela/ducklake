@@ -89,8 +89,25 @@ class ComparisonDriverTests(unittest.TestCase):
         for bad in ({"pid": 0}, {"device_write_request_bytes": 512}, {"source_fills": {}}, {"memory_evictions": 1}):
             with self.assertRaisesRegex(ContractError, "DISK_EXPERIMENT_CLOSE"):
                 close(**bad)
+        with self.assertRaisesRegex(ContractError, "REINSERTION_REGRESSION"):
+            close(reinsertion={**previous["reinsertion"], "examined": 1, "selected": 1, "selected_aligned_bytes": 4096})
+        previous["reinsertion"]["enqueue_attempts"] = 0
         with self.assertRaisesRegex(ContractError, "DISK_NO_COPY_ATTEMPT"):
-            close(reinsertion={**previous["reinsertion"], "enqueue_attempts": 0})
+            close()
+
+    def test_per_query_reinsertion_totals_are_monotone_and_kept_for_audit(self):
+        before = {**initial("recent"), "opened": False, **dict.fromkeys(d.p.RESOURCE_BYTES, 4096)}
+        before["reinsertion"].update(examined=5, over_budget=1, selected=2, selected_aligned_bytes=8192,
+                                     enqueue_attempts=1)
+        after = {**before, "memory_hits": {"entries": 1, "bytes": 512}}
+        self.assertEqual(d.p.delta(before, after)["reinsertion_totals"], before["reinsertion"])
+        for field in a.DECISIONS:
+            bad = {**before["reinsertion"], field: 0}
+            with self.subTest(field=field), self.assertRaisesRegex(ContractError, "REINSERTION_REGRESSION"):
+                d.p.delta(before, {**after, "reinsertion": bad})
+        for invalid in (None, {**before["reinsertion"], "history_bytes": 4096}):
+            with self.assertRaisesRegex(ContractError, "REINSERTION_REGRESSION"):
+                d.p.delta(before, {**after, "reinsertion": invalid})
 
 
 class WriteMeasurementTests(unittest.TestCase):
@@ -107,6 +124,7 @@ class WriteMeasurementTests(unittest.TestCase):
         self.run_record = {"cache_open": {"pid": before["pid"]}, "initial": before, "closed_stats": end}
         self.samples = [{"cache": {**end, "device_read_request_bytes": 4096, "memory_used_bytes": 4096,
                                     "worker_hwm_bytes": 16384,
+                                    "reinsertion_totals": deepcopy(end["reinsertion"]),
                                     "device_write_request_bytes": 24576}, "s3_bytes": 20000}]
 
     def test_uses_verified_fill_bytes_and_includes_the_last_flush(self):
@@ -132,6 +150,16 @@ class WriteMeasurementTests(unittest.TestCase):
             other["closed_stats"]["reinsertion"].update(change)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 a.write_cost(other, "recent", self.samples)
+
+    def test_rechecks_decisions_between_samples_and_through_close(self):
+        prior = deepcopy(self.samples[0])
+        for tier in a.TIERS:
+            prior["cache"][tier] = {"entries": 0, "bytes": 0}
+        prior["cache"].update(device_read_request_bytes=0, device_write_request_bytes=0)
+        for trace in ([prior, *self.samples], [*self.samples, prior]):
+            prior["cache"]["reinsertion_totals"]["examined"] = 9
+            with self.assertRaisesRegex(ValueError, "Reinsertion counters"):
+                a.write_cost(self.run_record, "recent", trace)
 
 
 class MatchedRunsTests(unittest.TestCase):
