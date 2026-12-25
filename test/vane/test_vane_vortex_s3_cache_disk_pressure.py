@@ -144,8 +144,8 @@ class DiskPressureWorkload(p.PressureWorkload):
     def configure(report, args):
         require(args.s3_range_mss_bytes is None, "DISK_DEFAULT_MSS")
         if args.reinsertion is not None:
-            # The region observer assumes a new insertion sequence per source
-            # fill. Reinserted copies keep their original sequence.
+            # The region observer assumes only source fills allocate new
+            # insertion sequences. Rewrites allocate their own as well.
             require(not args.observe_regions, "DISK_REINSERTION_OBSERVER")
             report["reinsertion"] = args.reinsertion
             boot = Path("/proc/sys/kernel/random/boot_id").read_bytes().strip()
