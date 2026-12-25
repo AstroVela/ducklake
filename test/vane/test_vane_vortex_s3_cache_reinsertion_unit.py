@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -80,7 +81,10 @@ class ComparisonDriverTests(unittest.TestCase):
                 return json.dumps({**previous, **kwargs})
             worker("recent").close_worker_cache(sql, run, previous)
 
-        close(device_write_request_bytes=2048)
+        with patch.object(d.p, "rss", return_value={"worker_hwm_bytes": 32768}) as sample:
+            close(device_write_request_bytes=2048)
+            sample.assert_called_once_with(previous["pid"])
+        self.assertEqual(run["closed_stats"]["worker_hwm_bytes"], 32768)
         self.assertEqual(run["closed_stats"]["device_write_request_bytes"], 2048)
         for bad in ({"pid": 0}, {"device_write_request_bytes": 512}, {"source_fills": {}}, {"memory_evictions": 1}):
             with self.assertRaisesRegex(ContractError, "DISK_EXPERIMENT_CLOSE"):
@@ -92,8 +96,10 @@ class ComparisonDriverTests(unittest.TestCase):
 class WriteMeasurementTests(unittest.TestCase):
     def setUp(self):
         before = initial("recent")
+        before["worker_hwm_bytes"] = 1024
         before["device_read_request_bytes"] = 4096
         end = initial("recent")
+        end["worker_hwm_bytes"] = 32768
         end.update(opened=False, memory_used_bytes=4096, device_read_request_bytes=8192, device_write_request_bytes=32768)
         end["source_fills"] = {"entries": 4, "bytes": 16384}
         end["reinsertion"].update(examined=8, over_budget=2, selected=2, enqueue_attempts=1,
@@ -107,6 +113,7 @@ class WriteMeasurementTests(unittest.TestCase):
         cost = a.write_cost(self.run_record, "recent", self.samples)
         self.assertEqual(cost["device_read_request_bytes"], 4096)
         self.assertEqual(cost["after_last_device_write_request_bytes"], 8192)
+        self.assertEqual(cost["peak_worker_hwm_bytes"], 32768)
         self.assertEqual(cost["write_amplification"], 2)
         self.assertEqual(cost["enqueue_attempts"], 1)
         self.assertEqual(cost["selected"], 2)
@@ -128,6 +135,17 @@ class WriteMeasurementTests(unittest.TestCase):
 
 
 class MatchedRunsTests(unittest.TestCase):
+    def test_rejects_shared_schedule_with_an_unrelated_boot(self):
+        report = dict.fromkeys(a.INPUTS)
+        report.update(boot_sha256="a" * 64, elapsed_seconds=1, run_start_ns=1, run_end_ns=10**9 + 1)
+        with patch.object(a, "summarize", return_value={}):
+            with self.assertRaisesRegex(ValueError, "Changed boot"):
+                a.analyze([report, {**report, "boot_sha256": "b" * 64}])
+
+    def test_sql_only_window_cannot_stand_in_for_setup_and_cleanup(self):
+        with self.assertRaisesRegex(ValueError, "Incomplete run interval"):
+            a.measurement_window({"elapsed_seconds": 10, "run_start_ns": 1, "run_end_ns": 8 * 10**9})
+
     def test_background_repeats_keep_overlapping_objects_separate(self):
         rows = [
             {"ranges": [[0, 5, 12], [1, 5, 12]], "s3_bytes": 24, "s3_repeated_bytes": 0},

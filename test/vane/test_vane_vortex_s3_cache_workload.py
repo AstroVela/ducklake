@@ -1648,6 +1648,7 @@ def literal_output_path(path):
 
 
 def run(args, workload_type=Workload):
+    run_start_ns = monotonic_ns()
     cpus = sorted(os.sched_getaffinity(0))
     require(len(cpus) == 2, "WORKLOAD_REQUIRES_TWO_CPUS")
     if workload_type.requires_strace:
@@ -1790,6 +1791,10 @@ def run(args, workload_type=Workload):
         if "pairs" in report:
             report["completed_pairs"] = sum(pair.get("state") == "complete" for pair in report["pairs"])
         report["elapsed_seconds"] = round(monotonic() - started, 3)
+        # Include fixture setup, service startup and teardown when checking
+        # for competing measurements. SQL timings have their own boundaries.
+        report["run_start_ns"] = run_start_ns
+        report["run_end_ns"] = monotonic_ns()
         (args.output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     output = {"status": report["status"], workload_type.summary_key: report[workload_type.summary_key]}
     if args.profile_cold_ranges:

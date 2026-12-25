@@ -2,12 +2,12 @@
 """Drive a single 64 MiB SPFresh cache past capacity with disjoint DuckLake tables."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic_ns
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -148,6 +148,9 @@ class DiskPressureWorkload(p.PressureWorkload):
             # fill. Reinserted copies keep their original sequence.
             require(not args.observe_regions, "DISK_REINSERTION_OBSERVER")
             report["reinsertion"] = args.reinsertion
+            boot = Path("/proc/sys/kernel/random/boot_id").read_bytes().strip()
+            require(len(boot) == 36, "DISK_COMPARISON_CLOCK")
+            report["boot_sha256"] = hashlib.sha256(boot).hexdigest()
         every = default_interval(args.query_count) if args.hot_every is None else args.hot_every
         plan = plans(args.query_count, args.background_order, every, args.hot_shift, probe_after=args.probe_after)
         report.update(
@@ -187,15 +190,17 @@ class DiskPressureWorkload(p.PressureWorkload):
         require(final["opened"] is False and final["pid"] == previous["pid"] and final["budget"] == w.CACHE_BYTES
                 and all(final[k] == previous[k] for k in (*p.COUNTERS, "memory_evictions", "memory_used_bytes"))
                 and all(final[k] >= previous[k] for k in p.CUMULATIVE), "DISK_EXPERIMENT_CLOSE")
+        final.update(p.rss(final["pid"]))
         decisions = final["reinsertion"]
         if self.args.reinsertion == "off":
             require(decisions is None, "DISK_UNEXPECTED_REINSERTION")
         else:
+            size = decisions["selected_aligned_bytes"]
             require(decisions["history_bytes"] == run["initial"]["reinsertion"]["history_bytes"] > 0
                     and 0 <= decisions["enqueue_attempts"] <= decisions["selected"]
                     and decisions["selected"] + decisions["over_budget"] <= decisions["examined"]
-                    and 8192 * decisions["selected"] <= 2 * decisions["selected_aligned_bytes"]
-                    <= final["source_fills"]["bytes"],
+                    and size % 4096 == 0 and bool(size) == bool(decisions["selected"])
+                    and decisions["selected"] * 4096 <= size <= final["source_fills"]["bytes"] // 2,
                     "DISK_REINSERTION_BUDGET")
             if run["scenario"] == "disk" and self.args.query_count == w.QUERY_ROWS:
                 require(decisions["enqueue_attempts"] > 0, "DISK_NO_COPY_ATTEMPT")
@@ -215,8 +220,6 @@ class DiskPressureWorkload(p.PressureWorkload):
 
     def execute(self, queries, report):
         report["stage"] = "disk_oracles"
-        if "reinsertion" in report:
-            report["comparison_start_ns"] = monotonic_ns()
         self.object_ids = {obj: i for i, obj in enumerate(sorted(self.object_roles))}
         report["object_roles"] = [self.object_roles[obj] for obj in self.object_ids]
         self.range_tables = report["object_tables"] = [self.object_tables[obj] for obj in self.object_ids]
@@ -272,8 +275,6 @@ class DiskPressureWorkload(p.PressureWorkload):
                         require(os.path.samestat(os.fstat(blocks.fileno()), (cache / "blocks").stat()),
                                 "DISK_DEVICE_REPLACED")
                     report["evidence"][mode] = evidence(seed, disk, mode)
-        if "reinsertion" in report:
-            report["comparison_end_ns"] = monotonic_ns()
 
     @staticmethod
     def gates(report):

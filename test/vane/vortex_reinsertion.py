@@ -16,7 +16,7 @@ from vortex_hot_refetch import check
 
 BUDGET = {"ram": 16 * hot.MIB, "disk": 64 * hot.MIB}
 SCHEDULE = ("background_order", "hot_every", "hot_shift", "probe_after")
-INPUTS = tuple(key for key in hot.INPUT_FIELDS if key != "region_observer")
+INPUTS = tuple(key for key in hot.INPUT_FIELDS if key != "region_observer") + ("boot_sha256",)
 TIERS = ("memory_hits", "disk_hits", "source_fills")
 IO = ("device_read_request_bytes", "device_write_request_bytes")
 DECISIONS = ("examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes")
@@ -40,7 +40,8 @@ def write_cost(run, policy, samples):
                   "Closed entry counts disagree with sample deltas")
     totals = {}
     for metric in ("memory_used_bytes", "worker_hwm_bytes"):
-        totals["peak_" + metric] = max(count(s["cache"][metric]) for s in samples)
+        totals["peak_" + metric] = max(count(initial[metric]), count(final[metric]),
+                                       *(count(s["cache"][metric]) for s in samples))
     check(0 < totals["peak_memory_used_bytes"] <= BUDGET["ram"], "RAM budget exceeded")
     check(final["memory_used_bytes"] == samples[-1]["cache"]["memory_used_bytes"]
           and count(final["memory_evictions"]) == sum(count(s["cache"]["memory_evictions"]) for s in samples),
@@ -202,13 +203,20 @@ def compare(observations):
     return rows, comparisons
 
 
+def measurement_window(report):
+    start, end = count(report["run_start_ns"]), count(report["run_end_ns"])
+    check(end - start >= (report["elapsed_seconds"] - 0.001) * 1e9, "Incomplete run interval")
+    return start, end
+
+
 def analyze(reports):
     inputs, observations = None, []
     for report in reports:
         current = {k: report[k] for k in INPUTS}
-        check(inputs is None or inputs == current, "Changed inputs, binaries, environment, results or routes")
+        check(len(current["boot_sha256"]) == 64 and (inputs is None or inputs == current),
+              "Changed boot, inputs, binaries, environment, results or routes")
         inputs = current
-        observations.append((report["comparison_start_ns"], report["comparison_end_ns"], summarize(report)))
+        observations.append((*measurement_window(report), summarize(report)))
     return compare(observations)
 
 
