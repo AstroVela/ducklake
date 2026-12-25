@@ -124,6 +124,7 @@ class DiskPlanTests(unittest.TestCase):
                 worker.args = SimpleNamespace(
                     query_count=8, output_dir=Path(root), s3_range_mss_bytes=None, reverse=reverse,
                     background_order="natural", hot_every=None, hot_shift=0, observe_regions=False, probe_after="fill",
+                    reinsertion=None,
                 )
                 worker.rows, worker.routes, worker.object_roles = {}, {}, {}
                 report, paths, calls = {}, [], []
@@ -473,6 +474,7 @@ class CapacityProofTests(unittest.TestCase):
         d.DiskPressureWorkload.configure(report, SimpleNamespace(
             s3_range_mss_bytes=None, query_count=count, reverse=False,
             background_order="natural", hot_every=None, hot_shift=0, observe_regions=False, probe_after="fill",
+            reinsertion=None,
         ))
         for plan in report["scenarios"].values():
             for ids in plan.values():

@@ -81,7 +81,10 @@ def rss(pid):
 
 
 def snapshot(sql, cache, *, initial=False):
-    current = json.loads(sql(CACHE_STATS))
+    return validate_snapshot(json.loads(sql(CACHE_STATS)), cache, initial=initial)
+
+
+def validate_snapshot(current, cache, *, initial):
     require(current["opened"] is initial and current["budget"] == w.CACHE_BYTES, "PRESSURE_CACHE_IDENTITY")
     pid = current["pid"]
     require(type(pid) is int and pid > 0 and os.sched_getaffinity(pid) == os.sched_getaffinity(0),
@@ -247,16 +250,22 @@ class PressureWorkload(w.Workload):
             require(not cache.exists(), "WORKLOAD_CACHE_NOT_FRESH")
             self.measure_worker(cache, coverage, run, phases, queries, oracles, references, quality)
 
+    def open_worker_cache(self, sql, cache, run):
+        if run["mode"] == "diagnostic":
+            run["stage"] = "open_diagnostics"
+            run["initial"] = snapshot(sql, cache, initial=True)
+            return run["initial"]
+
+    def close_worker_cache(self, sql, run, previous):
+        require(sql(w.CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+
     def measure_worker(self, cache, coverage, run, phases, queries, oracles, references, quality, *,
                        recovered=False, observe=None):
         diagnostic = run["mode"] == "diagnostic"
         require(observe is None or diagnostic, "PRESSURE_TIMED_OBSERVER")
         run["stage"] = "attach"
         with self.prepared_client(cache, run["worker"]) as sql:
-            previous = None
-            if diagnostic:
-                run["stage"] = "open_diagnostics"
-                previous = run["initial"] = snapshot(sql, cache, initial=True)
+            previous = self.open_worker_cache(sql, cache, run)
             for phase, ids in phases.items():
                 run["stage"] = phase
                 observation = run["phases"][phase] = {"samples": []}
@@ -305,7 +314,7 @@ class PressureWorkload(w.Workload):
                 sql(CACHE_STATS, error="Cache statistics were not enabled at open")
                 run["disabled_stats_verified"] = True
             run["stage"] = "close"
-            require(sql(w.CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+            self.close_worker_cache(sql, run, previous)
         run["stage"] = "device"
         info = (cache / "blocks").stat()
         require(info.st_dev == self.args.output_dir.stat().st_dev and info.st_size == w.CACHE_BYTES["disk"],

@@ -503,15 +503,17 @@ pub unsafe extern "C" fn ducklake_vortex_remote_close(
     finish_remote(output, true, control, context)
 }
 
-/// Open a diagnostic cache or sample the existing diagnostic node between queries.
-/// The native test driver owns the result and frees it with ducklake_vortex_query_free.
-#[unsafe(no_mangle)]
-pub extern "C" fn ducklake_vortex_remote_cache_stats() -> *mut Output {
+fn cache_output(
+    operation: impl FnOnce() -> VortexResult<Option<serde_json::Value>>,
+) -> *mut Output {
     let result = catch_unwind(AssertUnwindSafe(|| -> VortexResult<Output> {
-        let stats = remote::cache_stats()?;
+        let diagnostics = match operation()? {
+            Some(value) => CString::new(value.to_string()).map_err(|e| vortex_err!("{e}"))?,
+            None => CString::default(),
+        };
         Ok(Output {
             hits: vec![],
-            diagnostics: CString::new(stats.to_string()).map_err(|e| vortex_err!("{e}"))?,
+            diagnostics,
             error: None,
             remote: None,
         })
@@ -519,25 +521,36 @@ pub extern "C" fn ducklake_vortex_remote_cache_stats() -> *mut Output {
     Box::into_raw(Box::new(match result {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => Output::error(error.to_string()),
-        Err(_) => Output::error("Static B cache statistics panicked".to_owned()),
+        Err(_) => Output::error("Static B cache operation panicked".to_owned()),
     }))
 }
 
+/// Test driver only. Reject attempts to change a live node.
+#[unsafe(no_mangle)]
+pub extern "C" fn ducklake_vortex_remote_open_test_cache(
+    recent: u8,
+    diagnostic: u8,
+) -> *mut Output {
+    cache_output(|| {
+        if recent > 1 || diagnostic > 1 {
+            vortex_bail!("Invalid test cache configuration")
+        }
+        remote::open_test_cache(recent == 1, diagnostic == 1).map(Some)
+    })
+}
+
+/// Open a diagnostic cache or sample the existing diagnostic node between queries.
+/// The native test driver owns the result and frees it with ducklake_vortex_query_free.
+#[unsafe(no_mangle)]
+pub extern "C" fn ducklake_vortex_remote_cache_stats() -> *mut Output {
+    cache_output(|| remote::cache_stats().map(Some))
+}
+
 /// Close the process-owned remote cache after quiescing SQL work.
-/// Returns an owned result (free with ducklake_vortex_query_free).
+/// Diagnostics, if enabled, include the final flush.
 #[unsafe(no_mangle)]
 pub extern "C" fn ducklake_vortex_remote_shutdown() -> *mut Output {
-    let result = catch_unwind(AssertUnwindSafe(remote::close_node));
-    Box::into_raw(Box::new(match result {
-        Ok(Ok(())) => Output {
-            hits: vec![],
-            diagnostics: CString::default(),
-            error: None,
-            remote: None,
-        },
-        Ok(Err(error)) => Output::error(error.to_string()),
-        Err(_) => Output::error("Static B cache close panicked".to_owned()),
-    }))
+    cache_output(remote::close_node)
 }
 
 #[repr(C)]

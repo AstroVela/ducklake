@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           repository: AstroVela/vortex
-          ref: f412fabfd00ef88174587d46c28f84a1ec9f2450
+          ref: 798e71e2bca38bb34f0fb3b4eb2c39ab20783fd8
           path: vortex-source
           persist-credentials: false
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -190,6 +190,8 @@ jobs:
             2>&1 | tee build/logs/r6-cache-pressure-unit.log
           taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_s3_cache_disk_pressure_unit.py \
             2>&1 | tee build/logs/r6-cache-disk-pressure-unit.log
+          taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_s3_cache_reinsertion_unit.py \
+            2>&1 | tee build/logs/r6-cache-reinsertion-unit.log
           taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_minio_peer_unit.py \
             2>&1 | tee build/logs/r6-minio-peer-unit.log
           taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_remote_static_b_sql.py \

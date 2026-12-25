@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Compare equal-capacity disk reclaim treatments from raw pressure samples."""
+
+import argparse
+from collections import defaultdict
+import csv
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import vortex_hot_refetch as hot
+from vortex_hot_refetch import check
+
+
+BUDGET = {"ram": 16 * hot.MIB, "disk": 64 * hot.MIB}
+SCHEDULE = ("background_order", "hot_every", "hot_shift", "probe_after")
+INPUTS = tuple(key for key in hot.INPUT_FIELDS if key != "region_observer")
+TIERS = ("memory_hits", "disk_hits", "source_fills")
+IO = ("device_read_request_bytes", "device_write_request_bytes")
+DECISIONS = ("examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes")
+
+
+def count(value):
+    check(type(value) is int and value >= 0, "Invalid counter")
+    return value
+
+
+def write_cost(run, policy, samples):
+    """Whole reopened worker including prime, probe, both sweeps and shutdown."""
+    initial, final = run["initial"], run["closed_stats"]
+    check(initial["opened"] is True and final["opened"] is False
+          and initial["pid"] == final["pid"] == run["cache_open"]["pid"]
+          and initial["budget"] == final["budget"] == BUDGET, "Cache changed before close")
+    for field in TIERS:
+        for unit in ("entries", "bytes"):
+            check(count(initial[field][unit]) == 0
+                  and count(final[field][unit]) == sum(count(s["cache"][field][unit]) for s in samples),
+                  "Closed entry counts disagree with sample deltas")
+    totals = {}
+    for metric in ("memory_used_bytes", "worker_hwm_bytes"):
+        totals["peak_" + metric] = max(count(s["cache"][metric]) for s in samples)
+    check(0 < totals["peak_memory_used_bytes"] <= BUDGET["ram"], "RAM budget exceeded")
+    check(final["memory_used_bytes"] == samples[-1]["cache"]["memory_used_bytes"]
+          and count(final["memory_evictions"]) == sum(count(s["cache"]["memory_evictions"]) for s in samples),
+          "Closing RAM counters changed")
+    for field in IO:
+        total = count(final[field]) - count(initial[field])
+        sampled = sum(count(s["cache"][field]) for s in samples)
+        check(total >= sampled, "Closed device counters precede the last sample")
+        totals[field] = total
+        totals["after_last_" + field] = total - sampled
+    fills = totals["fill_bytes"] = final["source_fills"]["bytes"]
+    check(fills > 0 and totals[IO[1]] > 0, "Empty write measurement")
+    totals["write_amplification"] = round(totals[IO[1]] / fills, 6)
+    before, after = initial["reinsertion"], final["reinsertion"]
+    if policy == "off":
+        check(before is None and after is None, "Unexpected reinsertion counters")
+        totals.update(dict.fromkeys(("history_bytes", *DECISIONS), 0))
+    else:
+        check(policy == "recent" and before is not None and after is not None, "Missing reinsertion counters")
+        totals["history_bytes"] = count(before["history_bytes"])
+        check(count(after["history_bytes"]) == totals["history_bytes"] > 0
+              and all(count(before[k]) == 0 for k in DECISIONS), "Invalid history or starting counters")
+        totals.update({k: count(after[k]) for k in DECISIONS})
+        size = after["selected_aligned_bytes"]
+        check(after["enqueue_attempts"] <= after["selected"]
+              and after["selected"] + after["over_budget"] <= after["examined"]
+              and size % 4096 == 0 and bool(size) == bool(after["selected"])
+              and after["selected"] * 4096 <= size <= fills // 2, "Invalid copy count or budget")
+    return totals
+
+
+def repeated_bytes(rows):
+    # These immutable objects belong only to the five background tables.
+    # Check both sweeps against a fresh interval union, independent of the runner.
+    spans = defaultdict(list)
+    for row in rows:
+        for obj, start, size in row["ranges"]:
+            spans[obj].append((count(start), start + count(size)))
+    unique = 0
+    for intervals in spans.values():
+        cursor = 0
+        for start, end in sorted(intervals):
+            unique += max(0, end - max(start, cursor))
+            cursor = max(cursor, end)
+    repeated = sum(row["s3_bytes"] for row in rows) - unique
+    check(repeated == sum(count(row["s3_repeated_bytes"]) for row in rows), "Background overlap mismatch")
+    return repeated
+
+
+def split_sweeps(phases, every, shift):
+    hot_rows, background = [], []
+    for phase in ("fill", "replay"):
+        for row in phases[phase]["samples"]:
+            if row["query_id"] in hot.HOT:
+                group, index = divmod(len(hot_rows), len(hot.HOT))
+                check(row["query_id"] == hot.HOT[index] and len(background) == (group + 1) * every - shift,
+                      "Changed hot group order or position")
+                hot_rows.append(row)
+            else:
+                background.append(row)
+    check(len(hot_rows) * every == len(background) * len(hot.HOT), "Incomplete hot groups")
+    return hot_rows, background
+
+
+def summarize(report):
+    check(report["workload"] == "disk-pressure-v2" and report["status"] == "passed"
+          and "region_observer" not in report and report["reinsertion"] in ("off", "recent")
+          and report["signed_postgres_required"] is True and report["s3_range_mss_bytes"] is None
+          and report["cache_budget_bytes"] == BUDGET and type(report["reverse"]) is bool
+          and report["hot_query_ids"] == hot.HOT and report["client_model"] == "serial-closed-loop",
+          "Expected a successful fixed-capacity --reinsertion report")
+    hot.check_gates(report["query_count"], report["gates"])
+    label = {k: report[k] for k in ("background_order", "hot_every", "hot_shift", "reverse", "reinsertion")}
+    label["probe_after"] = hot.check_schedule(report)
+    index = hot.checked_phases(report)
+    policy = label["reinsertion"]
+    cost = None
+    expected = {str(q) for plan in report["scenarios"].values() for phase in plan.values() for q in phase}
+    check(set(report["quality"]) == expected, "Missing SQL quality results")
+    for run in report["runs"]:
+        diagnostic = run["mode"] == "diagnostic"
+        opened = run["cache_open"]
+        check(opened["policy"] == policy and opened["budget"] == BUDGET and count(opened["pid"]) > 0
+              and run["closed_device"]["file_bytes"] == BUDGET["disk"], "Wrong policy or device size")
+        rows = [s for phase in run["phases"].values() for s in phase["samples"]]
+        for row in rows:
+            q = row["query_id"]
+            check(("cache" in row) == diagnostic and "regions" not in row and count(row["latency_ns"]) > 0,
+                  "Unexpected instrumentation")
+            check(row["recall_at_10"] == report["quality"][str(q)]["recall_at_10"] >= 0.8, "Invalid recall")
+            check(all(0 <= obj < len(report["object_tables"])
+                      and report["object_tables"][obj] == report["tables"][q // 100]
+                      for obj, _, _ in row["ranges"]), "Cross-table GET")
+        if diagnostic:
+            observation = write_cost(run, policy, rows)
+            if run["scenario"] == "disk":
+                cost = observation
+            else:
+                check(not observation["selected"], "Unexpected copies outside pressure worker")
+        else:
+            check("closed_stats" not in run and "initial" not in run, "Timed worker collected cache counters")
+    check(cost is not None, "Missing device counters")
+    if report["query_count"] == 100 and policy == "recent":
+        check(cost["enqueue_attempts"] > 0, "No copy attempts under pressure")
+
+    for mode in ("timed", "diagnostic"):
+        check(not hot.gets(index["disk", mode]["recovered"]["samples"]), "Restart contacted origin")
+        control = index["control", mode]["replay"]["samples"]
+        active, background = split_sweeps(index["disk", mode], label["hot_every"], label["hot_shift"])
+        check(not hot.gets(control) and [s["query_id"] for s in control] == [s["query_id"] for s in active]
+              and len(background) == 10 * report["query_count"], "Unmatched control or background")
+        if mode == "timed":
+            label.update(
+                control_p95_ms=hot.p95(control), hot_queries=len(active), hot_p95_ms=hot.p95(active),
+                hot_gets=hot.gets(active), hot_queries_with_get=hot.misses(active),
+                hot_bursts=sum(hot.misses(active[i:i + 4]) == 4 for i in range(0, len(active), 4)),
+                hot_bytes=sum(s["s3_bytes"] for s in active), background_queries=len(background),
+                background_p95_ms=hot.p95(background), background_gets=hot.gets(background),
+                background_bytes=sum(s["s3_bytes"] for s in background),
+                background_repeated_bytes=repeated_bytes(background),
+                sweep_bytes=sum(s["s3_bytes"] for s in active + background),
+                disk_worker_bytes=sum(s["s3_bytes"] for phase in index["disk", mode].values()
+                                      for s in phase["samples"]),
+            )
+        else:
+            label.update(diagnostic_hot_gets=hot.gets(active),
+                         diagnostic_background_bytes=sum(s["s3_bytes"] for s in background),
+                         diagnostic_background_repeated_bytes=repeated_bytes(background))
+            for tier in TIERS:
+                label["hot_" + tier] = sum(s["cache"][tier]["entries"] for s in active)
+    return {**label, **cost}
+
+
+def compare(observations):
+    cases, rows = {}, []
+    last = None
+    for start, end, row in sorted(observations, key=lambda item: item[0]):
+        check(count(start) < count(end) and (last is None or start >= last), "Overlapping measurement intervals")
+        last = end
+        case = tuple(row[k] for k in SCHEDULE)
+        arm = (row["reverse"], row["reinsertion"])
+        check(arm not in cases.setdefault(case, {}), "Duplicate treatment")
+        cases[case][arm] = row
+        rows.append(row)
+    comparisons = []
+    for schedule, arms in cases.items():
+        check(list(arms) == [(False, "off"), (False, "recent"), (True, "recent"), (True, "off")],
+              "Need off/recent forward and recent/off reverse for each schedule")
+        for reverse in (False, True):
+            off, recent = (arms[reverse, policy] for policy in ("off", "recent"))
+            pair = {**dict(zip(SCHEDULE, schedule)), "reverse": reverse}
+            for k in ("hot_p95_ms", "hot_gets", "hot_bytes", "background_bytes", "background_gets",
+                      "background_repeated_bytes", "sweep_bytes", "disk_worker_bytes", "peak_worker_hwm_bytes",
+                      "device_read_request_bytes", "device_write_request_bytes", "fill_bytes", "write_amplification"):
+                pair[k + "_off"] = off[k]
+                pair[k + "_recent"] = recent[k]
+                pair[k + "_change_pct"] = round(100 * (recent[k] / off[k] - 1), 3) if off[k] else None
+            comparisons.append(pair)
+    return rows, comparisons
+
+
+def analyze(reports):
+    inputs, observations = None, []
+    for report in reports:
+        current = {k: report[k] for k in INPUTS}
+        check(inputs is None or inputs == current, "Changed inputs, binaries, environment, results or routes")
+        inputs = current
+        observations.append((report["comparison_start_ns"], report["comparison_end_ns"], summarize(report)))
+    return compare(observations)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("reports", nargs="+", type=Path)
+    args = parser.parse_args()
+    rows, pairs = analyze(json.loads(path.read_text()) for path in args.reports)
+    args.output_dir.mkdir(mode=0o700)
+    for filename, contents in (("summary.csv", rows), ("comparisons.csv", pairs)):
+        with (args.output_dir / filename).open("w", newline="") as out:
+            writer = csv.DictWriter(out, fieldnames=list(contents[0]))
+            writer.writeheader()
+            writer.writerows(contents)
+
+
+if __name__ == "__main__":
+    main()
