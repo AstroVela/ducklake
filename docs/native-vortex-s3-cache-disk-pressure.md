@@ -1,6 +1,6 @@
 # R6 磁盘缓存容量与重复读取
 
-[设计路线图](ducklake-vortex-design-roadmap.md) · [单表压力基线](native-vortex-s3-cache-pressure.md) · [测试入口](../test/vane/test_vane_vortex_s3_cache_disk_pressure.py)
+[设计路线图](ducklake-vortex-design-roadmap.md) · [单表压力基线](native-vortex-s3-cache-pressure.md) · [顺序与间隔实验](native-vortex-s3-cache-hot-refetch.md) · [测试入口](../test/vane/test_vane_vortex_s3_cache_disk_pressure.py)
 
 单表的 100 条 SIFT-Small 查询重放在内存淘汰后仍然零回源，缓存文件最多分配
 34.688 MiB。这里固定 16 MiB RAM、64 MiB Foyer 磁盘层和系统默认 MSS，
@@ -168,9 +168,9 @@ SQL 诊断进程的 RSS 高水位最高为 206.484 和 211.133 MiB。
 整条 SQL 全部命中 RAM 的热点两轮各 4 条。两组对照均为 200 条全命中。
 单条查询可能解析多个缓存条目，条目命中率与整条 SQL 的命中率分别统计。
 
-两轮的热点 p95 均高于对照。下一步先保持容量不变，改变背景表访问顺序与热点间隔，
-检验集中回源是否随访问顺序移动，再对比保护重复访问条目的准入策略。
-当前证据来自固定的合成访问顺序，尚不能判定某个具体回收算法导致了该现象。
+两轮的热点 p95 均高于对照。[后续的顺序与间隔实验](native-vortex-s3-cache-hot-refetch.md#首批-14-轮实测)
+在相同容量下轮换各表，并改变换表节奏和热点时点。跟踪区域内的预热条目后，可以区分
+组前缺失和组内又被写入的条目。单凭本页的固定访问顺序无法判定具体回收算法。
 
 ### 离线核对
 
