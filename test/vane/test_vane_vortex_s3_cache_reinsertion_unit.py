@@ -135,12 +135,26 @@ class WriteMeasurementTests(unittest.TestCase):
 
 
 class MatchedRunsTests(unittest.TestCase):
-    def test_rejects_shared_schedule_with_an_unrelated_boot(self):
+    def setUp(self):
         report = dict.fromkeys(a.INPUTS)
-        report.update(boot_sha256="a" * 64, elapsed_seconds=1, run_start_ns=1, run_end_ns=10**9 + 1)
+        tables = {name: {"rows": {"B": 9800, "F": 192, "T": 8}, "base_source_bytes": 100, "index_bundle_bytes": 200}
+                  for name in d.TABLES}
+        report.update(boot_sha256="a" * 64, elapsed_seconds=1, run_start_ns=1, run_end_ns=10**9 + 1,
+                      tables=list(d.TABLES), snapshot={"tables": tables})
+        self.report = report
+
+    def test_rejects_shared_schedule_with_an_unrelated_boot(self):
         with patch.object(a, "summarize", return_value={}):
             with self.assertRaisesRegex(ValueError, "Changed boot"):
-                a.analyze([report, {**report, "boot_sha256": "b" * 64}])
+                a.analyze([self.report, {**self.report, "boot_sha256": "b" * 64}])
+
+    def test_checks_each_rebuilt_table_before_pairing(self):
+        for field, value in (("base_source_bytes", 101), ("index_bundle_bytes", 201), ("rows", {"B": 10000})):
+            other = deepcopy(self.report)
+            other["snapshot"]["tables"]["background_2"][field] = value
+            with self.subTest(field=field), patch.object(a, "summarize", return_value={}):
+                with self.assertRaisesRegex(ValueError, "table sizes"):
+                    a.analyze([self.report, other])
 
     def test_sql_only_window_cannot_stand_in_for_setup_and_cleanup(self):
         with self.assertRaisesRegex(ValueError, "Incomplete run interval"):
@@ -184,6 +198,16 @@ class MatchedRunsTests(unittest.TestCase):
                         [(0, 1, rows[1][2]), (2, 3, rows[0][2]), *rows[2:]]):
             with self.assertRaises(ValueError):
                 a.compare(invalid)
+
+        def combine(order):
+            return [(i * 2, i * 2 + 1, {**rows[index][2], "background_order": name})
+                    for i, (index, name) in enumerate(order)]
+
+        forward = [(i, name) for name in ("natural", "stripe") for i in (0, 1)]
+        reverse = [(i + 2, name) for i, name in forward]
+        with self.assertRaisesRegex(ValueError, "reversed schedule"):
+            a.compare(combine(forward + reverse))
+        self.assertEqual(len(a.compare(combine(forward + reverse[2:] + reverse[:2]))[1]), 4)
 
 
 if __name__ == "__main__":

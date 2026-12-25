@@ -16,7 +16,10 @@ from vortex_hot_refetch import check
 
 BUDGET = {"ram": 16 * hot.MIB, "disk": 64 * hot.MIB}
 SCHEDULE = ("background_order", "hot_every", "hot_shift", "probe_after")
-INPUTS = tuple(key for key in hot.INPUT_FIELDS if key != "region_observer") + ("boot_sha256",)
+INPUTS = tuple(key for key in hot.INPUT_FIELDS if key != "region_observer") + (
+    "boot_sha256", "object_roles", "object_tables",
+)
+TABLES = ["items", "probe", *(f"background_{i}" for i in range(5))]
 TIERS = ("memory_hits", "disk_hits", "source_fills")
 IO = ("device_read_request_bytes", "device_write_request_bytes")
 DECISIONS = ("examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes")
@@ -176,7 +179,7 @@ def summarize(report):
 
 
 def compare(observations):
-    cases, rows = {}, []
+    cases, rows, sequence = {}, [], []
     last = None
     for start, end, row in sorted(observations, key=lambda item: item[0]):
         check(count(start) < count(end) and (last is None or start >= last), "Overlapping measurement intervals")
@@ -185,11 +188,13 @@ def compare(observations):
         arm = (row["reverse"], row["reinsertion"])
         check(arm not in cases.setdefault(case, {}), "Duplicate treatment")
         cases[case][arm] = row
+        sequence.append((case, *arm))
         rows.append(row)
+    forward = [(case, False, policy) for case in cases for policy in ("off", "recent")]
+    reverse = [(case, True, policy) for case in reversed(cases) for policy in ("recent", "off")]
+    check(sequence and sequence == forward + reverse, "Expected paired policies and reversed schedule order")
     comparisons = []
     for schedule, arms in cases.items():
-        check(list(arms) == [(False, "off"), (False, "recent"), (True, "recent"), (True, "off")],
-              "Need off/recent forward and recent/off reverse for each schedule")
         for reverse in (False, True):
             off, recent = (arms[reverse, policy] for policy in ("off", "recent"))
             pair = {**dict(zip(SCHEDULE, schedule)), "reverse": reverse}
@@ -213,8 +218,14 @@ def analyze(reports):
     inputs, observations = None, []
     for report in reports:
         current = {k: report[k] for k in INPUTS}
+        tables = report["snapshot"]["tables"]
+        check(report["tables"] == TABLES and tables.keys() == set(TABLES), "Unexpected table set or order")
+        current["workset"] = {
+            table: (data["rows"], count(data["base_source_bytes"]), count(data["index_bundle_bytes"]))
+            for table, data in tables.items()
+        }
         check(len(current["boot_sha256"]) == 64 and (inputs is None or inputs == current),
-              "Changed boot, inputs, binaries, environment, results or routes")
+              "Changed boot, inputs, table sizes, binaries, environment, results or routes")
         inputs = current
         observations.append((*measurement_window(report), summarize(report)))
     return compare(observations)
