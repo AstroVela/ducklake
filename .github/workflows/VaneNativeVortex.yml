@@ -192,6 +192,8 @@ jobs:
             2>&1 | tee build/logs/r6-cache-disk-pressure-unit.log
           taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_s3_cache_reinsertion_unit.py \
             2>&1 | tee build/logs/r6-cache-reinsertion-unit.log
+          taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_s3_cache_reinsertion_sql.py \
+            --driver "$PWD/build/runtime/ducklake_vortex_static_b_driver" 2>&1 | tee build/logs/r6-cache-reinsertion-sql.log
           taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_minio_peer_unit.py \
             2>&1 | tee build/logs/r6-minio-peer-unit.log
           taskset -c "$cpus" "$RUNNER_TEMP/r6-sql-venv/bin/python" -I extension/test/vane/test_vane_vortex_remote_static_b_sql.py \

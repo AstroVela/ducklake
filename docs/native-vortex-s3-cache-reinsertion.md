@@ -80,6 +80,7 @@ set -euo pipefail
 cpus=6,7
 runner=test/vane/test_vane_vortex_s3_cache_disk_pressure.py
 taskset -c "$cpus" python -I test/vane/test_vane_vortex_s3_cache_reinsertion_unit.py
+taskset -c "$cpus" python -I test/vane/test_vane_vortex_s3_cache_reinsertion_sql.py --driver "$DRIVER"
 reports=()
 run_reinsertion_pair() {
     local order="$1" every="$2" round="$3" policy name
