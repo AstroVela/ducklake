@@ -457,7 +457,7 @@ class CapacityProofTests(unittest.TestCase):
         start.update(dict.fromkeys(d.p.RESOURCE_BYTES, 0))
         end = deepcopy(start)
         end.update(opened=False, disk_hits={"entries": 1, "bytes": 4096},
-                   memory_used_bytes=4136, device_read_request_bytes=8192)
+                   memory_used_bytes=4136, disk_hit_aligned_bytes=8192, device_read_request_bytes=8192)
         self.assertEqual(d.p.delta(start, end, recovered=True)["disk_hits"]["entries"], 1)
         with self.assertRaisesRegex(ContractError, "PRESSURE_NO_COLD_FILL"):
             d.p.delta(start, end)

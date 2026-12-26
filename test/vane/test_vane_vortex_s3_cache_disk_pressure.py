@@ -237,7 +237,8 @@ class DiskPressureWorkload(p.PressureWorkload):
         # Reclaim and the last device flush can extend past the last SQL sample.
         final = run["closed_stats"] = json.loads(sql("VORTEX CACHE CLOSE STATS"))
         require(final["opened"] is False and final["pid"] == previous["pid"] and final["budget"] == w.CACHE_BYTES
-                and all(final[k] == previous[k] for k in (*p.COUNTERS, "memory_evictions", "memory_used_bytes"))
+                and all(final[k] == previous[k] for k in (*p.COUNTERS, "memory_evictions", "memory_used_bytes",
+                                                         "disk_hit_aligned_bytes"))
                 and all(final[k] >= previous[k] for k in p.CUMULATIVE), "DISK_EXPERIMENT_CLOSE")
         final.update(p.rss(final["pid"]))
         p.check_reinsertion(previous, final)
@@ -246,13 +247,14 @@ class DiskPressureWorkload(p.PressureWorkload):
             require(decisions is None, "DISK_UNEXPECTED_REINSERTION")
         else:
             require(decisions["history_bytes"] == run["initial"]["reinsertion"]["history_bytes"] > 0
-                    and (self.args.reinsertion == "deferred" or decisions["deferred"] == 0)
+                    and (self.args.reinsertion == "deferred" or decisions["deferred"] == decisions["reserved_skips"] == 0)
                     and decisions["selected_aligned_bytes"] <= final["source_fills"]["bytes"] // 2,
                     "DISK_REINSERTION_BUDGET")
             reads = decisions["copy_read_request_bytes"]
             from_disk = decisions["enqueued_aligned_bytes"] - decisions["eviction_aligned_bytes"]
-            require(from_disk <= reads <= final["device_read_request_bytes"]
-                    - run["initial"]["device_read_request_bytes"] and reads % 4096 == 0, "DISK_COPY_READS")
+            total = final["device_read_request_bytes"] - run["initial"]["device_read_request_bytes"]
+            require(from_disk <= reads <= total - final["disk_hit_aligned_bytes"]
+                    and reads % 4096 == 0, "DISK_COPY_READS")
             if run["scenario"] == "disk" and self.args.query_count == w.QUERY_ROWS:
                 require(decisions["enqueue_attempts"] > 0, "DISK_NO_COPY_ATTEMPT")
 

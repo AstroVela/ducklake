@@ -25,7 +25,7 @@ TIERS = ("memory_hits", "disk_hits", "source_fills")
 IO = ("device_read_request_bytes", "device_write_request_bytes")
 DECISIONS = (
     "examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes",
-    "deferred", "eviction_enqueues", "enqueued_aligned_bytes", "copy_read_request_bytes",
+    "reserved_skips", "deferred", "eviction_enqueues", "enqueued_aligned_bytes", "copy_read_request_bytes",
     "eviction_aligned_bytes", "eviction_rehits", "eviction_rehit_aligned_bytes",
     "disk_rehits", "rehit_aligned_bytes", "tracking_gaps",
 )
@@ -40,12 +40,23 @@ def rate(part, total):
     return round(100 * part / total, 4) if total else None
 
 
+# Uncompressed Foyer entries have a header, key and two u64 length prefixes.
+OVERHEAD = 36 + 40 + 2 * 8
+
+
+def batch(entries, size):
+    # At most one MiB of entry data plus a page for serialization and alignment.
+    return 0 <= entries and entries * 4096 <= size <= entries * (hot.MIB + 4096) and size % 4096 == 0
+
+
+def valid_disk_hits(counter, aligned, reads):
+    entries, payload = counter["entries"], counter["bytes"]
+    return (batch(entries, aligned) and entries <= payload <= entries * hot.MIB
+            and payload + OVERHEAD * entries <= aligned <= min(reads, payload + (OVERHEAD + 4095) * entries))
+
+
 def valid_copy_transition(before, after):
     """Validate the prefix seen by one query, including both copy paths."""
-    def batch(entries, size):
-        # At most one MiB of entry data plus a page for serialization and alignment.
-        return 0 <= entries and entries * 4096 <= size <= entries * (hot.MIB + 4096) and size % 4096 == 0
-
     def paths(s):
         ram = (s["eviction_enqueues"], s["eviction_aligned_bytes"],
                s["eviction_rehits"], s["eviction_rehit_aligned_bytes"])
@@ -54,6 +65,7 @@ def valid_copy_transition(before, after):
 
     if not (after["tracking_gaps"] == 0 and after["eviction_enqueues"] <= after["deferred"] <= after["examined"]
             and after["selected"] + after["over_budget"] <= after["examined"]
+            and after["reserved_skips"] - before["reserved_skips"] <= after["over_budget"] - before["over_budget"]
             and batch(after["selected"] - after["enqueue_attempts"],
                       after["selected_aligned_bytes"] - after["enqueued_aligned_bytes"])):
         return False
@@ -65,17 +77,14 @@ def valid_copy_transition(before, after):
     return True
 
 
-def valid_copy_sample(before, after, fill_bytes, disk_entries, disk_bytes, device_reads):
+def valid_copy_sample(before, after, fill_bytes, disk_entries, disk_bytes, disk_aligned):
     """Only credit already-earned writes and this query's verified disk resolutions."""
     hits = after["disk_rehits"] - before["disk_rehits"]
     used = after["rehit_aligned_bytes"] - before["rehit_aligned_bytes"]
     others = disk_entries - hits
-    # Each entry carries a 36-byte header, a 40-byte key and two u64
-    # length prefixes. Foyer rounds each uncompressed entry to 4 KiB.
-    overhead = 36 + 40 + 2 * 8
-    least = max(hits, disk_bytes - others * hot.MIB) + overhead * hits
-    most = min(hits * hot.MIB, disk_bytes - others) + (overhead + 4095) * hits
-    return (0 <= hits <= disk_entries and least <= used <= min(device_reads, most)
+    least = max(hits, disk_bytes - others * hot.MIB) + OVERHEAD * hits
+    most = min(hits * hot.MIB, disk_bytes - others) + (OVERHEAD + 4095) * hits
+    return (0 <= hits <= disk_entries and least <= used <= most and batch(others, disk_aligned - used)
             and after["selected_aligned_bytes"] <= fill_bytes // 2
             and after["enqueued_aligned_bytes"] - after["eviction_aligned_bytes"]
             <= after["copy_read_request_bytes"] and after["copy_read_request_bytes"] % 4096 == 0)
@@ -152,28 +161,36 @@ def write_cost(run, policy, samples):
                   and all(count(current[k]) >= previous[k] for k in DECISIONS),
                   "Reinsertion counters missing or decreased")
             check(valid_copy_transition(previous, current), "Invalid copy transition")
-            entries = payload = reads = 0
+            entries = payload = aligned = 0
             if i < len(samples):
                 sample = samples[i]["cache"]
                 filled += sample["source_fills"]["bytes"]
                 entries, payload = (sample["disk_hits"][k] for k in ("entries", "bytes"))
-                reads = sample[IO[0]]
-            check(valid_copy_sample(previous, current, filled, entries, payload, reads),
+                aligned = sample["disk_hit_aligned_bytes"]
+            check(valid_copy_sample(previous, current, filled, entries, payload, aligned),
                   "Invalid copy budget or rehits exceed verified disk hits")
             previous = current
         totals.update({k: count(after[k]) for k in DECISIONS})
-        check(policy == "deferred" or not after["deferred"], "Invalid deferred count")
+        check(policy == "deferred" or not (after["deferred"] or after["reserved_skips"]), "Invalid deferred count")
     copies, hits = totals["enqueue_attempts"], totals["disk_rehits"]
     queued, useful = totals["enqueued_aligned_bytes"], totals["rehit_aligned_bytes"]
     reads = totals["copy_read_request_bytes"]
     ram, ram_hits = totals["eviction_enqueues"], totals["eviction_rehits"]
-    check(queued - totals["eviction_aligned_bytes"] <= reads <= totals[IO[0]] and reads % 4096 == 0,
+    foreground = totals["disk_hit_aligned_bytes"] = count(final["disk_hit_aligned_bytes"])
+    check(count(initial["disk_hit_aligned_bytes"]) == 0
+          and foreground == sum(count(s["cache"]["disk_hit_aligned_bytes"]) for s in samples)
+          and all(valid_disk_hits(c["disk_hits"], c["disk_hit_aligned_bytes"], c[IO[0]])
+                  for c in (s["cache"] for s in samples)), "Invalid foreground disk reads")
+    # Copy IO and device stats can be sampled at slightly different instants.
+    # Only compare them once all background work has drained.
+    check(queued - totals["eviction_aligned_bytes"] <= reads <= totals[IO[0]] - foreground and reads % 4096 == 0,
           "Invalid copy reads")
     totals["eviction_rehit_pct"] = rate(ram_hits, ram)
     totals["immediate_rehit_pct"] = rate(hits - ram_hits, copies - ram)
     totals.update(unhit_copies=copies - hits, unhit_aligned_bytes=queued - useful,
                   disk_rehit_pct=rate(hits, copies), rehit_byte_pct=rate(useful, queued),
-                  noncopy_device_read_request_bytes=totals[IO[0]] - reads)
+                  noncopy_device_read_request_bytes=totals[IO[0]] - reads,
+                  other_device_read_request_bytes=totals[IO[0]] - reads - foreground)
     return totals
 
 
@@ -315,7 +332,8 @@ def compare(observations):
                       "background_repeated_bytes", "sweep_bytes", "disk_worker_bytes", "peak_worker_hwm_bytes",
                       "device_read_request_bytes", "device_write_request_bytes", "fill_bytes", "write_amplification",
                       "enqueue_attempts", "disk_rehits", "unhit_copies", "unhit_aligned_bytes",
-                      "copy_read_request_bytes", "noncopy_device_read_request_bytes"):
+                      "copy_read_request_bytes", "noncopy_device_read_request_bytes", "disk_hit_aligned_bytes",
+                      "other_device_read_request_bytes"):
                 for policy in POLICIES:
                     pair[k + "_" + policy] = arms[reverse, policy][k]
                 for candidate, base in (("recent", "off"), ("deferred", "off"), ("deferred", "recent")):

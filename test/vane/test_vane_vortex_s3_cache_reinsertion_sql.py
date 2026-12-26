@@ -34,7 +34,8 @@ def exercise(sql):
             for first, snapshot in ((True, opened["initial"]), (False, json.loads(sql(CACHE_STATS))),
                                     (False, json.loads(sql("VORTEX CACHE CLOSE STATS")))):
                 require(snapshot["opened"] is first and snapshot["pid"] == pid and snapshot["budget"] == CACHE_BYTES
-                        and snapshot["reinsertion"] == expected, "WRONG_CACHE_STATS")
+                        and snapshot["reinsertion"] == expected and snapshot["disk_hit_aligned_bytes"] == 0,
+                        "WRONG_CACHE_STATS")
     # Opening via the original stats probe must never inherit the last policy.
     default = json.loads(sql(CACHE_STATS))
     require(default["pid"] == pid and default["opened"] and default["reinsertion"] is None, "WRONG_DEFAULT_CACHE")

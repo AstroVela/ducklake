@@ -93,6 +93,10 @@ class ComparisonDriverTests(unittest.TestCase):
                 close(**bad)
         with self.assertRaisesRegex(ContractError, "REINSERTION_REGRESSION"):
             close(reinsertion={**previous["reinsertion"], "examined": 1, "selected": 1, "selected_aligned_bytes": 4096})
+        previous.update(disk_hits={"entries": 1, "bytes": 1024}, disk_hit_aligned_bytes=4096)
+        with self.assertRaisesRegex(ContractError, "DISK_COPY_READS"):
+            close()
+        previous["device_read_request_bytes"] += 4096
         previous["reinsertion"].update(enqueue_attempts=0, enqueued_aligned_bytes=0)
         with self.assertRaisesRegex(ContractError, "DISK_NO_COPY_ATTEMPT"):
             close()
@@ -145,6 +149,8 @@ class WriteMeasurementTests(unittest.TestCase):
     def test_verified_hits_and_bytes_use_published_generations(self):
         for counters in (self.run_record["closed_stats"], self.samples[0]["cache"]):
             counters["disk_hits"] = {"entries": 3, "bytes": 12000}
+            counters["disk_hit_aligned_bytes"] = 3 * 4096
+            counters["device_read_request_bytes"] += 2 * 4096
             counters.get("reinsertion_totals", counters["reinsertion"]).update(
                 disk_rehits=1, rehit_aligned_bytes=4096, eviction_enqueues=1, deferred=4, copy_read_request_bytes=0,
                 eviction_rehits=1, eviction_rehit_aligned_bytes=4096, eviction_aligned_bytes=4096,
@@ -154,13 +160,41 @@ class WriteMeasurementTests(unittest.TestCase):
         self.assertEqual(cost["rehit_byte_pct"], 100)
         self.assertEqual(cost["eviction_rehit_pct"], 100)
         self.assertIsNone(cost["immediate_rehit_pct"])
-        self.assertEqual(cost["noncopy_device_read_request_bytes"], 4096)
+        self.assertEqual(cost["noncopy_device_read_request_bytes"], 3 * 4096)
+        self.assertEqual(cost["disk_hit_aligned_bytes"], 3 * 4096)
+        self.assertEqual(cost["other_device_read_request_bytes"], 0)
         self.assertEqual(cost["unhit_copies"], 0)
         with self.assertRaisesRegex(ValueError, "deferred count"):
             a.write_cost(self.run_record, "recent", self.samples)
         self.samples[0]["cache"]["disk_hits"] = self.run_record["closed_stats"]["disk_hits"] = {"entries": 0, "bytes": 0}
         with self.assertRaisesRegex(ValueError, "exceed verified"):
             a.write_cost(self.run_record, "deferred", self.samples)
+
+    def test_copy_reads_cannot_also_pay_for_foreground_disk_hits(self):
+        end, sample = self.run_record["closed_stats"], self.samples[0]["cache"]
+        for s in (end, sample):
+            s.update(disk_hits={"entries": 1, "bytes": 1024}, disk_hit_aligned_bytes=4096)
+            s.get("reinsertion_totals", s["reinsertion"]).update(disk_rehits=1, rehit_aligned_bytes=4096)
+        with self.assertRaisesRegex(ValueError, "Invalid copy reads"):
+            a.write_cost(self.run_record, "recent", self.samples)
+        # The device counter may be sampled just before background completion.
+        end["device_read_request_bytes"] += 4096
+        cost = a.write_cost(self.run_record, "recent", self.samples)
+        self.assertEqual(cost["other_device_read_request_bytes"], 0)
+        self.assertEqual(cost["after_last_device_read_request_bytes"], 4096)
+
+    def test_noncopy_hits_need_their_own_device_pages(self):
+        end, sample = self.run_record["closed_stats"], self.samples[0]["cache"]
+        for s in (end, sample):
+            s.update(disk_hits={"entries": 3, "bytes": 12000}, disk_hit_aligned_bytes=3 * 4096)
+        end["device_read_request_bytes"] += 3 * 4096
+        with self.assertRaisesRegex(ValueError, "Invalid foreground disk reads"):
+            a.write_cost(self.run_record, "recent", self.samples)
+        sample["device_read_request_bytes"] += 2 * 4096
+        self.assertEqual(a.write_cost(self.run_record, "recent", self.samples)["disk_hit_aligned_bytes"], 12288)
+        end["disk_hit_aligned_bytes"] += 4096
+        with self.assertRaisesRegex(ValueError, "Invalid foreground disk reads"):
+            a.write_cost(self.run_record, "recent", self.samples)
 
     def test_unpublished_writes_and_missing_sequences_fail_both_checks(self):
         seed = [[1, 4]]
@@ -191,11 +225,14 @@ class WriteMeasurementTests(unittest.TestCase):
         end["disk_hits"] = {"entries": 1, "bytes": 1024}
         early = deepcopy(self.run_record["initial"])
         early["disk_hits"] = end["disk_hits"]
+        early["disk_hit_aligned_bytes"] = end["disk_hit_aligned_bytes"] = 4096
+        early["device_read_request_bytes"] += 4096
+        end["device_read_request_bytes"] += 4096
         for s in (early["reinsertion"], self.samples[0]["cache"]["reinsertion_totals"], end["reinsertion"]):
             s.update(disk_rehits=1, rehit_aligned_bytes=4096)
         with self.assertRaisesRegex(ContractError, "PRESSURE_REHIT_TRANSITION"):
             d.p.check_reinsertion(self.run_record["initial"], early)
-        early.update(device_read_request_bytes=0, device_write_request_bytes=0,
+        early.update(device_read_request_bytes=4096, device_write_request_bytes=0,
                      reinsertion_totals=early["reinsertion"])
         with self.assertRaisesRegex(ValueError, "Invalid copy transition"):
             a.write_cost(self.run_record, "recent", [{"cache": early}, *self.samples])
@@ -221,6 +258,7 @@ class WriteMeasurementTests(unittest.TestCase):
         end["disk_hits"] = {"entries": 1, "bytes": 1024}
         early = deepcopy(self.run_record["initial"])
         early["disk_hits"] = end["disk_hits"]
+        early["disk_hit_aligned_bytes"] = end["disk_hit_aligned_bytes"] = 4096
         early["device_read_request_bytes"] += 8192
         early["reinsertion"].update(examined=1, selected=1, selected_aligned_bytes=4096,
                                     enqueue_attempts=1, enqueued_aligned_bytes=4096, copy_read_request_bytes=4096)
@@ -240,11 +278,11 @@ class WriteMeasurementTests(unittest.TestCase):
         hit = dict(start, examined=1, selected=1, selected_aligned_bytes=aligned, enqueue_attempts=1,
                    enqueued_aligned_bytes=aligned, disk_rehits=1, rehit_aligned_bytes=aligned,
                    copy_read_request_bytes=aligned)
-        self.assertTrue(a.valid_copy_sample(start, hit, aligned * 2, 1, a.hot.MIB, aligned * 2))
-        self.assertFalse(a.valid_copy_sample(start, hit, aligned * 2, 1, 4096, aligned * 2))
+        self.assertTrue(a.valid_copy_sample(start, hit, aligned * 2, 1, a.hot.MIB, aligned))
+        self.assertFalse(a.valid_copy_sample(start, hit, aligned * 2, 1, 4096, aligned))
         self.assertFalse(a.valid_copy_sample(start, hit, aligned * 2, 1, a.hot.MIB, 8192))
         self.assertFalse(a.valid_copy_sample(start, {**hit, "copy_read_request_bytes": 0},
-                                             aligned * 2, 1, a.hot.MIB, aligned * 2))
+                                             aligned * 2, 1, a.hot.MIB, aligned))
 
     def test_publication_audit_samples_only_after_write_progress(self):
         class Blocks:
@@ -271,7 +309,7 @@ class WriteMeasurementTests(unittest.TestCase):
         for change in ({"enqueue_attempts": 3}, {"over_budget": 7}, {"selected_aligned_bytes": 16384},
                        {"selected_aligned_bytes": 4095}, {"selected": False}, {"history_bytes": 0},
                        {"tracking_gaps": 1}, {"disk_rehits": 1}, {"rehit_aligned_bytes": 4096},
-                       {"copy_read_request_bytes": 8192}, {"eviction_enqueues": 2}, {"deferred": 1},
+                       {"copy_read_request_bytes": 8192}, {"eviction_enqueues": 2}, {"deferred": 1}, {"reserved_skips": 1},
                        {"eviction_rehits": 1}, {"eviction_aligned_bytes": 4096},
                        {"enqueued_aligned_bytes": 12288}):
             other = deepcopy(self.run_record)
@@ -345,6 +383,7 @@ class MatchedRunsTests(unittest.TestCase):
                        reverse=i > 2, reinsertion=policy, hot_p95_ms={"off": 100, "recent": 50, "deferred": 40}[policy],
                        hot_bursts=0, enqueue_attempts=0, disk_rehits=0, unhit_copies=0, unhit_aligned_bytes=0,
                        copy_read_request_bytes=0, noncopy_device_read_request_bytes=64,
+                       disk_hit_aligned_bytes=0, other_device_read_request_bytes=64,
                        hot_gets=0, hot_bytes=0, background_bytes=22, background_gets=2,
                        background_repeated_bytes=4, sweep_bytes=22, disk_worker_bytes=32,
                        peak_worker_hwm_bytes=4096, device_read_request_bytes=64,

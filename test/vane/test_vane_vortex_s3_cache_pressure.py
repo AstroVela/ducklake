@@ -17,12 +17,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
-from vortex_reinsertion import DECISIONS as REINSERTION, valid_copy_sample, valid_copy_transition
+from vortex_reinsertion import DECISIONS as REINSERTION, valid_copy_sample, valid_copy_transition, valid_disk_hits
 from vortex_remote_backend import require
 
 
 COUNTERS = ("memory_hits", "disk_hits", "source_fills")
-CUMULATIVE = ("memory_evictions", "device_read_request_bytes", "device_write_request_bytes")
+CUMULATIVE = ("memory_evictions", "device_read_request_bytes", "device_write_request_bytes", "disk_hit_aligned_bytes")
 RESOURCE_BYTES = ("memory_used_bytes", "allocated_bytes", "worker_rss_bytes", "worker_hwm_bytes")
 MODES = ("timed", "diagnostic")
 HOT = w.HOT_QUERIES
@@ -101,6 +101,7 @@ def validate_snapshot(current, cache, *, initial):
     require(current["memory_used_bytes"] <= w.CACHE_BYTES["ram"], "PRESSURE_RAM_BUDGET")
     if initial:
         require(current["memory_used_bytes"] == current["memory_evictions"] == 0, "PRESSURE_NEW_CACHE_RAM")
+        require(current["disk_hit_aligned_bytes"] == 0, "PRESSURE_NEW_CACHE_COUNTERS")
     else:
         require(current["memory_used_bytes"] > 0, "PRESSURE_EMPTY_CACHE")
     info = (cache / "blocks").stat()
@@ -120,9 +121,9 @@ def check_reinsertion(before, after):
             and all(type(current[k]) is int and current[k] >= previous[k] >= 0 for k in REINSERTION),
             "PRESSURE_REINSERTION_REGRESSION")
     entries, size = (after["disk_hits"][k] - before["disk_hits"][k] for k in ("entries", "bytes"))
-    reads = after["device_read_request_bytes"] - before["device_read_request_bytes"]
+    aligned = after["disk_hit_aligned_bytes"] - before["disk_hit_aligned_bytes"]
     require(valid_copy_transition(previous, current)
-            and valid_copy_sample(previous, current, after["source_fills"]["bytes"], entries, size, reads),
+            and valid_copy_sample(previous, current, after["source_fills"]["bytes"], entries, size, aligned),
             "PRESSURE_REHIT_TRANSITION")
 
 
@@ -151,6 +152,8 @@ def delta(before, after, *, recovered=False):
             )
         else:
             require(change["source_fills"]["entries"] > 0, "PRESSURE_NO_COLD_FILL")
+    require(valid_disk_hits(change["disk_hits"], change["disk_hit_aligned_bytes"], change["device_read_request_bytes"]),
+            "PRESSURE_DISK_READS")
     return change
 
 
