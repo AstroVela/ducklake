@@ -25,7 +25,8 @@ TIERS = ("memory_hits", "disk_hits", "source_fills")
 IO = ("device_read_request_bytes", "device_write_request_bytes")
 DECISIONS = (
     "examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes",
-    "reserved_skips", "deferred", "eviction_enqueues", "enqueued_aligned_bytes", "copy_read_request_bytes",
+    "reserved_skips", "deferred", "eviction_enqueues", "enqueued_aligned_bytes",
+    "copy_read_requests", "copy_read_request_bytes",
     "eviction_aligned_bytes", "eviction_rehits", "eviction_rehit_aligned_bytes",
     "disk_rehits", "rehit_aligned_bytes", "tracking_gaps",
 )
@@ -70,12 +71,14 @@ def valid_disk_hits(counter, aligned, reads):
 
 
 def valid_copy_reads(stats, nonforeground=None):
-    # At most one device load per selected entry. RAM submissions do no IO
-    # until the write. A failed or cancelled load may have no submission.
-    reads = stats["copy_read_request_bytes"]
-    ram = stats["eviction_aligned_bytes"]
-    return (reads % 4096 == 0 and stats["enqueued_aligned_bytes"] - ram <= reads
-            <= stats["selected_aligned_bytes"] - ram and (nonforeground is None or reads <= nonforeground))
+    # A disk selection may still be waiting for its device request.
+    # A completed load may be stale or waiting for submission.
+    loaded, size = stats["copy_read_requests"], stats["copy_read_request_bytes"]
+    ram, resident = stats["eviction_enqueues"], stats["eviction_aligned_bytes"]
+    return (batch(loaded, size)
+            and batch(stats["selected"] - ram - loaded, stats["selected_aligned_bytes"] - resident - size)
+            and batch(loaded - (stats["enqueue_attempts"] - ram), size - (stats["enqueued_aligned_bytes"] - resident))
+            and (nonforeground is None or size <= nonforeground))
 
 
 def valid_credit(before, after, fills):
@@ -100,13 +103,16 @@ def valid_copy_transition(before, after):
     selected_bytes = after["selected_aligned_bytes"] - before["selected_aligned_bytes"]
     ram = after["eviction_enqueues"] - before["eviction_enqueues"]
     ram_bytes = after["eviction_aligned_bytes"] - before["eviction_aligned_bytes"]
+    examined = after["examined"] - before["examined"]
+    deferred = after["deferred"] - before["deferred"]
     # RAM selection and submission share the statistics lock. A disk load
     # can complete later, but its selection can never fund a RAM submission.
     if not (after["tracking_gaps"] == 0 and after["eviction_enqueues"] <= after["deferred"]
-            and after["deferred"] - before["deferred"] <= after["examined"] - before["examined"]
-            and after["deferred"] + after["enqueue_attempts"] - after["eviction_enqueues"] <= after["examined"]
+            and selected - ram <= examined - deferred
             and after["selected"] + after["over_budget"] <= after["examined"]
             and batch(selected - ram, selected_bytes - ram_bytes)
+            and batch(after["copy_read_requests"] - before["copy_read_requests"],
+                      after["copy_read_request_bytes"] - before["copy_read_request_bytes"])
             and after["reserved_skips"] - before["reserved_skips"] <= after["over_budget"] - before["over_budget"]
             and batch(after["selected"] - after["enqueue_attempts"],
                       after["selected_aligned_bytes"] - after["enqueued_aligned_bytes"])):
@@ -232,6 +238,8 @@ def write_cost(run, policy, samples):
     totals["eviction_rehit_pct"] = rate(ram_hits, ram)
     totals["immediate_rehit_pct"] = rate(hits - ram_hits, copies - ram)
     totals.update(unhit_copies=copies - hits, unhit_aligned_bytes=queued - useful,
+                  unreturned_copy_reads=totals["copy_read_requests"] - (hits - ram_hits),
+                  unreturned_copy_read_bytes=reads - (useful - totals["eviction_rehit_aligned_bytes"]),
                   disk_rehit_pct=rate(hits, copies), rehit_byte_pct=rate(useful, queued),
                   noncopy_device_read_request_bytes=totals[IO[0]] - reads,
                   other_device_read_request_bytes=totals[IO[0]] - reads - foreground)
@@ -376,7 +384,8 @@ def compare(observations):
                       "background_repeated_bytes", "sweep_bytes", "disk_worker_bytes", "peak_worker_hwm_bytes",
                       "device_read_request_bytes", "device_write_request_bytes", "fill_bytes", "write_amplification",
                       "enqueue_attempts", "disk_rehits", "unhit_copies", "unhit_aligned_bytes",
-                      "copy_read_request_bytes", "noncopy_device_read_request_bytes", "disk_hit_aligned_bytes",
+                      "copy_read_requests", "copy_read_request_bytes", "unreturned_copy_reads",
+                      "unreturned_copy_read_bytes", "noncopy_device_read_request_bytes", "disk_hit_aligned_bytes",
                       "other_device_read_request_bytes"):
                 for policy in POLICIES:
                     pair[k + "_" + policy] = arms[reverse, policy][k]

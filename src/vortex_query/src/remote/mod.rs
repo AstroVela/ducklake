@@ -559,6 +559,7 @@ fn cache_snapshot(stats: TieredReadStats, opened: bool) -> serde_json::Value {
             "eviction_rehits": s.eviction_rehits,
             "eviction_rehit_aligned_bytes": s.eviction_rehit_aligned_bytes,
             "enqueued_aligned_bytes": s.enqueued_aligned_bytes,
+            "copy_read_requests": s.copy_read_requests,
             "copy_read_request_bytes": s.copy_read_request_bytes,
             "disk_rehits": s.disk_rehits,
             "rehit_aligned_bytes": s.rehit_aligned_bytes,

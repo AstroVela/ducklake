@@ -76,7 +76,7 @@ class ComparisonDriverTests(unittest.TestCase):
         previous["device_read_request_bytes"] = 4096
         previous["reinsertion"].update(examined=5, selected=2, selected_aligned_bytes=8192, credit_bytes=4096,
                                        enqueue_attempts=1,
-                                       enqueued_aligned_bytes=4096, copy_read_request_bytes=4096)
+                                       enqueued_aligned_bytes=4096, copy_read_requests=1, copy_read_request_bytes=4096)
 
         def close(**kwargs):
             def sql(command):
@@ -105,7 +105,8 @@ class ComparisonDriverTests(unittest.TestCase):
     def test_per_query_reinsertion_totals_are_monotone_and_kept_for_audit(self):
         before = {**initial("recent"), "opened": False, **dict.fromkeys(d.p.RESOURCE_BYTES, 4096)}
         before["reinsertion"].update(examined=5, over_budget=1, selected=2, selected_aligned_bytes=8192,
-                                     enqueue_attempts=1, enqueued_aligned_bytes=4096, copy_read_request_bytes=4096)
+                                     enqueue_attempts=1, enqueued_aligned_bytes=4096, copy_read_requests=1,
+                                     copy_read_request_bytes=4096)
         before["source_fills"] = {"entries": 4, "bytes": 16384}
         after = {**before, "memory_hits": {"entries": 1, "bytes": 512}}
         self.assertEqual(d.p.delta(before, after)["reinsertion_totals"], before["reinsertion"])
@@ -128,7 +129,8 @@ class WriteMeasurementTests(unittest.TestCase):
         end.update(opened=False, memory_used_bytes=4096, device_read_request_bytes=8192, device_write_request_bytes=32768)
         end["source_fills"] = {"entries": 4, "bytes": 16384}
         end["reinsertion"].update(examined=8, over_budget=2, selected=2, enqueue_attempts=1,
-                                  selected_aligned_bytes=8192, enqueued_aligned_bytes=4096, copy_read_request_bytes=4096)
+                                  selected_aligned_bytes=8192, enqueued_aligned_bytes=4096, copy_read_requests=1,
+                                  copy_read_request_bytes=4096)
         self.run_record = {"cache_open": {"pid": before["pid"]}, "initial": before, "closed_stats": end}
         self.samples = [{"cache": {**end, "device_read_request_bytes": 4096, "memory_used_bytes": 4096,
                                     "worker_hwm_bytes": 16384,
@@ -146,6 +148,8 @@ class WriteMeasurementTests(unittest.TestCase):
         self.assertEqual(cost["disk_rehit_pct"], 0)
         self.assertEqual(cost["unhit_copies"], 1)
         self.assertEqual(cost["noncopy_device_read_request_bytes"], 0)
+        self.assertEqual(cost["unreturned_copy_reads"], 1)
+        self.assertEqual(cost["unreturned_copy_read_bytes"], 4096)
 
     def test_verified_hits_and_bytes_use_published_generations(self):
         for counters in (self.run_record["closed_stats"], self.samples[0]["cache"]):
@@ -154,7 +158,8 @@ class WriteMeasurementTests(unittest.TestCase):
             counters["disk_hit_aligned_bytes"] = 3 * 4096
             counters["device_read_request_bytes"] += 2 * 4096
             counters.get("reinsertion_totals", counters["reinsertion"]).update(
-                disk_rehits=1, rehit_aligned_bytes=4096, eviction_enqueues=1, deferred=4, copy_read_request_bytes=0,
+                disk_rehits=1, rehit_aligned_bytes=4096, eviction_enqueues=1, deferred=4,
+                copy_read_requests=0, copy_read_request_bytes=0,
                 eviction_rehits=1, eviction_rehit_aligned_bytes=4096, eviction_aligned_bytes=4096,
             )
         cost = a.write_cost(self.run_record, "deferred", self.samples)
@@ -257,14 +262,15 @@ class WriteMeasurementTests(unittest.TestCase):
         self.assertFalse(a.valid_copy_sample(decisions(), dict(later, copy_read_request_bytes=4096),
                                              16384, 0, 0, 0))
         # The disk load really can complete one sample later.
-        immediate = dict(pending, enqueue_attempts=1, enqueued_aligned_bytes=8192, copy_read_request_bytes=8192)
+        immediate = dict(pending, enqueue_attempts=1, enqueued_aligned_bytes=8192,
+                         copy_read_requests=1, copy_read_request_bytes=8192)
         self.assertTrue(a.valid_copy_transition(pending, immediate))
 
     def test_each_path_obeys_its_own_submission_count_and_bytes(self):
         start = decisions()
         sent = dict(start, examined=5, selected=3, selected_aligned_bytes=16384,
                     enqueue_attempts=3, enqueued_aligned_bytes=16384, deferred=1,
-                    eviction_enqueues=1, eviction_aligned_bytes=8192, copy_read_request_bytes=8192)
+                    eviction_enqueues=1, eviction_aligned_bytes=8192, copy_read_requests=2, copy_read_request_bytes=8192)
         hit = dict(sent, disk_rehits=1, rehit_aligned_bytes=8192, eviction_rehits=1,
                    eviction_rehit_aligned_bytes=8192)
         self.assertTrue(a.valid_copy_transition(start, sent))
@@ -284,7 +290,8 @@ class WriteMeasurementTests(unittest.TestCase):
         early["disk_hit_aligned_bytes"] = end["disk_hit_aligned_bytes"] = 4096
         early["device_read_request_bytes"] += 8192
         early["reinsertion"].update(examined=1, selected=1, selected_aligned_bytes=4096,
-                                    enqueue_attempts=1, enqueued_aligned_bytes=4096, copy_read_request_bytes=4096)
+                                    enqueue_attempts=1, enqueued_aligned_bytes=4096,
+                                    copy_read_requests=1, copy_read_request_bytes=4096)
         for s in (early["reinsertion"], self.samples[0]["cache"]["reinsertion_totals"], end["reinsertion"]):
             s.update(disk_rehits=1, rehit_aligned_bytes=4096)
         end["device_read_request_bytes"] += 8192
@@ -300,7 +307,7 @@ class WriteMeasurementTests(unittest.TestCase):
         aligned = a.hot.MIB + 4096
         hit = dict(start, examined=1, selected=1, selected_aligned_bytes=aligned, enqueue_attempts=1,
                    enqueued_aligned_bytes=aligned, disk_rehits=1, rehit_aligned_bytes=aligned,
-                   copy_read_request_bytes=aligned)
+                   copy_read_requests=1, copy_read_request_bytes=aligned)
         self.assertTrue(a.valid_copy_sample(start, hit, aligned * 2, 1, a.hot.MIB, aligned))
         self.assertFalse(a.valid_copy_sample(start, hit, aligned * 2, 1, 4096, aligned))
         self.assertFalse(a.valid_copy_sample(start, hit, aligned * 2, 1, a.hot.MIB, 8192))
@@ -308,14 +315,25 @@ class WriteMeasurementTests(unittest.TestCase):
                                              aligned * 2, 1, a.hot.MIB, aligned))
 
     def test_only_immediate_selections_can_pay_for_copy_reads(self):
-        ram = dict(decisions(), selected_aligned_bytes=8192, enqueued_aligned_bytes=8192,
-                   eviction_aligned_bytes=8192)
+        ram = dict(decisions(), selected=1, selected_aligned_bytes=8192, enqueue_attempts=1, enqueued_aligned_bytes=8192,
+                   eviction_enqueues=1, eviction_aligned_bytes=8192)
         self.assertTrue(a.valid_copy_reads(ram, 4096))
-        self.assertFalse(a.valid_copy_reads(dict(ram, copy_read_request_bytes=4096), 4096))
-        pending = dict(ram, selected_aligned_bytes=16384)
-        for loaded in (0, 4096, 8192):
-            self.assertTrue(a.valid_copy_reads(dict(pending, copy_read_request_bytes=loaded), 65536))
-        self.assertFalse(a.valid_copy_reads(dict(pending, copy_read_request_bytes=12288), 65536))
+        self.assertFalse(a.valid_copy_reads(dict(ram, copy_read_requests=1, copy_read_request_bytes=4096), 4096))
+        pending = dict(ram, selected=2, selected_aligned_bytes=16384)
+        self.assertTrue(a.valid_copy_reads(pending, 65536))
+        for loaded, valid in ((0, False), (4096, False), (8192, True), (12288, False)):
+            active = dict(pending, copy_read_requests=1, copy_read_request_bytes=loaded)
+            self.assertEqual(a.valid_copy_reads(active, 65536), valid)
+
+    def test_deferred_decision_cannot_fund_a_disk_read(self):
+        old = decisions()
+        bad = dict(old, examined=1, deferred=1, selected=1, selected_aligned_bytes=8192,
+                   copy_read_requests=1, copy_read_request_bytes=8192)
+        self.assertFalse(a.valid_copy_transition(old, bad))
+        self.assertTrue(a.valid_copy_transition(old, dict(bad, deferred=0)))
+        # A previous real selection can complete while only RAM decisions are made.
+        prior = dict(old, examined=1, selected=1, selected_aligned_bytes=8192)
+        self.assertTrue(a.valid_copy_transition(prior, dict(bad, examined=2)))
 
     def test_caps_apply_to_each_disk_hit_group(self):
         large = a.hot.MIB + 4096
@@ -448,7 +466,8 @@ class MatchedRunsTests(unittest.TestCase):
             row = dict(background_order="natural", hot_every=20, hot_shift=0, probe_after="fill",
                        reverse=i > 2, reinsertion=policy, hot_p95_ms={"off": 100, "recent": 50, "deferred": 40}[policy],
                        hot_bursts=0, enqueue_attempts=0, disk_rehits=0, unhit_copies=0, unhit_aligned_bytes=0,
-                       copy_read_request_bytes=0, noncopy_device_read_request_bytes=64,
+                       copy_read_requests=0, copy_read_request_bytes=0, noncopy_device_read_request_bytes=64,
+                       unreturned_copy_reads=0, unreturned_copy_read_bytes=0,
                        disk_hit_aligned_bytes=0, other_device_read_request_bytes=64,
                        hot_gets=0, hot_bytes=0, background_bytes=22, background_gets=2,
                        background_repeated_bytes=4, sweep_bytes=22, disk_worker_bytes=32,
