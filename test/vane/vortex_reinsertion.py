@@ -187,6 +187,32 @@ def check_inventory(report, index, cost):
     check(covered == last, "Incomplete publication history")
 
 
+def retired_unhit_min(inventory, samples, cost):
+    """Conservative lower bounds per copy path in the serial pressure worker."""
+    # check_inventory has established one sequence per fill and rewrite.
+    # A fill is recorded before delivering its result. The rewriter samples
+    # attempts under its enqueue lock. At each completed SQL boundary we
+    # therefore know a sequence prefix, but not the order within the SQL.
+    last_absent = inventory["end"][0][0] - 1
+    fills = inventory["seed"][0][1]
+    early = ram = 0
+    for sample in samples:
+        cache = sample["cache"]
+        fills += cache["source_fills"]["entries"]
+        decisions = cache.get("reinsertion_totals", {})
+        submitted = decisions.get("enqueue_attempts", 0)
+        if fills + submitted > last_absent:
+            break  # Exclude the entire interval crossing the first surviving sequence.
+        early, ram = submitted, decisions.get("eviction_enqueues", 0)
+
+    # Give every observed return, even a later one, to the early copies
+    # of its path first. No assumption about the lifetime of the others.
+    missed_ram = max(0, ram - cost["eviction_rehits"])
+    missed_disk = max(0, early - ram - (cost["disk_rehits"] - cost["eviction_rehits"]))
+    return dict(unhit_retired_min=missed_ram + missed_disk, unhit_retired_ram_min=missed_ram,
+                unhit_retired_immediate_min=missed_disk)
+
+
 def write_cost(run, policy, samples):
     """Whole reopened worker including prime, probe, both sweeps and shutdown."""
     initial, final = run["initial"], run["closed_stats"]
@@ -348,6 +374,8 @@ def summarize(report):
             check("closed_stats" not in run and "initial" not in run, "Timed worker collected cache counters")
     check(cost is not None, "Missing device counters")
     check_inventory(report, index, cost)
+    pressure = (s for phase in index["disk", "diagnostic"].values() for s in phase["samples"])
+    cost.update(retired_unhit_min(report["inventory"], pressure, cost))
     if report["query_count"] == 100 and policy != "off":
         check(cost["enqueue_attempts"] > 0, "No copy attempts under pressure")
 

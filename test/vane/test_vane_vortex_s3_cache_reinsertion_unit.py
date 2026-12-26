@@ -300,6 +300,38 @@ class WriteMeasurementTests(unittest.TestCase):
                 with self.assertRaises(error):
                     validate({**valid, **broken})
 
+    def test_end_of_run_retirement_is_a_lower_bound_per_path(self):
+        def query(fills, attempts, ram):
+            return {"cache": {"source_fills": {"entries": fills},
+                              "reinsertion_totals": {"enqueue_attempts": attempts, "eviction_enqueues": ram}}}
+
+        # Seed 1..4. Complete intervals end at 10, 14, and 18. If sequence
+        # 13 remains, even the submissions in the second interval are unknown.
+        samples = [query(2, 4, 1), query(0, 8, 3), query(2, 10, 4)]
+        inventory = {"seed": [[1, 4]], "end": [[13, 13], [16, 18]]}
+        returns = {"disk_rehits": 3, "eviction_rehits": 2}
+        self.assertEqual(a.retired_unhit_min(inventory, samples, returns), {
+            "unhit_retired_min": 2, "unhit_retired_immediate_min": 2, "unhit_retired_ram_min": 0,
+        })
+        inventory["end"] = [[15, 18]]
+        self.assertEqual(a.retired_unhit_min(inventory, samples, returns), {
+            "unhit_retired_min": 5, "unhit_retired_immediate_min": 4, "unhit_retired_ram_min": 1,
+        })
+        inventory["end"] = [[1, 18]]
+        self.assertEqual(a.retired_unhit_min(inventory, samples, returns)["unhit_retired_min"], 0)
+
+    def test_retirement_excludes_unobserved_write_order_and_late_hits(self):
+        inventory = {"seed": [[1, 4]], "end": [[9, 12]]}
+        first = {"cache": {"source_fills": {"entries": 1},
+                           "reinsertion_totals": {"enqueue_attempts": 3, "eviction_enqueues": 2}}}
+        last = {"cache": {"source_fills": {"entries": 1},
+                          "reinsertion_totals": {"enqueue_attempts": 6, "eviction_enqueues": 3}}}
+        returns = {"disk_rehits": 4, "eviction_rehits": 2}
+        self.assertEqual(a.retired_unhit_min(inventory, [first, last], returns)["unhit_retired_min"], 0)
+        default = [{"cache": {"source_fills": {"entries": 4}}}] * 2
+        self.assertEqual(a.retired_unhit_min(inventory, default, dict(disk_rehits=0, eviction_rehits=0)),
+                         dict(unhit_retired_min=0, unhit_retired_ram_min=0, unhit_retired_immediate_min=0))
+
     def test_recovery_cannot_consume_a_copy_submitted_later(self):
         end = self.run_record["closed_stats"]
         end["disk_hits"] = {"entries": 1, "bytes": 1024}
