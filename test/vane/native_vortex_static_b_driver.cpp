@@ -213,9 +213,23 @@ int main(int argc, char **argv) {
 	std::string sql;
 	while (std::getline(std::cin, sql)) {
 		release_copy_test.store(false);
-		if (sql == "VORTEX CACHE STATS") {
+		const bool open_recent = sql == "VORTEX CACHE OPEN RECENT TIMED" || sql == "VORTEX CACHE OPEN RECENT DIAGNOSTIC";
+		const bool open_deferred =
+		    sql == "VORTEX CACHE OPEN DEFERRED TIMED" || sql == "VORTEX CACHE OPEN DEFERRED DIAGNOSTIC";
+		const bool open_off = sql == "VORTEX CACHE OPEN OFF TIMED" || sql == "VORTEX CACHE OPEN OFF DIAGNOSTIC";
+		const bool open_cache = open_recent || open_deferred || open_off;
+		if (open_cache || sql == "VORTEX CACHE STATS" || sql == "VORTEX CACHE CLOSE STATS") {
+			DuckLakeVortexQueryOutput *output;
+			if (open_cache) {
+				const uint8_t policy = open_deferred ? 2 : (open_recent ? 1 : 0);
+				output = ducklake_vortex_remote_open_test_cache(policy, sql.find("DIAGNOSTIC") != std::string::npos);
+			} else if (sql == "VORTEX CACHE CLOSE STATS") {
+				output = ducklake_vortex_remote_shutdown();
+			} else {
+				output = ducklake_vortex_remote_cache_stats();
+			}
 			std::unique_ptr<DuckLakeVortexQueryOutput, decltype(&ducklake_vortex_query_free)> stats(
-			    ducklake_vortex_remote_cache_stats(), ducklake_vortex_query_free);
+			    output, ducklake_vortex_query_free);
 			if (auto error = ducklake_vortex_query_error(stats.get())) {
 				std::string message(error);
 				std::replace(message.begin(), message.end(), '\n', ' ');

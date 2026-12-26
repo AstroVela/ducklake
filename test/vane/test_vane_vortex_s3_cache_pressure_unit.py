@@ -100,7 +100,7 @@ class PressureMathTests(unittest.TestCase):
                   "opened": False, "device_read_request_bytes": 4096}
         after = deepcopy(before)
         after.update(memory_hits={"entries": 1, "bytes": 17}, disk_hits={"entries": 1, "bytes": 4096},
-                     memory_evictions=9, device_read_request_bytes=12288)
+                     memory_evictions=9, disk_hit_aligned_bytes=8192, device_read_request_bytes=12288)
         end = deepcopy(after)
         end.update(source_fills={"entries": 2, "bytes": 8192}, memory_used_bytes=52)
         totals = p.cache_summary([{"cache": p.delta(before, after)}, {"cache": p.delta(after, end)}])
@@ -111,6 +111,10 @@ class PressureMathTests(unittest.TestCase):
         self.assertEqual(totals["sampled_peak"]["memory_used_bytes"], 100)
         self.assertEqual(totals["memory_evictions"], 9)
         self.assertEqual(totals["device_read_request_bytes"], 8192)
+        self.assertEqual(totals["disk_hit_aligned_bytes"], 8192)
+        for update in ({"disk_hit_aligned_bytes": 4096}, {"device_read_request_bytes": 8192}):
+            with self.assertRaisesRegex(ContractError, "PRESSURE_DISK_READS"):
+                p.delta(before, {**after, **update})
         for bad in ({"memory_evictions": 0}, {"device_read_request_bytes": 0}, {"pid": -1},
                     {"memory_hits": {"entries": 1, "bytes": 25}}, {"disk_hits": {"entries": 0, "bytes": 0}}):
             with self.subTest(bad=bad), self.assertRaises(ContractError):

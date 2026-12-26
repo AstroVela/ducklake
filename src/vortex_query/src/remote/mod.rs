@@ -33,7 +33,9 @@ use vortex::expr::{eq, get_item, lit, root, select};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::runtime::{single::block_on, tokio::TokioRuntime};
 use vortex::io::session::RuntimeSessionExt;
-use vortex::io::tiered_read_at::{EntryCount, TieredReadCache, TieredReadOptions};
+use vortex::io::tiered_read_at::{
+    EntryCount, ReinsertionPolicy, TieredReadCache, TieredReadOptions, TieredReadStats,
+};
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
@@ -383,7 +385,7 @@ fn claim_directory(path: &Path, marker: &str, description: &str) -> VortexResult
 }
 
 impl Node {
-    fn open(collect_stats: bool) -> VortexResult<Self> {
+    fn open(collect_stats: bool, policy: Option<ReinsertionPolicy>) -> VortexResult<Self> {
         let required = |name| {
             std::env::var_os(name)
                 .map(PathBuf::from)
@@ -411,7 +413,14 @@ impl Node {
             concurrency: NonZeroUsize::new(2)
                 .ok_or_else(|| vortex_err!("Invalid cache concurrency"))?,
         };
-        let cache = if collect_stats {
+        let cache = if let Some(policy) = policy {
+            runtime.block_on(TieredReadCache::open_with_reinsertion(
+                &directory,
+                options,
+                policy,
+                collect_stats,
+            ))?
+        } else if collect_stats {
             runtime.block_on(TieredReadCache::open_with_stats(&directory, options))?
         } else {
             runtime.block_on(TieredReadCache::open(&directory, options))?
@@ -478,9 +487,36 @@ fn acquire_node(collect_stats: bool) -> VortexResult<(Arc<Node>, bool)> {
     if let Some(node) = slot.as_ref() {
         return Ok((node.clone(), false));
     }
-    let node = Arc::new(Node::open(collect_stats)?);
+    let node = Arc::new(Node::open(collect_stats, None)?);
     *slot = Some(node.clone());
     Ok((node, true))
+}
+
+/// Open one arm of the native reinsertion experiment before its first SQL.
+/// Regular SQL admission always uses the default disk policy.
+pub(crate) fn open_test_cache(
+    policy: Option<ReinsertionPolicy>,
+    diagnostic: bool,
+) -> VortexResult<serde_json::Value> {
+    let mut slot = NODE
+        .lock()
+        .map_err(|_| vortex_err!("Static B node lock poisoned"))?;
+    vortex_ensure!(slot.is_none(), "Test cache requires a fresh node");
+    let node = Arc::new(Node::open(diagnostic, policy)?);
+    let initial = node.cache.stats().map(|stats| cache_snapshot(stats, true));
+    let policy = match node.cache.reinsertion_policy() {
+        None => "off",
+        Some(ReinsertionPolicy::Recent) => "recent",
+        Some(ReinsertionPolicy::Deferred) => "deferred",
+    };
+    let result = serde_json::json!({
+        "pid": std::process::id(),
+        "budget": {"ram": MEMORY_BYTES, "disk": DISK_BYTES},
+        "policy": policy,
+        "initial": initial,
+    });
+    *slot = Some(node);
+    Ok(result)
 }
 
 /// Called by the native test driver before the first query and between queries.
@@ -491,27 +527,55 @@ pub(crate) fn cache_stats() -> VortexResult<serde_json::Value> {
         .cache
         .stats()
         .ok_or_else(|| vortex_err!("Cache statistics were not enabled at open"))?;
+    Ok(cache_snapshot(stats, opened))
+}
+
+fn cache_snapshot(stats: TieredReadStats, opened: bool) -> serde_json::Value {
     let count = |n: EntryCount| serde_json::json!({"entries": n.entries, "bytes": n.bytes});
-    Ok(serde_json::json!({
+    serde_json::json!({
         "opened": opened,
         "pid": std::process::id(),
         "budget": {"ram": MEMORY_BYTES, "disk": DISK_BYTES},
         "memory_hits": count(stats.memory_hits),
         "disk_hits": count(stats.disk_hits),
+        "disk_hit_aligned_bytes": stats.disk_hit_aligned_bytes,
         "source_fills": count(stats.source_fills),
         "memory_evictions": stats.memory_evictions,
         "memory_used_bytes": stats.memory_used_bytes,
         "device_read_request_bytes": stats.device_read_request_bytes,
         "device_write_request_bytes": stats.device_write_request_bytes,
-    }))
+        "reinsertion": stats.reinsertion.map(|s| serde_json::json!({
+            "history_bytes": s.history_bytes,
+            "credit_bytes": s.credit_bytes,
+            "examined": s.examined,
+            "selected": s.selected,
+            "enqueue_attempts": s.enqueue_attempts,
+            "selected_aligned_bytes": s.selected_aligned_bytes,
+            "over_budget": s.over_budget,
+            "reserved_skips": s.reserved_skips,
+            "reserved_enqueues": s.reserved_enqueues,
+            "reserved_aligned_bytes": s.reserved_aligned_bytes,
+            "deferred": s.deferred,
+            "eviction_enqueues": s.eviction_enqueues,
+            "eviction_aligned_bytes": s.eviction_aligned_bytes,
+            "eviction_rehits": s.eviction_rehits,
+            "eviction_rehit_aligned_bytes": s.eviction_rehit_aligned_bytes,
+            "enqueued_aligned_bytes": s.enqueued_aligned_bytes,
+            "copy_read_requests": s.copy_read_requests,
+            "copy_read_request_bytes": s.copy_read_request_bytes,
+            "disk_rehits": s.disk_rehits,
+            "rehit_aligned_bytes": s.rehit_aligned_bytes,
+            "tracking_gaps": s.tracking_gaps,
+        })),
+    })
 }
 
-pub(crate) fn close_node() -> VortexResult<()> {
+pub(crate) fn close_node() -> VortexResult<Option<serde_json::Value>> {
     let mut slot = NODE
         .lock()
         .map_err(|_| vortex_err!("Static B node lock poisoned"))?;
     let Some(node) = slot.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     // Do not revoke an in-flight query or delivery. No new admission may
     // acquire the node until either this check or the actual close is done.
@@ -556,7 +620,8 @@ pub(crate) fn close_node() -> VortexResult<()> {
     // Foyer inserts enqueue writes. Its explicit close waits for their
     // completion and holds the directory lock through the final flush.
     // Keep the registry lock until this runtime has completed close.
-    runtime.block_on(cache.close())
+    let stats = runtime.block_on(cache.close_with_stats())?;
+    Ok(stats.map(|stats| cache_snapshot(stats, false)))
 }
 
 pub(crate) struct Search {

@@ -17,11 +17,14 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
+from vortex_reinsertion import (
+    DECISIONS as REINSERTION, valid_copy_reads, valid_copy_sample, valid_copy_transition, valid_disk_hits, valid_reserve,
+)
 from vortex_remote_backend import require
 
 
 COUNTERS = ("memory_hits", "disk_hits", "source_fills")
-CUMULATIVE = ("memory_evictions", "device_read_request_bytes", "device_write_request_bytes")
+CUMULATIVE = ("memory_evictions", "device_read_request_bytes", "device_write_request_bytes", "disk_hit_aligned_bytes")
 RESOURCE_BYTES = ("memory_used_bytes", "allocated_bytes", "worker_rss_bytes", "worker_hwm_bytes")
 MODES = ("timed", "diagnostic")
 HOT = w.HOT_QUERIES
@@ -81,7 +84,10 @@ def rss(pid):
 
 
 def snapshot(sql, cache, *, initial=False):
-    current = json.loads(sql(CACHE_STATS))
+    return validate_snapshot(json.loads(sql(CACHE_STATS)), cache, initial=initial)
+
+
+def validate_snapshot(current, cache, *, initial):
     require(current["opened"] is initial and current["budget"] == w.CACHE_BYTES, "PRESSURE_CACHE_IDENTITY")
     pid = current["pid"]
     require(type(pid) is int and pid > 0 and os.sched_getaffinity(pid) == os.sched_getaffinity(0),
@@ -97,6 +103,7 @@ def snapshot(sql, cache, *, initial=False):
     require(current["memory_used_bytes"] <= w.CACHE_BYTES["ram"], "PRESSURE_RAM_BUDGET")
     if initial:
         require(current["memory_used_bytes"] == current["memory_evictions"] == 0, "PRESSURE_NEW_CACHE_RAM")
+        require(current["disk_hit_aligned_bytes"] == 0, "PRESSURE_NEW_CACHE_COUNTERS")
     else:
         require(current["memory_used_bytes"] > 0, "PRESSURE_EMPTY_CACHE")
     info = (cache / "blocks").stat()
@@ -107,9 +114,37 @@ def snapshot(sql, cache, *, initial=False):
     return current
 
 
-def delta(before, after, *, recovered=False):
+def check_reinsertion(before, after, run):
+    previous, current = before.get("reinsertion"), after.get("reinsertion")
+    policy = (run or {}).get("cache_open", {}).get("policy")
+    if previous is None and current is None:
+        require(policy in (None, "off"), "PRESSURE_REINSERTION_REGRESSION")
+        return
+    require(previous is not None and current is not None
+            and current["history_bytes"] == previous["history_bytes"] > 0
+            and all(type(current[k]) is int and current[k] >= previous[k] >= 0 for k in REINSERTION),
+            "PRESSURE_REINSERTION_REGRESSION")
+    entries, size = (after["disk_hits"][k] - before["disk_hits"][k] for k in ("entries", "bytes"))
+    aligned = after["disk_hit_aligned_bytes"] - before["disk_hit_aligned_bytes"]
+    fills = after["source_fills"]["bytes"] - before["source_fills"]["bytes"]
+    require(valid_copy_transition(previous, current)
+            and current["eviction_enqueues"] <= after["memory_evictions"]
+            and valid_copy_sample(previous, current, fills, entries, size, aligned),
+            "PRESSURE_REHIT_TRANSITION")
+    require(valid_reserve(previous, current, policy, after["memory_hits"]),
+            "PRESSURE_RESERVED_CREDIT")
+    total = after["device_read_request_bytes"] - run["initial"]["device_read_request_bytes"]
+    require(valid_copy_reads(current, total - after["disk_hit_aligned_bytes"]), "DISK_COPY_READS")
+
+
+def delta(before, after, *, recovered=False, run=None):
     require(before["pid"] == after["pid"], "PRESSURE_WORKER_CHANGED")
     change = {field: after[field] for field in RESOURCE_BYTES}
+    check_reinsertion(before, after, run)
+    if after.get("reinsertion") is not None:
+        # Unlike per-query hit deltas, asynchronous decisions can lag their
+        # triggering fills. Keep the cumulative observations through close.
+        change["reinsertion_totals"] = after["reinsertion"]
     for field in CUMULATIVE:
         change[field] = after[field] - before[field]
         require(change[field] >= 0, "PRESSURE_COUNTER_REGRESSION")
@@ -127,6 +162,8 @@ def delta(before, after, *, recovered=False):
             )
         else:
             require(change["source_fills"]["entries"] > 0, "PRESSURE_NO_COLD_FILL")
+    require(valid_disk_hits(change["disk_hits"], change["disk_hit_aligned_bytes"], change["device_read_request_bytes"]),
+            "PRESSURE_DISK_READS")
     return change
 
 
@@ -247,16 +284,22 @@ class PressureWorkload(w.Workload):
             require(not cache.exists(), "WORKLOAD_CACHE_NOT_FRESH")
             self.measure_worker(cache, coverage, run, phases, queries, oracles, references, quality)
 
+    def open_worker_cache(self, sql, cache, run):
+        if run["mode"] == "diagnostic":
+            run["stage"] = "open_diagnostics"
+            run["initial"] = snapshot(sql, cache, initial=True)
+            return run["initial"]
+
+    def close_worker_cache(self, sql, run, previous):
+        require(sql(w.CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+
     def measure_worker(self, cache, coverage, run, phases, queries, oracles, references, quality, *,
                        recovered=False, observe=None):
         diagnostic = run["mode"] == "diagnostic"
         require(observe is None or diagnostic, "PRESSURE_TIMED_OBSERVER")
         run["stage"] = "attach"
         with self.prepared_client(cache, run["worker"]) as sql:
-            previous = None
-            if diagnostic:
-                run["stage"] = "open_diagnostics"
-                previous = run["initial"] = snapshot(sql, cache, initial=True)
+            previous = self.open_worker_cache(sql, cache, run)
             for phase, ids in phases.items():
                 run["stage"] = phase
                 observation = run["phases"][phase] = {"samples": []}
@@ -272,7 +315,7 @@ class PressureWorkload(w.Workload):
                         results.append(self.measure(sql, queries[number], sample))
                         if diagnostic:
                             current = snapshot(sql, cache)
-                            sample["cache"] = delta(previous, current, recovered=recovered)
+                            sample["cache"] = delta(previous, current, recovered=recovered, run=run)
                             previous = current
                             if observe is not None:
                                 observe(phase, sample, current)
@@ -305,7 +348,7 @@ class PressureWorkload(w.Workload):
                 sql(CACHE_STATS, error="Cache statistics were not enabled at open")
                 run["disabled_stats_verified"] = True
             run["stage"] = "close"
-            require(sql(w.CLOSE_CACHE) == "true", "WORKLOAD_CACHE_CLOSE")
+            self.close_worker_cache(sql, run, previous)
         run["stage"] = "device"
         info = (cache / "blocks").stat()
         require(info.st_dev == self.args.output_dir.stat().st_dev and info.st_size == w.CACHE_BYTES["disk"],

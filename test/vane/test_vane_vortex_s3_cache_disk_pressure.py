@@ -2,6 +2,8 @@
 """Drive a single 64 MiB SPFresh cache past capacity with disjoint DuckLake tables."""
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import sys
@@ -21,6 +23,51 @@ TABLES = ("items", "probe") + tuple(f"background_{i}" for i in range(5))
 PROBE = w.QUERY_ROWS
 BACKGROUND = 2 * w.QUERY_ROWS
 ORDERS = ("natural", "rotate", "stripe")
+
+
+def inventory(blocks):
+    """Compact the sequences seen on checksummed index pages. Never expose key hashes."""
+    _, records = residency.scan(blocks.fileno(), residency.checksum_function())
+    require(bool(records), "DISK_EMPTY_INVENTORY")
+    ranges = []
+    for number in sorted(records):
+        if ranges and ranges[-1][1] + 1 == number:
+            ranges[-1][1] = number
+        else:
+            ranges.append([number, number])
+    return ranges
+
+
+def reconcile(counts, recovered, closed):
+    # One writer and no deletes in this fixture. A stale page can repeat an
+    # old sequence, but cannot fill a hole in the union of observed numbers.
+    copies = closed["reinsertion"]
+    inserted = recovered + closed["source_fills"]["entries"]
+    require(counts["seed"] == [[1, recovered]] and recovered > 0, "DISK_SEED_INVENTORY")
+    if copies is not None:
+        inserted += copies["enqueue_attempts"]
+    require(counts["end"][-1][1] == inserted, "DISK_INSERTION_SEQUENCE")
+    prefix = 0
+    indexes = [counts["seed"], *counts["snapshots"], counts["end"]]
+    for lo, hi in sorted(span for index in indexes for span in index):
+        require(0 < lo <= hi <= inserted and lo <= prefix + 1, "DISK_UNPUBLISHED_ENTRY")
+        prefix = max(prefix, hi)
+    require(prefix == inserted, "DISK_UNPUBLISHED_ENTRY")
+
+
+class PublicationAudit:
+    """Sample only the diagnostic device. Reclamation can erase early sequences before close."""
+
+    def __init__(self, blocks):
+        self.blocks = blocks
+        self.counts = {"seed": inventory(blocks), "snapshots": []}
+        self.last = 0
+
+    def __call__(self, phase, sample, current):
+        written = current["device_write_request_bytes"]
+        if written - self.last >= 4 * residency.REGION:
+            self.counts["snapshots"].append(inventory(self.blocks))
+            self.last = written
 
 
 def rotate(vector, slot):
@@ -141,6 +188,15 @@ class DiskPressureWorkload(p.PressureWorkload):
     @staticmethod
     def configure(report, args):
         require(args.s3_range_mss_bytes is None, "DISK_DEFAULT_MSS")
+        if args.reinsertion is not None:
+            # The region observer assumes only source fills allocate new
+            # insertion sequences. Rewrites allocate their own as well.
+            require(not args.observe_regions, "DISK_REINSERTION_OBSERVER")
+            report["reinsertion"] = args.reinsertion
+            report["inventory_reader"] = w.file_fingerprint(Path(residency.__file__))
+            boot = Path("/proc/sys/kernel/random/boot_id").read_bytes().strip()
+            require(len(boot) == 36, "DISK_COMPARISON_CLOCK")
+            report["boot_sha256"] = hashlib.sha256(boot).hexdigest()
         every = default_interval(args.query_count) if args.hot_every is None else args.hot_every
         plan = plans(args.query_count, args.background_order, every, args.hot_shift, probe_after=args.probe_after)
         report.update(
@@ -152,6 +208,49 @@ class DiskPressureWorkload(p.PressureWorkload):
         )
         if args.observe_regions:
             report["region_observer"] = w.file_fingerprint(Path(residency.__file__))
+
+    def open_worker_cache(self, sql, cache, run):
+        policy = self.args.reinsertion
+        if policy is None:
+            return super().open_worker_cache(sql, cache, run)
+        run["stage"] = "open_experiment"
+        mode = run["mode"]
+        opened = run["cache_open"] = json.loads(sql(f"VORTEX CACHE OPEN {policy.upper()} {mode.upper()}"))
+        initial = opened.pop("initial")
+        require(opened["policy"] == policy and opened["budget"] == w.CACHE_BYTES
+                and type(opened["pid"]) is int and opened["pid"] > 0
+                and os.sched_getaffinity(opened["pid"]) == os.sched_getaffinity(0), "DISK_EXPERIMENT_IDENTITY")
+        if mode == "timed":
+            require(initial is None, "DISK_TIMED_COUNTERS")
+            return None
+        run["initial"] = p.validate_snapshot(initial, cache, initial=True)
+        require(initial["pid"] == opened["pid"] and (initial["reinsertion"] is None) == (policy == "off"),
+                "DISK_EXPERIMENT_MODE")
+        if policy != "off":
+            require(initial["reinsertion"]["history_bytes"] == 1 << 20 and initial["reinsertion"]["credit_bytes"] == 0
+                    and all(initial["reinsertion"][k] == 0 for k in p.REINSERTION), "DISK_EXPERIMENT_INITIAL")
+        return initial
+
+    def close_worker_cache(self, sql, run, previous):
+        if self.args.reinsertion is None or run["mode"] == "timed":
+            return super().close_worker_cache(sql, run, previous)
+        # Reclaim and the last device flush can extend past the last SQL sample.
+        final = run["closed_stats"] = json.loads(sql("VORTEX CACHE CLOSE STATS"))
+        require(final["opened"] is False and final["pid"] == previous["pid"] and final["budget"] == w.CACHE_BYTES
+                and all(final[k] == previous[k] for k in (*p.COUNTERS, "memory_evictions", "memory_used_bytes",
+                                                         "disk_hit_aligned_bytes"))
+                and all(final[k] >= previous[k] for k in p.CUMULATIVE), "DISK_EXPERIMENT_CLOSE")
+        final.update(p.rss(final["pid"]))
+        p.check_reinsertion(previous, final, run)
+        decisions = final["reinsertion"]
+        if self.args.reinsertion == "off":
+            require(decisions is None, "DISK_UNEXPECTED_REINSERTION")
+        else:
+            require(decisions["history_bytes"] == run["initial"]["reinsertion"]["history_bytes"] > 0
+                    and decisions["selected_aligned_bytes"] <= final["source_fills"]["bytes"] // 2,
+                    "DISK_REINSERTION_BUDGET")
+            if run["scenario"] == "disk" and self.args.query_count == w.QUERY_ROWS:
+                require(decisions["enqueue_attempts"] > 0, "DISK_NO_COPY_ATTEMPT")
 
     def validate_query(self, result, query, oracle):
         return w.validate_result(
@@ -211,12 +310,20 @@ class DiskPressureWorkload(p.PressureWorkload):
                     # workers must use the same cache file and byte history.
                     with (cache / "blocks").open("rb") as blocks:
                         observe = None
+                        audit = None
+                        if self.args.reinsertion is not None and mode == "diagnostic":
+                            audit = PublicationAudit(blocks)
+                            report["inventory"] = audit.counts
                         if self.args.observe_regions and mode == "diagnostic":
                             report["stage"] = "region_observer"
                             observe = residency.HotRegions(
                                 blocks, report["scenarios"]["disk"]["fill"], p.HOT, self.deadline,
                             )
-                        disk = run("disk", mode, cache, coverage, observe)
+                        disk = run("disk", mode, cache, coverage, audit or observe)
+                        if audit is not None:
+                            audit.counts["end"] = inventory(blocks)
+                            recovered = disk["recovered"]["summary"]["cache"]["disk_hits"]["entries"]
+                            reconcile(audit.counts, recovered, report["runs"][-1]["closed_stats"])
                         if observe is not None:
                             fills = sum(phase["summary"]["cache"]["source_fills"]["entries"] for phase in disk.values())
                             require(observe.prime and observe.last == observe.seed + fills, "DISK_OBSERVATION_INCOMPLETE")
@@ -234,6 +341,9 @@ class DiskPressureWorkload(p.PressureWorkload):
         if "region_observer" in report:
             require(w.file_fingerprint(Path(residency.__file__)) == report["region_observer"],
                     "DISK_OBSERVER_CHANGED")
+        if "reinsertion" in report:
+            require(w.file_fingerprint(Path(residency.__file__)) == report["inventory_reader"],
+                    "DISK_INVENTORY_READER_CHANGED")
         expected = {str(n) for phases in report["scenarios"].values() for ids in phases.values() for n in ids}
         require(set(quality) == expected, "DISK_MISSING_QUERY")
         summary = report["disk_summary"]
@@ -286,6 +396,8 @@ def main():
     parser.add_argument("--probe-after", choices=("fill", "replay"), default="fill",
                         help="Revisit the restart probe after the first or second background sweep")
     parser.add_argument("--observe-regions", action="store_true", help="Track Foyer index entries in diagnostics only")
+    parser.add_argument("--reinsertion", choices=("off", "recent", "deferred"),
+                        help="Open a fresh comparison worker and include post-flush disk counters")
     parser.set_defaults(profile_cold_ranges=False, profile_warm=False, profile_restart=False, s3_range_mss_bytes=None)
     with w.workload_environment():
         w.run(parser.parse_args(), DiskPressureWorkload)
