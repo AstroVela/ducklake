@@ -244,33 +244,13 @@ class DiskPressureWorkload(p.PressureWorkload):
         if self.args.reinsertion == "off":
             require(decisions is None, "DISK_UNEXPECTED_REINSERTION")
         else:
-            size = decisions["selected_aligned_bytes"]
-            queued = decisions["enqueued_aligned_bytes"]
-            useful = decisions["rehit_aligned_bytes"]
-            copies = decisions["enqueue_attempts"]
-            hits = decisions["disk_rehits"]
-            ram = decisions["eviction_enqueues"]
             require(decisions["history_bytes"] == run["initial"]["reinsertion"]["history_bytes"] > 0
-                    and 0 <= hits <= copies <= decisions["selected"]
-                    and hits <= final["disk_hits"]["entries"] and decisions["tracking_gaps"] == 0
-                    and ram <= min(copies, decisions["deferred"]) and decisions["deferred"] <= decisions["examined"]
                     and (self.args.reinsertion == "deferred" or decisions["deferred"] == 0)
-                    and decisions["selected"] + decisions["over_budget"] <= decisions["examined"]
-                    and hits * 4096 <= useful <= queued <= size and copies * 4096 <= queued
-                    and useful % 4096 == queued % 4096 == 0 and bool(queued) == bool(copies)
-                    and bool(useful) == bool(hits)
-                    and size % 4096 == 0 and bool(size) == bool(decisions["selected"])
-                    and decisions["selected"] * 4096 <= size <= final["source_fills"]["bytes"] // 2,
+                    and decisions["selected_aligned_bytes"] <= final["source_fills"]["bytes"] // 2,
                     "DISK_REINSERTION_BUDGET")
             reads = decisions["copy_read_request_bytes"]
-            ram_used = decisions["eviction_rehit_aligned_bytes"]
-            ram_size = decisions["eviction_aligned_bytes"]
-            ram_hits = decisions["eviction_rehits"]
-            require(0 <= ram_hits <= ram and 0 <= hits - ram_hits <= copies - ram
-                    and ram_hits * 4096 <= ram_used <= min(ram_size, useful)
-                    and ram * 4096 <= ram_size <= queued and (copies - ram) * 4096 <= queued - ram_size
-                    and ram_used % 4096 == ram_size % 4096 == 0, "DISK_REHIT_PATH")
-            require(queued - ram_size <= reads <= final["device_read_request_bytes"]
+            from_disk = decisions["enqueued_aligned_bytes"] - decisions["eviction_aligned_bytes"]
+            require(from_disk <= reads <= final["device_read_request_bytes"]
                     - run["initial"]["device_read_request_bytes"] and reads % 4096 == 0, "DISK_COPY_READS")
             if run["scenario"] == "disk" and self.args.query_count == w.QUERY_ROWS:
                 require(decisions["enqueue_attempts"] > 0, "DISK_NO_COPY_ATTEMPT")

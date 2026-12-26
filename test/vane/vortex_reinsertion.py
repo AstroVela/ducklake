@@ -40,6 +40,31 @@ def rate(part, total):
     return round(100 * part / total, 4) if total else None
 
 
+def valid_copy_transition(before, after):
+    """Validate the prefix seen by one query, including both copy paths."""
+    def batch(entries, size):
+        # At most one MiB of entry data plus a page for serialization and alignment.
+        return 0 <= entries and entries * 4096 <= size <= entries * (hot.MIB + 4096) and size % 4096 == 0
+
+    def paths(s):
+        ram = (s["eviction_enqueues"], s["eviction_aligned_bytes"],
+               s["eviction_rehits"], s["eviction_rehit_aligned_bytes"])
+        total = (s["enqueue_attempts"], s["enqueued_aligned_bytes"], s["disk_rehits"], s["rehit_aligned_bytes"])
+        return ram, tuple(a - b for a, b in zip(total, ram))
+
+    if not (after["tracking_gaps"] == 0 and after["eviction_enqueues"] <= after["deferred"] <= after["examined"]
+            and after["selected"] + after["over_budget"] <= after["examined"]
+            and batch(after["selected"] - after["enqueue_attempts"],
+                      after["selected_aligned_bytes"] - after["enqueued_aligned_bytes"])):
+        return False
+    for (n0, size0, h0, used0), (n, size, h, used) in zip(paths(before), paths(after)):
+        # A return may consume an earlier submission. Both the cumulative
+        # outstanding pool and the additions since the last sample must fit.
+        if not (batch(n - h, size - used) and batch(n - n0, size - size0) and batch(h - h0, used - used0)):
+            return False
+    return True
+
+
 def check_inventory(report, index, cost):
     """Prove all attempted rewrites were present before retirement or at close."""
     inventory = report["inventory"]
@@ -106,43 +131,25 @@ def write_cost(run, policy, samples):
         check(count(after["history_bytes"]) == totals["history_bytes"] > 0
               and all(count(before[k]) == 0 for k in DECISIONS), "Invalid history or starting counters")
         previous = before
-        for current in (*snapshots, after):
+        for i, current in enumerate((*snapshots, after)):
             check(current is not None and current["history_bytes"] == totals["history_bytes"]
                   and all(count(current[k]) >= previous[k] for k in DECISIONS),
                   "Reinsertion counters missing or decreased")
+            check(valid_copy_transition(previous, current), "Invalid copy transition")
+            disk = samples[i]["cache"]["disk_hits"]["entries"] if i < len(samples) else 0
+            check(current["disk_rehits"] - previous["disk_rehits"] <= disk, "Rehits exceed verified disk hits")
             previous = current
         totals.update({k: count(after[k]) for k in DECISIONS})
-        for sample, previous, current in zip(samples, (before, *snapshots), snapshots):
-            check(current["disk_rehits"] - previous["disk_rehits"] <= sample["cache"]["disk_hits"]["entries"],
-                  "Rehits exceed verified disk hits")
-        check(after["disk_rehits"] == snapshots[-1]["disk_rehits"]
-              and after["rehit_aligned_bytes"] == snapshots[-1]["rehit_aligned_bytes"]
-              and after["tracking_gaps"] == 0, "Unattributable disk return")
-        size = after["selected_aligned_bytes"]
-        check(after["enqueue_attempts"] <= after["selected"]
-              and after["selected"] + after["over_budget"] <= after["examined"]
-              and size % 4096 == 0 and bool(size) == bool(after["selected"])
-              and after["selected"] * 4096 <= size <= fills // 2, "Invalid copy count or budget")
-        check(after["deferred"] <= after["examined"] and after["eviction_enqueues"] <= after["deferred"]
-              and after["eviction_enqueues"] <= after["enqueue_attempts"]
-              and (policy == "deferred" or not after["deferred"]), "Invalid deferred count")
+        check(after["selected_aligned_bytes"] <= fills // 2, "Invalid copy budget")
+        check(policy == "deferred" or not after["deferred"], "Invalid deferred count")
     copies, hits = totals["enqueue_attempts"], totals["disk_rehits"]
     queued, useful = totals["enqueued_aligned_bytes"], totals["rehit_aligned_bytes"]
     reads = totals["copy_read_request_bytes"]
-    check(hits <= copies and hits * 4096 <= useful <= queued <= totals["selected_aligned_bytes"]
-          and (copies - hits) * 4096 <= queued - useful and bool(copies) == bool(queued)
-          and bool(hits) == bool(useful) and queued % 4096 == useful % 4096 == 0, "Invalid rehit accounting")
     ram, ram_hits = totals["eviction_enqueues"], totals["eviction_rehits"]
-    ram_size, ram_useful = totals["eviction_aligned_bytes"], totals["eviction_rehit_aligned_bytes"]
-    check(queued - ram_size <= reads <= totals[IO[0]] and reads % 4096 == 0, "Invalid copy reads")
-    for source, n, h, size, used in (
-        ("eviction", ram, ram_hits, ram_size, ram_useful),
-        ("immediate", copies - ram, hits - ram_hits, queued - ram_size, useful - ram_useful),
-    ):
-        check(0 <= h <= n and 4096 * h <= used and 4096 * (n - h) <= size - used
-              and bool(h) == bool(used) and bool(n - h) == bool(size - used)
-              and size % 4096 == used % 4096 == 0, "Invalid rehit path")
-        totals[source + "_rehit_pct"] = rate(h, n)
+    check(queued - totals["eviction_aligned_bytes"] <= reads <= totals[IO[0]] and reads % 4096 == 0,
+          "Invalid copy reads")
+    totals["eviction_rehit_pct"] = rate(ram_hits, ram)
+    totals["immediate_rehit_pct"] = rate(hits - ram_hits, copies - ram)
     totals.update(unhit_copies=copies - hits, unhit_aligned_bytes=queued - useful,
                   disk_rehit_pct=rate(hits, copies), rehit_byte_pct=rate(useful, queued),
                   noncopy_device_read_request_bytes=totals[IO[0]] - reads)

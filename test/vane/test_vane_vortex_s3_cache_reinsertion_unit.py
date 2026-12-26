@@ -99,12 +99,12 @@ class ComparisonDriverTests(unittest.TestCase):
 
     def test_per_query_reinsertion_totals_are_monotone_and_kept_for_audit(self):
         before = {**initial("recent"), "opened": False, **dict.fromkeys(d.p.RESOURCE_BYTES, 4096)}
-        before["reinsertion"].update(dict.fromkeys(a.DECISIONS, 1))
-        self.assertEqual(d.p.REINSERTION, a.DECISIONS)
+        before["reinsertion"].update(examined=5, over_budget=1, selected=2, selected_aligned_bytes=8192,
+                                     enqueue_attempts=1, enqueued_aligned_bytes=4096)
         after = {**before, "memory_hits": {"entries": 1, "bytes": 512}}
         self.assertEqual(d.p.delta(before, after)["reinsertion_totals"], before["reinsertion"])
         for field in a.DECISIONS:
-            bad = {**before["reinsertion"], field: 0}
+            bad = {**before["reinsertion"], field: before["reinsertion"][field] - 1}
             with self.subTest(field=field), self.assertRaisesRegex(ContractError, "REINSERTION_REGRESSION"):
                 d.p.delta(before, {**after, "reinsertion": bad})
         for invalid in (None, {**before["reinsertion"], "history_bytes": 4096}):
@@ -184,6 +184,36 @@ class WriteMeasurementTests(unittest.TestCase):
                            {"end": [[7, 8]]}, {"snapshots": [[[4, 10]]]}):
                 with self.assertRaises(error):
                     validate({**valid, **broken})
+
+    def test_recovery_cannot_consume_a_copy_submitted_later(self):
+        end = self.run_record["closed_stats"]
+        end["disk_hits"] = {"entries": 1, "bytes": 1024}
+        early = deepcopy(self.run_record["initial"])
+        early["disk_hits"] = end["disk_hits"]
+        for s in (early["reinsertion"], self.samples[0]["cache"]["reinsertion_totals"], end["reinsertion"]):
+            s.update(disk_rehits=1, rehit_aligned_bytes=4096)
+        with self.assertRaisesRegex(ContractError, "PRESSURE_REHIT_TRANSITION"):
+            d.p.check_reinsertion(self.run_record["initial"], early)
+        early.update(device_read_request_bytes=0, device_write_request_bytes=0,
+                     reinsertion_totals=early["reinsertion"])
+        with self.assertRaisesRegex(ValueError, "Invalid copy transition"):
+            a.write_cost(self.run_record, "recent", [{"cache": early}, *self.samples])
+
+    def test_each_path_obeys_its_own_submission_count_and_bytes(self):
+        start = decisions()
+        sent = dict(start, examined=5, selected=3, selected_aligned_bytes=16384,
+                    enqueue_attempts=3, enqueued_aligned_bytes=16384, deferred=1,
+                    eviction_enqueues=1, eviction_aligned_bytes=8192, copy_read_request_bytes=8192)
+        hit = dict(sent, disk_rehits=1, rehit_aligned_bytes=8192, eviction_rehits=1,
+                   eviction_rehit_aligned_bytes=8192)
+        self.assertTrue(a.valid_copy_transition(start, sent))
+        self.assertTrue(a.valid_copy_transition(sent, hit))
+        for fields in ({"eviction_rehits": 0}, {"eviction_rehit_aligned_bytes": 4096},
+                       {"disk_rehits": 2, "eviction_rehits": 2},
+                       {"disk_rehits": 3, "eviction_rehits": 0, "eviction_rehit_aligned_bytes": 0},
+                       {"eviction_enqueues": 2, "deferred": 2}):
+            with self.subTest(fields=fields):
+                self.assertFalse(a.valid_copy_transition(sent, {**hit, **fields}))
 
     def test_publication_audit_samples_only_after_write_progress(self):
         class Blocks:

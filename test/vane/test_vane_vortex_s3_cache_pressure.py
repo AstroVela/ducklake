@@ -17,17 +17,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
+from vortex_reinsertion import DECISIONS as REINSERTION, valid_copy_transition
 from vortex_remote_backend import require
 
 
 COUNTERS = ("memory_hits", "disk_hits", "source_fills")
 CUMULATIVE = ("memory_evictions", "device_read_request_bytes", "device_write_request_bytes")
-REINSERTION = (
-    "examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes",
-    "deferred", "eviction_enqueues", "enqueued_aligned_bytes", "copy_read_request_bytes",
-    "eviction_aligned_bytes", "eviction_rehits", "eviction_rehit_aligned_bytes",
-    "disk_rehits", "rehit_aligned_bytes", "tracking_gaps",
-)
 RESOURCE_BYTES = ("memory_used_bytes", "allocated_bytes", "worker_rss_bytes", "worker_hwm_bytes")
 MODES = ("timed", "diagnostic")
 HOT = w.HOT_QUERIES
@@ -124,6 +119,9 @@ def check_reinsertion(before, after):
             and current["history_bytes"] == previous["history_bytes"] > 0
             and all(type(current[k]) is int and current[k] >= previous[k] >= 0 for k in REINSERTION),
             "PRESSURE_REINSERTION_REGRESSION")
+    require(valid_copy_transition(previous, current)
+            and current["disk_rehits"] - previous["disk_rehits"]
+            <= after["disk_hits"]["entries"] - before["disk_hits"]["entries"], "PRESSURE_REHIT_TRANSITION")
 
 
 def delta(before, after, *, recovered=False):
