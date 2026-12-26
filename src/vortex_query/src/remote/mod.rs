@@ -33,7 +33,9 @@ use vortex::expr::{eq, get_item, lit, root, select};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::runtime::{single::block_on, tokio::TokioRuntime};
 use vortex::io::session::RuntimeSessionExt;
-use vortex::io::tiered_read_at::{EntryCount, TieredReadCache, TieredReadOptions, TieredReadStats};
+use vortex::io::tiered_read_at::{
+    EntryCount, ReinsertionPolicy, TieredReadCache, TieredReadOptions, TieredReadStats,
+};
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
@@ -383,7 +385,7 @@ fn claim_directory(path: &Path, marker: &str, description: &str) -> VortexResult
 }
 
 impl Node {
-    fn open(collect_stats: bool, recent_reuse: bool) -> VortexResult<Self> {
+    fn open(collect_stats: bool, policy: Option<ReinsertionPolicy>) -> VortexResult<Self> {
         let required = |name| {
             std::env::var_os(name)
                 .map(PathBuf::from)
@@ -411,10 +413,11 @@ impl Node {
             concurrency: NonZeroUsize::new(2)
                 .ok_or_else(|| vortex_err!("Invalid cache concurrency"))?,
         };
-        let cache = if recent_reuse {
+        let cache = if let Some(policy) = policy {
             runtime.block_on(TieredReadCache::open_with_reinsertion(
                 &directory,
                 options,
+                policy,
                 collect_stats,
             ))?
         } else if collect_stats {
@@ -484,27 +487,32 @@ fn acquire_node(collect_stats: bool) -> VortexResult<(Arc<Node>, bool)> {
     if let Some(node) = slot.as_ref() {
         return Ok((node.clone(), false));
     }
-    let node = Arc::new(Node::open(collect_stats, false)?);
+    let node = Arc::new(Node::open(collect_stats, None)?);
     *slot = Some(node.clone());
     Ok((node, true))
 }
 
-/// Open both arms of the native reinsertion experiment before their first SQL.
+/// Open one arm of the native reinsertion experiment before its first SQL.
 /// Regular SQL admission always uses the default disk policy.
 pub(crate) fn open_test_cache(
-    recent_reuse: bool,
+    policy: Option<ReinsertionPolicy>,
     diagnostic: bool,
 ) -> VortexResult<serde_json::Value> {
     let mut slot = NODE
         .lock()
         .map_err(|_| vortex_err!("Static B node lock poisoned"))?;
     vortex_ensure!(slot.is_none(), "Test cache requires a fresh node");
-    let node = Arc::new(Node::open(diagnostic, recent_reuse)?);
+    let node = Arc::new(Node::open(diagnostic, policy)?);
     let initial = node.cache.stats().map(|stats| cache_snapshot(stats, true));
+    let policy = match node.cache.reinsertion_policy() {
+        None => "off",
+        Some(ReinsertionPolicy::Recent) => "recent",
+        Some(ReinsertionPolicy::Deferred) => "deferred",
+    };
     let result = serde_json::json!({
         "pid": std::process::id(),
         "budget": {"ram": MEMORY_BYTES, "disk": DISK_BYTES},
-        "policy": if node.cache.reinsertion_enabled() { "recent" } else { "off" },
+        "policy": policy,
         "initial": initial,
     });
     *slot = Some(node);
@@ -542,6 +550,13 @@ fn cache_snapshot(stats: TieredReadStats, opened: bool) -> serde_json::Value {
             "enqueue_attempts": s.enqueue_attempts,
             "selected_aligned_bytes": s.selected_aligned_bytes,
             "over_budget": s.over_budget,
+            "deferred": s.deferred,
+            "eviction_enqueues": s.eviction_enqueues,
+            "enqueued_aligned_bytes": s.enqueued_aligned_bytes,
+            "copy_read_request_bytes": s.copy_read_request_bytes,
+            "disk_rehits": s.disk_rehits,
+            "rehit_aligned_bytes": s.rehit_aligned_bytes,
+            "tracking_gaps": s.tracking_gaps,
         })),
     })
 }

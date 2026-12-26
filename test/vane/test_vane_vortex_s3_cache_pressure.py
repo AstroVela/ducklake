@@ -22,7 +22,11 @@ from vortex_remote_backend import require
 
 COUNTERS = ("memory_hits", "disk_hits", "source_fills")
 CUMULATIVE = ("memory_evictions", "device_read_request_bytes", "device_write_request_bytes")
-REINSERTION = ("examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes")
+REINSERTION = (
+    "examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes",
+    "deferred", "eviction_enqueues", "enqueued_aligned_bytes", "copy_read_request_bytes",
+    "disk_rehits", "rehit_aligned_bytes", "tracking_gaps",
+)
 RESOURCE_BYTES = ("memory_used_bytes", "allocated_bytes", "worker_rss_bytes", "worker_hwm_bytes")
 MODES = ("timed", "diagnostic")
 HOT = w.HOT_QUERIES

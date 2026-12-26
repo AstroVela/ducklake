@@ -17,7 +17,7 @@ from vortex_remote_backend import require
 
 def exercise(sql):
     pid = None
-    for policy, other in (("off", "recent"), ("recent", "off")):
+    for policy, other in (("off", "recent"), ("recent", "deferred"), ("deferred", "off")):
         for mode in ("TIMED", "DIAGNOSTIC"):
             opened = json.loads(sql(f"VORTEX CACHE OPEN {policy.upper()} {mode}"))
             if pid is None:

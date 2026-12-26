@@ -24,7 +24,7 @@ def decisions():
 
 
 def initial(policy):
-    return {**counters(), "reinsertion": decisions() if policy == "recent" else None}
+    return {**counters(), "reinsertion": decisions() if policy != "off" else None}
 
 
 def worker(policy):
@@ -35,13 +35,13 @@ def worker(policy):
 
 class ComparisonDriverTests(unittest.TestCase):
     def test_no_sequence_observer_in_comparison(self):
-        for policy in ("off", "recent"):
+        for policy in a.POLICIES:
             args = SimpleNamespace(reinsertion=policy, s3_range_mss_bytes=None, observe_regions=True)
             with self.assertRaisesRegex(ContractError, "DISK_REINSERTION_OBSERVER"):
                 d.DiskPressureWorkload.configure({}, args)
 
-    def test_both_policies_open_before_timing(self):
-        for policy in ("off", "recent"):
+    def test_all_policies_open_before_timing(self):
+        for policy in a.POLICIES:
             for mode in ("diagnostic", "timed"):
                 with self.subTest(policy=policy, mode=mode), TemporaryDirectory() as root:
                     cache = Path(root)
@@ -73,7 +73,9 @@ class ComparisonDriverTests(unittest.TestCase):
         run = {"mode": "diagnostic", "scenario": "disk", "initial": initial("recent")}
         previous = {**initial("recent"), "opened": False, "device_write_request_bytes": 1024}
         previous["source_fills"] = {"entries": 5, "bytes": 20480}
-        previous["reinsertion"].update(examined=5, selected=2, selected_aligned_bytes=8192, enqueue_attempts=1)
+        previous["device_read_request_bytes"] = 4096
+        previous["reinsertion"].update(examined=5, selected=2, selected_aligned_bytes=8192, enqueue_attempts=1,
+                                       enqueued_aligned_bytes=4096, copy_read_request_bytes=4096)
 
         def close(**kwargs):
             def sql(command):
@@ -91,14 +93,14 @@ class ComparisonDriverTests(unittest.TestCase):
                 close(**bad)
         with self.assertRaisesRegex(ContractError, "REINSERTION_REGRESSION"):
             close(reinsertion={**previous["reinsertion"], "examined": 1, "selected": 1, "selected_aligned_bytes": 4096})
-        previous["reinsertion"]["enqueue_attempts"] = 0
+        previous["reinsertion"].update(enqueue_attempts=0, enqueued_aligned_bytes=0)
         with self.assertRaisesRegex(ContractError, "DISK_NO_COPY_ATTEMPT"):
             close()
 
     def test_per_query_reinsertion_totals_are_monotone_and_kept_for_audit(self):
         before = {**initial("recent"), "opened": False, **dict.fromkeys(d.p.RESOURCE_BYTES, 4096)}
-        before["reinsertion"].update(examined=5, over_budget=1, selected=2, selected_aligned_bytes=8192,
-                                     enqueue_attempts=1)
+        before["reinsertion"].update(dict.fromkeys(a.DECISIONS, 1))
+        self.assertEqual(d.p.REINSERTION, a.DECISIONS)
         after = {**before, "memory_hits": {"entries": 1, "bytes": 512}}
         self.assertEqual(d.p.delta(before, after)["reinsertion_totals"], before["reinsertion"])
         for field in a.DECISIONS:
@@ -120,7 +122,7 @@ class WriteMeasurementTests(unittest.TestCase):
         end.update(opened=False, memory_used_bytes=4096, device_read_request_bytes=8192, device_write_request_bytes=32768)
         end["source_fills"] = {"entries": 4, "bytes": 16384}
         end["reinsertion"].update(examined=8, over_budget=2, selected=2, enqueue_attempts=1,
-                                  selected_aligned_bytes=8192)
+                                  selected_aligned_bytes=8192, enqueued_aligned_bytes=4096, copy_read_request_bytes=4096)
         self.run_record = {"cache_open": {"pid": before["pid"]}, "initial": before, "closed_stats": end}
         self.samples = [{"cache": {**end, "device_read_request_bytes": 4096, "memory_used_bytes": 4096,
                                     "worker_hwm_bytes": 16384,
@@ -135,6 +137,64 @@ class WriteMeasurementTests(unittest.TestCase):
         self.assertEqual(cost["write_amplification"], 2)
         self.assertEqual(cost["enqueue_attempts"], 1)
         self.assertEqual(cost["selected"], 2)
+        self.assertEqual(cost["disk_rehit_pct"], 0)
+        self.assertEqual(cost["unhit_copies"], 1)
+        self.assertEqual(cost["noncopy_device_read_request_bytes"], 0)
+
+    def test_verified_hits_and_bytes_use_published_generations(self):
+        for counters in (self.run_record["closed_stats"], self.samples[0]["cache"]):
+            counters["disk_hits"] = {"entries": 3, "bytes": 12000}
+            counters.get("reinsertion_totals", counters["reinsertion"]).update(
+                disk_rehits=1, rehit_aligned_bytes=4096, eviction_enqueues=1, deferred=4, copy_read_request_bytes=0,
+            )
+        cost = a.write_cost(self.run_record, "deferred", self.samples)
+        self.assertEqual(cost["disk_rehit_pct"], 100)
+        self.assertEqual(cost["rehit_byte_pct"], 100)
+        self.assertEqual(cost["noncopy_device_read_request_bytes"], 4096)
+        self.assertEqual(cost["unhit_copies"], 0)
+        with self.assertRaisesRegex(ValueError, "deferred count"):
+            a.write_cost(self.run_record, "recent", self.samples)
+        self.samples[0]["cache"]["disk_hits"] = self.run_record["closed_stats"]["disk_hits"] = {"entries": 0, "bytes": 0}
+        with self.assertRaisesRegex(ValueError, "exceed verified"):
+            a.write_cost(self.run_record, "deferred", self.samples)
+
+    def test_unpublished_writes_and_missing_sequences_fail_both_checks(self):
+        seed = [[1, 4]]
+        end = [[7, 9]]
+        closed = self.run_record["closed_stats"]
+        cost = a.write_cost(self.run_record, "recent", self.samples)
+        index = {("seed", "diagnostic"): {"cold": {"samples": [{"cache": closed}]}},
+                 ("disk", "diagnostic"): {"recovered": {"samples": [{"cache": {"disk_hits": {"entries": 4}}}]}}}
+
+        def reconcile(counts):
+            d.reconcile(counts, 4, closed)
+
+        def check(counts):
+            report = {"inventory": counts, "reinsertion": "recent"}
+            a.check_inventory(report, index, cost)
+
+        valid = {"seed": seed, "end": end, "snapshots": [[[2, 6]], [[2, 5], [7, 8]]]}
+        for validate, error in ((reconcile, ContractError), (check, ValueError)):
+            validate(valid)
+            # Repeated observations of old entries cannot account for a missing 6.
+            for broken in ({"seed": [[1, 3]]}, {"snapshots": [[[1, 5]], [[3, 5], [7, 8]]]},
+                           {"end": [[7, 8]]}, {"snapshots": [[[4, 10]]]}):
+                with self.assertRaises(error):
+                    validate({**valid, **broken})
+
+    def test_publication_audit_samples_only_after_write_progress(self):
+        class Blocks:
+            def fileno(self):
+                return 4
+
+        with patch.object(d.residency, "checksum_function"), patch.object(d.residency, "scan") as scan:
+            scan.return_value = ([], dict.fromkeys((2, 1, 4, 6, 5)))
+            audit = d.PublicationAudit(Blocks())
+            for distance in (1, 4, 5, 8):
+                audit(None, None, {"device_write_request_bytes": distance * d.residency.REGION})
+        self.assertEqual(scan.call_count, 3)
+        self.assertEqual(audit.counts["seed"], [[1, 2], [4, 6]])
+        self.assertEqual(audit.counts["snapshots"], [audit.counts["seed"]] * 2)
 
     def test_rejects_mislabelled_or_unbalanced_counters(self):
         with self.assertRaisesRegex(ValueError, "Unexpected reinsertion"):
@@ -145,7 +205,10 @@ class WriteMeasurementTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 a.write_cost(other, "recent", self.samples)
         for change in ({"enqueue_attempts": 3}, {"over_budget": 7}, {"selected_aligned_bytes": 16384},
-                       {"selected_aligned_bytes": 4095}, {"selected": False}, {"history_bytes": 0}):
+                       {"selected_aligned_bytes": 4095}, {"selected": False}, {"history_bytes": 0},
+                       {"tracking_gaps": 1}, {"disk_rehits": 1}, {"rehit_aligned_bytes": 4096},
+                       {"copy_read_request_bytes": 8192}, {"eviction_enqueues": 2}, {"deferred": 1},
+                       {"enqueued_aligned_bytes": 12288}):
             other = deepcopy(self.run_record)
             other["closed_stats"]["reinsertion"].update(change)
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -211,18 +274,21 @@ class MatchedRunsTests(unittest.TestCase):
 
     def test_each_policy_needs_nonoverlapping_forward_and_reverse_runs(self):
         rows = []
-        for i, policy in enumerate(("off", "recent", "recent", "off")):
+        for i, policy in enumerate((*a.POLICIES, *reversed(a.POLICIES))):
             row = dict(background_order="natural", hot_every=20, hot_shift=0, probe_after="fill",
-                       reverse=i > 1, reinsertion=policy, hot_p95_ms=100 if policy == "off" else 50,
+                       reverse=i > 2, reinsertion=policy, hot_p95_ms={"off": 100, "recent": 50, "deferred": 40}[policy],
+                       hot_bursts=0, enqueue_attempts=0, disk_rehits=0, unhit_copies=0, unhit_aligned_bytes=0,
+                       copy_read_request_bytes=0, noncopy_device_read_request_bytes=64,
                        hot_gets=0, hot_bytes=0, background_bytes=22, background_gets=2,
                        background_repeated_bytes=4, sweep_bytes=22, disk_worker_bytes=32,
                        peak_worker_hwm_bytes=4096, device_read_request_bytes=64,
                        device_write_request_bytes=32, fill_bytes=16, write_amplification=2)
             rows.append((2 * i, 2 * i + 1, row))
         _, pairs = a.compare(reversed(rows))
-        self.assertEqual([p["hot_p95_ms_change_pct"] for p in pairs], [-50, -50])
-        self.assertIsNone(pairs[0]["hot_gets_change_pct"])
-        for invalid in (rows[:3], rows + [(10, 11, rows[0][2])], [(0, 3, rows[0][2]), *rows[1:]],
+        self.assertEqual([p["hot_p95_ms_deferred_vs_off_pct"] for p in pairs], [-60, -60])
+        self.assertEqual([p["hot_p95_ms_deferred_vs_recent_pct"] for p in pairs], [-20, -20])
+        self.assertIsNone(pairs[0]["hot_gets_deferred_vs_off_pct"])
+        for invalid in (rows[:5], rows + [(12, 13, rows[0][2])], [(0, 3, rows[0][2]), *rows[1:]],
                         [(0, 1, rows[1][2]), (2, 3, rows[0][2]), *rows[2:]]):
             with self.assertRaises(ValueError):
                 a.compare(invalid)
@@ -231,11 +297,11 @@ class MatchedRunsTests(unittest.TestCase):
             return [(i * 2, i * 2 + 1, {**rows[index][2], "background_order": name})
                     for i, (index, name) in enumerate(order)]
 
-        forward = [(i, name) for name in ("natural", "stripe") for i in (0, 1)]
-        reverse = [(i + 2, name) for i, name in forward]
+        forward = [(i, name) for name in ("natural", "stripe") for i in range(3)]
+        reverse = [(i + 3, name) for i, name in forward]
         with self.assertRaisesRegex(ValueError, "reversed schedule"):
             a.compare(combine(forward + reverse))
-        self.assertEqual(len(a.compare(combine(forward + reverse[2:] + reverse[:2]))[1]), 4)
+        self.assertEqual(len(a.compare(combine(forward + reverse[3:] + reverse[:3]))[1]), 4)
 
 
 if __name__ == "__main__":

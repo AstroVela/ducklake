@@ -15,19 +15,53 @@ from vortex_hot_refetch import check
 
 
 BUDGET = {"ram": 16 * hot.MIB, "disk": 64 * hot.MIB}
+POLICIES = ("off", "recent", "deferred")
 SCHEDULE = ("background_order", "hot_every", "hot_shift", "probe_after")
 INPUTS = tuple(key for key in hot.INPUT_FIELDS if key != "region_observer") + (
-    "boot_sha256", "object_roles", "object_tables",
+    "boot_sha256", "object_roles", "object_tables", "inventory_reader",
 )
 TABLES = ["items", "probe", *(f"background_{i}" for i in range(5))]
 TIERS = ("memory_hits", "disk_hits", "source_fills")
 IO = ("device_read_request_bytes", "device_write_request_bytes")
-DECISIONS = ("examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes")
+DECISIONS = (
+    "examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes",
+    "deferred", "eviction_enqueues", "enqueued_aligned_bytes", "copy_read_request_bytes",
+    "disk_rehits", "rehit_aligned_bytes", "tracking_gaps",
+)
 
 
 def count(value):
     check(type(value) is int and value >= 0, "Invalid counter")
     return value
+
+
+def rate(part, total):
+    return round(100 * part / total, 4) if total else None
+
+
+def check_inventory(report, index, cost):
+    """Prove all attempted rewrites were present before retirement or at close."""
+    inventory = report["inventory"]
+    first = index["seed", "diagnostic"]["cold"]["samples"]
+    recovered = index["disk", "diagnostic"]["recovered"]["samples"]
+    initial = sum(count(s["cache"]["source_fills"]["entries"]) for s in first)
+    check(inventory["seed"] == [[1, initial]] and initial > 0
+          and initial == sum(count(s["cache"]["disk_hits"]["entries"]) for s in recovered),
+          "Seed inventory does not match recovered entries")
+    last = initial + cost["fill_entries"] + cost["enqueue_attempts"]
+    check(inventory["end"] and inventory["end"][-1][1] == last, "Incomplete insertion sequence")
+    spans = []
+    for snapshot in (inventory["seed"], *inventory["snapshots"], inventory["end"]):
+        previous = 0
+        for lo, hi in snapshot:
+            check(previous < count(lo) <= count(hi) <= last, "Invalid index ranges")
+            spans.append((lo, hi))
+            previous = hi
+    covered = 0
+    for start, stop in sorted(spans):
+        check(start <= covered + 1, "Unconfirmed copy publication")
+        covered = max(covered, stop)
+    check(covered == last, "Incomplete publication history")
 
 
 def write_cost(run, policy, samples):
@@ -56,6 +90,7 @@ def write_cost(run, policy, samples):
         totals[field] = total
         totals["after_last_" + field] = total - sampled
     fills = totals["fill_bytes"] = final["source_fills"]["bytes"]
+    totals["fill_entries"] = final["source_fills"]["entries"]
     check(fills > 0 and totals[IO[1]] > 0, "Empty write measurement")
     totals["write_amplification"] = round(totals[IO[1]] / fills, 6)
     before, after = initial["reinsertion"], final["reinsertion"]
@@ -65,7 +100,7 @@ def write_cost(run, policy, samples):
               "Unexpected reinsertion counters")
         totals.update(dict.fromkeys(("history_bytes", *DECISIONS), 0))
     else:
-        check(policy == "recent" and before is not None and after is not None, "Missing reinsertion counters")
+        check(policy in POLICIES[1:] and before is not None and after is not None, "Missing reinsertion counters")
         totals["history_bytes"] = count(before["history_bytes"])
         check(count(after["history_bytes"]) == totals["history_bytes"] > 0
               and all(count(before[k]) == 0 for k in DECISIONS), "Invalid history or starting counters")
@@ -76,11 +111,31 @@ def write_cost(run, policy, samples):
                   "Reinsertion counters missing or decreased")
             previous = current
         totals.update({k: count(after[k]) for k in DECISIONS})
+        for sample, previous, current in zip(samples, (before, *snapshots), snapshots):
+            check(current["disk_rehits"] - previous["disk_rehits"] <= sample["cache"]["disk_hits"]["entries"],
+                  "Rehits exceed verified disk hits")
+        check(after["disk_rehits"] == snapshots[-1]["disk_rehits"]
+              and after["rehit_aligned_bytes"] == snapshots[-1]["rehit_aligned_bytes"]
+              and after["tracking_gaps"] == 0, "Unattributable disk return")
         size = after["selected_aligned_bytes"]
         check(after["enqueue_attempts"] <= after["selected"]
               and after["selected"] + after["over_budget"] <= after["examined"]
               and size % 4096 == 0 and bool(size) == bool(after["selected"])
               and after["selected"] * 4096 <= size <= fills // 2, "Invalid copy count or budget")
+        check(after["deferred"] <= after["examined"] and after["eviction_enqueues"] <= after["deferred"]
+              and after["eviction_enqueues"] <= after["enqueue_attempts"]
+              and (policy == "deferred" or not after["deferred"]), "Invalid deferred count")
+    copies, hits = totals["enqueue_attempts"], totals["disk_rehits"]
+    queued, useful = totals["enqueued_aligned_bytes"], totals["rehit_aligned_bytes"]
+    reads = totals["copy_read_request_bytes"]
+    check(hits <= copies and hits * 4096 <= useful <= queued <= totals["selected_aligned_bytes"]
+          and (copies - hits) * 4096 <= queued - useful and bool(copies) == bool(queued)
+          and bool(hits) == bool(useful) and queued % 4096 == useful % 4096 == 0, "Invalid rehit accounting")
+    check((copies - totals["eviction_enqueues"]) * 4096 <= reads <= totals[IO[0]]
+          and reads % 4096 == 0, "Invalid copy reads")
+    totals.update(unhit_copies=copies - hits, unhit_aligned_bytes=queued - useful,
+                  disk_rehit_pct=rate(hits, copies), rehit_byte_pct=rate(useful, queued),
+                  noncopy_device_read_request_bytes=totals[IO[0]] - reads)
     return totals
 
 
@@ -119,7 +174,7 @@ def split_sweeps(phases, every, shift):
 
 def summarize(report):
     check(report["workload"] == "disk-pressure-v2" and report["status"] == "passed"
-          and "region_observer" not in report and report["reinsertion"] in ("off", "recent")
+          and "region_observer" not in report and report["reinsertion"] in POLICIES
           and report["signed_postgres_required"] is True and report["s3_range_mss_bytes"] is None
           and report["cache_budget_bytes"] == BUDGET and type(report["reverse"]) is bool
           and report["hot_query_ids"] == hot.HOT and report["client_model"] == "serial-closed-loop",
@@ -155,7 +210,8 @@ def summarize(report):
         else:
             check("closed_stats" not in run and "initial" not in run, "Timed worker collected cache counters")
     check(cost is not None, "Missing device counters")
-    if report["query_count"] == 100 and policy == "recent":
+    check_inventory(report, index, cost)
+    if report["query_count"] == 100 and policy != "off":
         check(cost["enqueue_attempts"] > 0, "No copy attempts under pressure")
 
     for mode in ("timed", "diagnostic"):
@@ -183,6 +239,18 @@ def summarize(report):
                          diagnostic_background_repeated_bytes=repeated_bytes(background))
             for tier in TIERS:
                 label["hot_" + tier] = sum(s["cache"][tier]["entries"] for s in active)
+            # A rehit is a synchronous resolution in the consuming query.
+            # Background rewriting by itself can never increase this counter.
+            last = 0
+            label.update(hot_rehits=0, background_rehits=0, probe_rehits=0)
+            for phase in index["disk", mode].values():
+                for row in phase["samples"]:
+                    current = row["cache"].get("reinsertion_totals", {}).get("disk_rehits", 0)
+                    table = report["tables"][row["query_id"] // 100]
+                    group = "hot" if table == "items" else "probe" if table == "probe" else "background"
+                    label[group + "_rehits"] += current - last
+                    last = current
+            check(last == cost["disk_rehits"], "Rehit attribution mismatch")
     return {**label, **cost}
 
 
@@ -198,20 +266,23 @@ def compare(observations):
         cases[case][arm] = row
         sequence.append((case, *arm))
         rows.append(row)
-    forward = [(case, False, policy) for case in cases for policy in ("off", "recent")]
-    reverse = [(case, True, policy) for case in reversed(cases) for policy in ("recent", "off")]
+    forward = [(case, False, policy) for case in cases for policy in POLICIES]
+    reverse = [(case, True, policy) for case in reversed(cases) for policy in reversed(POLICIES)]
     check(sequence and sequence == forward + reverse, "Expected paired policies and reversed schedule order")
     comparisons = []
     for schedule, arms in cases.items():
         for reverse in (False, True):
-            off, recent = (arms[reverse, policy] for policy in ("off", "recent"))
             pair = {**dict(zip(SCHEDULE, schedule)), "reverse": reverse}
-            for k in ("hot_p95_ms", "hot_gets", "hot_bytes", "background_bytes", "background_gets",
+            for k in ("hot_p95_ms", "hot_gets", "hot_bursts", "hot_bytes", "background_bytes", "background_gets",
                       "background_repeated_bytes", "sweep_bytes", "disk_worker_bytes", "peak_worker_hwm_bytes",
-                      "device_read_request_bytes", "device_write_request_bytes", "fill_bytes", "write_amplification"):
-                pair[k + "_off"] = off[k]
-                pair[k + "_recent"] = recent[k]
-                pair[k + "_change_pct"] = round(100 * (recent[k] / off[k] - 1), 3) if off[k] else None
+                      "device_read_request_bytes", "device_write_request_bytes", "fill_bytes", "write_amplification",
+                      "enqueue_attempts", "disk_rehits", "unhit_copies", "unhit_aligned_bytes",
+                      "copy_read_request_bytes", "noncopy_device_read_request_bytes"):
+                for policy in POLICIES:
+                    pair[k + "_" + policy] = arms[reverse, policy][k]
+                for candidate, base in (("recent", "off"), ("deferred", "off"), ("deferred", "recent")):
+                    prev, new = arms[reverse, base][k], arms[reverse, candidate][k]
+                    pair[f"{k}_{candidate}_vs_{base}_pct"] = rate(new - prev, prev)
             comparisons.append(pair)
     return rows, comparisons
 

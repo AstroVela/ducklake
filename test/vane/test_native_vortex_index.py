@@ -14,7 +14,7 @@ import subprocess
 import time
 
 
-VORTEX_REVISION = "798e71e2bca38bb34f0fb3b4eb2c39ab20783fd8"
+VORTEX_REVISION = "d6c8c64dcecb3e9b9404781ecbd2cf8d9d26a0a1"
 
 SCRATCH_SPEC = importlib.util.spec_from_file_location(
     "native_scratch_model", Path(__file__).with_name("vortex_query_scratch_model.py")

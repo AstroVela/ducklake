@@ -20,7 +20,9 @@ use vortex::{
     VortexSessionDefault,
     buffer::ByteBuffer,
     error::{VortexResult, vortex_bail, vortex_err},
-    io::{runtime::single::block_on, session::RuntimeSessionExt},
+    io::{
+        runtime::single::block_on, session::RuntimeSessionExt, tiered_read_at::ReinsertionPolicy,
+    },
     session::VortexSession,
 };
 use vortex_index::RowAddress;
@@ -528,14 +530,20 @@ fn cache_output(
 /// Test driver only. Reject attempts to change a live node.
 #[unsafe(no_mangle)]
 pub extern "C" fn ducklake_vortex_remote_open_test_cache(
-    recent: u8,
+    policy: u8,
     diagnostic: u8,
 ) -> *mut Output {
     cache_output(|| {
-        if recent > 1 || diagnostic > 1 {
+        let policy = match policy {
+            0 => None,
+            1 => Some(ReinsertionPolicy::Recent),
+            2 => Some(ReinsertionPolicy::Deferred),
+            _ => vortex_bail!("Invalid test cache policy"),
+        };
+        if diagnostic > 1 {
             vortex_bail!("Invalid test cache configuration")
         }
-        remote::open_test_cache(recent == 1, diagnostic == 1).map(Some)
+        remote::open_test_cache(policy, diagnostic == 1).map(Some)
     })
 }
 
