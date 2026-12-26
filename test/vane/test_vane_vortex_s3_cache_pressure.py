@@ -18,7 +18,7 @@ sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
 from vortex_reinsertion import (
-    DECISIONS as REINSERTION, valid_copy_sample, valid_copy_transition, valid_disk_hits,
+    DECISIONS as REINSERTION, valid_copy_reads, valid_copy_sample, valid_copy_transition, valid_disk_hits, valid_reserve,
 )
 from vortex_remote_backend import require
 
@@ -114,9 +114,11 @@ def validate_snapshot(current, cache, *, initial):
     return current
 
 
-def check_reinsertion(before, after):
+def check_reinsertion(before, after, run):
     previous, current = before.get("reinsertion"), after.get("reinsertion")
+    policy = (run or {}).get("cache_open", {}).get("policy")
     if previous is None and current is None:
+        require(policy in (None, "off"), "PRESSURE_REINSERTION_REGRESSION")
         return
     require(previous is not None and current is not None
             and current["history_bytes"] == previous["history_bytes"] > 0
@@ -129,12 +131,16 @@ def check_reinsertion(before, after):
             and current["eviction_enqueues"] <= after["memory_evictions"]
             and valid_copy_sample(previous, current, fills, entries, size, aligned),
             "PRESSURE_REHIT_TRANSITION")
+    require(valid_reserve(previous, current, policy, after["memory_hits"]),
+            "PRESSURE_RESERVED_CREDIT")
+    total = after["device_read_request_bytes"] - run["initial"]["device_read_request_bytes"]
+    require(valid_copy_reads(current, total - after["disk_hit_aligned_bytes"]), "DISK_COPY_READS")
 
 
-def delta(before, after, *, recovered=False):
+def delta(before, after, *, recovered=False, run=None):
     require(before["pid"] == after["pid"], "PRESSURE_WORKER_CHANGED")
     change = {field: after[field] for field in RESOURCE_BYTES}
-    check_reinsertion(before, after)
+    check_reinsertion(before, after, run)
     if after.get("reinsertion") is not None:
         # Unlike per-query hit deltas, asynchronous decisions can lag their
         # triggering fills. Keep the cumulative observations through close.
@@ -309,7 +315,7 @@ class PressureWorkload(w.Workload):
                         results.append(self.measure(sql, queries[number], sample))
                         if diagnostic:
                             current = snapshot(sql, cache)
-                            sample["cache"] = delta(previous, current, recovered=recovered)
+                            sample["cache"] = delta(previous, current, recovered=recovered, run=run)
                             previous = current
                             if observe is not None:
                                 observe(phase, sample, current)

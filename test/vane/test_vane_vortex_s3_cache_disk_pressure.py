@@ -15,7 +15,6 @@ sys.path.insert(0, str(HERE))
 import test_vane_vortex_s3_cache_pressure as p
 import test_vane_vortex_s3_cache_workload as w
 import vortex_foyer_residency as residency
-from vortex_reinsertion import valid_copy_reads
 from vortex_remote_backend import require
 
 
@@ -242,17 +241,14 @@ class DiskPressureWorkload(p.PressureWorkload):
                                                          "disk_hit_aligned_bytes"))
                 and all(final[k] >= previous[k] for k in p.CUMULATIVE), "DISK_EXPERIMENT_CLOSE")
         final.update(p.rss(final["pid"]))
-        p.check_reinsertion(previous, final)
+        p.check_reinsertion(previous, final, run)
         decisions = final["reinsertion"]
         if self.args.reinsertion == "off":
             require(decisions is None, "DISK_UNEXPECTED_REINSERTION")
         else:
             require(decisions["history_bytes"] == run["initial"]["reinsertion"]["history_bytes"] > 0
-                    and (self.args.reinsertion == "deferred" or decisions["deferred"] == decisions["reserved_skips"] == 0)
                     and decisions["selected_aligned_bytes"] <= final["source_fills"]["bytes"] // 2,
                     "DISK_REINSERTION_BUDGET")
-            total = final["device_read_request_bytes"] - run["initial"]["device_read_request_bytes"]
-            require(valid_copy_reads(decisions, total - final["disk_hit_aligned_bytes"]), "DISK_COPY_READS")
             if run["scenario"] == "disk" and self.args.query_count == w.QUERY_ROWS:
                 require(decisions["enqueue_attempts"] > 0, "DISK_NO_COPY_ATTEMPT")
 

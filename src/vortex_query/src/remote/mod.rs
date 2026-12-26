@@ -553,6 +553,8 @@ fn cache_snapshot(stats: TieredReadStats, opened: bool) -> serde_json::Value {
             "selected_aligned_bytes": s.selected_aligned_bytes,
             "over_budget": s.over_budget,
             "reserved_skips": s.reserved_skips,
+            "reserved_enqueues": s.reserved_enqueues,
+            "reserved_aligned_bytes": s.reserved_aligned_bytes,
             "deferred": s.deferred,
             "eviction_enqueues": s.eviction_enqueues,
             "eviction_aligned_bytes": s.eviction_aligned_bytes,

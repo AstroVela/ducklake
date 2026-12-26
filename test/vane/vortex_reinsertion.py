@@ -25,7 +25,8 @@ TIERS = ("memory_hits", "disk_hits", "source_fills")
 IO = ("device_read_request_bytes", "device_write_request_bytes")
 DECISIONS = (
     "examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes",
-    "reserved_skips", "deferred", "eviction_enqueues", "enqueued_aligned_bytes",
+    "reserved_skips", "reserved_enqueues", "reserved_aligned_bytes",
+    "deferred", "eviction_enqueues", "enqueued_aligned_bytes",
     "copy_read_requests", "copy_read_request_bytes",
     "eviction_aligned_bytes", "eviction_rehits", "eviction_rehit_aligned_bytes",
     "disk_rehits", "rehit_aligned_bytes", "tracking_gaps",
@@ -50,9 +51,11 @@ def batch(entries, size):
     return 0 <= entries and entries * 4096 <= size <= entries * (hot.MIB + 4096) and size % 4096 == 0
 
 
-def fits_payload(payload, *groups):
-    """Bound payload separately for each known (entry count, aligned bytes) group."""
-    least = most = 0
+def fits_payload(payload, *groups, other_entries=0):
+    """Bound each (entry count, aligned bytes) group and any remaining entries."""
+    if other_entries < 0:
+        return False
+    least, most = other_entries, other_entries * hot.MIB
     for entries, size in groups:
         if not batch(entries, size):
             return False
@@ -70,7 +73,7 @@ def valid_disk_hits(counter, aligned, reads):
     return aligned <= reads and fits_payload(counter["bytes"], (counter["entries"], aligned))
 
 
-def valid_copy_reads(stats, nonforeground=None):
+def valid_copy_reads(stats, nonforeground):
     # A disk selection may still be waiting for its device request.
     # A completed load may be stale or waiting for submission.
     loaded, size = stats["copy_read_requests"], stats["copy_read_request_bytes"]
@@ -78,7 +81,7 @@ def valid_copy_reads(stats, nonforeground=None):
     return (batch(loaded, size)
             and batch(stats["selected"] - ram - loaded, stats["selected_aligned_bytes"] - resident - size)
             and batch(loaded - (stats["enqueue_attempts"] - ram), size - (stats["enqueued_aligned_bytes"] - resident))
-            and (nonforeground is None or size <= nonforeground))
+            and size <= nonforeground)
 
 
 def valid_credit(before, after, fills):
@@ -89,6 +92,29 @@ def valid_credit(before, after, fills):
     # All fills first gives the most overflow, spending as we go gives the least.
     return (type(after["credit_bytes"]) is int and 0 <= before["credit_bytes"] <= limit and fills >= 0
             and max(0, min(limit, available) - spent) <= after["credit_bytes"] <= min(limit, available - spent))
+
+
+def valid_reserve(before, after, policy, memory_hits):
+    """Only a RAM hit after deferral can authorize a write below the reserve."""
+    if policy != "deferred":
+        return policy == "recent" and not any(after[k] for k in (
+            "deferred", "reserved_skips", "reserved_enqueues", "reserved_aligned_bytes"))
+    # The driver fixes the region at 4 MiB and the credit limit at half the device.
+    floor = 2 * min(4 * hot.MIB, BUDGET["disk"] // 16)
+    reserved = after["reserved_enqueues"] - before["reserved_enqueues"]
+    used = after["reserved_aligned_bytes"] - before["reserved_aligned_bytes"]
+    ram = after["eviction_enqueues"] - before["eviction_enqueues"]
+    written = after["eviction_aligned_bytes"] - before["eviction_aligned_bytes"]
+    selected = after["selected_aligned_bytes"] - before["selected_aligned_bytes"]
+    # Each ordinary selection leaves at least the floor. Only reserved
+    # writes after the last ordinary selection can reduce it. At the first
+    # crossing only ordinary charges and that one write can have been paid.
+    first = min(hot.MIB + 4096, used - (reserved - 1) * 4096)
+    return (fits_payload(memory_hits["bytes"], (after["reserved_enqueues"], after["reserved_aligned_bytes"]),
+                         other_entries=memory_hits["entries"] - after["reserved_enqueues"])
+            and batch(reserved, used) and batch(ram - reserved, written - used)
+            and (selected == used or after["credit_bytes"] + 2 * used >= floor)
+            and (not reserved or before["credit_bytes"] - 2 * (selected - used + first) < floor))
 
 
 def valid_copy_transition(before, after):
@@ -133,8 +159,7 @@ def valid_copy_sample(before, after, fill_bytes, disk_entries, disk_bytes, disk_
     ram_used = after["eviction_rehit_aligned_bytes"] - before["eviction_rehit_aligned_bytes"]
     return (fits_payload(disk_bytes, (ram_hits, ram_used), (hits - ram_hits, used - ram_used),
                          (disk_entries - hits, disk_aligned - used))
-            and valid_credit(before, after, fill_bytes)
-            and valid_copy_reads(after))
+            and valid_credit(before, after, fill_bytes))
 
 
 def check_inventory(report, index, cost):
@@ -191,6 +216,11 @@ def write_cost(run, policy, samples):
     totals["fill_entries"] = final["source_fills"]["entries"]
     check(fills > 0 and totals[IO[1]] > 0, "Empty write measurement")
     totals["write_amplification"] = round(totals[IO[1]] / fills, 6)
+    foreground = totals["disk_hit_aligned_bytes"] = count(final["disk_hit_aligned_bytes"])
+    check(count(initial["disk_hit_aligned_bytes"]) == 0
+          and foreground == sum(count(s["cache"]["disk_hit_aligned_bytes"]) for s in samples)
+          and all(valid_disk_hits(c["disk_hits"], c["disk_hit_aligned_bytes"], c[IO[0]])
+                  for c in (s["cache"] for s in samples)), "Invalid foreground disk reads")
     before, after = initial["reinsertion"], final["reinsertion"]
     snapshots = [s["cache"].get("reinsertion_totals") for s in samples]
     if policy == "off":
@@ -204,6 +234,8 @@ def write_cost(run, policy, samples):
               and count(before["credit_bytes"]) == 0
               and all(count(before[k]) == 0 for k in DECISIONS), "Invalid history or starting counters")
         previous, evictions = before, 0
+        memory_hits = {"entries": 0, "bytes": 0}
+        nonforeground = 0
         for i, current in enumerate((*snapshots, after)):
             check(current is not None and current["history_bytes"] == totals["history_bytes"]
                   and all(count(current[k]) >= previous[k] for k in DECISIONS),
@@ -214,26 +246,24 @@ def write_cost(run, policy, samples):
                 sample = samples[i]["cache"]
                 filled = sample["source_fills"]["bytes"]
                 evictions += sample["memory_evictions"]
+                for unit in memory_hits:
+                    memory_hits[unit] += sample["memory_hits"][unit]
                 entries, payload = (sample["disk_hits"][k] for k in ("entries", "bytes"))
                 aligned = sample["disk_hit_aligned_bytes"]
+                nonforeground += sample[IO[0]] - aligned
+            else:
+                nonforeground += totals["after_last_" + IO[0]]
             check(valid_copy_sample(previous, current, filled, entries, payload, aligned),
                   "Invalid copy budget or rehits exceed verified disk hits")
             check(current["eviction_enqueues"] <= evictions, "RAM copies exceed observed evictions")
+            check(valid_reserve(previous, current, policy, memory_hits), "Invalid deferred count or reserved credit")
+            check(valid_copy_reads(current, nonforeground), "Invalid copy reads")
             previous = current
         totals.update({k: count(after[k]) for k in DECISIONS})
-        check(policy == "deferred" or not (after["deferred"] or after["reserved_skips"]), "Invalid deferred count")
     copies, hits = totals["enqueue_attempts"], totals["disk_rehits"]
     queued, useful = totals["enqueued_aligned_bytes"], totals["rehit_aligned_bytes"]
     reads = totals["copy_read_request_bytes"]
     ram, ram_hits = totals["eviction_enqueues"], totals["eviction_rehits"]
-    foreground = totals["disk_hit_aligned_bytes"] = count(final["disk_hit_aligned_bytes"])
-    check(count(initial["disk_hit_aligned_bytes"]) == 0
-          and foreground == sum(count(s["cache"]["disk_hit_aligned_bytes"]) for s in samples)
-          and all(valid_disk_hits(c["disk_hits"], c["disk_hit_aligned_bytes"], c[IO[0]])
-                  for c in (s["cache"] for s in samples)), "Invalid foreground disk reads")
-    # Copy IO and device stats can be sampled at slightly different instants.
-    # Only compare them once all background work has drained.
-    check(valid_copy_reads(totals, totals[IO[0]] - foreground), "Invalid copy reads")
     totals["closing_credit_bytes"] = after["credit_bytes"] if after is not None else 0
     totals["eviction_rehit_pct"] = rate(ram_hits, ram)
     totals["immediate_rehit_pct"] = rate(hits - ram_hits, copies - ram)
