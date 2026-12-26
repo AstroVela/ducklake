@@ -227,7 +227,8 @@ class DiskPressureWorkload(p.PressureWorkload):
         require(initial["pid"] == opened["pid"] and (initial["reinsertion"] is None) == (policy == "off"),
                 "DISK_EXPERIMENT_MODE")
         if policy != "off":
-            require(all(initial["reinsertion"][k] == 0 for k in p.REINSERTION), "DISK_EXPERIMENT_INITIAL")
+            require(initial["reinsertion"]["history_bytes"] == 1 << 20
+                    and all(initial["reinsertion"][k] == 0 for k in p.REINSERTION), "DISK_EXPERIMENT_INITIAL")
         return initial
 
     def close_worker_cache(self, sql, run, previous):

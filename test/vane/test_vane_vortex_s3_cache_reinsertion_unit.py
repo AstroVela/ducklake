@@ -100,7 +100,8 @@ class ComparisonDriverTests(unittest.TestCase):
     def test_per_query_reinsertion_totals_are_monotone_and_kept_for_audit(self):
         before = {**initial("recent"), "opened": False, **dict.fromkeys(d.p.RESOURCE_BYTES, 4096)}
         before["reinsertion"].update(examined=5, over_budget=1, selected=2, selected_aligned_bytes=8192,
-                                     enqueue_attempts=1, enqueued_aligned_bytes=4096)
+                                     enqueue_attempts=1, enqueued_aligned_bytes=4096, copy_read_request_bytes=4096)
+        before["source_fills"] = {"entries": 4, "bytes": 16384}
         after = {**before, "memory_hits": {"entries": 1, "bytes": 512}}
         self.assertEqual(d.p.delta(before, after)["reinsertion_totals"], before["reinsertion"])
         for field in a.DECISIONS:
@@ -215,6 +216,36 @@ class WriteMeasurementTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.assertFalse(a.valid_copy_transition(sent, {**hit, **fields}))
 
+    def test_a_later_fill_cannot_fund_a_recovered_copy(self):
+        end = self.run_record["closed_stats"]
+        end["disk_hits"] = {"entries": 1, "bytes": 1024}
+        early = deepcopy(self.run_record["initial"])
+        early["disk_hits"] = end["disk_hits"]
+        early["device_read_request_bytes"] += 8192
+        early["reinsertion"].update(examined=1, selected=1, selected_aligned_bytes=4096,
+                                    enqueue_attempts=1, enqueued_aligned_bytes=4096, copy_read_request_bytes=4096)
+        for s in (early["reinsertion"], self.samples[0]["cache"]["reinsertion_totals"], end["reinsertion"]):
+            s.update(disk_rehits=1, rehit_aligned_bytes=4096)
+        end["device_read_request_bytes"] += 8192
+        with self.assertRaisesRegex(ContractError, "PRESSURE_REHIT_TRANSITION"):
+            d.p.check_reinsertion(self.run_record["initial"], early)
+        early.update(device_read_request_bytes=8192, device_write_request_bytes=0,
+                     reinsertion_totals=early["reinsertion"])
+        with self.assertRaisesRegex(ValueError, "Invalid copy budget"):
+            a.write_cost(self.run_record, "recent", [{"cache": early}, *self.samples])
+
+    def test_copy_bytes_must_fit_measured_disk_reads_and_verified_payload(self):
+        start = decisions()
+        aligned = a.hot.MIB + 4096
+        hit = dict(start, examined=1, selected=1, selected_aligned_bytes=aligned, enqueue_attempts=1,
+                   enqueued_aligned_bytes=aligned, disk_rehits=1, rehit_aligned_bytes=aligned,
+                   copy_read_request_bytes=aligned)
+        self.assertTrue(a.valid_copy_sample(start, hit, aligned * 2, 1, a.hot.MIB, aligned * 2))
+        self.assertFalse(a.valid_copy_sample(start, hit, aligned * 2, 1, 4096, aligned * 2))
+        self.assertFalse(a.valid_copy_sample(start, hit, aligned * 2, 1, a.hot.MIB, 8192))
+        self.assertFalse(a.valid_copy_sample(start, {**hit, "copy_read_request_bytes": 0},
+                                             aligned * 2, 1, a.hot.MIB, aligned * 2))
+
     def test_publication_audit_samples_only_after_write_progress(self):
         class Blocks:
             def fileno(self):
@@ -253,6 +284,7 @@ class WriteMeasurementTests(unittest.TestCase):
         for tier in a.TIERS:
             prior["cache"][tier] = {"entries": 0, "bytes": 0}
         prior["cache"].update(device_read_request_bytes=0, device_write_request_bytes=0)
+        prior["cache"]["reinsertion_totals"] = decisions()
         for trace in ([prior, *self.samples], [*self.samples, prior]):
             prior["cache"]["reinsertion_totals"]["examined"] = 9
             with self.assertRaisesRegex(ValueError, "Reinsertion counters"):

@@ -65,6 +65,22 @@ def valid_copy_transition(before, after):
     return True
 
 
+def valid_copy_sample(before, after, fill_bytes, disk_entries, disk_bytes, device_reads):
+    """Only credit already-earned writes and this query's verified disk resolutions."""
+    hits = after["disk_rehits"] - before["disk_rehits"]
+    used = after["rehit_aligned_bytes"] - before["rehit_aligned_bytes"]
+    others = disk_entries - hits
+    # Each entry carries a 36-byte header, a 40-byte key and two u64
+    # length prefixes. Foyer rounds each uncompressed entry to 4 KiB.
+    overhead = 36 + 40 + 2 * 8
+    least = max(hits, disk_bytes - others * hot.MIB) + overhead * hits
+    most = min(hits * hot.MIB, disk_bytes - others) + (overhead + 4095) * hits
+    return (0 <= hits <= disk_entries and least <= used <= min(device_reads, most)
+            and after["selected_aligned_bytes"] <= fill_bytes // 2
+            and after["enqueued_aligned_bytes"] - after["eviction_aligned_bytes"]
+            <= after["copy_read_request_bytes"] and after["copy_read_request_bytes"] % 4096 == 0)
+
+
 def check_inventory(report, index, cost):
     """Prove all attempted rewrites were present before retirement or at close."""
     inventory = report["inventory"]
@@ -128,19 +144,24 @@ def write_cost(run, policy, samples):
     else:
         check(policy in POLICIES[1:] and before is not None and after is not None, "Missing reinsertion counters")
         totals["history_bytes"] = count(before["history_bytes"])
-        check(count(after["history_bytes"]) == totals["history_bytes"] > 0
+        check(count(after["history_bytes"]) == totals["history_bytes"] == hot.MIB
               and all(count(before[k]) == 0 for k in DECISIONS), "Invalid history or starting counters")
-        previous = before
+        previous, filled = before, 0
         for i, current in enumerate((*snapshots, after)):
             check(current is not None and current["history_bytes"] == totals["history_bytes"]
                   and all(count(current[k]) >= previous[k] for k in DECISIONS),
                   "Reinsertion counters missing or decreased")
             check(valid_copy_transition(previous, current), "Invalid copy transition")
-            disk = samples[i]["cache"]["disk_hits"]["entries"] if i < len(samples) else 0
-            check(current["disk_rehits"] - previous["disk_rehits"] <= disk, "Rehits exceed verified disk hits")
+            entries = payload = reads = 0
+            if i < len(samples):
+                sample = samples[i]["cache"]
+                filled += sample["source_fills"]["bytes"]
+                entries, payload = (sample["disk_hits"][k] for k in ("entries", "bytes"))
+                reads = sample[IO[0]]
+            check(valid_copy_sample(previous, current, filled, entries, payload, reads),
+                  "Invalid copy budget or rehits exceed verified disk hits")
             previous = current
         totals.update({k: count(after[k]) for k in DECISIONS})
-        check(after["selected_aligned_bytes"] <= fills // 2, "Invalid copy budget")
         check(policy == "deferred" or not after["deferred"], "Invalid deferred count")
     copies, hits = totals["enqueue_attempts"], totals["disk_rehits"]
     queued, useful = totals["enqueued_aligned_bytes"], totals["rehit_aligned_bytes"]

@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
-from vortex_reinsertion import DECISIONS as REINSERTION, valid_copy_transition
+from vortex_reinsertion import DECISIONS as REINSERTION, valid_copy_sample, valid_copy_transition
 from vortex_remote_backend import require
 
 
@@ -119,9 +119,11 @@ def check_reinsertion(before, after):
             and current["history_bytes"] == previous["history_bytes"] > 0
             and all(type(current[k]) is int and current[k] >= previous[k] >= 0 for k in REINSERTION),
             "PRESSURE_REINSERTION_REGRESSION")
+    entries, size = (after["disk_hits"][k] - before["disk_hits"][k] for k in ("entries", "bytes"))
+    reads = after["device_read_request_bytes"] - before["device_read_request_bytes"]
     require(valid_copy_transition(previous, current)
-            and current["disk_rehits"] - previous["disk_rehits"]
-            <= after["disk_hits"]["entries"] - before["disk_hits"]["entries"], "PRESSURE_REHIT_TRANSITION")
+            and valid_copy_sample(previous, current, after["source_fills"]["bytes"], entries, size, reads),
+            "PRESSURE_REHIT_TRANSITION")
 
 
 def delta(before, after, *, recovered=False):
