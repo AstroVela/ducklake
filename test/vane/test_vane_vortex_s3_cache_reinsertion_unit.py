@@ -150,6 +150,7 @@ class WriteMeasurementTests(unittest.TestCase):
     def test_verified_hits_and_bytes_use_published_generations(self):
         for counters in (self.run_record["closed_stats"], self.samples[0]["cache"]):
             counters["disk_hits"] = {"entries": 3, "bytes": 12000}
+            counters["memory_evictions"] = 1
             counters["disk_hit_aligned_bytes"] = 3 * 4096
             counters["device_read_request_bytes"] += 2 * 4096
             counters.get("reinsertion_totals", counters["reinsertion"]).update(
@@ -167,6 +168,12 @@ class WriteMeasurementTests(unittest.TestCase):
         self.assertEqual(cost["unhit_copies"], 0)
         with self.assertRaisesRegex(ValueError, "deferred count"):
             a.write_cost(self.run_record, "recent", self.samples)
+        for counters in (self.run_record["closed_stats"], self.samples[0]["cache"]):
+            counters["memory_evictions"] = 0
+        with self.assertRaisesRegex(ValueError, "observed evictions"):
+            a.write_cost(self.run_record, "deferred", self.samples)
+        for counters in (self.run_record["closed_stats"], self.samples[0]["cache"]):
+            counters["memory_evictions"] = 1
         self.samples[0]["cache"]["disk_hits"] = self.run_record["closed_stats"]["disk_hits"] = {"entries": 0, "bytes": 0}
         with self.assertRaisesRegex(ValueError, "exceed verified"):
             a.write_cost(self.run_record, "deferred", self.samples)
@@ -237,6 +244,21 @@ class WriteMeasurementTests(unittest.TestCase):
                      reinsertion_totals=early["reinsertion"])
         with self.assertRaisesRegex(ValueError, "Invalid copy transition"):
             a.write_cost(self.run_record, "recent", [{"cache": early}, *self.samples])
+
+    def test_ram_eviction_cannot_spend_an_older_selection(self):
+        pending = dict(decisions(), examined=2, deferred=1, selected=1, selected_aligned_bytes=8192)
+        later = dict(pending, enqueue_attempts=1, enqueued_aligned_bytes=8192,
+                     eviction_enqueues=1, eviction_aligned_bytes=8192)
+        self.assertTrue(a.valid_copy_transition(decisions(), pending))
+        self.assertFalse(a.valid_copy_transition(pending, later))
+        small = dict(later, selected=2, selected_aligned_bytes=12288)
+        self.assertFalse(a.valid_copy_transition(pending, small))
+        self.assertTrue(a.valid_copy_transition(pending, dict(small, selected_aligned_bytes=16384)))
+        self.assertFalse(a.valid_copy_sample(decisions(), dict(later, copy_read_request_bytes=4096),
+                                             16384, 0, 0, 0))
+        # The disk load really can complete one sample later.
+        immediate = dict(pending, enqueue_attempts=1, enqueued_aligned_bytes=8192, copy_read_request_bytes=8192)
+        self.assertTrue(a.valid_copy_transition(pending, immediate))
 
     def test_each_path_obeys_its_own_submission_count_and_bytes(self):
         start = decisions()

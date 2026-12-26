@@ -126,6 +126,7 @@ def check_reinsertion(before, after):
     aligned = after["disk_hit_aligned_bytes"] - before["disk_hit_aligned_bytes"]
     fills = after["source_fills"]["bytes"] - before["source_fills"]["bytes"]
     require(valid_copy_transition(previous, current)
+            and current["eviction_enqueues"] <= after["memory_evictions"]
             and valid_copy_sample(previous, current, fills, entries, size, aligned),
             "PRESSURE_REHIT_TRANSITION")
 

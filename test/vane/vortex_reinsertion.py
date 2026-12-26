@@ -69,13 +69,13 @@ def valid_disk_hits(counter, aligned, reads):
     return aligned <= reads and fits_payload(counter["bytes"], (counter["entries"], aligned))
 
 
-def valid_copy_reads(stats, nonforeground):
+def valid_copy_reads(stats, nonforeground=None):
     # At most one device load per selected entry. RAM submissions do no IO
     # until the write. A failed or cancelled load may have no submission.
     reads = stats["copy_read_request_bytes"]
     ram = stats["eviction_aligned_bytes"]
     return (reads % 4096 == 0 and stats["enqueued_aligned_bytes"] - ram <= reads
-            <= min(nonforeground, stats["selected_aligned_bytes"] - ram))
+            <= stats["selected_aligned_bytes"] - ram and (nonforeground is None or reads <= nonforeground))
 
 
 def valid_credit(before, after, fills):
@@ -96,10 +96,17 @@ def valid_copy_transition(before, after):
         total = (s["enqueue_attempts"], s["enqueued_aligned_bytes"], s["disk_rehits"], s["rehit_aligned_bytes"])
         return ram, tuple(a - b for a, b in zip(total, ram))
 
-    if not (after["tracking_gaps"] == 0 and after["eviction_enqueues"] <= after["deferred"] <= after["examined"]
+    selected = after["selected"] - before["selected"]
+    selected_bytes = after["selected_aligned_bytes"] - before["selected_aligned_bytes"]
+    ram = after["eviction_enqueues"] - before["eviction_enqueues"]
+    ram_bytes = after["eviction_aligned_bytes"] - before["eviction_aligned_bytes"]
+    # RAM selection and submission share the statistics lock. A disk load
+    # can complete later, but its selection can never fund a RAM submission.
+    if not (after["tracking_gaps"] == 0 and after["eviction_enqueues"] <= after["deferred"]
+            and after["deferred"] - before["deferred"] <= after["examined"] - before["examined"]
+            and after["deferred"] + after["enqueue_attempts"] - after["eviction_enqueues"] <= after["examined"]
             and after["selected"] + after["over_budget"] <= after["examined"]
-            and batch(after["selected"] - before["selected"],
-                      after["selected_aligned_bytes"] - before["selected_aligned_bytes"])
+            and batch(selected - ram, selected_bytes - ram_bytes)
             and after["reserved_skips"] - before["reserved_skips"] <= after["over_budget"] - before["over_budget"]
             and batch(after["selected"] - after["enqueue_attempts"],
                       after["selected_aligned_bytes"] - after["enqueued_aligned_bytes"])):
@@ -121,8 +128,7 @@ def valid_copy_sample(before, after, fill_bytes, disk_entries, disk_bytes, disk_
     return (fits_payload(disk_bytes, (ram_hits, ram_used), (hits - ram_hits, used - ram_used),
                          (disk_entries - hits, disk_aligned - used))
             and valid_credit(before, after, fill_bytes)
-            and after["enqueued_aligned_bytes"] - after["eviction_aligned_bytes"]
-            <= after["copy_read_request_bytes"] and after["copy_read_request_bytes"] % 4096 == 0)
+            and valid_copy_reads(after))
 
 
 def check_inventory(report, index, cost):
@@ -191,7 +197,7 @@ def write_cost(run, policy, samples):
         check(count(after["history_bytes"]) == totals["history_bytes"] == hot.MIB
               and count(before["credit_bytes"]) == 0
               and all(count(before[k]) == 0 for k in DECISIONS), "Invalid history or starting counters")
-        previous = before
+        previous, evictions = before, 0
         for i, current in enumerate((*snapshots, after)):
             check(current is not None and current["history_bytes"] == totals["history_bytes"]
                   and all(count(current[k]) >= previous[k] for k in DECISIONS),
@@ -201,10 +207,12 @@ def write_cost(run, policy, samples):
             if i < len(samples):
                 sample = samples[i]["cache"]
                 filled = sample["source_fills"]["bytes"]
+                evictions += sample["memory_evictions"]
                 entries, payload = (sample["disk_hits"][k] for k in ("entries", "bytes"))
                 aligned = sample["disk_hit_aligned_bytes"]
             check(valid_copy_sample(previous, current, filled, entries, payload, aligned),
                   "Invalid copy budget or rehits exceed verified disk hits")
+            check(current["eviction_enqueues"] <= evictions, "RAM copies exceed observed evictions")
             previous = current
         totals.update({k: count(after[k]) for k in DECISIONS})
         check(policy == "deferred" or not (after["deferred"] or after["reserved_skips"]), "Invalid deferred count")
