@@ -20,7 +20,7 @@ from vortex_remote_backend import ContractError
 
 
 def decisions():
-    return {"history_bytes": 1 << 20, **dict.fromkeys(a.DECISIONS, 0)}
+    return {"history_bytes": 1 << 20, "credit_bytes": 0, **dict.fromkeys(a.DECISIONS, 0)}
 
 
 def initial(policy):
@@ -74,7 +74,8 @@ class ComparisonDriverTests(unittest.TestCase):
         previous = {**initial("recent"), "opened": False, "device_write_request_bytes": 1024}
         previous["source_fills"] = {"entries": 5, "bytes": 20480}
         previous["device_read_request_bytes"] = 4096
-        previous["reinsertion"].update(examined=5, selected=2, selected_aligned_bytes=8192, enqueue_attempts=1,
+        previous["reinsertion"].update(examined=5, selected=2, selected_aligned_bytes=8192, credit_bytes=4096,
+                                       enqueue_attempts=1,
                                        enqueued_aligned_bytes=4096, copy_read_request_bytes=4096)
 
         def close(**kwargs):
@@ -283,6 +284,49 @@ class WriteMeasurementTests(unittest.TestCase):
         self.assertFalse(a.valid_copy_sample(start, hit, aligned * 2, 1, a.hot.MIB, 8192))
         self.assertFalse(a.valid_copy_sample(start, {**hit, "copy_read_request_bytes": 0},
                                              aligned * 2, 1, a.hot.MIB, aligned))
+
+    def test_only_immediate_selections_can_pay_for_copy_reads(self):
+        ram = dict(decisions(), selected_aligned_bytes=8192, enqueued_aligned_bytes=8192,
+                   eviction_aligned_bytes=8192)
+        self.assertTrue(a.valid_copy_reads(ram, 4096))
+        self.assertFalse(a.valid_copy_reads(dict(ram, copy_read_request_bytes=4096), 4096))
+        pending = dict(ram, selected_aligned_bytes=16384)
+        for loaded in (0, 4096, 8192):
+            self.assertTrue(a.valid_copy_reads(dict(pending, copy_read_request_bytes=loaded), 65536))
+        self.assertFalse(a.valid_copy_reads(dict(pending, copy_read_request_bytes=12288), 65536))
+
+    def test_caps_apply_to_each_disk_hit_group(self):
+        large = a.hot.MIB + 4096
+        full, tiny = (1, large), (1, 4096)
+        self.assertTrue(a.fits_payload(a.hot.MIB + 4004, full, tiny))
+        self.assertFalse(a.fits_payload(a.hot.MIB + 4096, full, tiny))
+        self.assertTrue(a.fits_payload(a.hot.MIB + 4096, (2, large + 4096)))
+        self.assertTrue(a.fits_payload(4006, (2, 12288)))
+        self.assertFalse(a.fits_payload(4005, (2, 12288)))
+        after = dict(decisions(), disk_rehits=1, rehit_aligned_bytes=large)
+        self.assertFalse(a.valid_copy_sample(decisions(), after, 0, 2, a.hot.MIB + 4096, large + 4096))
+
+    def test_credit_overflow_cannot_fund_later_queries(self):
+        m = a.hot.MIB
+        full = dict(decisions(), credit_bytes=32 * m)
+        self.assertTrue(a.valid_credit(decisions(), full, 64 * m))
+        self.assertFalse(a.valid_credit(decisions(), dict(full, credit_bytes=33 * m), 64 * m))
+        self.assertTrue(a.valid_credit(full, dict(decisions(), selected_aligned_bytes=16 * m), 0))
+        self.assertFalse(a.valid_credit(full, dict(decisions(), selected_aligned_bytes=17 * m), 0))
+        # Fills and copies can land on either side of the sample's peak.
+        for credit in (28, 30, 32):
+            mixed = dict(decisions(), selected_aligned_bytes=2 * m, credit_bytes=credit * m)
+            self.assertTrue(a.valid_credit(full, mixed, 4 * m))
+        self.assertFalse(a.valid_credit(full, dict(mixed, credit_bytes=27 * m), 4 * m))
+
+    def test_unearned_balance_is_rejected_online_and_offline(self):
+        end = self.run_record["closed_stats"]
+        end["reinsertion"]["credit_bytes"] = 4096
+        self.samples[0]["cache"]["reinsertion_totals"]["credit_bytes"] = 4096
+        with self.assertRaisesRegex(ContractError, "PRESSURE_REHIT_TRANSITION"):
+            d.p.check_reinsertion(self.run_record["initial"], end)
+        with self.assertRaisesRegex(ValueError, "Invalid copy budget"):
+            a.write_cost(self.run_record, "recent", self.samples)
 
     def test_publication_audit_samples_only_after_write_progress(self):
         class Blocks:

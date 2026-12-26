@@ -49,10 +49,43 @@ def batch(entries, size):
     return 0 <= entries and entries * 4096 <= size <= entries * (hot.MIB + 4096) and size % 4096 == 0
 
 
+def fits_payload(payload, *groups):
+    """Bound payload separately for each known (entry count, aligned bytes) group."""
+    least = most = 0
+    for entries, size in groups:
+        if not batch(entries, size):
+            return False
+        # Every first page holds at least one byte. The first extra page
+        # needs 4096 - OVERHEAD more bytes, every further page needs 4096.
+        extra = size - 4096 * entries
+        least += entries + extra - OVERHEAD * min(entries, extra // 4096)
+        # Entries needing a 257th page have at most 1 MiB of payload.
+        capped = max(0, (size - entries * hot.MIB) // 4096)
+        most += size - OVERHEAD * entries - (4096 - OVERHEAD) * capped
+    return least <= payload <= most
+
+
 def valid_disk_hits(counter, aligned, reads):
-    entries, payload = counter["entries"], counter["bytes"]
-    return (batch(entries, aligned) and entries <= payload <= entries * hot.MIB
-            and payload + OVERHEAD * entries <= aligned <= min(reads, payload + (OVERHEAD + 4095) * entries))
+    return aligned <= reads and fits_payload(counter["bytes"], (counter["entries"], aligned))
+
+
+def valid_copy_reads(stats, nonforeground):
+    # At most one device load per selected entry. RAM submissions do no IO
+    # until the write. A failed or cancelled load may have no submission.
+    reads = stats["copy_read_request_bytes"]
+    ram = stats["eviction_aligned_bytes"]
+    return (reads % 4096 == 0 and stats["enqueued_aligned_bytes"] - ram <= reads
+            <= min(nonforeground, stats["selected_aligned_bytes"] - ram))
+
+
+def valid_credit(before, after, fills):
+    """Fill and selection may interleave within a sample. Reject impossible ending balances."""
+    limit = BUDGET["disk"] // 2
+    spent = 2 * (after["selected_aligned_bytes"] - before["selected_aligned_bytes"])
+    available = before["credit_bytes"] + fills
+    # All fills first gives the most overflow, spending as we go gives the least.
+    return (type(after["credit_bytes"]) is int and 0 <= before["credit_bytes"] <= limit and fills >= 0
+            and max(0, min(limit, available) - spent) <= after["credit_bytes"] <= min(limit, available - spent))
 
 
 def valid_copy_transition(before, after):
@@ -65,6 +98,8 @@ def valid_copy_transition(before, after):
 
     if not (after["tracking_gaps"] == 0 and after["eviction_enqueues"] <= after["deferred"] <= after["examined"]
             and after["selected"] + after["over_budget"] <= after["examined"]
+            and batch(after["selected"] - before["selected"],
+                      after["selected_aligned_bytes"] - before["selected_aligned_bytes"])
             and after["reserved_skips"] - before["reserved_skips"] <= after["over_budget"] - before["over_budget"]
             and batch(after["selected"] - after["enqueue_attempts"],
                       after["selected_aligned_bytes"] - after["enqueued_aligned_bytes"])):
@@ -81,11 +116,11 @@ def valid_copy_sample(before, after, fill_bytes, disk_entries, disk_bytes, disk_
     """Only credit already-earned writes and this query's verified disk resolutions."""
     hits = after["disk_rehits"] - before["disk_rehits"]
     used = after["rehit_aligned_bytes"] - before["rehit_aligned_bytes"]
-    others = disk_entries - hits
-    least = max(hits, disk_bytes - others * hot.MIB) + OVERHEAD * hits
-    most = min(hits * hot.MIB, disk_bytes - others) + (OVERHEAD + 4095) * hits
-    return (0 <= hits <= disk_entries and least <= used <= most and batch(others, disk_aligned - used)
-            and after["selected_aligned_bytes"] <= fill_bytes // 2
+    ram_hits = after["eviction_rehits"] - before["eviction_rehits"]
+    ram_used = after["eviction_rehit_aligned_bytes"] - before["eviction_rehit_aligned_bytes"]
+    return (fits_payload(disk_bytes, (ram_hits, ram_used), (hits - ram_hits, used - ram_used),
+                         (disk_entries - hits, disk_aligned - used))
+            and valid_credit(before, after, fill_bytes)
             and after["enqueued_aligned_bytes"] - after["eviction_aligned_bytes"]
             <= after["copy_read_request_bytes"] and after["copy_read_request_bytes"] % 4096 == 0)
 
@@ -154,17 +189,18 @@ def write_cost(run, policy, samples):
         check(policy in POLICIES[1:] and before is not None and after is not None, "Missing reinsertion counters")
         totals["history_bytes"] = count(before["history_bytes"])
         check(count(after["history_bytes"]) == totals["history_bytes"] == hot.MIB
+              and count(before["credit_bytes"]) == 0
               and all(count(before[k]) == 0 for k in DECISIONS), "Invalid history or starting counters")
-        previous, filled = before, 0
+        previous = before
         for i, current in enumerate((*snapshots, after)):
             check(current is not None and current["history_bytes"] == totals["history_bytes"]
                   and all(count(current[k]) >= previous[k] for k in DECISIONS),
                   "Reinsertion counters missing or decreased")
             check(valid_copy_transition(previous, current), "Invalid copy transition")
-            entries = payload = aligned = 0
+            entries = payload = aligned = filled = 0
             if i < len(samples):
                 sample = samples[i]["cache"]
-                filled += sample["source_fills"]["bytes"]
+                filled = sample["source_fills"]["bytes"]
                 entries, payload = (sample["disk_hits"][k] for k in ("entries", "bytes"))
                 aligned = sample["disk_hit_aligned_bytes"]
             check(valid_copy_sample(previous, current, filled, entries, payload, aligned),
@@ -183,8 +219,8 @@ def write_cost(run, policy, samples):
                   for c in (s["cache"] for s in samples)), "Invalid foreground disk reads")
     # Copy IO and device stats can be sampled at slightly different instants.
     # Only compare them once all background work has drained.
-    check(queued - totals["eviction_aligned_bytes"] <= reads <= totals[IO[0]] - foreground and reads % 4096 == 0,
-          "Invalid copy reads")
+    check(valid_copy_reads(totals, totals[IO[0]] - foreground), "Invalid copy reads")
+    totals["closing_credit_bytes"] = after["credit_bytes"] if after is not None else 0
     totals["eviction_rehit_pct"] = rate(ram_hits, ram)
     totals["immediate_rehit_pct"] = rate(hits - ram_hits, copies - ram)
     totals.update(unhit_copies=copies - hits, unhit_aligned_bytes=queued - useful,

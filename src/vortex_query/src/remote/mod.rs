@@ -546,6 +546,7 @@ fn cache_snapshot(stats: TieredReadStats, opened: bool) -> serde_json::Value {
         "device_write_request_bytes": stats.device_write_request_bytes,
         "reinsertion": stats.reinsertion.map(|s| serde_json::json!({
             "history_bytes": s.history_bytes,
+            "credit_bytes": s.credit_bytes,
             "examined": s.examined,
             "selected": s.selected,
             "enqueue_attempts": s.enqueue_attempts,

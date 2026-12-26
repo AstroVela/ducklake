@@ -17,7 +17,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import test_vane_vortex_s3_cache_workload as w
-from vortex_reinsertion import DECISIONS as REINSERTION, valid_copy_sample, valid_copy_transition, valid_disk_hits
+from vortex_reinsertion import (
+    DECISIONS as REINSERTION, valid_copy_sample, valid_copy_transition, valid_disk_hits,
+)
 from vortex_remote_backend import require
 
 
@@ -122,8 +124,9 @@ def check_reinsertion(before, after):
             "PRESSURE_REINSERTION_REGRESSION")
     entries, size = (after["disk_hits"][k] - before["disk_hits"][k] for k in ("entries", "bytes"))
     aligned = after["disk_hit_aligned_bytes"] - before["disk_hit_aligned_bytes"]
+    fills = after["source_fills"]["bytes"] - before["source_fills"]["bytes"]
     require(valid_copy_transition(previous, current)
-            and valid_copy_sample(previous, current, after["source_fills"]["bytes"], entries, size, aligned),
+            and valid_copy_sample(previous, current, fills, entries, size, aligned),
             "PRESSURE_REHIT_TRANSITION")
 
 

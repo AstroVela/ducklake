@@ -30,7 +30,8 @@ def exercise(sql):
                 sql(CACHE_STATS, error="Cache statistics were not enabled at open")
                 require(sql(CLOSE_CACHE) == "true", "TIMED_CACHE_CLOSE")
                 continue
-            expected = None if policy == "off" else {"history_bytes": 1 << 20, **dict.fromkeys(REINSERTION, 0)}
+            expected = None if policy == "off" else {
+                "history_bytes": 1 << 20, "credit_bytes": 0, **dict.fromkeys(REINSERTION, 0)}
             for first, snapshot in ((True, opened["initial"]), (False, json.loads(sql(CACHE_STATS))),
                                     (False, json.loads(sql("VORTEX CACHE CLOSE STATS")))):
                 require(snapshot["opened"] is first and snapshot["pid"] == pid and snapshot["budget"] == CACHE_BYTES
