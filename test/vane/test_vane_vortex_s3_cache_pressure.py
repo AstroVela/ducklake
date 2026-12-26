@@ -25,6 +25,7 @@ CUMULATIVE = ("memory_evictions", "device_read_request_bytes", "device_write_req
 REINSERTION = (
     "examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes",
     "deferred", "eviction_enqueues", "enqueued_aligned_bytes", "copy_read_request_bytes",
+    "eviction_aligned_bytes", "eviction_rehits", "eviction_rehit_aligned_bytes",
     "disk_rehits", "rehit_aligned_bytes", "tracking_gaps",
 )
 RESOURCE_BYTES = ("memory_used_bytes", "allocated_bytes", "worker_rss_bytes", "worker_hwm_bytes")

@@ -263,7 +263,14 @@ class DiskPressureWorkload(p.PressureWorkload):
                     and decisions["selected"] * 4096 <= size <= final["source_fills"]["bytes"] // 2,
                     "DISK_REINSERTION_BUDGET")
             reads = decisions["copy_read_request_bytes"]
-            require((copies - ram) * 4096 <= reads <= final["device_read_request_bytes"]
+            ram_used = decisions["eviction_rehit_aligned_bytes"]
+            ram_size = decisions["eviction_aligned_bytes"]
+            ram_hits = decisions["eviction_rehits"]
+            require(0 <= ram_hits <= ram and 0 <= hits - ram_hits <= copies - ram
+                    and ram_hits * 4096 <= ram_used <= min(ram_size, useful)
+                    and ram * 4096 <= ram_size <= queued and (copies - ram) * 4096 <= queued - ram_size
+                    and ram_used % 4096 == ram_size % 4096 == 0, "DISK_REHIT_PATH")
+            require(queued - ram_size <= reads <= final["device_read_request_bytes"]
                     - run["initial"]["device_read_request_bytes"] and reads % 4096 == 0, "DISK_COPY_READS")
             if run["scenario"] == "disk" and self.args.query_count == w.QUERY_ROWS:
                 require(decisions["enqueue_attempts"] > 0, "DISK_NO_COPY_ATTEMPT")

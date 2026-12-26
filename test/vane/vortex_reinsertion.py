@@ -26,6 +26,7 @@ IO = ("device_read_request_bytes", "device_write_request_bytes")
 DECISIONS = (
     "examined", "over_budget", "selected", "enqueue_attempts", "selected_aligned_bytes",
     "deferred", "eviction_enqueues", "enqueued_aligned_bytes", "copy_read_request_bytes",
+    "eviction_aligned_bytes", "eviction_rehits", "eviction_rehit_aligned_bytes",
     "disk_rehits", "rehit_aligned_bytes", "tracking_gaps",
 )
 
@@ -131,8 +132,17 @@ def write_cost(run, policy, samples):
     check(hits <= copies and hits * 4096 <= useful <= queued <= totals["selected_aligned_bytes"]
           and (copies - hits) * 4096 <= queued - useful and bool(copies) == bool(queued)
           and bool(hits) == bool(useful) and queued % 4096 == useful % 4096 == 0, "Invalid rehit accounting")
-    check((copies - totals["eviction_enqueues"]) * 4096 <= reads <= totals[IO[0]]
-          and reads % 4096 == 0, "Invalid copy reads")
+    ram, ram_hits = totals["eviction_enqueues"], totals["eviction_rehits"]
+    ram_size, ram_useful = totals["eviction_aligned_bytes"], totals["eviction_rehit_aligned_bytes"]
+    check(queued - ram_size <= reads <= totals[IO[0]] and reads % 4096 == 0, "Invalid copy reads")
+    for source, n, h, size, used in (
+        ("eviction", ram, ram_hits, ram_size, ram_useful),
+        ("immediate", copies - ram, hits - ram_hits, queued - ram_size, useful - ram_useful),
+    ):
+        check(0 <= h <= n and 4096 * h <= used and 4096 * (n - h) <= size - used
+              and bool(h) == bool(used) and bool(n - h) == bool(size - used)
+              and size % 4096 == used % 4096 == 0, "Invalid rehit path")
+        totals[source + "_rehit_pct"] = rate(h, n)
     totals.update(unhit_copies=copies - hits, unhit_aligned_bytes=queued - useful,
                   disk_rehit_pct=rate(hits, copies), rehit_byte_pct=rate(useful, queued),
                   noncopy_device_read_request_bytes=totals[IO[0]] - reads)

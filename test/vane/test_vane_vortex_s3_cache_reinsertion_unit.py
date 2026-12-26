@@ -146,10 +146,13 @@ class WriteMeasurementTests(unittest.TestCase):
             counters["disk_hits"] = {"entries": 3, "bytes": 12000}
             counters.get("reinsertion_totals", counters["reinsertion"]).update(
                 disk_rehits=1, rehit_aligned_bytes=4096, eviction_enqueues=1, deferred=4, copy_read_request_bytes=0,
+                eviction_rehits=1, eviction_rehit_aligned_bytes=4096, eviction_aligned_bytes=4096,
             )
         cost = a.write_cost(self.run_record, "deferred", self.samples)
         self.assertEqual(cost["disk_rehit_pct"], 100)
         self.assertEqual(cost["rehit_byte_pct"], 100)
+        self.assertEqual(cost["eviction_rehit_pct"], 100)
+        self.assertIsNone(cost["immediate_rehit_pct"])
         self.assertEqual(cost["noncopy_device_read_request_bytes"], 4096)
         self.assertEqual(cost["unhit_copies"], 0)
         with self.assertRaisesRegex(ValueError, "deferred count"):
@@ -208,6 +211,7 @@ class WriteMeasurementTests(unittest.TestCase):
                        {"selected_aligned_bytes": 4095}, {"selected": False}, {"history_bytes": 0},
                        {"tracking_gaps": 1}, {"disk_rehits": 1}, {"rehit_aligned_bytes": 4096},
                        {"copy_read_request_bytes": 8192}, {"eviction_enqueues": 2}, {"deferred": 1},
+                       {"eviction_rehits": 1}, {"eviction_aligned_bytes": 4096},
                        {"enqueued_aligned_bytes": 12288}):
             other = deepcopy(self.run_record)
             other["closed_stats"]["reinsertion"].update(change)
